@@ -8,7 +8,6 @@
 #include "Application/Core/ActiveDomainOutput.h"
 #include "Application/Core/LevelSetCutConfiguration.h"
 #include "Application/Core/LevelSetMaintenanceConfiguration.h"
-#include "Application/Core/LevelSetMaintenanceTransactionConsensus.h"
 #include "Application/Core/LevelSetPdeVelocityExtension.h"
 #include "Application/Core/OopMpiLog.h"
 #include "Application/Core/SimulationBuilder.h"
@@ -165,7 +164,7 @@ using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAccep
 using svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceEnergyBalanceCatalogue;
 using svmp::Physics::formulations::navier_stokes::free_surface::summarizeAcceptedFreeSurfaceEnergyGroup;
 using svmp::Physics::formulations::navier_stokes::free_surface::buildFixedTopologyOnePhaseEnergyCandidate;
-using svmp::Physics::formulations::navier_stokes::free_surface::logLevelSetMaintenanceWorkPublishedSince;
+using svmp::FE::level_set::logMaintenancePublishedSince;
 using svmp::Physics::formulations::navier_stokes::free_surface::logLevelSetMaintenancePhysicalEndpointChannels;
 
 } // namespace application::core
@@ -7753,8 +7752,9 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       initial_wet_volume_by_key);
 
   svmp::FE::timestepping::TimeLoopCallbacks callbacks{};
-  application::core::LevelSetMaintenanceWorkLedger
-      level_set_maintenance_work;
+  application::core::MaintenanceSubstageLedger
+      level_set_maintenance_work(
+          svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   std::uint64_t level_set_maintenance_transaction_sequence = restart ? restart->maintenance_sequence : 0u;
   std::uint64_t step_acceptance_attempt{0u};
   std::optional<int> step_acceptance_attempt_step{};
@@ -7762,7 +7762,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       activeFESystemCommunicator(*sim.fe_system);
   // What a maintenance work row records of a candidate state.
   const auto maintenance_rows_at = [&](svmp::FE::Real time, svmp::FE::Real dt) {
-    return svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceWorkRowSource{
+    return svmp::FE::level_set::MaintenanceRowSource{
           .functional_values =
               [&, time, dt](std::span<const svmp::FE::Real> candidate) {
                 return levelSetMaintenanceFunctionalValues(
@@ -8146,7 +8146,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   bool pending_phase_geometry_commit_required{false};
   bool pending_phase_geometry_commit_returned{false};
   bool pending_phase_ledger_transaction_inactive{false};
-  svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceWorkMark pending_phase_work_mark{};
+  svmp::FE::level_set::MaintenanceLedgerMark pending_phase_work_mark{};
   const auto clear_pending_contact_provenance = [&] {
     if (has_dynamic_contact_stage) {
       svmp::FE::level_set::functionalGroupHistory(*sim.fe_system)
@@ -8159,20 +8159,20 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       return;
     }
     level_set_maintenance_work.rejectTransaction();
-    logLevelSetMaintenanceWorkPublishedSince(
+    logMaintenancePublishedSince(
         level_set_maintenance_work,
         pending_phase_work_mark,
-        application::core::LevelSetMaintenanceWorkStatus::Rejected);
+        application::core::EnergyBalanceAttemptStatus::Rejected);
   };
   const auto commit_pending_phase_work = [&] {
     if (!level_set_maintenance_work.transactionActive()) {
       return;
     }
     level_set_maintenance_work.commitTransaction();
-    logLevelSetMaintenanceWorkPublishedSince(
+    logMaintenancePublishedSince(
         level_set_maintenance_work,
         pending_phase_work_mark,
-        application::core::LevelSetMaintenanceWorkStatus::Accepted);
+        application::core::EnergyBalanceAttemptStatus::Accepted);
   };
   const auto rollback_and_reject_pending_phase =
       [&](svmp::FE::timestepping::TimeHistory& h,
@@ -8319,11 +8319,11 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         pending_phase_candidate = ConservativePhaseCandidateResult{};
         try {
           std::vector<
-              application::core::LevelSetAuthoritativeFunctionalValue>
+              application::core::InterfaceChannelValues>
               staged_phase_functionals;
           if (has_precommit_maintenance) {
             level_set_maintenance_work.beginTransaction(
-                application::core::LevelSetMaintenanceWorkTransaction{
+                application::core::MaintenanceLedgerTransaction{
                     .transaction_id =
                         ++level_set_maintenance_transaction_sequence,
                     .step = static_cast<std::uint64_t>(
@@ -8333,7 +8333,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     .dt = h.dt(),
                     .declared_stage =
                         application::core::
-                            LevelSetMaintenanceDeclaredStage::
+                            LevelSetMaintenanceScheduleStage::
                                 ProspectiveAcceptedEndpoint,
                     .extension_map_revision =
                         currentLevelSetVelocityExtensionRevision(
@@ -8408,11 +8408,11 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             contact_stage_builder = build_contact_stage_candidate;
           }
           const LevelSetMaintenanceStageObserver observe_phase_stage =
-              [&](application::core::LevelSetMaintenanceWorkSubstage
+              [&](application::core::MaintenanceSubstage
                       substage,
                   std::span<const svmp::FE::Real> before_candidate,
                   std::span<const svmp::FE::Real> after_candidate) {
-                svmp::Physics::formulations::navier_stokes::free_surface::stageLevelSetMaintenanceWorkRow(
+                svmp::FE::level_set::stageMaintenanceSubstageRow(
                     level_set_maintenance_work,
                     maintenance_work_rows,
                     staged_phase_functionals,
@@ -9234,7 +9234,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       std::exception_ptr local_ledger_begin_failure;
       try {
         level_set_maintenance_work.beginTransaction(
-            application::core::LevelSetMaintenanceWorkTransaction{
+            application::core::MaintenanceLedgerTransaction{
                 .transaction_id =
                     ++level_set_maintenance_transaction_sequence,
                 .step = static_cast<std::uint64_t>(h.stepIndex()),
@@ -9244,7 +9244,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                 .dt = h.dt(),
                 .declared_stage =
                     application::core::
-                        LevelSetMaintenanceDeclaredStage::
+                        LevelSetMaintenanceScheduleStage::
                             AcceptedEndpointPostStep,
                 .extension_map_revision =
                     currentLevelSetVelocityExtensionRevision(
@@ -9565,10 +9565,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           maintenance_commit_logs.clear();
 
           if (!maintenance_rejection_records_logged) {
-            logLevelSetMaintenanceWorkPublishedSince(
+            logMaintenancePublishedSince(
                 level_set_maintenance_work,
                 maintenance_work_mark,
-                application::core::LevelSetMaintenanceWorkStatus::Rejected);
+                application::core::EnergyBalanceAttemptStatus::Rejected);
             maintenance_rejection_records_logged = true;
           }
 
@@ -9624,13 +9624,13 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         }
       };
       const LevelSetMaintenanceStageObserver observe_stage =
-          [&](application::core::LevelSetMaintenanceWorkSubstage
+          [&](application::core::MaintenanceSubstage
                   substage,
               std::span<const svmp::FE::Real> before_candidate,
               std::span<const svmp::FE::Real> after_candidate) {
             ensure_maintenance_geometry_transaction();
             const bool redistancing = substage == application::core::
-                LevelSetMaintenanceWorkSubstage::Reinitialization;
+                MaintenanceSubstage::Reinitialization;
             std::optional<std::string> geometry_rejection;
             std::exception_ptr failure;
             try {
@@ -9665,7 +9665,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     "another rank rejected the generated redistancing geometry"));
               }
             }
-            svmp::Physics::formulations::navier_stokes::free_surface::stageLevelSetMaintenanceWorkRow(
+            svmp::FE::level_set::stageMaintenanceSubstageRow(
                 level_set_maintenance_work,
                 maintenance_work_rows,
                 staged_maintenance_functionals,
@@ -10006,10 +10006,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                 .boolean("accepted_state_change", level_set_maintenance_changed));
       }
       if (maintenance_transaction_published) {
-        logLevelSetMaintenanceWorkPublishedSince(
+        logMaintenancePublishedSince(
             level_set_maintenance_work,
             maintenance_work_mark,
-            application::core::LevelSetMaintenanceWorkStatus::Accepted);
+            application::core::EnergyBalanceAttemptStatus::Accepted);
       }
     } catch (...) {
       const auto failure = std::current_exception();

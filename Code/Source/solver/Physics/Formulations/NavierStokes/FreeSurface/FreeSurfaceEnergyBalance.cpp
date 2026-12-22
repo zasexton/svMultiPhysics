@@ -81,12 +81,12 @@ evaluateFreeSurfaceResidualWorkChannels(
 
 svmp::FE::RecordValues
 evaluateLevelSetMaintenancePhysicalEndpointChannels(
-    const LevelSetMaintenanceAcceptedStepEnergyAccount&
+    const FE::level_set::MaintenanceStepAccount&
         account,
     std::optional<double> preceding_gravitational_energy,
     std::optional<double> preceding_surface_wall_energy)
 {
-  auto values = levelSetMaintenanceAcceptedStepEnergyValues(account);
+  auto values = FE::level_set::maintenanceStepAccountValues(*post::maintenanceLedgerSchema(), account);
   values.set("preceding_gravitational_energy", preceding_gravitational_energy)
       .set("preceding_surface_wall_energy", preceding_surface_wall_energy);
   std::vector<std::string> residual_works;
@@ -111,7 +111,7 @@ evaluateLevelSetMaintenancePhysicalEndpointChannels(
 }
 
 void logLevelSetMaintenancePhysicalEndpointChannels(
-    const LevelSetMaintenanceAcceptedStepEnergyAccount&
+    const FE::level_set::MaintenanceStepAccount&
         account,
     svmp::FE::RecordValues channels,
     std::uint64_t preceding_accepted_step,

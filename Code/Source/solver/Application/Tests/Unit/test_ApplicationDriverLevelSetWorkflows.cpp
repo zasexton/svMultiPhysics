@@ -80,6 +80,11 @@
 #include "FE/Systems/SystemState.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
+// The positions of the maintenance ledger's channels in its rows (catalogue position constants, NavierStokesPostProcessing.h).
+using MaintenanceChannel = svmp::Physics::formulations::navier_stokes::post::MaintenanceLedgerInterfaceChannel;
+using MaintenanceEndpointChannel = svmp::Physics::formulations::navier_stokes::post::MaintenanceLedgerEndpointChannel;
+using MaintenanceRow = std::vector<std::optional<svmp::FE::Real>>;
+
 // The level-set velocity extension refresh and its known set are FE services
 // (FE/LevelSet/Extension).
 using svmp::FE::level_set::configuredInterfaceVelocityMarker;
@@ -6127,8 +6132,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
     EXPECT_NEAR(svmp::Physics::test::recordedGroup(endpoint.front()).active_volume_energy->gravitational_energy, expected, 1e-12);
     const auto maintenance = levelSetMaintenanceFunctionalValues(sim, endpoint, solution, time, dt);
     ASSERT_EQ(maintenance.size(), 1u);
-    ASSERT_TRUE(maintenance.front().gravitational_energy);
-    EXPECT_NEAR(*maintenance.front().gravitational_energy, expected, 1e-12);
+    ASSERT_TRUE(maintenance.front().values[MaintenanceChannel::gravitational_energy]);
+    EXPECT_NEAR(*maintenance.front().values[MaintenanceChannel::gravitational_energy], expected, 1e-12);
   }
 #endif
 }
@@ -6309,55 +6314,55 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_NE(
       maintenance_functionals.front().cut_topology_revision, 0u);
   ASSERT_TRUE(
-      maintenance_functionals.front().kinetic_energy.has_value());
+      maintenance_functionals.front().values[MaintenanceChannel::kinetic_energy].has_value());
   ASSERT_TRUE(
       maintenance_functionals.front()
-          .gravitational_energy.has_value());
+          .values[MaintenanceChannel::gravitational_energy].has_value());
   ASSERT_TRUE(
       maintenance_functionals.front()
-          .gravitational_potential_power.has_value());
+          .values[MaintenanceChannel::gravitational_potential_power].has_value());
   ASSERT_TRUE(
       maintenance_functionals.front()
-          .modeled_stored_energy.has_value());
+          .values[MaintenanceChannel::modeled_stored_energy].has_value());
   ASSERT_TRUE(
       maintenance_functionals.front()
-          .surface_wall_potential_power.has_value());
+          .values[MaintenanceChannel::surface_wall_potential_power].has_value());
   ASSERT_TRUE(
       maintenance_functionals.front()
-          .bulk_viscous_dissipation_rate.has_value());
+          .values[MaintenanceChannel::bulk_viscous_dissipation_rate].has_value());
   ASSERT_TRUE(
       maintenance_functionals.front()
-          .external_pressure_power.has_value());
+          .values[MaintenanceChannel::external_pressure_power].has_value());
   EXPECT_NEAR(
-      *maintenance_functionals.front().kinetic_energy,
+      *maintenance_functionals.front().values[MaintenanceChannel::kinetic_energy],
       svmp::FE::Real{5.0} *
-          maintenance_functionals.front().active_measure,
+          maintenance_functionals.front().values[MaintenanceChannel::active_measure].value(),
       1.0e-13);
   EXPECT_NEAR(
       *maintenance_functionals.front()
-           .gravitational_potential_power,
+           .values[MaintenanceChannel::gravitational_potential_power],
       svmp::FE::Real{-2.0} *
-          maintenance_functionals.front().active_measure,
+          maintenance_functionals.front().values[MaintenanceChannel::active_measure].value(),
       1.0e-13);
   EXPECT_NEAR(
-      *maintenance_functionals.front().modeled_stored_energy,
-      *maintenance_functionals.front().kinetic_energy +
-          *maintenance_functionals.front().gravitational_energy +
-          maintenance_functionals.front().surface_energy +
-          maintenance_functionals.front().young_wall_energy,
+      *maintenance_functionals.front().values[MaintenanceChannel::modeled_stored_energy],
+      *maintenance_functionals.front().values[MaintenanceChannel::kinetic_energy] +
+          *maintenance_functionals.front().values[MaintenanceChannel::gravitational_energy] +
+          maintenance_functionals.front().values[MaintenanceChannel::surface_energy].value() +
+          maintenance_functionals.front().values[MaintenanceChannel::young_wall_energy].value(),
       1.0e-13);
   EXPECT_NEAR(
       *maintenance_functionals.front()
-           .surface_wall_potential_power,
+           .values[MaintenanceChannel::surface_wall_potential_power],
       svmp::FE::Real{0.0},
       1.0e-13);
   EXPECT_NEAR(
       *maintenance_functionals.front()
-           .bulk_viscous_dissipation_rate,
+           .values[MaintenanceChannel::bulk_viscous_dissipation_rate],
       svmp::FE::Real{0.0},
       1.0e-13);
   EXPECT_TRUE(std::isfinite(
-      *maintenance_functionals.front().external_pressure_power));
+      *maintenance_functionals.front().values[MaintenanceChannel::external_pressure_power]));
   const auto accepted_state_revision =
       collectiveLevelSetMaintenanceAlgebraicRevision(
           solution,
@@ -12679,7 +12684,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       std::runtime_error);
 }
 
-application::core::LevelSetAuthoritativeFunctionalValue
+application::core::InterfaceChannelValues
 makeMaintenanceFunctionalValue(
     double total_potential,
     std::uint64_t snapshot_revision,
@@ -12687,23 +12692,19 @@ makeMaintenanceFunctionalValue(
     std::uint64_t cut_topology_revision = 23u,
     int interface_marker = 407)
 {
-  return application::core::LevelSetAuthoritativeFunctionalValue{
-      .interface_marker = interface_marker,
-      .snapshot_revision = snapshot_revision,
-      .mesh_topology_revision = mesh_topology_revision,
-      .cut_topology_revision = cut_topology_revision,
-      .active_measure = 1.25,
-      .liquid_gas_area = 2.5,
-      .wetted_wall_area = 0.75,
-      .contact_measure = 0.5,
-      .surface_energy = 3.0,
-      .young_wall_energy = -0.25,
-      .volume_constraint_potential = total_potential - 2.75,
-      .total_potential = total_potential,
-  };
+  application::core::InterfaceChannelValues built{.interface_marker = interface_marker, .snapshot_revision = snapshot_revision, .mesh_topology_revision = mesh_topology_revision, .cut_topology_revision = cut_topology_revision, .values = MaintenanceRow(MaintenanceChannel::count)};
+  built.values[MaintenanceChannel::active_measure] = 1.25;
+  built.values[MaintenanceChannel::liquid_gas_area] = 2.5;
+  built.values[MaintenanceChannel::wetted_wall_area] = 0.75;
+  built.values[MaintenanceChannel::contact_measure] = 0.5;
+  built.values[MaintenanceChannel::surface_energy] = 3.0;
+  built.values[MaintenanceChannel::young_wall_energy] = -0.25;
+  built.values[MaintenanceChannel::volume_constraint_potential] = total_potential - 2.75;
+  built.values[MaintenanceChannel::total_potential] = total_potential;
+  return built;
 }
 
-application::core::LevelSetAuthoritativeFunctionalValue
+application::core::InterfaceChannelValues
 makeModeledMaintenanceFunctionalValue(
     double total_potential,
     std::uint64_t snapshot_revision,
@@ -12713,27 +12714,27 @@ makeModeledMaintenanceFunctionalValue(
 {
   auto value = makeMaintenanceFunctionalValue(
       total_potential, snapshot_revision);
-  value.kinetic_energy = kinetic_energy;
-  value.gravitational_energy = gravitational_energy;
-  value.gravitational_potential_power =
+  value.values[MaintenanceChannel::kinetic_energy] = kinetic_energy;
+  value.values[MaintenanceChannel::gravitational_energy] = gravitational_energy;
+  value.values[MaintenanceChannel::gravitational_potential_power] =
       gravitational_potential_power;
-  value.modeled_stored_energy =
+  value.values[MaintenanceChannel::modeled_stored_energy] =
       kinetic_energy + gravitational_energy +
-      value.surface_energy + value.young_wall_energy;
+      value.values[MaintenanceChannel::surface_energy].value() + value.values[MaintenanceChannel::young_wall_energy].value();
   return value;
 }
 
-application::core::LevelSetMaintenanceWorkTransaction
+application::core::MaintenanceLedgerTransaction
 makeMaintenanceWorkTransaction(std::uint64_t transaction_id)
 {
-  return application::core::LevelSetMaintenanceWorkTransaction{
+  return application::core::MaintenanceLedgerTransaction{
       .transaction_id = transaction_id,
       .step = 8u,
       .attempt = 2u,
       .time = 0.4,
       .dt = 0.05,
       .declared_stage =
-          application::core::LevelSetMaintenanceDeclaredStage::
+          application::core::LevelSetMaintenanceScheduleStage::
               AcceptedEndpointPostStep,
       .extension_map_revision = 313u,
   };
@@ -12742,10 +12743,10 @@ makeMaintenanceWorkTransaction(std::uint64_t transaction_id)
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerPublishesReinitializationOnlyAtCommit)
 {
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(101u));
   ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           Reinitialization,
       1001u,
       1002u,
@@ -12756,7 +12757,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_TRUE(ledger.acceptedRows().empty());
   EXPECT_EQ(
       ledger.trialRows().front().status,
-      application::core::LevelSetMaintenanceWorkStatus::Trial);
+      application::core::EnergyBalanceAttemptStatus::Trial);
   EXPECT_DOUBLE_EQ(
       ledger.trialRows().front().accepted_numerical_work, 0.0);
 
@@ -12765,10 +12766,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto& row = ledger.acceptedRows().front();
   EXPECT_EQ(
       row.status,
-      application::core::LevelSetMaintenanceWorkStatus::Accepted);
+      application::core::EnergyBalanceAttemptStatus::Accepted);
   EXPECT_EQ(
       row.substage,
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           Reinitialization);
   EXPECT_EQ(row.step, 8u);
   EXPECT_EQ(row.attempt, 2u);
@@ -12783,7 +12784,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(ledger.acceptedAttempts().size(), 1u);
   EXPECT_EQ(
       ledger.acceptedAttempts().front().status,
-      application::core::LevelSetMaintenanceWorkStatus::Accepted);
+      application::core::EnergyBalanceAttemptStatus::Accepted);
   EXPECT_EQ(ledger.acceptedAttempts().front().row_count, 1u);
   EXPECT_DOUBLE_EQ(
       ledger.acceptedAttempts().front().accepted_numerical_work,
@@ -12793,17 +12794,17 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerKeepsReinitializationAndCorrectionAdditive)
 {
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(102u));
   ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           Reinitialization,
       2001u,
       2002u,
       {makeMaintenanceFunctionalValue(3.0, 601u)},
       {makeMaintenanceFunctionalValue(3.25, 602u)});
   ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           GlobalCorrection,
       2002u,
       2003u,
@@ -12814,11 +12815,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(ledger.acceptedRows().size(), 2u);
   EXPECT_EQ(
       ledger.acceptedRows()[0].substage,
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           Reinitialization);
   EXPECT_EQ(
       ledger.acceptedRows()[1].substage,
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           GlobalCorrection);
   EXPECT_EQ(
       ledger.acceptedRows()[0].algebraic_state_revision_after,
@@ -12835,10 +12836,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerSeparatesModeledStoredEnergyFromConstraintPotential)
 {
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(109u));
   ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           Reinitialization,
       2501u,
       2502u,
@@ -12930,10 +12931,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
       reinitialization_breakdown.transport
           .modeled_energy_change.has_value());
 
-  application::core::LevelSetMaintenanceWorkLedger staged_ledger;
+  application::core::MaintenanceSubstageLedger staged_ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   auto staged_transaction = makeMaintenanceWorkTransaction(112u);
   staged_transaction.declared_stage =
-      application::core::LevelSetMaintenanceDeclaredStage::
+      application::core::LevelSetMaintenanceScheduleStage::
           ProspectiveAcceptedEndpoint;
   staged_ledger.beginTransaction(staged_transaction);
   const auto before_transport =
@@ -12958,13 +12959,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
           /*gravitational_energy=*/1.7,
           /*gravitational_potential_power=*/-0.35);
   staged_ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::Transport,
+      application::core::MaintenanceSubstage::Transport,
       2551u,
       2552u,
       {before_transport},
       {after_transport});
   staged_ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::Limiting,
+      application::core::MaintenanceSubstage::Limiting,
       2552u,
       2553u,
       {after_transport},
@@ -13020,7 +13021,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   staged_ledger.beginTransaction(
       makeMaintenanceWorkTransaction(113u));
   staged_ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           GlobalCorrection,
       2553u,
       2554u,
@@ -13029,8 +13030,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   staged_ledger.commitTransaction();
 
   const auto step_account =
-      application::core::
-          aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      svmp::FE::level_set::accumulateMaintenanceStepAccount(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(),
               staged_ledger.acceptedAttempts(),
               staged_ledger.acceptedRows());
   ASSERT_TRUE(step_account.has_value());
@@ -13056,33 +13056,33 @@ TEST(ApplicationDriverLevelSetWorkflows,
           ->algebraic_state_revision,
       2554u);
   ASSERT_TRUE(
-      step_account->maintenance_start->modeled_stored_energy
+      step_account->maintenance_start->values[MaintenanceEndpointChannel::modeled_stored_energy]
           .has_value());
   ASSERT_TRUE(
-      step_account->post_transport->modeled_stored_energy
+      step_account->post_transport->values[MaintenanceEndpointChannel::modeled_stored_energy]
           .has_value());
   ASSERT_TRUE(
       step_account->post_transport
-          ->gravitational_potential_power.has_value());
+          ->values[MaintenanceEndpointChannel::gravitational_potential_power].has_value());
   EXPECT_DOUBLE_EQ(
       *step_account->post_transport
-           ->gravitational_potential_power,
+           ->values[MaintenanceEndpointChannel::gravitational_potential_power],
       -0.4);
   EXPECT_FALSE(
       step_account->post_transport
-          ->surface_wall_potential_power.has_value());
+          ->values[MaintenanceEndpointChannel::surface_wall_potential_power].has_value());
   ASSERT_TRUE(
-      step_account->maintenance_end->modeled_stored_energy
+      step_account->maintenance_end->values[MaintenanceEndpointChannel::modeled_stored_energy]
           .has_value());
   EXPECT_NEAR(
-      *step_account->post_transport->modeled_stored_energy -
+      *step_account->post_transport->values[MaintenanceEndpointChannel::modeled_stored_energy] -
           *step_account->maintenance_start
-               ->modeled_stored_energy,
+               ->values[MaintenanceEndpointChannel::modeled_stored_energy],
       0.2,
       1.0e-15);
   EXPECT_NEAR(
-      *step_account->maintenance_end->modeled_stored_energy -
-          *step_account->post_transport->modeled_stored_energy,
+      *step_account->maintenance_end->values[MaintenanceEndpointChannel::modeled_stored_energy] -
+          *step_account->post_transport->values[MaintenanceEndpointChannel::modeled_stored_energy],
       -0.2,
       1.0e-15);
   ASSERT_TRUE(
@@ -13160,30 +13160,27 @@ TEST(ApplicationDriverLevelSetWorkflows,
       1.0e-15);
 
   const std::vector<
-      application::core::LevelSetMaintenanceWorkAttempt>
+      application::core::MaintenanceLedgerAttempt>
       no_attempts;
   const std::vector<
-      application::core::LevelSetMaintenanceWorkRow>
+      application::core::MaintenanceSubstageRow>
       no_rows;
   EXPECT_FALSE(
-      application::core::
-          aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      svmp::FE::level_set::accumulateMaintenanceStepAccount(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(),
               no_attempts, no_rows)
               .has_value());
   auto malformed_attempts = staged_ledger.acceptedAttempts();
   malformed_attempts.back().status =
-      application::core::LevelSetMaintenanceWorkStatus::Rejected;
+      application::core::EnergyBalanceAttemptStatus::Rejected;
   EXPECT_THROW(
-      application::core::
-          aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      svmp::FE::level_set::accumulateMaintenanceStepAccount(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(),
               malformed_attempts, staged_ledger.acceptedRows()),
       std::invalid_argument);
   auto discontinuous_rows = staged_ledger.acceptedRows();
   discontinuous_rows.back().algebraic_state_revision_before =
       9999u;
   EXPECT_THROW(
-      application::core::
-          aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      svmp::FE::level_set::accumulateMaintenanceStepAccount(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(),
               staged_ledger.acceptedAttempts(),
               discontinuous_rows),
       std::invalid_argument);
@@ -13191,8 +13188,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   empty_functional_rows.front().before.clear();
   empty_functional_rows.front().after.clear();
   EXPECT_THROW(
-      application::core::
-          aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      svmp::FE::level_set::accumulateMaintenanceStepAccount(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(),
               staged_ledger.acceptedAttempts(),
               empty_functional_rows),
       std::invalid_argument);
@@ -13200,20 +13196,19 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_TRUE(
       nontelescoping_rows.back()
           .after.front()
-          .kinetic_energy.has_value());
+          .values[MaintenanceChannel::kinetic_energy].has_value());
   ASSERT_TRUE(
       nontelescoping_rows.back()
           .after.front()
-          .modeled_stored_energy.has_value());
+          .values[MaintenanceChannel::modeled_stored_energy].has_value());
   *nontelescoping_rows.back()
        .after.front()
-       .kinetic_energy += 0.25;
+       .values[MaintenanceChannel::kinetic_energy] += 0.25;
   *nontelescoping_rows.back()
        .after.front()
-       .modeled_stored_energy += 0.25;
+       .values[MaintenanceChannel::modeled_stored_energy] += 0.25;
   EXPECT_THROW(
-      application::core::
-          aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      svmp::FE::level_set::accumulateMaintenanceStepAccount(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(),
               staged_ledger.acceptedAttempts(),
               nontelescoping_rows),
       std::invalid_argument);
@@ -14128,7 +14123,7 @@ struct CompleteEnergyGoldenRun : RecorderGoldenFixture, ParticipantRun {
   /// One accepted maintenance transaction of step 1 (attempt 2): a transport
   /// row that leaves the accepted state unchanged, with the values the
   /// maintenance producer evaluates there.
-  [[nodiscard]] application::core::LevelSetMaintenanceWorkLedger
+  [[nodiscard]] application::core::MaintenanceSubstageLedger
   acceptedStepMaintenance()
   {
     const std::span<const Real> state(solution.data(), solution.size());
@@ -14136,19 +14131,19 @@ struct CompleteEnergyGoldenRun : RecorderGoldenFixture, ParticipantRun {
         fs::evaluateDeclaredAcceptedFunctionals(sim, state, 0.05, 0.05);
     const auto values =
         fs::levelSetMaintenanceFunctionalValues(sim, states, state, 0.05, 0.05);
-    application::core::LevelSetMaintenanceWorkLedger maintenance;
+    application::core::MaintenanceSubstageLedger maintenance(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
     maintenance.beginTransaction(
-        application::core::LevelSetMaintenanceWorkTransaction{
+        application::core::MaintenanceLedgerTransaction{
             .transaction_id = 1u,
             .step = 1u,
             .attempt = 2u,
             .time = 0.05,
             .dt = 0.05,
-            .declared_stage = application::core::LevelSetMaintenanceDeclaredStage::
+            .declared_stage = application::core::LevelSetMaintenanceScheduleStage::
                 ProspectiveAcceptedEndpoint,
         });
     maintenance.stageRow(
-        application::core::LevelSetMaintenanceWorkSubstage::Transport,
+        application::core::MaintenanceSubstage::Transport,
         state_revision, state_revision, values, values);
     maintenance.commitTransaction();
     return maintenance;
@@ -15642,10 +15637,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
   h.setDt(0.05);
   h.setTime(0.4);
 
-  application::core::LevelSetMaintenanceWorkLedger maintenance;
+  application::core::MaintenanceSubstageLedger maintenance(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   maintenance.beginTransaction(makeMaintenanceWorkTransaction(401u));
   maintenance.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::Transport, 71u,
+      application::core::MaintenanceSubstage::Transport, 71u,
       72u, {makeModeledMaintenanceFunctionalValue(4.0, 911u, 1.0, 2.0, -0.5)},
       {makeModeledMaintenanceFunctionalValue(4.0, 912u, 1.1, 1.8, -0.5)});
   maintenance.commitTransaction();
@@ -15760,7 +15755,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceEndpointChannelsRefuseInvalidInputsAndResults)
 {
   using Account =
-      application::core::LevelSetMaintenanceAcceptedStepEnergyAccount;
+      application::core::MaintenanceStepAccount;
   constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
   constexpr double kMaximum = std::numeric_limits<double>::max();
   const std::string input_text =
@@ -15771,17 +15766,15 @@ TEST(ApplicationDriverLevelSetWorkflows,
       "std::overflow_error Physical endpoint energy-channel evaluation is not "
       "finite or has negative dissipation.";
   Account complete{.step = 3u, .attempt = 1u, .time = 0.15, .dt = 0.05};
-  complete.post_transport = Account::Endpoint{
-      .algebraic_state_revision = 52u,
-      .gravitational_energy = 1.5,
-      .gravitational_potential_power = -0.5,
-      .liquid_gas_surface_energy = 1.25,
-      .solid_liquid_wall_energy = -0.25,
-      .surface_wall_potential_power = 0.75,
-      .volume_constraint_potential_power = 0.0,
-      .bulk_viscous_dissipation_rate = 0.125,
-      .external_pressure_power = 2.0,
-  };
+  complete.post_transport = Account::Endpoint{.algebraic_state_revision = 52u, .values = MaintenanceRow(MaintenanceEndpointChannel::count)};
+  complete.post_transport->values[MaintenanceEndpointChannel::gravitational_energy] = 1.5;
+  complete.post_transport->values[MaintenanceEndpointChannel::gravitational_potential_power] = -0.5;
+  complete.post_transport->values[MaintenanceEndpointChannel::liquid_gas_surface_energy] = 1.25;
+  complete.post_transport->values[MaintenanceEndpointChannel::solid_liquid_wall_energy] = -0.25;
+  complete.post_transport->values[MaintenanceEndpointChannel::surface_wall_potential_power] = 0.75;
+  complete.post_transport->values[MaintenanceEndpointChannel::volume_constraint_potential_power] = 0.0;
+  complete.post_transport->values[MaintenanceEndpointChannel::bulk_viscous_dissipation_rate] = 0.125;
+  complete.post_transport->values[MaintenanceEndpointChannel::external_pressure_power] = 2.0;
   auto without_endpoint = complete;
   without_endpoint.post_transport.reset();
   auto nan_dt = complete;
@@ -15790,10 +15783,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
   zero_dt.dt = 0.0;
   // DBL_MAX + DBL_MAX overflows: the surface and wall change is infinite.
   auto infinite_change = complete;
-  infinite_change.post_transport->liquid_gas_surface_energy = kMaximum;
-  infinite_change.post_transport->solid_liquid_wall_energy = kMaximum;
+  infinite_change.post_transport->values[MaintenanceEndpointChannel::liquid_gas_surface_energy] = kMaximum;
+  infinite_change.post_transport->values[MaintenanceEndpointChannel::solid_liquid_wall_energy] = kMaximum;
   auto negative_dissipation = complete;
-  negative_dissipation.post_transport->bulk_viscous_dissipation_rate = -1.0;
+  negative_dissipation.post_transport->values[MaintenanceEndpointChannel::bulk_viscous_dissipation_rate] = -1.0;
   auto input_and_result_defects = negative_dissipation;
   input_and_result_defects.dt = kNaN;
   struct Case {
@@ -15855,32 +15848,31 @@ TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceEndpointChannelRecordPrintsEveryPresenceBranch)
 {
   namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
-  application::core::LevelSetAuthoritativeFunctionalValue value{
-      .interface_marker = 733,
-      .snapshot_revision = 41u,
-      .mesh_topology_revision = 42u,
-      .cut_topology_revision = 43u,
-      .active_measure = 0.5,
-      .liquid_gas_area = 2.0,
-      .surface_energy = 1.3,
-      .total_potential = 1.3,
-  };
-  application::core::LevelSetMaintenanceWorkLedger maintenance;
+  application::core::InterfaceChannelValues value{.interface_marker = 733, .snapshot_revision = 41u, .mesh_topology_revision = 42u, .cut_topology_revision = 43u, .values = MaintenanceRow(MaintenanceChannel::count)};
+  value.values[MaintenanceChannel::active_measure] = 0.5;
+  value.values[MaintenanceChannel::liquid_gas_area] = 2.0;
+  value.values[MaintenanceChannel::surface_energy] = 1.3;
+  value.values[MaintenanceChannel::total_potential] = 1.3;
+  value.values[MaintenanceChannel::wetted_wall_area] = 0.0;
+  value.values[MaintenanceChannel::contact_measure] = 0.0;
+  value.values[MaintenanceChannel::young_wall_energy] = 0.0;
+  value.values[MaintenanceChannel::volume_constraint_potential] = 0.0;
+  application::core::MaintenanceSubstageLedger maintenance(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   maintenance.beginTransaction(
-      application::core::LevelSetMaintenanceWorkTransaction{
+      application::core::MaintenanceLedgerTransaction{
           .transaction_id = 1u,
           .step = 3u,
           .attempt = 1u,
           .time = 0.15,
           .dt = 0.05,
-          .declared_stage = application::core::LevelSetMaintenanceDeclaredStage::
+          .declared_stage = application::core::LevelSetMaintenanceScheduleStage::
               ProspectiveAcceptedEndpoint,
       });
   maintenance.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::Transport, 51u, 52u,
+      application::core::MaintenanceSubstage::Transport, 51u, 52u,
       {value}, {value});
   maintenance.commitTransaction();
-  const auto account = fs::aggregateLevelSetMaintenanceAcceptedStepEnergy(
+  const auto account = svmp::FE::level_set::accumulateMaintenanceStepAccount(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(),
       maintenance.acceptedAttempts(), maintenance.acceptedRows());
   ASSERT_TRUE(account.has_value());
   const auto channels = fs::evaluateLevelSetMaintenancePhysicalEndpointChannels(
@@ -15987,28 +15979,23 @@ TEST(ApplicationDriverLevelSetWorkflows,
     double exterior_power{0.0};
   };
   const auto value = [](const Endpoint& endpoint) {
-    application::core::LevelSetAuthoritativeFunctionalValue result{
-        .interface_marker = 409,
-        .snapshot_revision = endpoint.snapshot,
-        .mesh_topology_revision = endpoint.mesh_topology,
-        .cut_topology_revision = endpoint.cut_topology,
-        .active_measure = 1.25,
-        .liquid_gas_area = 2.5,
-        .wetted_wall_area = 0.75,
-        .contact_measure = 0.5,
-        .surface_energy = endpoint.surface,
-        .young_wall_energy = endpoint.wall,
-        .volume_constraint_potential = 0.5,
-        .total_potential = endpoint.surface + endpoint.wall + 0.5,
-        .kinetic_energy = endpoint.kinetic,
-        .gravitational_energy = endpoint.gravitational,
-        .gravitational_potential_power = endpoint.gravitational_power,
-        .surface_wall_potential_power = endpoint.surface_wall_power,
-        .volume_constraint_potential_power = endpoint.volume_constraint_power,
-        .bulk_viscous_dissipation_rate = endpoint.dissipation,
-        .external_pressure_power = endpoint.exterior_power,
-    };
-    result.modeled_stored_energy = endpoint.kinetic + endpoint.gravitational +
+    application::core::InterfaceChannelValues result{.interface_marker = 409, .snapshot_revision = endpoint.snapshot, .mesh_topology_revision = endpoint.mesh_topology, .cut_topology_revision = endpoint.cut_topology, .values = MaintenanceRow(MaintenanceChannel::count)};
+    result.values[MaintenanceChannel::active_measure] = 1.25;
+    result.values[MaintenanceChannel::liquid_gas_area] = 2.5;
+    result.values[MaintenanceChannel::wetted_wall_area] = 0.75;
+    result.values[MaintenanceChannel::contact_measure] = 0.5;
+    result.values[MaintenanceChannel::surface_energy] = endpoint.surface;
+    result.values[MaintenanceChannel::young_wall_energy] = endpoint.wall;
+    result.values[MaintenanceChannel::volume_constraint_potential] = 0.5;
+    result.values[MaintenanceChannel::total_potential] = endpoint.surface + endpoint.wall + 0.5;
+    result.values[MaintenanceChannel::kinetic_energy] = endpoint.kinetic;
+    result.values[MaintenanceChannel::gravitational_energy] = endpoint.gravitational;
+    result.values[MaintenanceChannel::gravitational_potential_power] = endpoint.gravitational_power;
+    result.values[MaintenanceChannel::surface_wall_potential_power] = endpoint.surface_wall_power;
+    result.values[MaintenanceChannel::volume_constraint_potential_power] = endpoint.volume_constraint_power;
+    result.values[MaintenanceChannel::bulk_viscous_dissipation_rate] = endpoint.dissipation;
+    result.values[MaintenanceChannel::external_pressure_power] = endpoint.exterior_power;
+    result.values[MaintenanceChannel::modeled_stored_energy] = endpoint.kinetic + endpoint.gravitational +
                                    endpoint.surface + endpoint.wall;
     return result;
   };
@@ -16034,13 +16021,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
                           .surface_wall_power = 1.75,
                           .volume_constraint_power = 0.1875,
                           .dissipation = 0.4375, .exterior_power = 4.5});
-  application::core::LevelSetMaintenanceWorkLedger maintenance;
+  application::core::MaintenanceSubstageLedger maintenance(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   maintenance.beginTransaction(makeMaintenanceWorkTransaction(401u));
   maintenance.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::Transport, 71u,
+      application::core::MaintenanceSubstage::Transport, 71u,
       72u, {start}, {post_transport}, 317u);
   maintenance.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::Reinitialization,
+      application::core::MaintenanceSubstage::Reinitialization,
       72u, 73u, {post_transport}, {end}, 331u);
   maintenance.commitTransaction();
   const auto lines = svmp::FE::test::withoutDiagnostics(
@@ -16087,7 +16074,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerCountsOneBulkOwnerAcrossMultipleInterfaces)
 {
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(110u));
   auto secondary_before = makeMaintenanceFunctionalValue(
       /*total_potential=*/1.5,
@@ -16095,27 +16082,27 @@ TEST(ApplicationDriverLevelSetWorkflows,
       /*mesh_topology_revision=*/19u,
       /*cut_topology_revision=*/23u,
       /*interface_marker=*/408);
-  secondary_before.surface_energy = 1.0;
-  secondary_before.young_wall_energy = -0.1;
-  secondary_before.volume_constraint_potential =
-      secondary_before.total_potential -
-      secondary_before.surface_energy -
-      secondary_before.young_wall_energy;
+  secondary_before.values[MaintenanceChannel::surface_energy] = 1.0;
+  secondary_before.values[MaintenanceChannel::young_wall_energy] = -0.1;
+  secondary_before.values[MaintenanceChannel::volume_constraint_potential] =
+      secondary_before.values[MaintenanceChannel::total_potential].value() -
+      secondary_before.values[MaintenanceChannel::surface_energy].value() -
+      secondary_before.values[MaintenanceChannel::young_wall_energy].value();
   auto secondary_after = makeMaintenanceFunctionalValue(
       /*total_potential=*/1.75,
       /*snapshot_revision=*/654u,
       /*mesh_topology_revision=*/19u,
       /*cut_topology_revision=*/23u,
       /*interface_marker=*/408);
-  secondary_after.surface_energy = 1.2;
-  secondary_after.young_wall_energy = -0.05;
-  secondary_after.volume_constraint_potential =
-      secondary_after.total_potential -
-      secondary_after.surface_energy -
-      secondary_after.young_wall_energy;
+  secondary_after.values[MaintenanceChannel::surface_energy] = 1.2;
+  secondary_after.values[MaintenanceChannel::young_wall_energy] = -0.05;
+  secondary_after.values[MaintenanceChannel::volume_constraint_potential] =
+      secondary_after.values[MaintenanceChannel::total_potential].value() -
+      secondary_after.values[MaintenanceChannel::surface_energy].value() -
+      secondary_after.values[MaintenanceChannel::young_wall_energy].value();
 
   ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           Reinitialization,
       2601u,
       2602u,
@@ -16162,7 +16149,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerRejectsDuplicateBulkEnergyOwners)
 {
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(111u));
   auto second_before = makeModeledMaintenanceFunctionalValue(
       /*total_potential=*/2.0,
@@ -16176,7 +16163,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
 
   EXPECT_THROW(
       ledger.stageRow(
-          application::core::LevelSetMaintenanceWorkSubstage::
+          application::core::MaintenanceSubstage::
               Reinitialization,
           2701u,
           2702u,
@@ -16201,11 +16188,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerReportsSameStateAsZeroWork)
 {
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(103u));
   const auto state = makeMaintenanceFunctionalValue(4.5, 701u);
   ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           GlobalCorrection,
       3001u,
       3001u,
@@ -16231,10 +16218,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerRollbackPublishesNoAcceptedRow)
 {
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(104u));
   ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           Reinitialization,
       4001u,
       4002u,
@@ -16249,7 +16236,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(ledger.rejectedRows().size(), 1u);
   EXPECT_EQ(
       ledger.rejectedRows().front().status,
-      application::core::LevelSetMaintenanceWorkStatus::Rejected);
+      application::core::EnergyBalanceAttemptStatus::Rejected);
   EXPECT_DOUBLE_EQ(
       ledger.rejectedRows().front().numerical_work, 0.75);
   EXPECT_DOUBLE_EQ(
@@ -16276,7 +16263,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(ledger.rejectedAttempts().size(), 1u);
   EXPECT_EQ(
       ledger.rejectedAttempts().front().status,
-      application::core::LevelSetMaintenanceWorkStatus::Rejected);
+      application::core::EnergyBalanceAttemptStatus::Rejected);
   EXPECT_EQ(ledger.rejectedAttempts().front().row_count, 1u);
   EXPECT_DOUBLE_EQ(
       ledger.rejectedAttempts().front().accepted_numerical_work,
@@ -16322,7 +16309,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerRejectsDiscontinuousRows)
 {
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(105u));
   const auto initial =
       makeMaintenanceFunctionalValue(6.0, 901u, 21u, 31u);
@@ -16331,7 +16318,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto final =
       makeMaintenanceFunctionalValue(6.1, 903u, 21u, 31u);
   ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           Reinitialization,
       5001u,
       5002u,
@@ -16341,7 +16328,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
 
   EXPECT_THROW(
       ledger.stageRow(
-          application::core::LevelSetMaintenanceWorkSubstage::
+          application::core::MaintenanceSubstage::
               GlobalCorrection,
           5999u,
           5003u,
@@ -16349,10 +16336,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
           {final}),
       std::invalid_argument);
   auto discontinuous_functional = intermediate;
-  discontinuous_functional.total_potential += 0.25;
+  discontinuous_functional.values[MaintenanceChannel::total_potential].value() += 0.25;
   EXPECT_THROW(
       ledger.stageRow(
-          application::core::LevelSetMaintenanceWorkSubstage::
+          application::core::MaintenanceSubstage::
               GlobalCorrection,
           5002u,
           5003u,
@@ -16363,7 +16350,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(ledger.trialRows().size(), 1u);
 
   ledger.stageRow(
-      application::core::LevelSetMaintenanceWorkSubstage::
+      application::core::MaintenanceSubstage::
           GlobalCorrection,
       5002u,
       5003u,
@@ -16384,7 +16371,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerPublishesZeroRowAttemptOutcomes)
 {
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(106u));
   ledger.rejectTransaction();
   EXPECT_TRUE(ledger.rejectedRows().empty());
@@ -16438,8 +16425,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           .modeled_energy_breakdown.transport.row_count,
       0u);
   const auto zero_row_step_account =
-      application::core::
-          aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      svmp::FE::level_set::accumulateMaintenanceStepAccount(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(),
               ledger.acceptedAttempts(), ledger.acceptedRows());
   ASSERT_TRUE(zero_row_step_account.has_value());
   EXPECT_EQ(zero_row_step_account->transaction_count, 1u);
@@ -16461,14 +16447,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerRequiresExplicitCutTopologyProvenance)
 {
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(108u));
   auto missing_topology =
       makeMaintenanceFunctionalValue(7.0, 1001u);
   missing_topology.cut_topology_revision = 0u;
   EXPECT_THROW(
       ledger.stageRow(
-          application::core::LevelSetMaintenanceWorkSubstage::
+          application::core::MaintenanceSubstage::
               Reinitialization,
           6001u,
           6002u,
@@ -16484,7 +16470,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerRejectsInvalidFunctionalIdentityBeforeStaging)
 {
-  application::core::LevelSetMaintenanceWorkLedger initial_epoch_ledger;
+  application::core::MaintenanceSubstageLedger initial_epoch_ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   initial_epoch_ledger.beginTransaction(
       makeMaintenanceWorkTransaction(111u));
   auto initial_epoch_before =
@@ -16495,7 +16481,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   initial_epoch_after.mesh_topology_revision = 0u;
   EXPECT_NO_THROW(
       initial_epoch_ledger.stageRow(
-          application::core::LevelSetMaintenanceWorkSubstage::
+          application::core::MaintenanceSubstage::
               Reinitialization,
           6101u,
           6102u,
@@ -16516,7 +16502,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           .mesh_topology_set_revision_after);
   initial_epoch_ledger.rejectTransaction();
 
-  application::core::LevelSetMaintenanceWorkLedger ledger;
+  application::core::MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   ledger.beginTransaction(makeMaintenanceWorkTransaction(112u));
   const auto valid =
       makeMaintenanceFunctionalValue(7.1, 1002u);
@@ -16524,7 +16510,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_THROW(
       ledger.stageRow(
           static_cast<
-              application::core::LevelSetMaintenanceWorkSubstage>(
+              application::core::MaintenanceSubstage>(
               255u),
           6101u,
           6102u,
@@ -16535,10 +16521,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
 
   auto negative_measure =
       makeMaintenanceFunctionalValue(7.0, 1001u);
-  negative_measure.active_measure = -0.25;
+  negative_measure.values[MaintenanceChannel::active_measure] = -0.25;
   EXPECT_THROW(
       ledger.stageRow(
-          application::core::LevelSetMaintenanceWorkSubstage::
+          application::core::MaintenanceSubstage::
               Reinitialization,
           6101u,
           6102u,
@@ -16549,10 +16535,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
 
   auto inconsistent_potential =
       makeMaintenanceFunctionalValue(7.0, 1001u);
-  inconsistent_potential.total_potential += 0.125;
+  inconsistent_potential.values[MaintenanceChannel::total_potential].value() += 0.125;
   EXPECT_THROW(
       ledger.stageRow(
-          application::core::LevelSetMaintenanceWorkSubstage::
+          application::core::MaintenanceSubstage::
               Reinitialization,
           6101u,
           6102u,
@@ -16683,14 +16669,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
           history.stepIndex());
   recordMaintenanceSchedule(
       "r1_converged_history_request_before", request_before_maintenance);
-  std::vector<application::core::LevelSetMaintenanceWorkSubstage>
+  std::vector<application::core::MaintenanceSubstage>
       observed_substages;
   std::vector<std::pair<std::uint64_t, std::uint64_t>>
       observed_state_revisions;
   std::vector<svmp::FE::Real> observed_stage_input;
   std::vector<svmp::FE::Real> observed_stage_output;
   const LevelSetMaintenanceStageObserver observe_stage =
-      [&](application::core::LevelSetMaintenanceWorkSubstage substage,
+      [&](application::core::MaintenanceSubstage substage,
           std::span<const svmp::FE::Real> before,
           std::span<const svmp::FE::Real> after) {
         observed_substages.push_back(substage);
@@ -16730,7 +16716,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(observed_substages.size(), 1u);
   EXPECT_EQ(
       observed_substages.front(),
-      application::core::LevelSetMaintenanceWorkSubstage::Limiting);
+      application::core::MaintenanceSubstage::Limiting);
   ASSERT_EQ(observed_state_revisions.size(), 1u);
   EXPECT_NE(
       observed_state_revisions.front().first,
@@ -18498,12 +18484,12 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
       "application-driver-conservative-phase-commit-raw");
   const auto previous_phase = fieldSlice(
       gatherFeOrderedSolution(history().uPrev()), phase_);
-  std::vector<application::core::LevelSetMaintenanceWorkSubstage>
+  std::vector<application::core::MaintenanceSubstage>
       observed_substages;
 
   auto result = applyPreparedConservativePhaseCandidate(
       {},
-      [&](application::core::LevelSetMaintenanceWorkSubstage substage,
+      [&](application::core::MaintenanceSubstage substage,
           std::span<const svmp::FE::Real>,
           std::span<const svmp::FE::Real>) {
         observed_substages.push_back(substage);
@@ -18514,15 +18500,15 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   ASSERT_GE(observed_substages.size(), 2u);
   EXPECT_EQ(
       observed_substages[0],
-      application::core::LevelSetMaintenanceWorkSubstage::Transport);
+      application::core::MaintenanceSubstage::Transport);
   EXPECT_EQ(
       observed_substages[1],
-      application::core::LevelSetMaintenanceWorkSubstage::Limiting);
+      application::core::MaintenanceSubstage::Limiting);
   EXPECT_NE(
       std::find(
           observed_substages.begin(),
           observed_substages.end(),
-          application::core::LevelSetMaintenanceWorkSubstage::
+          application::core::MaintenanceSubstage::
               GeometryReconciliation),
       observed_substages.end());
   EXPECT_EQ(fieldSlice(gatherFeOrderedSolution(history().u()), phase_),

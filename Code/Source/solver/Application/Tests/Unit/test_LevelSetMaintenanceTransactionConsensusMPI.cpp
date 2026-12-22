@@ -1,7 +1,8 @@
 #include <gtest/gtest.h>
 
 #include "Application/Core/ApplicationDriver.h"
-#include "Application/Core/LevelSetMaintenanceTransactionConsensus.h"
+#include "FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "Mesh/Core/MeshComm.h"
 
 #include <mpi.h>
@@ -11,15 +12,19 @@
 #include <optional>
 #include <string_view>
 
+// The positions of the maintenance ledger's channels in its rows (catalogue position constants, NavierStokesPostProcessing.h).
+using MaintenanceChannel = svmp::Physics::formulations::navier_stokes::post::MaintenanceLedgerInterfaceChannel;
+using MaintenanceRow = std::vector<std::optional<svmp::FE::Real>>;
+
 namespace {
 
-using application::core::LevelSetAuthoritativeFunctionalValue;
-using application::core::LevelSetMaintenanceDeclaredStage;
+using application::core::InterfaceChannelValues;
+using application::core::LevelSetMaintenanceScheduleStage;
 using application::core::LevelSetMaintenanceTransactionDecision;
-using application::core::LevelSetMaintenanceWorkLedger;
-using application::core::LevelSetMaintenanceWorkRow;
-using application::core::LevelSetMaintenanceWorkSubstage;
-using application::core::LevelSetMaintenanceWorkTransaction;
+using application::core::MaintenanceSubstageLedger;
+using application::core::MaintenanceSubstageRow;
+using application::core::MaintenanceSubstage;
+using application::core::MaintenanceLedgerTransaction;
 
 enum class TransactionDrift : std::uint8_t {
   None,
@@ -38,39 +43,35 @@ enum class TransactionDrift : std::uint8_t {
   GeometryRevisionContent
 };
 
-LevelSetAuthoritativeFunctionalValue makeFunctional(
+InterfaceChannelValues makeFunctional(
     double total_potential,
     std::uint64_t snapshot_revision,
     std::uint64_t mesh_topology_revision,
     std::uint64_t cut_topology_revision)
 {
-  return LevelSetAuthoritativeFunctionalValue{
-      .interface_marker = 407,
-      .snapshot_revision = snapshot_revision,
-      .mesh_topology_revision = mesh_topology_revision,
-      .cut_topology_revision = cut_topology_revision,
-      .active_measure = 1.25,
-      .liquid_gas_area = 2.5,
-      .wetted_wall_area = 0.75,
-      .contact_measure = 0.5,
-      .surface_energy = 3.0,
-      .young_wall_energy = -0.25,
-      .volume_constraint_potential = total_potential - 2.75,
-      .total_potential = total_potential,
-      .kinetic_energy = 1.0,
-      .gravitational_energy = 2.0,
-      .gravitational_potential_power = -0.5,
-      .surface_wall_potential_power = 0.25,
-      .volume_constraint_potential_power = -0.125,
-      .bulk_viscous_dissipation_rate = 0.75,
-      .external_pressure_power = -0.4,
-      .modeled_stored_energy = 5.75,
-  };
+  InterfaceChannelValues built{.interface_marker = 407, .snapshot_revision = snapshot_revision, .mesh_topology_revision = mesh_topology_revision, .cut_topology_revision = cut_topology_revision, .values = MaintenanceRow(MaintenanceChannel::count)};
+  built.values[MaintenanceChannel::active_measure] = 1.25;
+  built.values[MaintenanceChannel::liquid_gas_area] = 2.5;
+  built.values[MaintenanceChannel::wetted_wall_area] = 0.75;
+  built.values[MaintenanceChannel::contact_measure] = 0.5;
+  built.values[MaintenanceChannel::surface_energy] = 3.0;
+  built.values[MaintenanceChannel::young_wall_energy] = -0.25;
+  built.values[MaintenanceChannel::volume_constraint_potential] = total_potential - 2.75;
+  built.values[MaintenanceChannel::total_potential] = total_potential;
+  built.values[MaintenanceChannel::kinetic_energy] = 1.0;
+  built.values[MaintenanceChannel::gravitational_energy] = 2.0;
+  built.values[MaintenanceChannel::gravitational_potential_power] = -0.5;
+  built.values[MaintenanceChannel::surface_wall_potential_power] = 0.25;
+  built.values[MaintenanceChannel::volume_constraint_potential_power] = -0.125;
+  built.values[MaintenanceChannel::bulk_viscous_dissipation_rate] = 0.75;
+  built.values[MaintenanceChannel::external_pressure_power] = -0.4;
+  built.values[MaintenanceChannel::modeled_stored_energy] = 5.75;
+  return built;
 }
 
 bool rowsExactlyEqual(
-    const LevelSetMaintenanceWorkRow& left,
-    const LevelSetMaintenanceWorkRow& right)
+    const MaintenanceSubstageRow& left,
+    const MaintenanceSubstageRow& right)
 {
   return left.transaction_id == right.transaction_id &&
          left.status == right.status &&
@@ -111,20 +112,20 @@ bool rowsExactlyEqual(
              right.accepted_modeled_energy_numerical_work;
 }
 
-void seedAcceptedLedgerRow(LevelSetMaintenanceWorkLedger& ledger)
+void seedAcceptedLedgerRow(MaintenanceSubstageLedger& ledger)
 {
-  ledger.beginTransaction(LevelSetMaintenanceWorkTransaction{
+  ledger.beginTransaction(MaintenanceLedgerTransaction{
       .transaction_id = 700u,
       .step = 9u,
       .attempt = 1u,
       .time = 0.45,
       .dt = 0.05,
       .declared_stage =
-          LevelSetMaintenanceDeclaredStage::AcceptedEndpointPostStep,
+          LevelSetMaintenanceScheduleStage::AcceptedEndpointPostStep,
       .extension_map_revision = 390u,
   });
   ledger.stageRow(
-      LevelSetMaintenanceWorkSubstage::Reinitialization,
+      MaintenanceSubstage::Reinitialization,
       1001u,
       1002u,
       {makeFunctional(2.0, 101u, 201u, 301u)},
@@ -134,7 +135,7 @@ void seedAcceptedLedgerRow(LevelSetMaintenanceWorkLedger& ledger)
 }
 
 void beginCandidateTransaction(
-    LevelSetMaintenanceWorkLedger& ledger,
+    MaintenanceSubstageLedger& ledger,
     TransactionDrift drift,
     bool fault_rank)
 {
@@ -142,14 +143,14 @@ void beginCandidateTransaction(
       drift == TransactionDrift::MissingActiveTransaction) {
     return;
   }
-  ledger.beginTransaction(LevelSetMaintenanceWorkTransaction{
+  ledger.beginTransaction(MaintenanceLedgerTransaction{
       .transaction_id = 701u,
       .step = 10u,
       .attempt = 2u,
       .time = 0.5,
       .dt = 0.05,
       .declared_stage =
-          LevelSetMaintenanceDeclaredStage::AcceptedEndpointPostStep,
+          LevelSetMaintenanceScheduleStage::AcceptedEndpointPostStep,
       .extension_map_revision = 392u,
   });
 
@@ -163,11 +164,11 @@ void beginCandidateTransaction(
       case TransactionDrift::None:
         break;
       case TransactionDrift::FunctionalContent:
-        after.active_measure += 0.125;
+        after.values[MaintenanceChannel::active_measure].value() += 0.125;
         break;
       case TransactionDrift::ModeledEnergyContent:
-        *after.kinetic_energy += 0.25;
-        *after.modeled_stored_energy += 0.25;
+        *after.values[MaintenanceChannel::kinetic_energy] += 0.25;
+        *after.values[MaintenanceChannel::modeled_stored_energy] += 0.25;
         break;
       case TransactionDrift::AlgebraicRevision:
         ++algebraic_revision_after;
@@ -194,7 +195,7 @@ void beginCandidateTransaction(
     }
   }
   ledger.stageRow(
-      LevelSetMaintenanceWorkSubstage::GeometryReconciliation,
+      MaintenanceSubstage::GeometryReconciliation,
       algebraic_revision_before,
       algebraic_revision_after,
       {before},
@@ -204,7 +205,7 @@ void beginCandidateTransaction(
     auto second_after =
         makeFunctional(3.5, 113u, 213u, 313u);
     ledger.stageRow(
-        LevelSetMaintenanceWorkSubstage::GlobalCorrection,
+        MaintenanceSubstage::GlobalCorrection,
         algebraic_revision_after,
         2004u,
         {after},
@@ -228,7 +229,7 @@ void expectSameDecisionOnEveryRank(
 
 void runCommitCase()
 {
-  LevelSetMaintenanceWorkLedger ledger;
+  MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   seedAcceptedLedgerRow(ledger);
   const auto baseline_row = ledger.acceptedRows().front();
   beginCandidateTransaction(
@@ -261,7 +262,7 @@ void runRejectCase(
     int rank,
     int size)
 {
-  LevelSetMaintenanceWorkLedger ledger;
+  MaintenanceSubstageLedger ledger(svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
   seedAcceptedLedgerRow(ledger);
   const auto baseline_row = ledger.acceptedRows().front();
   const auto baseline_accepted_attempts =

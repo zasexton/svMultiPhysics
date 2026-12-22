@@ -21,7 +21,7 @@
  * are the measured 0-forms the formulation declares (Systems/FunctionalForms,
  * D49 steps E3 and E4), evaluated with an exact reduction.  The accepted
  * group is recorded in the functional records, and the level-set
- * maintenance reads the same values (LevelSetAuthoritativeFunctionalValue).
+ * maintenance reads the same values (FE::level_set::InterfaceChannelValues).
  *
  * Functions that take an FESystemHandle are collective over the system's
  * active communicator and must be called on every rank in the same order.
@@ -30,7 +30,7 @@
 #include "FE/Core/LogRecord.h"
 #include "FE/Core/Types.h"
 #include "FE/Forms/FormExpr.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetMaintenanceWorkLedger.h"
+#include "FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/FESystemHandle.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
@@ -108,7 +108,7 @@ evaluateDeclaredAcceptedFunctionals(
 /// The functional values that the level-set maintenance ledger reads, from
 /// @p records (one per declaration, in declaration order) evaluated on
 /// @p solution.
-std::vector<LevelSetAuthoritativeFunctionalValue>
+std::vector<FE::level_set::InterfaceChannelValues>
 levelSetMaintenanceFunctionalValues(
     const FE::systems::FESystemHandle& sim,
     std::span<const FE::level_set::FunctionalGroupRecord> records,

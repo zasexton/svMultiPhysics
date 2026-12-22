@@ -21,7 +21,7 @@
  *
  * The level-set maintenance work ledger and the accepted-step maintenance
  * account are FE services
- * (Physics/Formulations/NavierStokes/FreeSurface/LevelSetMaintenanceWorkLedger.h).
+ * (FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h).
  */
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
@@ -30,7 +30,7 @@
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "FE/Core/Types.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetMaintenanceWorkLedger.h"
+#include "FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h"
 #include "FE/Systems/EnergyBalanceLedger.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/OperatorStageMetadata.h"
@@ -98,7 +98,7 @@ evaluateFreeSurfaceResidualWorkChannels(
  */
 [[nodiscard]] svmp::FE::RecordValues
 evaluateLevelSetMaintenancePhysicalEndpointChannels(
-    const LevelSetMaintenanceAcceptedStepEnergyAccount&
+    const FE::level_set::MaintenanceStepAccount&
         account,
     std::optional<double>
         preceding_gravitational_energy,
@@ -112,7 +112,7 @@ evaluateLevelSetMaintenancePhysicalEndpointChannels(
  * @p account, with the values of the preceding accepted group.
  */
 void logLevelSetMaintenancePhysicalEndpointChannels(
-    const LevelSetMaintenanceAcceptedStepEnergyAccount&
+    const FE::level_set::MaintenanceStepAccount&
         account,
     svmp::FE::RecordValues channels,
     std::uint64_t preceding_accepted_step,

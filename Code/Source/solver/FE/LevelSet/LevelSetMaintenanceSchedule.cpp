@@ -19,9 +19,9 @@ namespace level_set {
 
 namespace {
 
-// Moved from Application/Core/LevelSetMaintenanceTransactionConsensus.cpp
-// (kMaintenanceCanonicalWordsReport and canonicalWordsAgree at 7d9ddc8a)
-// with the text and body unchanged.
+// kMaintenanceCanonicalWordsReport and canonicalWordsAgree keep the text and
+// the body they had at 7d9ddc8a in Application/Core, in the consensus file
+// that the maintenance ledger's move to FE/LevelSet/Maintenance deleted.
 
 // Report text of a failed agreement; FE writes the line rank-locally before
 // the caller acts on the collective result.

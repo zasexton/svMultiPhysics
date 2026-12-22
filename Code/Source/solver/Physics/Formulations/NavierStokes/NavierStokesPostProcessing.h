@@ -32,6 +32,7 @@
 #include "FE/Forms/IntegrationDomain.h"
 #include "FE/Forms/Vocabulary.h"
 #include "FE/Geometry/CutQuadrature.h"
+#include "FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h"
 #include "FE/Systems/DiagnosticRegistry.h"
 #include "FE/Systems/EnergyBalanceLedger.h"
 #include "FE/Systems/FESystem.h"
@@ -2262,6 +2263,240 @@ inline void declareFreeSurfaceEnergyFunctionals(FE::systems::FormulationBuilder&
     }};
     return checks;
 }
+
+// ---------------------------------------------------------------------------
+// The level-set maintenance ledger: the interface channels, the record they read, the account endpoint, the texts
+// ---------------------------------------------------------------------------
+
+/// The text of a maintenance value whose provenance, measures or scalars are invalid (the ledger's provenance check
+/// and the interface channels' first check step).
+inline constexpr const char* kMaintenanceLedgerValuesInvalid =
+    "Level-set maintenance work values require unique ordered markers, complete snapshot and cut-topology "
+    "revisions, nonnegative measures and surface energy, and finite scalars.";
+
+/// The channels of one interface's maintenance value (FE::level_set::InterfaceChannelValues::values), in the order of
+/// its canonical words, each read from maintenanceLedgerRecordSource(); its checks in the order of the four steps
+/// (flags and three presence rows; the owner channels; the powers' presence; the powers' flags).
+[[nodiscard]] inline FE::systems::RecordCatalogue maintenanceLedgerInterfaceChannels()
+{
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    using Tolerance = FE::systems::ChannelTolerance::Kind;
+    constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    constexpr auto kOwner = FE::systems::ChannelPresence::SingleOwner;
+    const auto reads = [](const char* channel) {
+        return FE::systems::ChannelReadout{.record = "level-set maintenance interface source", .channel = channel};
+    };
+    const auto term = [](const char* channel) { return FE::systems::ChannelTerm{.factors = {{channel}}}; };
+    constexpr const char* kOwnerChannelsInvalid =
+        "Level-set maintenance modeled stored-energy channels are invalid or inconsistent.";
+    constexpr const char* kOwnerChannelsTogether =
+        "Level-set maintenance active-volume energy channels must be supplied together.";
+    return FE::systems::RecordCatalogue{
+        .subject = "level-set maintenance interface value",
+        .channels = {
+            {.name = "active_measure", .nonnegative = true, .readout = reads("liquid_volume")},
+            {.name = "liquid_gas_area", .nonnegative = true, .readout = reads("liquid_gas_area")},
+            {.name = "wetted_wall_area", .nonnegative = true, .readout = reads("wetted_wall_area")},
+            {.name = "contact_measure", .nonnegative = true, .readout = reads("contact_measure")},
+            {.name = "surface_energy", .nonnegative = true, .readout = reads("liquid_gas_surface_energy")},
+            {.name = "young_wall_energy", .readout = reads("young_wall_energy")},
+            {.name = "volume_constraint_potential", .readout = reads("volume_constraint_potential")},
+            {.name = "total_potential", .readout = reads("total_potential")},
+            {.name = "kinetic_energy", .nonnegative = true, .presence = kOwner, .readout = reads("kinetic_energy")},
+            {.name = "gravitational_energy", .presence = kOwner, .readout = reads("gravitational_energy")},
+            {.name = "gravitational_potential_power", .presence = kOwner,
+             .readout = reads("gravitational_potential_power")},
+            {.name = "surface_wall_potential_power", .presence = kOptional,
+             .readout = reads("surface_wall_potential_power")},
+            {.name = "volume_constraint_potential_power", .presence = kOptional,
+             .readout = reads("endpoint_volume_constraint_power")},
+            {.name = "bulk_viscous_dissipation_rate", .nonnegative = true, .presence = kOwner,
+             .readout = reads("bulk_viscous_dissipation_rate")},
+            {.name = "external_pressure_power", .presence = kOptional, .readout = reads("exterior_pressure_power")},
+            {.name = "modeled_stored_energy", .finite = false, .presence = kOwner,
+             .readout = reads("modeled_stored_energy")},
+        },
+        .checks = {
+            {.rule = Rule::LinearCombination, .operands = {"total_potential"},
+             .terms = {term("surface_energy"), term("young_wall_energy"), term("volume_constraint_potential")},
+             .tolerance = {Tolerance::Agree, 64.0},
+             .failure = "Level-set maintenance total potential must equal the surface, Young-wall, and "
+                        "volume-constraint contributions."},
+            {.rule = Rule::PresentIff, .operands = {"gravitational_energy", "kinetic_energy"},
+             .failure = kOwnerChannelsTogether},
+            {.rule = Rule::PresentIff, .operands = {"gravitational_potential_power", "kinetic_energy"},
+             .failure = kOwnerChannelsTogether},
+            {.rule = Rule::PresentIff, .operands = {"modeled_stored_energy", "kinetic_energy"},
+             .failure = kOwnerChannelsTogether},
+            {.rule = Rule::LinearCombination, .operands = {"modeled_stored_energy"},
+             .terms = {term("kinetic_energy"), term("gravitational_energy"), term("surface_energy"),
+                       term("young_wall_energy")},
+             .tolerance = {Tolerance::Agree, 64.0}, .failure = kOwnerChannelsInvalid},
+            {.rule = Rule::PresentIff, .operands = {"volume_constraint_potential_power", "surface_wall_potential_power"},
+             .failure = "Level-set maintenance endpoint functional-power channels must be supplied together."},
+        },
+        .check_steps = {
+            {.flags = {"active_measure", "liquid_gas_area", "wetted_wall_area", "contact_measure", "surface_energy",
+                       "young_wall_energy", "volume_constraint_potential", "total_potential"},
+             .rows = 4u, .failure = kMaintenanceLedgerValuesInvalid},
+            {.flags = {"kinetic_energy", "gravitational_energy", "gravitational_potential_power"}, .rows = 1u,
+             .failure = kOwnerChannelsInvalid},
+            {.rows = 1u},
+            {.flags = {"surface_wall_potential_power", "volume_constraint_potential_power",
+                       "bulk_viscous_dissipation_rate", "external_pressure_power"},
+             .failure = "Level-set maintenance endpoint power or dissipation channels are invalid."},
+        },
+        .optional_words = FE::OptionalWordForm::Fixed,
+    };
+}
+
+/// The functional-group record channels a maintenance value reads (freeSurfaceFunctionalGroupCatalogue() names), then
+/// the two it derives, each in the producer's operand order.
+[[nodiscard]] inline FE::systems::RecordCatalogue maintenanceLedgerRecordSource()
+{
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    const auto term = [](const char* channel) { return FE::systems::ChannelTerm{.factors = {{channel}}}; };
+    return FE::systems::RecordCatalogue{
+        .subject = "level-set maintenance interface source",
+        .channels = {
+            {.name = "liquid_volume"}, {.name = "liquid_gas_area"}, {.name = "wetted_wall_area"},
+            {.name = "contact_measure"}, {.name = "liquid_gas_surface_energy"}, {.name = "young_wall_energy"},
+            {.name = "volume_constraint_potential"}, {.name = "total_potential"},
+            {.name = "kinetic_energy", .presence = kOptional}, {.name = "gravitational_energy", .presence = kOptional},
+            {.name = "gravitational_potential_power", .presence = kOptional},
+            {.name = "endpoint_volume_constraint_power", .presence = kOptional},
+            {.name = "bulk_viscous_dissipation_rate", .presence = kOptional},
+            {.name = "exterior_pressure_power", .presence = kOptional},
+            {.name = "surface_wall_potential_power",
+             .identity = {.rule = Rule::LinearCombination,
+                          .terms = {term("endpoint_liquid_gas_surface_energy_power"),
+                                    term("endpoint_young_wall_energy_power")}},
+             .presence = kOptional},
+            {.name = "modeled_stored_energy",
+             .identity = {.rule = Rule::LinearCombination,
+                          .terms = {term("active_volume_total_energy"), term("liquid_gas_surface_energy"),
+                                    term("young_wall_energy")}},
+             .presence = kOptional},
+        },
+    };
+}
+
+/// The channels of an accepted step's maintenance endpoint, each read from the interface channels over the values of
+/// one row side, but for the account channel (FE::level_set::interfaceAccountTotal).
+[[nodiscard]] inline FE::systems::RecordCatalogue maintenanceLedgerEndpoint()
+{
+    using Reduction = FE::systems::ChannelReadout::Reduction;
+    constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    constexpr const char* kSource = "level-set maintenance interface value";
+    constexpr const char* kNotFinite = "Accepted-step maintenance endpoint energy sums are not finite.";
+    constexpr const char* kTwoOwners =
+        "An accepted-step maintenance endpoint has more than one active-volume energy owner.";
+    const auto sum = [&](const char* channel, Reduction reduction) {
+        return FE::systems::ChannelReadout{
+            .record = kSource, .channel = channel, .reduction = reduction, .non_finite = kNotFinite};
+    };
+    const auto owner = [&](const char* channel, const char* failure) {
+        return FE::systems::ChannelReadout{
+            .record = kSource, .channel = channel, .reduction = Reduction::OwnerValue, .failure = failure};
+    };
+    return FE::systems::RecordCatalogue{
+        .subject = "level-set maintenance account endpoint",
+        .channels = {
+            {.name = "liquid_gas_surface_energy", .readout = sum("surface_energy", Reduction::SumOverRows)},
+            {.name = "solid_liquid_wall_energy", .readout = sum("young_wall_energy", Reduction::SumOverRows)},
+            {.name = "kinetic_energy", .presence = kOptional, .readout = owner("kinetic_energy", kTwoOwners)},
+            {.name = "gravitational_energy", .presence = kOptional,
+             .readout = owner("gravitational_energy", kTwoOwners)},
+            {.name = "gravitational_potential_power", .presence = kOptional,
+             .readout = owner("gravitational_potential_power", kTwoOwners)},
+            {.name = "surface_wall_potential_power", .presence = kOptional,
+             .readout = sum("surface_wall_potential_power", Reduction::SumIfComplete)},
+            {.name = "volume_constraint_potential_power", .presence = kOptional,
+             .readout = sum("volume_constraint_potential_power", Reduction::SumIfComplete)},
+            {.name = "external_pressure_power", .presence = kOptional,
+             .readout = sum("external_pressure_power", Reduction::SumIfComplete)},
+            {.name = "bulk_viscous_dissipation_rate", .presence = kOptional,
+             .readout = owner("bulk_viscous_dissipation_rate",
+                              "An accepted-step maintenance endpoint has more than one bulk-dissipation owner.")},
+            {.name = "modeled_stored_energy", .presence = kOptional},
+        },
+    };
+}
+
+/// The level-set maintenance ledger's schema: the catalogues above, the potential and account channels, the texts
+/// that name them and the R2.144, R2.143 and R2.135 layouts.
+[[nodiscard]] inline const std::shared_ptr<const FE::level_set::MaintenanceLedgerSchema>& maintenanceLedgerSchema()
+{
+    static const std::shared_ptr<const FE::level_set::MaintenanceLedgerSchema> schema =
+        std::make_shared<const FE::level_set::MaintenanceLedgerSchema>(FE::level_set::MaintenanceLedgerSchema{
+            .interface_channels = maintenanceLedgerInterfaceChannels(),
+            .record_source = maintenanceLedgerRecordSource(),
+            .endpoint = maintenanceLedgerEndpoint(),
+            .potential_channel = "total_potential",
+            .account_channel = "modeled_stored_energy",
+            .texts =
+                {
+                    .values_invalid = kMaintenanceLedgerValuesInvalid,
+                    .several_account_owners = "Level-set maintenance modeled energy requires at most one "
+                                              "active-volume owner across all interface functionals.",
+                    .account_owners_multiple =
+                        "Level-set maintenance modeled energy has multiple active-volume owners.",
+                    .account_total_not_finite = "Level-set maintenance total modeled stored energy is not finite.",
+                    .row_ownership_changed = "Level-set maintenance modeled-energy, endpoint-power, dissipation, and "
+                                             "exterior-work ownership cannot change within a row.",
+                    .row_account_owner_changed =
+                        "Level-set maintenance active-volume ownership cannot change within a row.",
+                    .row_account_change_not_finite =
+                        "Level-set maintenance modeled-energy numerical work is not finite.",
+                    .empty_substage_publishes_account =
+                        "A zero-row accepted-step maintenance substage cannot publish modeled-energy values.",
+                    .substage_account_availability_differs =
+                        "An accepted-step maintenance substage must publish matching diagnostic and accepted "
+                        "modeled-energy availability.",
+                    .substage_account_values_differ =
+                        "An accepted-step maintenance substage has inconsistent modeled-energy values.",
+                    .numerical_maintenance_total_differs = "An accepted-step maintenance attempt has an inconsistent "
+                                                           "numerical-maintenance modeled-energy total.",
+                    .aggregate_account_availability_differs =
+                        "An accepted-step maintenance attempt has inconsistent aggregate modeled-energy availability.",
+                    .aggregate_account_values_differ =
+                        "An accepted-step maintenance attempt has inconsistent aggregate modeled-energy values.",
+                    .residual_without_endpoints = "An accepted-step maintenance row sum is available without both "
+                                                  "modeled-energy endpoints.",
+                    .transport_residual_too_large = "Accepted-step physical Transport work does not telescope to its "
+                                                    "modeled-energy endpoints.",
+                    .numerical_maintenance_residual_too_large = "Accepted-step numerical-maintenance work does not "
+                                                                "telescope to its modeled-energy endpoints.",
+                    .substage_account_sum_not_finite = "Accepted-step maintenance modeled-energy sum is not finite.",
+                },
+            .row_layout = levelSetMaintenanceWorkRowRecordLayout(),
+            .attempt_layout = levelSetMaintenanceWorkAttemptRecordLayout(),
+            .account_layout = levelSetMaintenanceAcceptedStepEnergyRecordLayout(),
+        });
+    return schema;
+}
+
+/// The position of each channel of maintenanceLedgerSchema()->interface_channels in a row
+/// (FE::level_set::InterfaceChannelValues::values), in the catalogue's declared order.
+struct MaintenanceLedgerInterfaceChannel {
+    enum : std::size_t {
+        active_measure, liquid_gas_area, wetted_wall_area, contact_measure, surface_energy, young_wall_energy,
+        volume_constraint_potential, total_potential, kinetic_energy, gravitational_energy,
+        gravitational_potential_power, surface_wall_potential_power, volume_constraint_potential_power,
+        bulk_viscous_dissipation_rate, external_pressure_power, modeled_stored_energy, count
+    };
+};
+
+/// The position of each channel of maintenanceLedgerSchema()->endpoint in an endpoint row
+/// (FE::level_set::MaintenanceStepAccount::Endpoint::values), in the catalogue's declared order.
+struct MaintenanceLedgerEndpointChannel {
+    enum : std::size_t {
+        liquid_gas_surface_energy, solid_liquid_wall_energy, kinetic_energy, gravitational_energy,
+        gravitational_potential_power, surface_wall_potential_power, volume_constraint_potential_power,
+        external_pressure_power, bulk_viscous_dissipation_rate, modeled_stored_energy, count
+    };
+};
 
 // ---------------------------------------------------------------------------
 // The free-surface energy balance: the records its channels read, its channels

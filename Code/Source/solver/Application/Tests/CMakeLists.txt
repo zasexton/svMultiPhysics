@@ -25,7 +25,6 @@ add_executable(test_application
   ../Core/ActiveDomainOutput.cpp
   ../Core/LevelSetCutConfiguration.cpp
   ../Core/LevelSetMaintenanceConfiguration.cpp
-  ../Core/LevelSetMaintenanceTransactionConsensus.cpp
   ../Core/MeshCollection.cpp
   ../Core/PlanarMaterialResults.cpp
   ../Core/PlanarMaterialRestart.cpp
@@ -99,7 +98,6 @@ if(FE_ENABLE_MPI AND MPIEXEC_EXECUTABLE)
     ../Core/ActiveDomainOutput.cpp
     ../Core/LevelSetCutConfiguration.cpp
     ../Core/LevelSetMaintenanceConfiguration.cpp
-    ../Core/LevelSetMaintenanceTransactionConsensus.cpp
     ../Core/MeshCollection.cpp
     ../Core/PlanarMaterialResults.cpp
     ../Core/PlanarMaterialRestart.cpp

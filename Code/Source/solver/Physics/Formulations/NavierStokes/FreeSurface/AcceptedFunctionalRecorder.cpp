@@ -1722,7 +1722,7 @@ evaluateDeclaredAcceptedFunctionals(
   return functionalGroupRecordsOf(states, sim);
 }
 
-std::vector<LevelSetAuthoritativeFunctionalValue>
+std::vector<FE::level_set::InterfaceChannelValues>
 levelSetMaintenanceFunctionalValues(
     const FESystemHandle& sim,
     std::span<const FunctionalGroupRecord> states,
@@ -1730,8 +1730,7 @@ levelSetMaintenanceFunctionalValues(
     svmp::FE::Real time,
     svmp::FE::Real dt)
 {
-  std::vector<LevelSetAuthoritativeFunctionalValue>
-      values;
+  std::vector<FE::level_set::InterfaceChannelValues> values;
   values.reserve(states.size());
   if (!sim.fe_system) {
     throw std::runtime_error(
@@ -1798,7 +1797,15 @@ levelSetMaintenanceFunctionalValues(
   }
   (void)applyDeclaredFunctionalForms(
       sim, solution, {}, enriched_states, time, dt);
-  for (const auto& state : enriched_states) {
+  // The records of the evaluated states, each read through the ledger's
+  // schema: the record's named values, the source's derive rows, the source
+  // row and the interface channels' readouts.
+  const auto records = functionalGroupRecordsOf(enriched_states, sim);
+  const auto group_declarations =
+      functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
+  const auto& schema = *post::maintenanceLedgerSchema();
+  for (std::size_t index = 0; index < enriched_states.size(); ++index) {
+    const auto& state = enriched_states[index];
     const auto marker = static_cast<double>(state.interface_marker);
     if (collectiveMinDouble(marker, comm) !=
         collectiveMaxDouble(marker, comm)) {
@@ -1811,100 +1818,26 @@ levelSetMaintenanceFunctionalValues(
       throw std::runtime_error(
           "[svMultiPhysics::Application] Level-set maintenance work could not resolve its authoritative geometry snapshot.");
     }
-    const auto* active_energy =
-        state.active_volume_energy.has_value()
-            ? &*state.active_volume_energy
-            : nullptr;
-    const auto* endpoint_power =
-        state.endpoint_functional_power.has_value()
-            ? &*state.endpoint_functional_power
-            : nullptr;
-    const auto* active_dissipation =
-        state.active_volume_dissipation.has_value()
-            ? &*state.active_volume_dissipation
-            : nullptr;
-    const auto* external_pressure =
-        state.external_pressure_power.has_value()
-            ? &*state.external_pressure_power
-            : nullptr;
-    const auto modeled_stored_energy =
-        active_energy != nullptr
-            ? std::optional<double>{
-                  static_cast<double>(active_energy->total_energy) +
-                  static_cast<double>(
-                      state.state.liquid_gas_surface_energy) +
-                  static_cast<double>(state.state.young_wall_energy)}
-            : std::nullopt;
-    values.push_back(
-        LevelSetAuthoritativeFunctionalValue{
-            .interface_marker = state.interface_marker,
-            .snapshot_revision =
-                state.geometry_revision.snapshot_revision_key,
-            .mesh_topology_revision =
-                state.geometry_revision.mesh_topology_revision,
-            .cut_topology_revision =
-                snapshotOwnedRuleTopologyRevision(
-                    *found, comm),
-            .active_measure = state.state.owned_liquid_volume,
-            .liquid_gas_area = state.state.owned_liquid_gas_area,
-            .wetted_wall_area = state.state.owned_wetted_wall_area,
-            .contact_measure = state.state.owned_contact_measure,
-            .surface_energy = state.state.liquid_gas_surface_energy,
-            .young_wall_energy = state.state.young_wall_energy,
-            .volume_constraint_potential =
-                state.state.volume_constraint_potential,
-            .total_potential = state.state.total_potential,
-            .kinetic_energy =
-                active_energy != nullptr
-                    ? std::optional<double>{
-                          static_cast<double>(
-                              active_energy->kinetic_energy)}
-                    : std::nullopt,
-            .gravitational_energy =
-                active_energy != nullptr
-                    ? std::optional<double>{
-                          static_cast<double>(
-                              active_energy->gravitational_energy)}
-                    : std::nullopt,
-            .gravitational_potential_power =
-                active_energy != nullptr
-                    ? std::optional<double>{
-                          static_cast<double>(
-                              active_energy
-                                  ->gravitational_potential_power)}
-                    : std::nullopt,
-            .surface_wall_potential_power =
-                endpoint_power != nullptr
-                    ? std::optional<double>{
-                          static_cast<double>(
-                              endpoint_power
-                                  ->liquid_gas_surface_energy_variation +
-                              endpoint_power
-                                  ->young_wall_energy_variation)}
-                    : std::nullopt,
-            .volume_constraint_potential_power =
-                endpoint_power != nullptr
-                    ? std::optional<double>{
-                          static_cast<double>(
-                              endpoint_power
-                                  ->volume_constraint_potential_variation)}
-                    : std::nullopt,
-            .bulk_viscous_dissipation_rate =
-                active_dissipation != nullptr
-                    ? std::optional<double>{
-                          static_cast<double>(
-                              active_dissipation
-                                  ->bulk_viscous_dissipation_rate)}
-                    : std::nullopt,
-            .external_pressure_power =
-                external_pressure != nullptr
-                    ? std::optional<double>{
-                          static_cast<double>(
-                              external_pressure
-                                  ->external_pressure_power)}
-                    : std::nullopt,
-            .modeled_stored_energy = modeled_stored_energy,
-        });
+    FE::level_set::InterfaceChannelValues value{
+        .interface_marker = state.interface_marker,
+        .snapshot_revision = state.geometry_revision.snapshot_revision_key,
+        .mesh_topology_revision =
+            state.geometry_revision.mesh_topology_revision,
+        .cut_topology_revision =
+            snapshotOwnedRuleTopologyRevision(*found, comm),
+        .values = std::vector<std::optional<svmp::FE::Real>>(
+            schema.interface_channels.channels.size()),
+    };
+    auto named = FE::level_set::functionalGroupRecordValues(
+        records[index], group_declarations[index],
+        *group_declarations[index].catalogue);
+    FE::systems::deriveChannels(schema.record_source.channels, named);
+    std::vector<std::vector<std::optional<svmp::FE::Real>>> rows;
+    rows.push_back(FE::systems::rowFromValues<std::optional<svmp::FE::Real>>(
+        schema.record_source, named));
+    FE::systems::readChannels(
+        schema.interface_channels, schema.record_source, rows, value.values);
+    values.push_back(std::move(value));
   }
   std::sort(
       values.begin(), values.end(), [](const auto& left, const auto& right) {

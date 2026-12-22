@@ -30,12 +30,14 @@
 #include "Mesh/Topology/CellShape.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -962,6 +964,79 @@ TEST(FunctionalRecords, HistoryRecordKeepsItsBytes)
         expected.emplace_back(kConsoleLineAfterPrecisionChange);
     }
     EXPECT_EQ(lines, expected);
+}
+
+// The maintenance ledger reads a record through its schema's record source
+// (NavierStokesPostProcessing.h): the record's named values, the source's two
+// derive rows, the source row, then the sixteen interface readouts.  A derive
+// row's name is never a name the record's values hold (deriveChannels would
+// refuse it), and the sixteen values are those the producer copied from the
+// recorder's states, in its operand order.  The second golden step's owner has
+// every optional group.
+TEST(FunctionalRecords, MaintenanceRecordSourceDerivesNameNoRecordedValue)
+{
+    namespace post = svmp::Physics::formulations::navier_stokes::post;
+    namespace systems = svmp::FE::systems;
+    GoldenFunctionalSystem golden;
+    declareFunctionalGroup(golden.system, golden.ownerDeclaration());
+    declareFunctionalGroup(golden.system, golden.plainDeclaration());
+    ASSERT_NO_THROW(golden.system.setup({}));
+    ASSERT_NO_THROW(recordFunctionalGroups(golden.system, 1u, 0.35, 0.05, 13u, 13u, goldenStates(golden, false, nullptr)));
+    const auto second = goldenStates(golden, true, &acceptedGroupHistory(golden.system).front());
+    ASSERT_NO_THROW(recordFunctionalGroups(golden.system, 2u, 0.4, 0.05, 14u, 15u, second, 103u));
+    const auto history = svmp::FE::level_set::functionalGroupHistory(std::as_const(golden.system));
+    ASSERT_EQ(history.history().size(), 4u);
+    const auto& record = history.history()[2];
+    const auto& declaration = history.declarations()[0];
+    const auto& owner = second.front();
+    ASSERT_TRUE(owner.active_volume_energy && owner.endpoint_functional_power && owner.active_volume_dissipation &&
+                owner.external_pressure_power && owner.endpoint_difference_work);
+
+    const auto& schema = *post::maintenanceLedgerSchema();
+    auto named = svmp::FE::level_set::functionalGroupRecordValues(record, declaration, *declaration.catalogue);
+    std::size_t derives = 0;
+    for (const auto& channel : schema.record_source.channels) {
+        if (channel.identity.rule == systems::ChannelIdentity::Rule::LinearCombination) {
+            ++derives;
+            EXPECT_EQ(named.find(channel.name), nullptr) << channel.name;
+        }
+    }
+    EXPECT_EQ(derives, 2u);
+    systems::deriveChannels(schema.record_source.channels, named);
+    std::vector<std::vector<std::optional<Real>>> rows;
+    rows.push_back(systems::rowFromValues<std::optional<Real>>(schema.record_source, named));
+    std::vector<std::optional<Real>> values(post::MaintenanceLedgerInterfaceChannel::count);
+    systems::readChannels(schema.interface_channels, schema.record_source, rows, values);
+
+    using C = post::MaintenanceLedgerInterfaceChannel;
+    const auto& power = *owner.endpoint_functional_power;
+    const auto& energy = *owner.active_volume_energy;
+    const std::vector<std::optional<Real>> expected{
+        owner.state.owned_liquid_volume,
+        owner.state.owned_liquid_gas_area,
+        owner.state.owned_wetted_wall_area,
+        owner.state.owned_contact_measure,
+        owner.state.liquid_gas_surface_energy,
+        owner.state.young_wall_energy,
+        owner.state.volume_constraint_potential,
+        owner.state.total_potential,
+        static_cast<double>(energy.kinetic_energy),
+        static_cast<double>(energy.gravitational_energy),
+        static_cast<double>(energy.gravitational_potential_power),
+        static_cast<double>(power.liquid_gas_surface_energy_variation + power.young_wall_energy_variation),
+        static_cast<double>(power.volume_constraint_potential_variation),
+        static_cast<double>(owner.active_volume_dissipation->bulk_viscous_dissipation_rate),
+        static_cast<double>(owner.external_pressure_power->external_pressure_power),
+        static_cast<double>(energy.total_energy) + static_cast<double>(owner.state.liquid_gas_surface_energy) +
+            static_cast<double>(owner.state.young_wall_energy),
+    };
+    ASSERT_EQ(values.size(), expected.size());
+    EXPECT_EQ(values.size(), std::size_t{C::count});
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        ASSERT_TRUE(values[i].has_value()) << schema.interface_channels.channels[i].name;
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(*values[i]), std::bit_cast<std::uint64_t>(*expected[i]))
+            << schema.interface_channels.channels[i].name;
+    }
 }
 
 // A non-finite identity operand (F0.4; PRINCIPLE_MAP G10 notes), flipped by

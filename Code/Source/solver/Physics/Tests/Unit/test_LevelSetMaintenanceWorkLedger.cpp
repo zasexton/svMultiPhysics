@@ -5,7 +5,8 @@
  * See Copyright-SimVascular.txt for additional details.
  */
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetMaintenanceWorkLedger.h"
+#include "FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 #include "FE/Core/LogRecord.h"
 #include "FE/Core/RankLog.h"
@@ -15,51 +16,62 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-namespace ledger = svmp::Physics::formulations::navier_stokes::free_surface;
+namespace ledger = svmp::FE::level_set;
+namespace post = svmp::Physics::formulations::navier_stokes::post;
 
 namespace {
 
-using ledger::LevelSetAuthoritativeFunctionalValue;
-using ledger::LevelSetMaintenanceDeclaredStage;
-using ledger::LevelSetMaintenanceWorkLedger;
-using ledger::LevelSetMaintenanceWorkStatus;
-using ledger::LevelSetMaintenanceWorkTransaction;
+using ledger::InterfaceChannelValues;
+using ledger::LevelSetMaintenanceScheduleStage;
+using ledger::MaintenanceSubstageLedger;
+using svmp::FE::systems::EnergyBalanceAttemptStatus;
+using ledger::MaintenanceLedgerTransaction;
 using Substage = svmp::FE::level_set::MaintenanceSubstage;
+using Interface = post::MaintenanceLedgerInterfaceChannel;
+using Endpoint = post::MaintenanceLedgerEndpointChannel;
+using Row = std::vector<std::optional<double>>;
+
+/// The schema the free-surface formulation declares for the ledger.
+const ledger::MaintenanceLedgerSchema& ledgerSchema()
+{
+    return *post::maintenanceLedgerSchema();
+}
 
 /// One interface with surface energy 3 and Young-wall energy -0.25 unless
 /// given, and the volume-constraint potential that closes the total.
-LevelSetAuthoritativeFunctionalValue functionalValue(
+InterfaceChannelValues functionalValue(
     double total_potential,
     std::uint64_t snapshot_revision,
     int interface_marker = 407,
     double surface_energy = 3.0,
     double young_wall_energy = -0.25)
 {
-    LevelSetAuthoritativeFunctionalValue value;
+    InterfaceChannelValues value{.values = Row(Interface::count)};
     value.interface_marker = interface_marker;
     value.snapshot_revision = snapshot_revision;
     value.mesh_topology_revision = 19u;
     value.cut_topology_revision = 23u;
-    value.active_measure = 1.25;
-    value.liquid_gas_area = 2.5;
-    value.wetted_wall_area = 0.75;
-    value.contact_measure = 0.5;
-    value.surface_energy = surface_energy;
-    value.young_wall_energy = young_wall_energy;
-    value.volume_constraint_potential =
+    value.values[Interface::active_measure] = 1.25;
+    value.values[Interface::liquid_gas_area] = 2.5;
+    value.values[Interface::wetted_wall_area] = 0.75;
+    value.values[Interface::contact_measure] = 0.5;
+    value.values[Interface::surface_energy] = surface_energy;
+    value.values[Interface::young_wall_energy] = young_wall_energy;
+    value.values[Interface::volume_constraint_potential] =
         total_potential - (surface_energy + young_wall_energy);
-    value.total_potential = total_potential;
+    value.values[Interface::total_potential] = total_potential;
     return value;
 }
 
 /// As functionalValue, and the owner of the active-volume energies.
-LevelSetAuthoritativeFunctionalValue ownerValue(
+InterfaceChannelValues ownerValue(
     double total_potential,
     std::uint64_t snapshot_revision,
     double kinetic_energy,
@@ -71,21 +83,21 @@ LevelSetAuthoritativeFunctionalValue ownerValue(
     auto value = functionalValue(total_potential, snapshot_revision,
                                  interface_marker, surface_energy,
                                  young_wall_energy);
-    value.kinetic_energy = kinetic_energy;
-    value.gravitational_energy = gravitational_energy;
-    value.gravitational_potential_power = -0.5;
-    value.modeled_stored_energy = kinetic_energy + gravitational_energy +
-                                  value.surface_energy +
-                                  value.young_wall_energy;
+    value.values[Interface::kinetic_energy] = kinetic_energy;
+    value.values[Interface::gravitational_energy] = gravitational_energy;
+    value.values[Interface::gravitational_potential_power] = -0.5;
+    value.values[Interface::modeled_stored_energy] = kinetic_energy + gravitational_energy +
+                                  value.values[Interface::surface_energy].value() +
+                                  value.values[Interface::young_wall_energy].value();
     return value;
 }
 
-LevelSetMaintenanceWorkTransaction transaction(
+MaintenanceLedgerTransaction transaction(
     std::uint64_t transaction_id,
-    LevelSetMaintenanceDeclaredStage stage =
-        LevelSetMaintenanceDeclaredStage::AcceptedEndpointPostStep)
+    LevelSetMaintenanceScheduleStage stage =
+        LevelSetMaintenanceScheduleStage::AcceptedEndpointPostStep)
 {
-    LevelSetMaintenanceWorkTransaction result;
+    MaintenanceLedgerTransaction result;
     result.transaction_id = transaction_id;
     result.step = 8u;
     result.attempt = 2u;
@@ -100,7 +112,7 @@ LevelSetMaintenanceWorkTransaction transaction(
 
 TEST(LevelSetMaintenanceWorkLedger, CommitPublishesTrialRowsWithTheirWork)
 {
-    LevelSetMaintenanceWorkLedger ledger;
+    MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
     const auto before = ledger.mark();
     ledger.beginTransaction(transaction(101u));
     EXPECT_TRUE(ledger.transactionActive());
@@ -109,7 +121,7 @@ TEST(LevelSetMaintenanceWorkLedger, CommitPublishesTrialRowsWithTheirWork)
                     {functionalValue(2.125, 502u)});
     ASSERT_EQ(ledger.trialRows().size(), 1u);
     EXPECT_EQ(ledger.trialRows().front().status,
-              LevelSetMaintenanceWorkStatus::Trial);
+              EnergyBalanceAttemptStatus::Trial);
     EXPECT_DOUBLE_EQ(ledger.trialRows().front().numerical_work, 0.125);
     EXPECT_DOUBLE_EQ(ledger.trialRows().front().accepted_numerical_work, 0.0);
 
@@ -118,7 +130,7 @@ TEST(LevelSetMaintenanceWorkLedger, CommitPublishesTrialRowsWithTheirWork)
     EXPECT_TRUE(ledger.trialRows().empty());
     ASSERT_EQ(ledger.acceptedRows().size(), 1u);
     const auto& row = ledger.acceptedRows().front();
-    EXPECT_EQ(row.status, LevelSetMaintenanceWorkStatus::Accepted);
+    EXPECT_EQ(row.status, EnergyBalanceAttemptStatus::Accepted);
     EXPECT_EQ(row.step, 8u);
     EXPECT_EQ(row.attempt, 2u);
     EXPECT_EQ(row.extension_map_revision_before, std::optional<std::uint64_t>{313u});
@@ -138,7 +150,7 @@ TEST(LevelSetMaintenanceWorkLedger, CommitPublishesTrialRowsWithTheirWork)
 
 TEST(LevelSetMaintenanceWorkLedger, RejectionPublishesZeroAcceptedWork)
 {
-    LevelSetMaintenanceWorkLedger ledger;
+    MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
     ledger.beginTransaction(transaction(102u));
     ledger.stageRow(Substage::GeometryReconciliation, 2001u, 2002u,
                     {functionalValue(3.0, 601u)},
@@ -147,7 +159,7 @@ TEST(LevelSetMaintenanceWorkLedger, RejectionPublishesZeroAcceptedWork)
     EXPECT_TRUE(ledger.acceptedRows().empty());
     ASSERT_EQ(ledger.rejectedRows().size(), 1u);
     EXPECT_EQ(ledger.rejectedRows().front().status,
-              LevelSetMaintenanceWorkStatus::Rejected);
+              EnergyBalanceAttemptStatus::Rejected);
     EXPECT_DOUBLE_EQ(ledger.rejectedRows().front().numerical_work, 0.25);
     EXPECT_DOUBLE_EQ(ledger.rejectedRows().front().accepted_numerical_work, 0.0);
     ASSERT_EQ(ledger.rejectedAttempts().size(), 1u);
@@ -166,7 +178,7 @@ TEST(LevelSetMaintenanceWorkLedger, RejectionPublishesZeroAcceptedWork)
 
 TEST(LevelSetMaintenanceWorkLedger, RowsMustChainAndValuesMustCloseTheirIdentities)
 {
-    LevelSetMaintenanceWorkLedger ledger;
+    MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
     ledger.beginTransaction(transaction(105u));
     ledger.stageRow(Substage::Reinitialization, 3001u, 3002u,
                     {functionalValue(3.0, 701u)},
@@ -183,13 +195,13 @@ TEST(LevelSetMaintenanceWorkLedger, RowsMustChainAndValuesMustCloseTheirIdentiti
     EXPECT_EQ(ledger.trialRows().size(), 1u);
 
     auto negative_measure = functionalValue(3.25, 703u);
-    negative_measure.active_measure = -0.25;
+    negative_measure.values[Interface::active_measure] = -0.25;
     EXPECT_THROW(ledger.stageRow(Substage::GlobalCorrection, 3002u, 3003u,
                                  {functionalValue(3.5, 702u)},
                                  {negative_measure}),
                  std::invalid_argument);
     auto open_potential = functionalValue(3.25, 703u);
-    open_potential.total_potential += 0.125;
+    open_potential.values[Interface::total_potential].value() += 0.125;
     EXPECT_THROW(ledger.stageRow(Substage::GlobalCorrection, 3002u, 3003u,
                                  {functionalValue(3.5, 702u)},
                                  {open_potential}),
@@ -215,33 +227,40 @@ TEST(LevelSetMaintenanceWorkLedger, RowsMustChainAndValuesMustCloseTheirIdentiti
     EXPECT_DOUBLE_EQ(ledger.acceptedAttempts().front().numerical_work, 0.25);
 }
 
-TEST(LevelSetMaintenanceWorkLedger, ValuesAcceptAnOverflowedIdentitySum)
+TEST(LevelSetMaintenanceWorkLedger, ValuesRejectAnOverflowedIdentitySum)
 {
     // Every operand of each identity is finite, but the sum it is compared
     // with overflows: the total potential's (surface + Young wall) + volume
     // constraint, and the modeled stored energy's ((kinetic + gravitational) +
-    // surface) + Young wall.  Each value is accepted.
+    // surface) + Young wall.  The catalogue's identity rows compare through
+    // finiteValuesAgree, so each value is refused with its identity's text
+    // (OD-F3-3 (b); until this commit both were accepted).
     auto overflowed_total = functionalValue(1e308, 701u, 407, 1e308, 1e308);
-    overflowed_total.volume_constraint_potential = 0.0;
+    overflowed_total.values[Interface::volume_constraint_potential] = 0.0;
     auto overflowed_owner = ownerValue(0.0, 703u, 1e308, 0.0, 409, 1e308, -1e308);
-    overflowed_owner.modeled_stored_energy = 1e308;
+    overflowed_owner.values[Interface::modeled_stored_energy] = 1e308;
 
-    LevelSetMaintenanceWorkLedger ledger;
-    ledger.beginTransaction(transaction(121u));
-    ledger.stageRow(Substage::Reinitialization, 2001u, 2002u, {overflowed_total}, {overflowed_total});
-    ledger.commitTransaction();
-    ledger.beginTransaction(transaction(122u));
-    ledger.stageRow(Substage::Reinitialization, 2002u, 2003u, {overflowed_owner}, {overflowed_owner});
-    ASSERT_EQ(ledger.trialRows().size(), 1u);
-    ASSERT_TRUE(ledger.trialRows().front().modeled_energy_numerical_work.has_value());
-    EXPECT_EQ(*ledger.trialRows().front().modeled_energy_numerical_work, 0.0);
-    ledger.commitTransaction();
-    EXPECT_EQ(ledger.acceptedRows().size(), 2u);
+    const auto refusal = [](const InterfaceChannelValues& value) -> std::string {
+        MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
+        ledger.beginTransaction(transaction(121u));
+        try {
+            ledger.stageRow(Substage::Reinitialization, 2001u, 2002u, {value}, {value});
+        } catch (const std::invalid_argument& error) {
+            EXPECT_TRUE(ledger.trialRows().empty());
+            return error.what();
+        }
+        return "staged";
+    };
+    EXPECT_EQ(refusal(overflowed_total),
+              "Level-set maintenance total potential must equal the surface, Young-wall, and volume-constraint "
+              "contributions.");
+    EXPECT_EQ(refusal(overflowed_owner),
+              "Level-set maintenance modeled stored-energy channels are invalid or inconsistent.");
 }
 
 TEST(LevelSetMaintenanceWorkLedger, ModeledEnergyCountsOneActiveVolumeOwnerAcrossInterfaces)
 {
-    LevelSetMaintenanceWorkLedger ledger;
+    MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
     ledger.beginTransaction(transaction(106u));
     // The owner's kinetic and gravitational energies plus the surface and
     // wall energies of both interfaces: 1 + 2 + 2 * 2.75 before, 1.5 + 1.8 +
@@ -273,9 +292,9 @@ TEST(LevelSetMaintenanceWorkLedger, ModeledEnergyCountsOneActiveVolumeOwnerAcros
 
 TEST(LevelSetMaintenanceWorkLedger, AccountKeepsPhysicalTransportApartFromNumericalMaintenance)
 {
-    LevelSetMaintenanceWorkLedger ledger;
+    MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
     ledger.beginTransaction(transaction(
-        107u, LevelSetMaintenanceDeclaredStage::ProspectiveAcceptedEndpoint));
+        107u, LevelSetMaintenanceScheduleStage::ProspectiveAcceptedEndpoint));
     const auto start = ownerValue(4.0, 901u, 1.0, 2.0);
     const auto transported = ownerValue(4.0, 902u, 1.4, 1.8);
     const auto corrected = ownerValue(4.5, 903u, 1.4, 1.8);
@@ -284,7 +303,8 @@ TEST(LevelSetMaintenanceWorkLedger, AccountKeepsPhysicalTransportApartFromNumeri
                     {corrected});
     ledger.commitTransaction();
 
-    const auto account = ledger::aggregateLevelSetMaintenanceAcceptedStepEnergy(
+    const auto account = ledger::accumulateMaintenanceStepAccount(
+        ledgerSchema(),
         ledger.acceptedAttempts(), ledger.acceptedRows());
     ASSERT_TRUE(account.has_value());
     EXPECT_EQ(account->transaction_count, 1u);
@@ -307,35 +327,37 @@ TEST(LevelSetMaintenanceWorkLedger, AccountKeepsPhysicalTransportApartFromNumeri
     ASSERT_TRUE(account->maintenance_end.has_value());
     EXPECT_EQ(account->post_transport->algebraic_state_revision, 5002u);
     EXPECT_EQ(account->maintenance_end->algebraic_state_revision, 5003u);
-    EXPECT_DOUBLE_EQ(account->post_transport->liquid_gas_surface_energy, 3.0);
-    EXPECT_DOUBLE_EQ(account->post_transport->solid_liquid_wall_energy, -0.25);
+    EXPECT_DOUBLE_EQ(account->post_transport->values[Endpoint::liquid_gas_surface_energy].value(), 3.0);
+    EXPECT_DOUBLE_EQ(account->post_transport->values[Endpoint::solid_liquid_wall_energy].value(), -0.25);
     ASSERT_TRUE(account->physical_transport_endpoint_residual.has_value());
     EXPECT_NEAR(*account->physical_transport_endpoint_residual, 0.0, 1.0e-15);
 
     // No published transaction, no account; rows without an attempt fail.
-    EXPECT_FALSE(ledger::aggregateLevelSetMaintenanceAcceptedStepEnergy({}, {})
+    EXPECT_FALSE(ledger::accumulateMaintenanceStepAccount(ledgerSchema(), {}, {})
                      .has_value());
-    EXPECT_THROW((void)ledger::aggregateLevelSetMaintenanceAcceptedStepEnergy(
+    EXPECT_THROW((void)ledger::accumulateMaintenanceStepAccount(
+                     ledgerSchema(),
                      {}, ledger.acceptedRows()),
                  std::invalid_argument);
     // A rejected attempt is not part of an accepted-step account.
-    LevelSetMaintenanceWorkLedger rejected;
+    MaintenanceSubstageLedger rejected{post::maintenanceLedgerSchema()};
     rejected.beginTransaction(transaction(108u));
     rejected.rejectTransaction();
-    EXPECT_THROW((void)ledger::aggregateLevelSetMaintenanceAcceptedStepEnergy(
+    EXPECT_THROW((void)ledger::accumulateMaintenanceStepAccount(
+                     ledgerSchema(),
                      rejected.rejectedAttempts(), {}),
                  std::invalid_argument);
 }
 
 TEST(LevelSetMaintenanceWorkLedger, StageObserverRowEvaluatesTheAfterStateAndAdvances)
 {
-    LevelSetMaintenanceWorkLedger ledger;
+    MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
     ledger.beginTransaction(transaction(109u));
     std::vector<std::string> calls;
-    ledger::LevelSetMaintenanceWorkRowSource source;
+    ledger::MaintenanceRowSource source;
     source.functional_values = [&](std::span<const svmp::FE::Real> state) {
         calls.push_back("functionals");
-        return std::vector<LevelSetAuthoritativeFunctionalValue>{
+        return std::vector<InterfaceChannelValues>{
             functionalValue(state.front(),
                             static_cast<std::uint64_t>(state.back()))};
     };
@@ -347,11 +369,11 @@ TEST(LevelSetMaintenanceWorkLedger, StageObserverRowEvaluatesTheAfterStateAndAdv
         calls.push_back("extension");
         return 314u;
     };
-    std::vector<LevelSetAuthoritativeFunctionalValue> current{
+    std::vector<InterfaceChannelValues> current{
         functionalValue(2.0, 11u)};
     const std::vector<svmp::FE::Real> before{2.0, 11.0};
     const std::vector<svmp::FE::Real> after{2.5, 12.0};
-    ledger::stageLevelSetMaintenanceWorkRow(
+    ledger::stageMaintenanceSubstageRow(
         ledger, source, current, Substage::GeometryReconciliation, before,
         after);
     EXPECT_EQ(calls, (std::vector<std::string>{"functionals", "revision",
@@ -368,16 +390,16 @@ TEST(LevelSetMaintenanceWorkLedger, StageObserverRowEvaluatesTheAfterStateAndAdv
     EXPECT_DOUBLE_EQ(row.numerical_work, 0.5);
 
     // A rejected row leaves the current values in place.
-    std::vector<LevelSetAuthoritativeFunctionalValue> stale{
+    std::vector<InterfaceChannelValues> stale{
         functionalValue(9.0, 99u)};
-    EXPECT_THROW(ledger::stageLevelSetMaintenanceWorkRow(
+    EXPECT_THROW(ledger::stageMaintenanceSubstageRow(
                      ledger, source, stale, Substage::GlobalCorrection, after,
                      before),
                  std::invalid_argument);
     EXPECT_EQ(stale.front(), functionalValue(9.0, 99u));
 
-    ledger::LevelSetMaintenanceWorkRowSource incomplete;
-    EXPECT_THROW(ledger::stageLevelSetMaintenanceWorkRow(
+    ledger::MaintenanceRowSource incomplete;
+    EXPECT_THROW(ledger::stageMaintenanceSubstageRow(
                      ledger, incomplete, current, Substage::GlobalCorrection,
                      after, after),
                  std::invalid_argument);
@@ -386,7 +408,7 @@ TEST(LevelSetMaintenanceWorkLedger, StageObserverRowEvaluatesTheAfterStateAndAdv
 
 TEST(LevelSetMaintenanceWorkLedger, PublicationLogsNameOnlyTheNewOutcome)
 {
-    LevelSetMaintenanceWorkLedger ledger;
+    MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
     ledger.beginTransaction(transaction(110u));
     ledger.stageRow(Substage::Reinitialization, 6001u, 6002u,
                     {functionalValue(2.0, 31u)}, {functionalValue(2.25, 32u)});
@@ -398,10 +420,10 @@ TEST(LevelSetMaintenanceWorkLedger, PublicationLogsNameOnlyTheNewOutcome)
     ledger.commitTransaction();
 
     testing::internal::CaptureStdout();
-    ledger::logLevelSetMaintenanceWorkPublishedSince(
-        ledger, mark, LevelSetMaintenanceWorkStatus::Accepted);
-    ledger::logLevelSetMaintenanceWorkPublishedSince(
-        ledger, mark, LevelSetMaintenanceWorkStatus::Rejected);
+    ledger::logMaintenancePublishedSince(
+        ledger, mark, EnergyBalanceAttemptStatus::Accepted);
+    ledger::logMaintenancePublishedSince(
+        ledger, mark, EnergyBalanceAttemptStatus::Rejected);
     const auto output = testing::internal::GetCapturedStdout();
     if (output.empty()) {
         GTEST_SKIP() << "This rank does not log.";
@@ -419,8 +441,8 @@ TEST(LevelSetMaintenanceWorkLedger, PublicationLogsNameOnlyTheNewOutcome)
     ASSERT_NE(attempt, std::string::npos);
     ASSERT_NE(row, std::string::npos);
     EXPECT_LT(attempt, row);
-    EXPECT_THROW(ledger::logLevelSetMaintenanceWorkPublishedSince(
-                     ledger, mark, LevelSetMaintenanceWorkStatus::Trial),
+    EXPECT_THROW(ledger::logMaintenancePublishedSince(
+                     ledger, mark, EnergyBalanceAttemptStatus::Trial),
                  std::invalid_argument);
 }
 
@@ -430,9 +452,9 @@ TEST(LevelSetMaintenanceWorkLedger, PublicationLogsNameOnlyTheNewOutcome)
 // here.
 TEST(LevelSetMaintenanceWorkLedger, RowRecordHasOneChildLinePerInterface)
 {
-    ledger::LevelSetMaintenanceWorkRow row;
+    ledger::MaintenanceSubstageRow row;
     row.transaction_id = 121u;
-    row.status = LevelSetMaintenanceWorkStatus::Accepted;
+    row.status = EnergyBalanceAttemptStatus::Accepted;
     row.substage = Substage::Reinitialization;
     row.step = 8u;
     row.attempt = 2u;
@@ -448,13 +470,13 @@ TEST(LevelSetMaintenanceWorkLedger, RowRecordHasOneChildLinePerInterface)
     row.cut_topology_set_revision_after = 6002u;
     row.extension_map_revision_before = 313u;
     row.extension_map_revision_after = 313u;
-    row.declared_stage = LevelSetMaintenanceDeclaredStage::AcceptedEndpointPostStep;
+    row.declared_stage = LevelSetMaintenanceScheduleStage::AcceptedEndpointPostStep;
     row.before = {functionalValue(2.0, 41u, 407), ownerValue(1.5, 43u, 0.5, 0.25, 409)};
     row.after = {functionalValue(2.125, 42u, 407), ownerValue(1.75, 44u, 0.75, 0.25, 409)};
     row.numerical_work = 0.375;
     row.accepted_numerical_work = 0.375;
 
-    const auto lines = ledger::levelSetMaintenanceWorkRowRecord(row).lines();
+    const auto lines = ledger::maintenanceSubstageRowRecord(ledgerSchema(), row).lines();
     const std::string head = "LevelSetMaintenanceWorkLedger: work row ";
     const std::string row_keys = "transaction_id=121 substage=reinitialization step=8 attempt=2 ";
     const std::vector<std::string> expected{
@@ -498,7 +520,7 @@ TEST(LevelSetMaintenanceWorkLedger, RowRecordHasOneChildLinePerInterface)
             "before_modeled_stored_energy=3.5 after_modeled_stored_energy=3.75",
     };
     EXPECT_EQ(lines, expected);
-    EXPECT_TRUE(ledger::levelSetMaintenanceWorkRowRecord(row).isRootOnly());
+    EXPECT_TRUE(ledger::maintenanceSubstageRowRecord(ledgerSchema(), row).isRootOnly());
 }
 
 namespace {
@@ -507,7 +529,7 @@ using svmp::FE::test::kConsoleLineAfterPrecisionChange;
 
 /// The values of interface 407 at three states of one accepted step: it owns
 /// the active-volume energies and carries every optional power channel.
-LevelSetAuthoritativeFunctionalValue goldenOwnerValue(
+InterfaceChannelValues goldenOwnerValue(
     double total_potential,
     std::uint64_t snapshot_revision,
     double kinetic_energy,
@@ -515,10 +537,10 @@ LevelSetAuthoritativeFunctionalValue goldenOwnerValue(
 {
   auto value = ownerValue(total_potential, snapshot_revision, kinetic_energy,
                           gravitational_energy, 407);
-  value.surface_wall_potential_power = 0.1;
-  value.volume_constraint_potential_power = -0.2;
-  value.bulk_viscous_dissipation_rate = 0.3;
-  value.external_pressure_power = -0.7;
+  value.values[Interface::surface_wall_potential_power] = 0.1;
+  value.values[Interface::volume_constraint_potential_power] = -0.2;
+  value.values[Interface::bulk_viscous_dissipation_rate] = 0.3;
+  value.values[Interface::external_pressure_power] = -0.7;
   return value;
 }
 
@@ -526,15 +548,15 @@ LevelSetAuthoritativeFunctionalValue goldenOwnerValue(
 /// owner interface 407 and the plain interface 409, and one rejected
 /// transaction of interface 409 alone (no modeled energy).
 struct GoldenLedger {
-  LevelSetMaintenanceWorkLedger ledger;
-  ledger::LevelSetMaintenanceWorkMark before_accepted{};
-  ledger::LevelSetMaintenanceWorkMark before_rejected{};
+  MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
+  ledger::MaintenanceLedgerMark before_accepted{};
+  ledger::MaintenanceLedgerMark before_rejected{};
 
   GoldenLedger()
   {
     before_accepted = ledger.mark();
     ledger.beginTransaction(transaction(
-        201u, LevelSetMaintenanceDeclaredStage::ProspectiveAcceptedEndpoint));
+        201u, LevelSetMaintenanceScheduleStage::ProspectiveAcceptedEndpoint));
     ledger.stageRow(Substage::Transport, 8001u, 8002u,
                     {goldenOwnerValue(4.0, 911u, 1.0, 2.0),
                      functionalValue(5.0, 921u, 409)},
@@ -839,15 +861,15 @@ TEST(LevelSetMaintenanceWorkLedger, PublishedAttemptAndRowRecordsKeepTheirBytes)
   GoldenLedger golden;
   const auto lines =
       svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        ledger::logLevelSetMaintenanceWorkPublishedSince(
+        ledger::logMaintenancePublishedSince(
             golden.ledger, golden.before_accepted,
-            LevelSetMaintenanceWorkStatus::Accepted);
-        ledger::logLevelSetMaintenanceWorkPublishedSince(
+            EnergyBalanceAttemptStatus::Accepted);
+        ledger::logMaintenancePublishedSince(
             golden.ledger, golden.before_rejected,
-            LevelSetMaintenanceWorkStatus::Rejected);
-        ledger::logLevelSetMaintenanceWorkPublishedSince(
+            EnergyBalanceAttemptStatus::Rejected);
+        ledger::logMaintenancePublishedSince(
             golden.ledger, golden.before_rejected,
-            LevelSetMaintenanceWorkStatus::Accepted);
+            EnergyBalanceAttemptStatus::Accepted);
       });
   if (!svmp::FE::rank_log::oopShouldLog()) {
     EXPECT_TRUE(lines.empty());
@@ -870,22 +892,24 @@ TEST(LevelSetMaintenanceWorkLedger, AcceptedStepAccountRecordKeepsItsBytes)
 {
   GoldenLedger golden;
   const auto account =
-      ledger::aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      ledger::accumulateMaintenanceStepAccount(
+          ledgerSchema(),
           golden.ledger.acceptedAttempts(), golden.ledger.acceptedRows());
   ASSERT_TRUE(account.has_value());
 
-  LevelSetMaintenanceWorkLedger empty;
+  MaintenanceSubstageLedger empty{post::maintenanceLedgerSchema()};
   empty.beginTransaction(transaction(203u));
   empty.commitTransaction();
   const auto empty_account =
-      ledger::aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      ledger::accumulateMaintenanceStepAccount(
+          ledgerSchema(),
           empty.acceptedAttempts(), empty.acceptedRows());
   ASSERT_TRUE(empty_account.has_value());
 
   const auto lines =
       svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        ledger::logLevelSetMaintenanceAcceptedStepEnergyAccount(*account);
-        ledger::logLevelSetMaintenanceAcceptedStepEnergyAccount(
+        ledger::logMaintenanceStepAccount(ledgerSchema(), *account);
+        ledger::logMaintenanceStepAccount(ledgerSchema(),
             *empty_account);
       });
   if (!svmp::FE::rank_log::oopShouldLog()) {
@@ -910,15 +934,16 @@ TEST(LevelSetMaintenanceWorkLedgerMPI, OnlyTheRootPrintsTheWorkRecords)
   }
   GoldenLedger golden;
   const auto account =
-      ledger::aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      ledger::accumulateMaintenanceStepAccount(
+          ledgerSchema(),
           golden.ledger.acceptedAttempts(), golden.ledger.acceptedRows());
   ASSERT_TRUE(account.has_value());
   const auto lines =
       svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        ledger::logLevelSetMaintenanceWorkPublishedSince(
+        ledger::logMaintenancePublishedSince(
             golden.ledger, golden.before_rejected,
-            LevelSetMaintenanceWorkStatus::Rejected);
-        ledger::logLevelSetMaintenanceAcceptedStepEnergyAccount(*account);
+            EnergyBalanceAttemptStatus::Rejected);
+        ledger::logMaintenanceStepAccount(ledgerSchema(), *account);
       });
   std::vector<std::string> expected;
   if (svmp::FE::rank_log::oopShouldLog()) {
@@ -951,7 +976,7 @@ constexpr double kOffsetEnergy = 0x1p54;
 /// owns the active-volume energies, with gravitational energy 2^54, and
 /// interface 411 has no surface energy and Young-wall energy -2^54.  The
 /// transport changes the owner's kinetic energy from 1 to 3.
-std::vector<LevelSetAuthoritativeFunctionalValue> cancellingValues(bool after)
+std::vector<InterfaceChannelValues> cancellingValues(bool after)
 {
     return {functionalValue(1.0, after ? 942u : 941u, 407, kCancellingSurface, kCancellingWall),
             ownerValue(1.0, after ? 952u : 951u, after ? 3.0 : 1.0, kOffsetEnergy, 409, kCancellingSurface,
@@ -978,24 +1003,24 @@ std::vector<LevelSetAuthoritativeFunctionalValue> cancellingValues(bool after)
 // (map entries R2.143 and R2.144) and of the account (R2.135).
 TEST(LevelSetMaintenanceWorkLedger, CancellingInterfacesSumSurfaceAndWallBeforeTheOwnerEnergies)
 {
-    LevelSetMaintenanceWorkLedger ledger;
+    MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
     const auto mark = ledger.mark();
-    ledger.beginTransaction(transaction(301u, LevelSetMaintenanceDeclaredStage::ProspectiveAcceptedEndpoint));
+    ledger.beginTransaction(transaction(301u, LevelSetMaintenanceScheduleStage::ProspectiveAcceptedEndpoint));
     ledger.stageRow(Substage::Transport, 9001u, 9002u, cancellingValues(false), cancellingValues(true));
     ledger.commitTransaction();
     const auto account =
-        ledger::aggregateLevelSetMaintenanceAcceptedStepEnergy(ledger.acceptedAttempts(), ledger.acceptedRows());
+        ledger::accumulateMaintenanceStepAccount(ledgerSchema(), ledger.acceptedAttempts(), ledger.acceptedRows());
     ASSERT_TRUE(account.has_value());
     ASSERT_TRUE(account->maintenance_start.has_value());
     ASSERT_TRUE(account->post_transport.has_value());
     const auto& start = *account->maintenance_start;
     const auto& post = *account->post_transport;
-    ASSERT_TRUE(start.modeled_stored_energy.has_value());
-    ASSERT_TRUE(post.modeled_stored_energy.has_value());
-    EXPECT_EQ(*start.modeled_stored_energy, 2.0);
-    EXPECT_EQ(*post.modeled_stored_energy, 6.0);
-    EXPECT_EQ(post.liquid_gas_surface_energy, 0x1p54);
-    EXPECT_EQ(post.solid_liquid_wall_energy, -0x1p55);
+    ASSERT_TRUE(start.values[Endpoint::modeled_stored_energy].has_value());
+    ASSERT_TRUE(post.values[Endpoint::modeled_stored_energy].has_value());
+    EXPECT_EQ(*start.values[Endpoint::modeled_stored_energy], 2.0);
+    EXPECT_EQ(*post.values[Endpoint::modeled_stored_energy], 6.0);
+    EXPECT_EQ(post.values[Endpoint::liquid_gas_surface_energy].value(), 0x1p54);
+    EXPECT_EQ(post.values[Endpoint::solid_liquid_wall_energy].value(), -0x1p55);
     // The other orders of the same terms, before (k = 1) and after (k = 3)
     // the transport; per channel with the endpoints' channel sums, which the
     // transport leaves unchanged.
@@ -1014,15 +1039,15 @@ TEST(LevelSetMaintenanceWorkLedger, CancellingInterfacesSumSurfaceAndWallBeforeT
         EXPECT_EQ((((k + g) + r) + r) + r411, other.owner_first);
         EXPECT_EQ((r + ((k + g) + r)) + r411, other.owner_first);
         EXPECT_EQ(k + (g + ((r + r) + r411)), other.k_last);
-        EXPECT_EQ(((k + g) + post.liquid_gas_surface_energy) + post.solid_liquid_wall_energy, 0.0);
+        EXPECT_EQ(((k + g) + post.values[Endpoint::liquid_gas_surface_energy].value()) + post.values[Endpoint::solid_liquid_wall_energy].value(), 0.0);
     }
     ASSERT_EQ(ledger.acceptedRows().size(), 1u);
     EXPECT_EQ(ledger.acceptedRows().front().modeled_energy_numerical_work, std::optional<double>{4.0});
     EXPECT_EQ(ledger.acceptedRows().front().numerical_work, 0.0);
 
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        ledger::logLevelSetMaintenanceWorkPublishedSince(ledger, mark, LevelSetMaintenanceWorkStatus::Accepted);
-        ledger::logLevelSetMaintenanceAcceptedStepEnergyAccount(*account);
+        ledger::logMaintenancePublishedSince(ledger, mark, EnergyBalanceAttemptStatus::Accepted);
+        ledger::logMaintenanceStepAccount(ledgerSchema(), *account);
     });
     if (!svmp::FE::rank_log::oopShouldLog()) {
         EXPECT_TRUE(lines.empty());
@@ -1166,39 +1191,39 @@ namespace {
 /// An interface whose every value is its own: revisions revision_base + 1, 2,
 /// 3 and reals real_base + 0.25, 1.25, ..., 15.25, with every optional value
 /// present.
-LevelSetAuthoritativeFunctionalValue distinctFunctionalValue(
+InterfaceChannelValues distinctFunctionalValue(
     int interface_marker, std::uint64_t revision_base, double real_base)
 {
-    LevelSetAuthoritativeFunctionalValue value;
+    InterfaceChannelValues value{.values = Row(Interface::count)};
     value.interface_marker = interface_marker;
     value.snapshot_revision = revision_base + 1u;
     value.mesh_topology_revision = revision_base + 2u;
     value.cut_topology_revision = revision_base + 3u;
-    value.active_measure = real_base + 0.25;
-    value.liquid_gas_area = real_base + 1.25;
-    value.wetted_wall_area = real_base + 2.25;
-    value.contact_measure = real_base + 3.25;
-    value.surface_energy = real_base + 4.25;
-    value.young_wall_energy = real_base + 5.25;
-    value.volume_constraint_potential = real_base + 6.25;
-    value.total_potential = real_base + 7.25;
-    value.kinetic_energy = real_base + 8.25;
-    value.gravitational_energy = real_base + 9.25;
-    value.gravitational_potential_power = real_base + 10.25;
-    value.surface_wall_potential_power = real_base + 11.25;
-    value.volume_constraint_potential_power = real_base + 12.25;
-    value.bulk_viscous_dissipation_rate = real_base + 13.25;
-    value.external_pressure_power = real_base + 14.25;
-    value.modeled_stored_energy = real_base + 15.25;
+    value.values[Interface::active_measure] = real_base + 0.25;
+    value.values[Interface::liquid_gas_area] = real_base + 1.25;
+    value.values[Interface::wetted_wall_area] = real_base + 2.25;
+    value.values[Interface::contact_measure] = real_base + 3.25;
+    value.values[Interface::surface_energy] = real_base + 4.25;
+    value.values[Interface::young_wall_energy] = real_base + 5.25;
+    value.values[Interface::volume_constraint_potential] = real_base + 6.25;
+    value.values[Interface::total_potential] = real_base + 7.25;
+    value.values[Interface::kinetic_energy] = real_base + 8.25;
+    value.values[Interface::gravitational_energy] = real_base + 9.25;
+    value.values[Interface::gravitational_potential_power] = real_base + 10.25;
+    value.values[Interface::surface_wall_potential_power] = real_base + 11.25;
+    value.values[Interface::volume_constraint_potential_power] = real_base + 12.25;
+    value.values[Interface::bulk_viscous_dissipation_rate] = real_base + 13.25;
+    value.values[Interface::external_pressure_power] = real_base + 14.25;
+    value.values[Interface::modeled_stored_energy] = real_base + 15.25;
     return value;
 }
 
 /// Substages with row counts row_base + 1, ..., 6 and their own changes,
 /// in every presence pattern of the change and its accepted part.
-ledger::LevelSetMaintenanceModeledEnergyBreakdown distinctBreakdown(
+ledger::SubstageAccountBreakdown distinctBreakdown(
     std::size_t row_base, double real_base)
 {
-    using ModeledSubstage = ledger::LevelSetMaintenanceModeledEnergySubstage;
+    using ModeledSubstage = ledger::SubstageAccountChange;
     return {
         .transport = ModeledSubstage{.row_count = row_base + 1u,
                                      .modeled_energy_change = real_base + 0.5,
@@ -1224,25 +1249,25 @@ ledger::LevelSetMaintenanceModeledEnergyBreakdown distinctBreakdown(
 /// An account endpoint whose every value is its own: revisions
 /// revision_base + 1, ..., 5 and reals real_base + 0.75, ..., 9.75, with
 /// every optional value present.
-ledger::LevelSetMaintenanceAcceptedStepEnergyAccount::Endpoint distinctEndpoint(
+ledger::MaintenanceStepAccount::Endpoint distinctEndpoint(
     std::uint64_t revision_base, double real_base)
 {
-    ledger::LevelSetMaintenanceAcceptedStepEnergyAccount::Endpoint endpoint;
+    ledger::MaintenanceStepAccount::Endpoint endpoint{.values = Row(Endpoint::count)};
     endpoint.algebraic_state_revision = revision_base + 1u;
     endpoint.snapshot_set_revision = revision_base + 2u;
     endpoint.mesh_topology_set_revision = revision_base + 3u;
     endpoint.cut_topology_set_revision = revision_base + 4u;
     endpoint.extension_map_revision = revision_base + 5u;
-    endpoint.kinetic_energy = real_base + 0.75;
-    endpoint.gravitational_energy = real_base + 1.75;
-    endpoint.gravitational_potential_power = real_base + 2.75;
-    endpoint.liquid_gas_surface_energy = real_base + 3.75;
-    endpoint.solid_liquid_wall_energy = real_base + 4.75;
-    endpoint.surface_wall_potential_power = real_base + 5.75;
-    endpoint.volume_constraint_potential_power = real_base + 6.75;
-    endpoint.bulk_viscous_dissipation_rate = real_base + 7.75;
-    endpoint.external_pressure_power = real_base + 8.75;
-    endpoint.modeled_stored_energy = real_base + 9.75;
+    endpoint.values[Endpoint::kinetic_energy] = real_base + 0.75;
+    endpoint.values[Endpoint::gravitational_energy] = real_base + 1.75;
+    endpoint.values[Endpoint::gravitational_potential_power] = real_base + 2.75;
+    endpoint.values[Endpoint::liquid_gas_surface_energy] = real_base + 3.75;
+    endpoint.values[Endpoint::solid_liquid_wall_energy] = real_base + 4.75;
+    endpoint.values[Endpoint::surface_wall_potential_power] = real_base + 5.75;
+    endpoint.values[Endpoint::volume_constraint_potential_power] = real_base + 6.75;
+    endpoint.values[Endpoint::bulk_viscous_dissipation_rate] = real_base + 7.75;
+    endpoint.values[Endpoint::external_pressure_power] = real_base + 8.75;
+    endpoint.values[Endpoint::modeled_stored_energy] = real_base + 9.75;
     return endpoint;
 }
 
@@ -1264,9 +1289,9 @@ ledger::LevelSetMaintenanceAcceptedStepEnergyAccount::Endpoint distinctEndpoint(
 // dissipation.  Whole lines as printed.
 TEST(LevelSetMaintenanceWorkLedger, WorkRecordsPrintEachFieldFromItsOwnValue)
 {
-    ledger::LevelSetMaintenanceWorkRow row;
+    ledger::MaintenanceSubstageRow row;
     row.transaction_id = 7101u;
-    row.status = LevelSetMaintenanceWorkStatus::Trial;
+    row.status = EnergyBalanceAttemptStatus::Trial;
     row.substage = Substage::GeometryReconciliation;
     row.step = 7102u;
     row.attempt = 7103u;
@@ -1281,30 +1306,30 @@ TEST(LevelSetMaintenanceWorkLedger, WorkRecordsPrintEachFieldFromItsOwnValue)
     row.cut_topology_set_revision_before = 7207u;
     row.cut_topology_set_revision_after = 7208u;
     row.extension_map_revision_before = 7209u;
-    row.declared_stage = LevelSetMaintenanceDeclaredStage::ProspectiveAcceptedEndpoint;
+    row.declared_stage = LevelSetMaintenanceScheduleStage::ProspectiveAcceptedEndpoint;
     row.before = {distinctFunctionalValue(501, 1000u, 100.0), distinctFunctionalValue(502, 3000u, 300.0)};
     row.after = {distinctFunctionalValue(501, 2000u, 200.0), distinctFunctionalValue(502, 4000u, 400.0)};
     auto& before_502 = row.before[1];
     auto& after_502 = row.after[1];
-    after_502.kinetic_energy.reset();
-    after_502.gravitational_energy.reset();
-    after_502.gravitational_potential_power.reset();
-    after_502.modeled_stored_energy.reset();
-    before_502.surface_wall_potential_power.reset();
-    before_502.volume_constraint_potential_power.reset();
-    after_502.external_pressure_power.reset();
+    after_502.values[Interface::kinetic_energy].reset();
+    after_502.values[Interface::gravitational_energy].reset();
+    after_502.values[Interface::gravitational_potential_power].reset();
+    after_502.values[Interface::modeled_stored_energy].reset();
+    before_502.values[Interface::surface_wall_potential_power].reset();
+    before_502.values[Interface::volume_constraint_potential_power].reset();
+    after_502.values[Interface::external_pressure_power].reset();
     row.numerical_work = 16.5;
     row.accepted_numerical_work = 17.5;
     row.accepted_modeled_energy_numerical_work = 18.5;
 
-    ledger::LevelSetMaintenanceWorkAttempt attempt;
+    ledger::MaintenanceLedgerAttempt attempt;
     attempt.transaction_id = 7301u;
-    attempt.status = LevelSetMaintenanceWorkStatus::Trial;
+    attempt.status = EnergyBalanceAttemptStatus::Trial;
     attempt.step = 7302u;
     attempt.attempt = 7303u;
     attempt.time = 0.375;
     attempt.dt = 0.1875;
-    attempt.declared_stage = LevelSetMaintenanceDeclaredStage::AcceptedEndpointPostStep;
+    attempt.declared_stage = LevelSetMaintenanceScheduleStage::AcceptedEndpointPostStep;
     attempt.extension_map_revision = 7304u;
     attempt.row_count = 7305u;
     attempt.numerical_work = 19.5;
@@ -1312,7 +1337,7 @@ TEST(LevelSetMaintenanceWorkLedger, WorkRecordsPrintEachFieldFromItsOwnValue)
     attempt.modeled_energy_numerical_work = 21.5;
     attempt.modeled_energy_breakdown = distinctBreakdown(10u, 30.0);
 
-    ledger::LevelSetMaintenanceAcceptedStepEnergyAccount account;
+    ledger::MaintenanceStepAccount account;
     account.step = 7401u;
     account.attempt = 7402u;
     account.time = 0.625;
@@ -1321,25 +1346,25 @@ TEST(LevelSetMaintenanceWorkLedger, WorkRecordsPrintEachFieldFromItsOwnValue)
     account.row_count = 7404u;
     account.modeled_energy_breakdown = distinctBreakdown(20u, 40.0);
     auto start = distinctEndpoint(7500u, 50.0);
-    start.surface_wall_potential_power.reset();
-    start.external_pressure_power.reset();
-    start.gravitational_energy.reset();
+    start.values[Endpoint::surface_wall_potential_power].reset();
+    start.values[Endpoint::external_pressure_power].reset();
+    start.values[Endpoint::gravitational_energy].reset();
     start.extension_map_revision.reset();
     auto post = distinctEndpoint(7600u, 60.0);
-    post.gravitational_potential_power.reset();
-    post.bulk_viscous_dissipation_rate.reset();
-    post.external_pressure_power.reset();
-    post.volume_constraint_potential_power.reset();
+    post.values[Endpoint::gravitational_potential_power].reset();
+    post.values[Endpoint::bulk_viscous_dissipation_rate].reset();
+    post.values[Endpoint::external_pressure_power].reset();
+    post.values[Endpoint::volume_constraint_potential_power].reset();
     auto end = distinctEndpoint(7700u, 70.0);
-    end.modeled_stored_energy.reset();
-    end.bulk_viscous_dissipation_rate.reset();
-    end.gravitational_energy.reset();
+    end.values[Endpoint::modeled_stored_energy].reset();
+    end.values[Endpoint::bulk_viscous_dissipation_rate].reset();
+    end.values[Endpoint::gravitational_energy].reset();
     account.maintenance_start = start;
     account.post_transport = post;
     account.maintenance_end = end;
     account.numerical_maintenance_endpoint_residual = 81.5;
 
-    const auto record = ledger::levelSetMaintenanceWorkRowRecord(row);
+    const auto record = ledger::maintenanceSubstageRowRecord(ledgerSchema(), row);
     const std::string head = "LevelSetMaintenanceWorkLedger: work row ";
     const std::string row_keys =
         "diagnostic=level_set_maintenance_work_interface transaction_id=7101 substage=geometry_reconciliation "
@@ -1395,9 +1420,9 @@ TEST(LevelSetMaintenanceWorkLedger, WorkRecordsPrintEachFieldFromItsOwnValue)
     }
 
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        ledger::logLevelSetMaintenanceWorkAttempts(
-            std::span<const ledger::LevelSetMaintenanceWorkAttempt>(&attempt, 1u));
-        ledger::logLevelSetMaintenanceAcceptedStepEnergyAccount(account);
+        ledger::logMaintenanceLedgerAttempts(ledgerSchema(),
+            std::span<const ledger::MaintenanceLedgerAttempt>(&attempt, 1u));
+        ledger::logMaintenanceStepAccount(ledgerSchema(), account);
     });
     if (!svmp::FE::rank_log::oopShouldLog()) {
         EXPECT_TRUE(lines.empty());
@@ -1481,4 +1506,154 @@ TEST(LevelSetMaintenanceWorkLedger, WorkRecordsPrintEachFieldFromItsOwnValue)
         kConsoleLineAfterPrecisionChange,
     };
     EXPECT_EQ(lines, expected);
+}
+
+TEST(LevelSetMaintenanceWorkLedger, ChannelPositionsNameTheirCatalogueRows)
+{
+    const auto& schema = ledgerSchema();
+    const auto expect_position = [](const svmp::FE::systems::RecordCatalogue& catalogue, std::size_t position,
+                                    const char* name) {
+        ASSERT_LT(position, catalogue.channels.size()) << name;
+        EXPECT_EQ(catalogue.channels.at(position).name, name) << catalogue.subject;
+    };
+    const auto& interface = schema.interface_channels;
+    EXPECT_EQ(interface.channels.size(), std::size_t{Interface::count});
+    expect_position(interface, Interface::active_measure, "active_measure");
+    expect_position(interface, Interface::liquid_gas_area, "liquid_gas_area");
+    expect_position(interface, Interface::wetted_wall_area, "wetted_wall_area");
+    expect_position(interface, Interface::contact_measure, "contact_measure");
+    expect_position(interface, Interface::surface_energy, "surface_energy");
+    expect_position(interface, Interface::young_wall_energy, "young_wall_energy");
+    expect_position(interface, Interface::volume_constraint_potential, "volume_constraint_potential");
+    expect_position(interface, Interface::total_potential, "total_potential");
+    expect_position(interface, Interface::kinetic_energy, "kinetic_energy");
+    expect_position(interface, Interface::gravitational_energy, "gravitational_energy");
+    expect_position(interface, Interface::gravitational_potential_power, "gravitational_potential_power");
+    expect_position(interface, Interface::surface_wall_potential_power, "surface_wall_potential_power");
+    expect_position(interface, Interface::volume_constraint_potential_power, "volume_constraint_potential_power");
+    expect_position(interface, Interface::bulk_viscous_dissipation_rate, "bulk_viscous_dissipation_rate");
+    expect_position(interface, Interface::external_pressure_power, "external_pressure_power");
+    expect_position(interface, Interface::modeled_stored_energy, "modeled_stored_energy");
+    const auto& endpoint = schema.endpoint;
+    EXPECT_EQ(endpoint.channels.size(), std::size_t{Endpoint::count});
+    expect_position(endpoint, Endpoint::liquid_gas_surface_energy, "liquid_gas_surface_energy");
+    expect_position(endpoint, Endpoint::solid_liquid_wall_energy, "solid_liquid_wall_energy");
+    expect_position(endpoint, Endpoint::kinetic_energy, "kinetic_energy");
+    expect_position(endpoint, Endpoint::gravitational_energy, "gravitational_energy");
+    expect_position(endpoint, Endpoint::gravitational_potential_power, "gravitational_potential_power");
+    expect_position(endpoint, Endpoint::surface_wall_potential_power, "surface_wall_potential_power");
+    expect_position(endpoint, Endpoint::volume_constraint_potential_power, "volume_constraint_potential_power");
+    expect_position(endpoint, Endpoint::external_pressure_power, "external_pressure_power");
+    expect_position(endpoint, Endpoint::bulk_viscous_dissipation_rate, "bulk_viscous_dissipation_rate");
+    expect_position(endpoint, Endpoint::modeled_stored_energy, "modeled_stored_energy");
+}
+
+/// The text of the first refusal of staging @p value, or "staged".
+std::string stagingRefusal(const InterfaceChannelValues& value)
+{
+    MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
+    ledger.beginTransaction(transaction(131u));
+    try {
+        ledger.stageRow(Substage::Reinitialization, 3001u, 3002u, {value}, {value});
+    } catch (const std::invalid_argument& error) {
+        return error.what();
+    }
+    return "staged";
+}
+
+TEST(LevelSetMaintenanceWorkLedger, ValueChecksRunInTodaysTextOrder)
+{
+    const std::string text1 = post::kMaintenanceLedgerValuesInvalid;
+    const std::string text2 = "Level-set maintenance total potential must equal the surface, Young-wall, and "
+                              "volume-constraint contributions.";
+    const std::string text3 = "Level-set maintenance active-volume energy channels must be supplied together.";
+    const std::string text4 = "Level-set maintenance modeled stored-energy channels are invalid or inconsistent.";
+    const std::string text5 = "Level-set maintenance endpoint power or dissipation channels are invalid.";
+    const std::string text6 =
+        "Level-set maintenance endpoint functional-power channels must be supplied together.";
+    const auto owner = ownerValue(2.0, 501u, 4.0, 1.5);
+    EXPECT_EQ(stagingRefusal(owner), "staged");
+
+    // 1 before 2: a negative measure and an open total potential.
+    auto v = owner;
+    v.values[Interface::active_measure] = -1.0;
+    v.values[Interface::total_potential].value() += 1.0;
+    EXPECT_EQ(stagingRefusal(v), text1);
+    // 2 before 3: an open total potential and an owner channel without the owner.
+    v = owner;
+    v.values[Interface::total_potential].value() += 1.0;
+    v.values[Interface::gravitational_energy].reset();
+    EXPECT_EQ(stagingRefusal(v), text2);
+    // 3 before 4: an owner channel without the owner and a negative kinetic energy.
+    v = owner;
+    v.values[Interface::gravitational_energy].reset();
+    v.values[Interface::kinetic_energy] = -1.0;
+    EXPECT_EQ(stagingRefusal(v), text3);
+    // 4 before 6: an open modeled stored energy and one functional power alone.
+    v = owner;
+    v.values[Interface::modeled_stored_energy].value() += 1.0;
+    v.values[Interface::surface_wall_potential_power] = 0.25;
+    EXPECT_EQ(stagingRefusal(v), text4);
+    // 6 before 5: one functional power alone and a negative dissipation.
+    v = owner;
+    v.values[Interface::surface_wall_potential_power] = 0.25;
+    v.values[Interface::bulk_viscous_dissipation_rate] = -1.0;
+    EXPECT_EQ(stagingRefusal(v), text6);
+    // A negative kinetic energy alone is the owner channels' text, not text 1.
+    v = owner;
+    v.values[Interface::kinetic_energy] = -1.0;
+    EXPECT_EQ(stagingRefusal(v), text4);
+    // An absent kinetic energy with a present gravitational energy: text 3 before the owner channels' step.
+    v = functionalValue(2.0, 501u);
+    v.values[Interface::gravitational_energy] = 1.0;
+    EXPECT_EQ(stagingRefusal(v), text3);
+    // A modeled stored energy that is not finite, with the owner present: text 4.
+    v = owner;
+    v.values[Interface::modeled_stored_energy] = std::numeric_limits<double>::infinity();
+    EXPECT_EQ(stagingRefusal(v), text4);
+    // The powers' flags alone: text 5.
+    v = owner;
+    v.values[Interface::bulk_viscous_dissipation_rate] = -1.0;
+    EXPECT_EQ(stagingRefusal(v), text5);
+}
+
+namespace {
+
+/// The text of the refusal to account for one accepted row that stages @p values on both sides, or "accepted".
+std::string accountRefusal(const std::vector<InterfaceChannelValues>& values)
+{
+    MaintenanceSubstageLedger ledger{post::maintenanceLedgerSchema()};
+    ledger.beginTransaction(transaction(141u));
+    ledger.stageRow(Substage::Reinitialization, 3101u, 3102u, values, values);
+    ledger.commitTransaction();
+    try {
+        (void)ledger::accumulateMaintenanceStepAccount(ledgerSchema(), ledger.acceptedAttempts(),
+                                                       ledger.acceptedRows());
+    } catch (const std::invalid_argument& error) {
+        return std::string("invalid_argument: ") + error.what();
+    } catch (const std::overflow_error& error) {
+        return std::string("overflow_error: ") + error.what();
+    }
+    return "accepted";
+}
+
+} // namespace
+
+TEST(LevelSetMaintenanceWorkLedger, EndpointRefusalsKeepTheirTexts)
+{
+    // The values' checks do not count dissipation owners: two interfaces may each hold one.
+    auto first = functionalValue(2.0, 601u, 407);
+    auto second = functionalValue(5.0, 611u, 409);
+    first.values[Interface::bulk_viscous_dissipation_rate] = 0.25;
+    second.values[Interface::bulk_viscous_dissipation_rate] = 0.5;
+    EXPECT_EQ(accountRefusal({first, second}),
+              "invalid_argument: An accepted-step maintenance endpoint has more than one bulk-dissipation owner.");
+
+    // No active-volume owner, so no modeled stored energy is summed, and the surface energies sum past the
+    // largest real.
+    constexpr double kLargest = std::numeric_limits<double>::max();
+    const auto large_first = functionalValue(kLargest, 601u, 407, kLargest, 0.0);
+    const auto large_second = functionalValue(kLargest, 611u, 409, kLargest, 0.0);
+    EXPECT_EQ(accountRefusal({large_first, large_second}),
+              "overflow_error: Accepted-step maintenance endpoint energy sums are not finite.");
 }

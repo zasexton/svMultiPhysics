@@ -13,6 +13,7 @@
 #include "LevelSet/Maintenance/LevelSetMaintenancePipeline.h"
 #include "LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
 #include "LevelSet/Maintenance/LevelSetWallAwareMaintenance.h"
+#include "LevelSet/Maintenance/MaintenanceSubstageLedger.h"
 #include "LevelSet/LevelSetOptions.h"
 #include "LevelSet/LevelSetPhaseGeometryReconciliation.h"
 #include "LevelSet/LevelSetContactCellConstraint.h"

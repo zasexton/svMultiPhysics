@@ -109,7 +109,7 @@ public:
   /// maintenance work ledger and evaluates its physical-endpoint channels.
   void recordAcceptedStepMaintenanceAccount(
       const svmp::FE::timestepping::TimeHistory& h,
-      const LevelSetMaintenanceWorkLedger&
+      const FE::level_set::MaintenanceSubstageLedger&
           level_set_maintenance_work,
       std::size_t pending_phase_accepted_attempt_begin,
       std::size_t pending_phase_accepted_row_begin,
@@ -154,7 +154,7 @@ public:
   bool initial_free_surface_functional_baseline_recorded{true};
 
   std::uint64_t pending_pre_maintenance_endpoint_state_revision{0u};
-  std::optional<LevelSetMaintenanceAcceptedStepEnergyAccount>
+  std::optional<FE::level_set::MaintenanceStepAccount>
       pending_accepted_step_maintenance_energy_account;
   std::optional<svmp::FE::RecordValues>
       pending_accepted_step_physical_endpoint_channels;

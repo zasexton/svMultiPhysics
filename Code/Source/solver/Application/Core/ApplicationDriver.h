@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetMaintenanceWorkLedger.h"
+#include "FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h"
 #include "FE/Systems/OperatorStageMetadata.h"
 
 #include <cstddef>
@@ -21,22 +21,24 @@ namespace core {
 struct SimulationComponents;
 struct VtkTimeSeriesCollection;
 
-// The free-surface formulation owns the maintenance energy ledger and endpoint channels.
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceWorkStatus;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceWorkSubstage;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceDeclaredStage;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetAuthoritativeFunctionalValue;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceWorkTransaction;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceWorkRow;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceModeledEnergySubstage;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceModeledEnergyBreakdown;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceWorkAttempt;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceAcceptedStepEnergyAccount;
-using svmp::Physics::formulations::navier_stokes::free_surface::aggregateLevelSetMaintenanceAcceptedStepEnergy;
+// The maintenance ledger is FE's; the free-surface formulation declares its channels and owns the endpoint channels.
+using svmp::FE::systems::EnergyBalanceAttemptStatus;
+using svmp::FE::level_set::MaintenanceSubstage;
+using svmp::FE::level_set::LevelSetMaintenanceScheduleStage;
+using svmp::FE::level_set::InterfaceChannelValues;
+using svmp::FE::level_set::MaintenanceLedgerTransaction;
+using svmp::FE::level_set::MaintenanceSubstageRow;
+using svmp::FE::level_set::SubstageAccountChange;
+using svmp::FE::level_set::SubstageAccountBreakdown;
+using svmp::FE::level_set::MaintenanceLedgerAttempt;
+using svmp::FE::level_set::MaintenanceStepAccount;
+using svmp::FE::level_set::accumulateMaintenanceStepAccount;
 using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannels;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateFreeSurfaceResidualWorkChannels;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateLevelSetMaintenancePhysicalEndpointChannels;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceWorkLedger;
+using svmp::FE::level_set::MaintenanceSubstageLedger;
+using svmp::FE::level_set::LevelSetMaintenanceTransactionDecision;
+using svmp::FE::level_set::collectiveLevelSetMaintenanceTransactionDecision;
 
 class ApplicationDriver {
 public:

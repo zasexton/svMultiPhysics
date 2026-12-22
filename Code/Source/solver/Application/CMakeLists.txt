@@ -17,7 +17,6 @@ add_library(svapplication STATIC
   Core/ApplicationDriver.cpp
   Core/LevelSetCutConfiguration.cpp
   Core/LevelSetMaintenanceConfiguration.cpp
-  Core/LevelSetMaintenanceTransactionConsensus.cpp
   Core/MeshCollection.cpp
   Core/PlanarMaterialResults.cpp
   Core/PlanarMaterialRestart.cpp

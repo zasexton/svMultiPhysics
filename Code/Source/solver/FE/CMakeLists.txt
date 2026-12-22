@@ -1005,6 +1005,7 @@ set(FE_LEVELSET_HEADERS
     LevelSet/Maintenance/LevelSetMaintenanceConfiguration.h
     LevelSet/Maintenance/LevelSetMaintenancePipeline.h
     LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h
+    LevelSet/Maintenance/MaintenanceSubstageLedger.h
     LevelSet/Maintenance/LevelSetWallAwareMaintenance.h
     LevelSet/LevelSetImplicitCutQuadratureBackend.h
     LevelSet/LevelSetVolume.h
@@ -1039,6 +1040,7 @@ set(FE_LEVELSET_SOURCES
     LevelSet/LevelSetMaintenanceSchedule.cpp
     LevelSet/Maintenance/LevelSetMaintenancePipeline.cpp
     LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.cpp
+    LevelSet/Maintenance/MaintenanceSubstageLedger.cpp
     LevelSet/Maintenance/LevelSetWallAwareMaintenance.cpp
     LevelSet/LevelSetVolume.cpp
     LevelSet/LevelSetVolumeConstrainedMinimizer.cpp
@@ -2627,6 +2629,7 @@ if(FE_BUILD_TESTS)
             Tests/Unit/LevelSet/test_LevelSetInterfaceLifecycle.cpp
             Tests/Unit/LevelSet/test_LevelSetKinematicReconciliation.cpp
             Tests/Unit/LevelSet/test_LevelSetMaintenanceRequestSchedule.cpp
+            Tests/Unit/LevelSet/test_MaintenanceSubstageLedger.cpp
             Tests/Unit/LevelSet/test_LevelSetSignDefinitePatchBounds.cpp
             Tests/Unit/LevelSet/test_LevelSetInterfacePreservingRedistancing.cpp
             Tests/Unit/LevelSet/test_LevelSetInterfacePreservingRedistancing3D.cpp

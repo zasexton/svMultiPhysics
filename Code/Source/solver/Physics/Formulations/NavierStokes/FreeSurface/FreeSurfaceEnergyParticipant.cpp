@@ -627,7 +627,7 @@ void EnergyParticipant::bindAcceptedEndpoint(svmp::FE::timestepping::TimeHistory
 
 void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
     const svmp::FE::timestepping::TimeHistory& h,
-    const LevelSetMaintenanceWorkLedger& level_set_maintenance_work,
+    const FE::level_set::MaintenanceSubstageLedger& level_set_maintenance_work,
     std::size_t pending_phase_accepted_attempt_begin,
     std::size_t pending_phase_accepted_row_begin,
     std::uint64_t step_acceptance_attempt)
@@ -648,12 +648,13 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
           "[svMultiPhysics::Application] Accepted-step maintenance account start is outside the accepted-row history.");
     }
     pending_accepted_step_maintenance_energy_account =
-        aggregateLevelSetMaintenanceAcceptedStepEnergy(
-                std::span<const LevelSetMaintenanceWorkAttempt>(
+        FE::level_set::accumulateMaintenanceStepAccount(
+                *post::maintenanceLedgerSchema(),
+                std::span<const FE::level_set::MaintenanceLedgerAttempt>(
                     accepted_step_maintenance_attempts)
                     .subspan(
                         pending_phase_accepted_attempt_begin),
-                std::span<const LevelSetMaintenanceWorkRow>(
+                std::span<const FE::level_set::MaintenanceSubstageRow>(
                     accepted_step_maintenance_rows)
                     .subspan(pending_phase_accepted_row_begin));
     if (pending_accepted_step_maintenance_energy_account
@@ -668,8 +669,8 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
         throw std::logic_error(
             "[svMultiPhysics::Application] Accepted-step maintenance energy account does not match the accepted time-step transaction.");
       }
-      logLevelSetMaintenanceAcceptedStepEnergyAccount(
-          account);
+      FE::level_set::logMaintenanceStepAccount(
+          *post::maintenanceLedgerSchema(), account);
       if (account.post_transport.has_value()) {
         const auto history =
             svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system))
@@ -1014,12 +1015,12 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
           !std::isfinite(
               current_solid_liquid_wall_energy) ||
           current_kinetic_energy.has_value() !=
-              maintenance_endpoint.kinetic_energy.has_value() ||
+              maintenance_endpoint.values[post::MaintenanceLedgerEndpointChannel::kinetic_energy].has_value() ||
           current_gravitational_energy.has_value() !=
-              maintenance_endpoint.gravitational_energy
+              maintenance_endpoint.values[post::MaintenanceLedgerEndpointChannel::gravitational_energy]
                   .has_value() ||
           current_kinetic_energy.has_value() !=
-              maintenance_endpoint.modeled_stored_energy
+              maintenance_endpoint.values[post::MaintenanceLedgerEndpointChannel::modeled_stored_energy]
                   .has_value()) {
         throw std::logic_error(
             "[svMultiPhysics::Application] The current accepted endpoint and maintenance endpoint have inconsistent stored-energy coverage.");
@@ -1035,22 +1036,22 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
       const double kinetic_energy_change =
           current_kinetic_energy.has_value()
               ? *current_kinetic_energy -
-                    *maintenance_endpoint.kinetic_energy
+                    *maintenance_endpoint.values[post::MaintenanceLedgerEndpointChannel::kinetic_energy]
               : 0.0;
       const double gravitational_energy_change =
           current_gravitational_energy.has_value()
               ? *current_gravitational_energy -
-                    *maintenance_endpoint.gravitational_energy
+                    *maintenance_endpoint.values[post::MaintenanceLedgerEndpointChannel::gravitational_energy]
               : 0.0;
       const double liquid_gas_surface_energy_change =
           current_liquid_gas_surface_energy -
-          maintenance_endpoint.liquid_gas_surface_energy;
+          *maintenance_endpoint.values[post::MaintenanceLedgerEndpointChannel::liquid_gas_surface_energy];
       const double solid_liquid_wall_energy_change =
           current_solid_liquid_wall_energy -
-          maintenance_endpoint.solid_liquid_wall_energy;
+          *maintenance_endpoint.values[post::MaintenanceLedgerEndpointChannel::solid_liquid_wall_energy];
       const bool modeled_energy_available =
           current_kinetic_energy.has_value() &&
-          maintenance_endpoint.modeled_stored_energy.has_value();
+          maintenance_endpoint.values[post::MaintenanceLedgerEndpointChannel::modeled_stored_energy].has_value();
       const double current_modeled_stored_energy =
           modeled_energy_available
               ? *current_kinetic_energy +
@@ -1061,7 +1062,7 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
       const double modeled_stored_energy_change =
           modeled_energy_available
               ? current_modeled_stored_energy -
-                    *maintenance_endpoint.modeled_stored_energy
+                    *maintenance_endpoint.values[post::MaintenanceLedgerEndpointChannel::modeled_stored_energy]
               : 0.0;
       const std::array<double, 5> endpoint_energy_changes{{
           kinetic_energy_change,
