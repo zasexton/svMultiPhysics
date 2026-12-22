@@ -100,13 +100,15 @@ using svmp::Physics::test::rowValue;
 
 namespace {
 // The capture context of the contact stage of @p system's declared functional
-// groups, as the driver builds it (level_set::stageCaptureContext), for a
-// generalized-alpha run of temporal order one.
+// groups, as the driver builds it (level_set::stageCaptureContext), for a run
+// of temporal order one with the row the integrator of @p scheme answers (by
+// default a row that requires exact capture of its stages).
 svmp::FE::timestepping::AttemptStageContext contactCaptureContext(
-    const svmp::FE::systems::FESystem& system)
+    const svmp::FE::systems::FESystem& system,
+    svmp::FE::timestepping::SchemeKind scheme =
+        svmp::FE::timestepping::SchemeKind::GeneralizedAlpha)
 {
-  const auto row = svmp::FE::timestepping::test::issuedRow(
-      svmp::FE::timestepping::SchemeKind::GeneralizedAlpha);
+  const auto row = svmp::FE::timestepping::test::issuedRow(scheme);
   return svmp::FE::level_set::stageCaptureContext(
       system, activeFESystemCommunicator(system), true, row.capabilities,
       row.record_name,
@@ -10224,6 +10226,305 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
             bits(svmp::FE::Real{0.35}));
   EXPECT_EQ(bits(ownStageState(unit_stage)[velocity_offset + 1u]),
             0x8000000000000000u);
+#endif
+}
+
+// The contact stage of a run whose row observes its attempts at their end
+// (an endpoint stage, and every converged attempt handed to the
+// candidate-stage hook): the contact-stage participant captures the endpoint
+// level the row issued at the converged state, and the contact stage
+// resolves to that captured level.
+// - Built on an endpoint edited after the solve (here the level set moved, as
+//   a conservative-phase candidate moves it), the stage is evaluated at the
+//   converged state: its stage state holds the converged level-set and
+//   velocity entries bit for bit, and its stage blocks and boundary
+//   constraints are those of the converged state.  The stage built without
+//   the capture follows the edited endpoint; the gap between the two contact
+//   positions is recorded.
+// - Built on the unedited endpoint, the capture changes no byte of the stage
+//   blocks, the stage state, its revision or the boundary constraints.
+TEST(ApplicationDriverLevelSetWorkflows,
+     ContactStageOfAnObservedEndpointTakesTheConvergedStateOfAnEditedEndpoint)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace ts = svmp::FE::timestepping;
+  using Real = svmp::FE::Real;
+  constexpr int wall_marker = 17;
+  constexpr int interface_marker = 713;
+  auto mesh = makeWorkflowBiquadraticQuadMesh();
+  for (const auto face : mesh->local_mesh().boundary_faces()) {
+    mesh->local_mesh().set_boundary_label(face, wall_marker);
+  }
+  ASSERT_NE(svmp::MeshFields::field_data_as<svmp::real_t>(
+                mesh->local_mesh(),
+                svmp::MeshFields::attach_field(mesh->local_mesh(),
+                                               svmp::EntityKind::Vertex,
+                                               "phi",
+                                               svmp::FieldScalarType::Float64,
+                                               1)),
+            nullptr);
+  auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+      svmp::FE::ElementType::Quad4, /*order=*/2);
+  auto velocity_space =
+      std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
+  auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+  const auto phi = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "phi", .space = scalar_space, .components = 1});
+  const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "velocity", .space = velocity_space, .components = 2});
+  application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
+      *system,
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          interface_marker, phi, "converged_contact_stage",
+          "ApplicationDriverLevelSetWorkflows.ConvergedContactStage")
+          .velocityField(velocity)
+          .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+          .coefficient("surface_tension", Real{0.8})
+          .wall(wall_marker, Real{1.04719755119659774615421446109316763})
+          .contactWall(wall_marker, Real{1.04719755119659774615421446109316763},
+                       svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::DynamicRenE,
+                       Real{0.5}, Real{0.2}, Real{0.4})
+          .build(),
+      velocity_space.get(),
+      /*dimension=*/2);
+  svmp::FE::interfaces::GeneratedInterfaceBoundaryIntersectionMarkerKey key{};
+  key.source = svmp::FE::interfaces::LevelSetInterfaceSource::fromField(phi);
+  key.domain_id = "converged_contact_stage";
+  key.isovalue = 0.0;
+  key.interface_marker = interface_marker;
+  key.boundary_marker = wall_marker;
+  system->registerGeneratedEmbeddedInterfaceMarker(
+      svmp::FE::interfaces::stableGeneratedInterfaceBoundaryIntersectionMarker(
+          key));
+  // A system of temporal order one, the order the row below is issued for.
+  ts::test::addFirstOrderOperator(*system, phi, scalar_space);
+  ASSERT_NO_THROW(system->setup({}));
+  ASSERT_EQ(system->temporalOrder(), 1);
+
+  const auto size = static_cast<std::size_t>(
+      system->dofHandler().getNumDofs());
+  const auto velocity_count = static_cast<std::size_t>(
+      system->fieldDofHandler(velocity).getNumDofs());
+  const auto make_state = [&](Real crossing, Real speed) {
+    std::vector<Real> vertex_values(mesh->n_vertices(), 0.0);
+    for (std::size_t vertex = 0u; vertex < mesh->n_vertices(); ++vertex) {
+      vertex_values[vertex] =
+          Real{2.0} * (workflowVertexPoint(*mesh, vertex)[0] - crossing);
+    }
+    std::vector<Real> state(size, 0.0);
+    writeWorkflowFieldSlice(
+        *system, phi,
+        projectWorkflowVertexValues(*system, phi, vertex_values, 1u,
+                                    "ApplicationDriver converged contact-stage phi"),
+        state);
+    std::vector<Real> velocity_values(velocity_count, speed);
+    velocity_values[0] = Real{0.35};
+    writeWorkflowFieldSlice(*system, velocity, velocity_values, state);
+    return state;
+  };
+  // The accepted start of the step, the state the attempt converged to, and
+  // the endpoint after a post-solve edit that moved the level set.
+  const auto previous_solution = make_state(0.30, 0.2);
+  const auto converged_solution = make_state(0.40, 0.25);
+  const auto edited_endpoint = make_state(0.60, 0.25);
+
+  application::core::SimulationComponents sim;
+  sim.primary_mesh = mesh;
+  sim.fe_system = std::move(system);
+  auto params = parseWorkflowParametersXml(R"xml(
+<svMultiPhysicsFile>
+  <Add_equation type="fluid">
+    <Add_BC name="free_surface">
+      <Type>Free_surface</Type>
+      <Implementation>UnfittedLevelSet</Implementation>
+      <Level_set_field_name>phi</Level_set_field_name>
+      <Generated_interface_domain_id>converged_contact_stage</Generated_interface_domain_id>
+      <Interface_marker>713</Interface_marker>
+      <Allow_corner_linearized_cut_geometry>true</Allow_corner_linearized_cut_geometry>
+      <Active_domain>LevelSetNegative</Active_domain>
+    </Add_BC>
+  </Add_equation>
+</svMultiPhysicsFile>
+)xml");
+  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+  ActiveCutContextRefreshCache refresh_cache;
+  const auto active_cut_requests = activeCutVolumeRequests(*params);
+  const auto comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto previous_state_revision =
+      collectiveLevelSetMaintenanceAlgebraicRevision(previous_solution, comm);
+  const auto converged_state_revision =
+      collectiveLevelSetMaintenanceAlgebraicRevision(converged_solution, comm);
+  const auto edited_state_revision =
+      collectiveLevelSetMaintenanceAlgebraicRevision(edited_endpoint, comm);
+  const auto bits = [](Real value) { return std::bit_cast<std::uint64_t>(value); };
+  // The bits of a row of record values, with each value's kind.
+  const auto row_words = [&](const std::vector<svmp::FE::RecordValue>& row) {
+    std::vector<std::uint64_t> words;
+    for (const auto& value : row) {
+      words.push_back(value.index());
+      std::visit(
+          [&](const auto& entry) {
+            using Entry = std::decay_t<decltype(entry)>;
+            if constexpr (std::is_same_v<Entry, Real>) {
+              words.push_back(bits(entry));
+            } else if constexpr (std::is_same_v<Entry, std::vector<Real>>) {
+              for (const auto x : entry) words.push_back(bits(x));
+            } else if constexpr (std::is_same_v<Entry, std::vector<std::pair<std::string, Real>>>) {
+              for (const auto& [name, x] : entry) {
+                words.push_back(std::hash<std::string>{}(name));
+                words.push_back(bits(x));
+              }
+            } else if constexpr (std::is_same_v<Entry, std::string>) {
+              words.push_back(std::hash<std::string>{}(entry));
+            } else if constexpr (!std::is_same_v<Entry, std::monostate>) {
+              words.push_back(static_cast<std::uint64_t>(entry));
+            }
+          },
+          value);
+    }
+    return words;
+  };
+  const auto block_words = [&](const ConservativePhaseContactStageCandidate& candidate) {
+    std::vector<std::uint64_t> words;
+    for (const auto& block : ownStageBlocks(candidate)) {
+      const auto values = row_words(block.values);
+      words.insert(words.end(), values.begin(), values.end());
+      for (const auto& boundary : block.boundaries) {
+        words.push_back(static_cast<std::uint64_t>(boundary.marker));
+        const auto boundary_values = row_words(boundary.values);
+        words.insert(words.end(), boundary_values.begin(), boundary_values.end());
+      }
+      for (const auto& [name, mass] : block.declared_functional_masses) {
+        words.push_back(std::hash<std::string>{}(name));
+        words.push_back(bits(mass));
+      }
+    }
+    return words;
+  };
+  const auto constraint_cells = [](const ConservativePhaseContactStageCandidate& candidate) {
+    std::vector<std::array<std::int64_t, 3>> cells;
+    for (const auto& constraint : candidate.evidence.boundary_constraints) {
+      cells.push_back({constraint.interface_marker, constraint.boundary_marker,
+                       static_cast<std::int64_t>(constraint.parent_cell_global_id)});
+    }
+    return cells;
+  };
+
+  // The run's integrator and its attempt: step 2 from 0.05 to 0.10, attempt 0.
+  const auto run_row = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
+  const auto capture_context =
+      contactCaptureContext(*sim.fe_system, ts::SchemeKind::BackwardEuler);
+  ts::AttemptStageParticipant contact(capture_context);
+  ASSERT_TRUE(contact.armed());
+  ASSERT_EQ(contact.hooks(), ts::StepHook::CandidateStage);
+  auto factory = svmp::FE::backends::BackendFactory::create(
+      svmp::FE::backends::BackendKind::FSILS);
+  ASSERT_NE(factory, nullptr);
+  auto history = ts::TimeHistory::allocate(
+      *factory, sim.fe_system->dofHandler().getNumDofs(),
+      /*history_depth=*/2, /*allocate_second_order_state=*/true);
+  history.setStepIndex(1);
+  history.setTime(0.05);
+  history.setAttemptInterval(0.05, 0.10);
+  scatterFeOrderedSolution(history.u(), converged_solution);
+  contact.beginAttempt(history);
+  ASSERT_EQ(contact.attemptIndex(), 0);
+  // The time loop's observation of the converged attempt: the endpoint level
+  // the run's row issues for the attempt, with the live mesh's stage stamp.
+  const auto observation = ts::test::issuedObservation(
+      ts::test::issuedEndpointLevel(
+          ts::SchemeKind::BackwardEuler,
+          {.step = 2u, .attempt = 0u, .start = 0.05, .end = 0.10, .dt = 0.05}),
+      {}, &history.u(), &history.uDot(),
+      svmp::FE::systems::record_support::captureOperatorStageGeometry(
+          sim.fe_system->meshAccess()));
+  contact.onCandidateStage(observation);
+  ASSERT_TRUE(contact.pendingCapture().has_value());
+  ASSERT_EQ(contact.pendingCapture()->slices.slices.size(), 2u);
+  const auto stage_level = contact.agreedAttemptTimeLevel(
+      history, contact.attemptIndex(), "converged_contact_stage_test");
+  EXPECT_EQ(stage_level, observation.time_level);
+  EXPECT_EQ(bits(stage_level.state_time), bits(Real{0.10}));
+  EXPECT_EQ(bits(stage_level.stage_fraction), bits(Real{1.0}));
+  EXPECT_TRUE(stage_level.integrator_parameters.empty());
+  const auto endpoint_level = ts::endpointTimeLevel(
+      run_row.capabilities, run_row.record_name, 1, history, 0);
+
+  const auto build = [&](const svmp::FE::systems::OperatorStageMeasurementMetadata& level,
+                         std::span<const Real> endpoint,
+                         std::uint64_t endpoint_state_revision,
+                         const std::optional<ts::AttemptStageSnapshot>& capture) {
+    return buildAcceptedFreeSurfaceContactStageCandidate(
+        sim, *params, lifecycle, refresh_cache, active_cut_requests, level,
+        Real{0.05}, previous_state_revision, endpoint_state_revision,
+        previous_solution, endpoint, nullptr, capture_context, capture);
+  };
+  ASSERT_NO_THROW((void)refreshActiveCutIntegrationContextFromSolution(
+      sim, *params, converged_solution, lifecycle,
+      "application-driver-converged-contact-stage-endpoint"));
+  const auto unedited_before = build(endpoint_level, converged_solution,
+                                     converged_state_revision, std::nullopt);
+  const auto unedited = build(stage_level, converged_solution,
+                              converged_state_revision, contact.pendingCapture());
+  ASSERT_NO_THROW((void)refreshActiveCutIntegrationContextFromSolution(
+      sim, *params, edited_endpoint, lifecycle,
+      "application-driver-converged-contact-stage-edited-endpoint"));
+  const auto edited_before = build(endpoint_level, edited_endpoint,
+                                   edited_state_revision, std::nullopt);
+  const auto edited = build(stage_level, edited_endpoint,
+                            edited_state_revision, contact.pendingCapture());
+  for (const auto* candidate : {&unedited_before, &unedited, &edited_before, &edited}) {
+    ASSERT_EQ(ownStageBlocks(*candidate).size(), 1u);
+    ASSERT_EQ(ownStageState(*candidate).size(), size);
+    ASSERT_FALSE(ownStageBlocks(*candidate).front().boundaries.empty());
+  }
+
+  // Without an edit the capture changes no byte.
+  EXPECT_EQ(block_words(unedited), block_words(unedited_before));
+  for (std::size_t i = 0u; i < size; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(bits(ownStageState(unedited)[i]), bits(converged_solution[i]));
+    EXPECT_EQ(bits(ownStageState(unedited_before)[i]), bits(converged_solution[i]));
+  }
+  EXPECT_EQ(ownStageBlocks(unedited).front().stage_state_revision,
+            ownStageBlocks(unedited_before).front().stage_state_revision);
+  EXPECT_EQ(constraint_cells(unedited), constraint_cells(unedited_before));
+  EXPECT_FALSE(constraint_cells(unedited).empty());
+
+  // With the edit the stage is still the converged state's; without the
+  // capture it was the edited endpoint's.
+  for (std::size_t i = 0u; i < size; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(bits(ownStageState(edited)[i]), bits(converged_solution[i]));
+    EXPECT_EQ(bits(ownStageState(edited_before)[i]), bits(edited_endpoint[i]));
+  }
+  EXPECT_EQ(block_words(edited), block_words(unedited));
+  EXPECT_NE(block_words(edited_before), block_words(unedited));
+  EXPECT_EQ(constraint_cells(edited), constraint_cells(unedited));
+  EXPECT_EQ(ownStageBlocks(edited).front().endpoint_state_revision, edited_state_revision);
+
+  // The contact position on the first contact wall row: the converged
+  // state's (x = 0.40) against the edited endpoint's (x = 0.60).
+  const auto contact_position = [](const ConservativePhaseContactStageCandidate& candidate) {
+    return rowValue<std::vector<Real>>(
+        ownStageBlocks(candidate).front().boundaries.front().values,
+        StageWall::contact_mean_position);
+  };
+  const auto converged_position = contact_position(edited);
+  const auto edited_position = contact_position(edited_before);
+  ASSERT_GE(converged_position.size(), 2u);
+  ASSERT_EQ(edited_position.size(), converged_position.size());
+  const Real gap = edited_position[0] - converged_position[0];
+  EXPECT_NEAR(converged_position[0], 0.40, 1.0e-12);
+  EXPECT_NEAR(edited_position[0], 0.60, 1.0e-12);
+  EXPECT_NEAR(gap, 0.20, 1.0e-12);
+  RecordProperty("od13_contact_position_converged_x", converged_position[0]);
+  RecordProperty("od13_contact_position_edited_x", edited_position[0]);
+  RecordProperty("od13_contact_position_gap", gap);
+  contact.clearPendingCapture();
+  contact.requireCaptureConsumed();
 #endif
 }
 
