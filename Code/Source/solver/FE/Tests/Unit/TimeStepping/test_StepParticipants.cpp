@@ -1093,6 +1093,90 @@ TEST(StepParticipants, AttemptStageStatesAtLevelBlendChecksAndOverlayTheCapture)
     EXPECT_EQ(states(endpoint_level, moved_capture, endpoint_start, edited_end), "stale level capture");
 }
 
+// A level with evaluation samples has one point per sample, in evaluation
+// order: every sample other than the level's own stage in list order, then the
+// own stage's, so the own stage is evaluated last.  Each point is at the level
+// of its sample (systems::operatorStageSampleLevel) with the sample's index, and
+// its state is the blend at that level, bit for bit.  For the theta step that
+// starts a BDF2 run that is the start sample, then the end sample, whose level
+// is the issued level.  A list that lacks the own stage keeps its list order.
+TEST(StepParticipants, AttemptStageStatesAtASampledLevelEvaluateTheOwnStageLast)
+{
+    auto run = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts, {}, ts::SchemeKind::BDF2);
+    const auto& context = run.participant->context();
+    const std::vector<svmp::FE::Real> start{1.0, -2.0, 0.5, 4.0};
+    const std::vector<svmp::FE::Real> end{2.0, -0.0, 1.5, -4.0};
+    const ts::test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 0.2, .end = 0.3, .dt = 0.1};
+    const std::optional<ts::AttemptStageSnapshot> none;
+    const auto expect_points = [&](const svmp::FE::systems::OperatorStageMeasurementMetadata& level,
+                                   const std::vector<std::uint32_t>& order) {
+        const auto points = ts::attemptStageStatesAtLevel(level, none, start, end, context);
+        ASSERT_EQ(points.size(), order.size());
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            SCOPED_TRACE(i);
+            ASSERT_EQ(points[i].sample_index, std::optional<std::uint32_t>{order[i]});
+            const auto sample_level = svmp::FE::systems::operatorStageSampleLevel(level, order[i]);
+            EXPECT_EQ(points[i].level, sample_level);
+            std::vector<svmp::FE::Real> blend(start.size());
+            ts::operatorStageStateAtStage(sample_level, start, end, blend);
+            EXPECT_EQ(bits(points[i].state), bits(blend));
+        }
+    };
+    auto starter = ts::test::issuedEndpointLevel(ts::SchemeKind::BDF2, attempt);
+    starter.evaluation_samples = context.integration_source.samples(starter, 0);
+    ASSERT_EQ(starter.evaluation_samples.size(), 2u);
+    expect_points(starter, {0u, 1u});
+    const auto points = ts::attemptStageStatesAtLevel(starter, none, start, end, context);
+    EXPECT_EQ(points.back().level, starter) << "the own stage is the issued level";
+    EXPECT_EQ(bits(points.front().state[0]), bits(1.0)) << "the start sample is the start state";
+
+    // An own stage that is the first of three samples is evaluated last.
+    auto first = starter;
+    first.state_time = 0.2;
+    first.stage_fraction = 0.0;
+    first.evaluation_samples = {{.state_time = 0.2, .stage_fraction = 0.0, .weight = 0.5},
+                                {.state_time = 0.25, .stage_fraction = 0.5, .weight = 0.25},
+                                {.state_time = 0.3, .stage_fraction = 1.0, .weight = 0.25}};
+    ASSERT_EQ(svmp::FE::systems::ownStageSampleIndex(first), std::optional<std::size_t>{0u});
+    expect_points(first, {1u, 2u, 0u});
+    // A list without the level's own stage keeps its order.
+    auto without_own = first;
+    without_own.stage_fraction = 0.75;
+    without_own.state_time = 0.275;
+    ASSERT_FALSE(svmp::FE::systems::ownStageSampleIndex(without_own).has_value());
+    expect_points(without_own, {0u, 1u, 2u});
+}
+
+// The participant attaches to the level it resolves the evaluation samples its
+// context's integration source issues for the attempt's step: the two samples
+// of the starting theta step of a BDF2 run at step index 0, none at step
+// index 1, and none from a default source.  The level is otherwise the
+// endpoint level of the attempt.
+TEST(StepParticipants, AttemptStageParticipantAttachesTheSamplesItsSourceIssues)
+{
+    auto run = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts, {}, ts::SchemeKind::BDF2);
+    const auto& participant = *run.participant;
+    ASSERT_FALSE(participant.armed()) << "the row certifies no observation";
+    const auto row = ts::test::issuedRow(ts::SchemeKind::BDF2);
+    ASSERT_EQ(participant.context().integration_source, row.integration_source);
+    for (const int step_index : {0, 1}) {
+        SCOPED_TRACE(step_index);
+        const auto history = attemptHistory(0.2, 0.1, 0.3, step_index);
+        const auto level = participant.agreedAttemptTimeLevel(history, 0, "agreed_level_test");
+        auto expected = ts::endpointTimeLevel(row.capabilities, row.record_name, 1, history, 0);
+        expected.evaluation_samples = row.integration_source.samples(expected, step_index);
+        EXPECT_EQ(level, expected);
+        EXPECT_EQ(level.evaluation_samples.size(), step_index == 0 ? 2u : 0u);
+        EXPECT_TRUE(svmp::FE::systems::operatorStageTimeIdentities(level, 512.0).samples);
+    }
+    auto context = participant.context();
+    context.integration_source = {};
+    const ts::AttemptStageParticipant without_source(context);
+    const auto history = attemptHistory(0.2, 0.1, 0.3, 0);
+    EXPECT_EQ(without_source.agreedAttemptTimeLevel(history, 0, "agreed_level_test"),
+              ts::endpointTimeLevel(row.capabilities, row.record_name, 1, history, 0));
+}
+
 // The capture's rank agreement and the one-shot check at commit, on one rank:
 // a capture or none agrees; an armed participant refuses a pending capture at
 // commit and passes once it is cleared; an unarmed one checks nothing.

@@ -11,6 +11,7 @@
 #include "Systems/SummationRounding.h"
 #include "TimeStepping/GeneralizedAlpha.h"
 #include "TimeStepping/MovingMeshTimeIntegration.h"
+#include "TimeStepping/MultiStageScheme.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeHistoryCheckpoint.h"
 #include "TimeStepping/TimeSteppingUtils.h"
@@ -69,6 +70,31 @@ std::optional<double> startingStepTheta(const TimeLoopOptions& options) noexcept
 std::optional<double> startingThetaAtStep(std::optional<double> starting_theta, int step_index) noexcept
 {
     return step_index < 1 ? starting_theta : std::nullopt;
+}
+
+std::vector<systems::OperatorStageSample>
+StepIntegrationSource::samples(const systems::OperatorStageMeasurementMetadata& level, int step_index) const
+{
+    const auto theta = startingThetaAtStep(starting_theta_, step_index);
+    if (!theta.has_value()) {
+        return {};
+    }
+    // The theta step's two residuals: the start state's, then the end state's (its own stage).
+    return {
+        systems::OperatorStageSample{.state_time = level.step_start_time,
+                                     .stage_fraction = Real{0.0},
+                                     .weight = thetaStepAdditionWeights(*theta).non_time_derivative},
+        systems::OperatorStageSample{.state_time = level.step_end_time,
+                                     .stage_fraction = Real{1.0},
+                                     .weight = thetaStepStageWeights(*theta).non_time_derivative},
+    };
+}
+
+StepIntegrationSource stepIntegrationSource(const TimeLoopOptions& options) noexcept
+{
+    StepIntegrationSource source;
+    source.starting_theta_ = startingStepTheta(options);
+    return source;
 }
 
 bool generalizedAlphaFirstOrderFamilyContains(Real alpha_m, Real alpha_f, Real gamma, Real dt) noexcept
@@ -347,7 +373,7 @@ RecordedTimeLevelCheck checkRecordedTimeLevel(const systems::OperatorStageMeasur
 {
     const auto identities = systems::operatorStageTimeIdentities(level, stage_time_factor);
     const Real expected_stage_time = accepted_end_time - (Real{1.0} - level.stage_fraction) * accepted_step;
-    return {.complete = identities.finite_times && identities.stage_fraction,
+    return {.complete = identities.finite_times && identities.stage_fraction && identities.samples,
             .shape = identities.shape,
             .stage_time = systems::finiteValuesAgree(level.state_time, expected_stage_time, stage_time_factor),
             .parameters = timeLevelParametersAgree(level, accepted_step)};
@@ -357,7 +383,7 @@ bool sameRecordedTimeLevel(const systems::OperatorStageMeasurementMetadata& a,
                            const systems::OperatorStageMeasurementMetadata& b) noexcept
 {
     return a.state_time == b.state_time && a.stage_fraction == b.stage_fraction &&
-           a.integrator_parameters == b.integrator_parameters;
+           a.integrator_parameters == b.integrator_parameters && a.evaluation_samples == b.evaluation_samples;
 }
 
 } // namespace timestepping

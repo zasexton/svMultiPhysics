@@ -832,6 +832,98 @@ TEST(AcceptedInterfaceRecords, TheHistoryOrdersReplaysAndBindsSecants)
               1u);
 }
 
+/// A record of declaration() at step 1 over [0, 0.1] whose level has the two
+/// evaluation samples an integration source issues for a first step evaluated
+/// at its start and end states: the start sample's block (its mean position
+/// @p start_position), then the end sample's, the record's own stage block.
+FunctionalGroupRecord sampledRecordAt(const GroupSystem& s, Real start_position)
+{
+    auto level = ts_test::issuedEndpointLevel(timestepping::SchemeKind::BDF2,
+                                              {.step = 1u, .attempt = 0u, .start = 0.0, .end = 0.1, .dt = 0.1});
+    level.evaluation_samples =
+        ts_test::issuedRow(timestepping::SchemeKind::BDF2).integration_source.samples(level, 0);
+    auto record = recordAt(s, 0.1, 0.2, 0.3);
+    auto start = stageAt(s, 0.0, start_position, 0.3, 7u);
+    start.stage_level = systems::operatorStageSampleLevel(level, 0u);
+    start.sample_index = 0u;
+    record.stages[0].stage_level = systems::operatorStageSampleLevel(level, 1u);
+    record.stages[0].sample_index = 1u;
+    record.stages.insert(record.stages.begin(), start);
+    return record;
+}
+
+// A record of a level with evaluation samples holds one stage block per
+// sample, the own stage's last.  Each block is checked against the step: its
+// recorded level, the sample index its level names, its revisions, geometry
+// and the stage catalogue's checks; a start block whose time is no sample's,
+// whose sample index is not its level's own sample, or that lost its samples
+// is refused with the provenance text.  The record's table names the own
+// stage's sample weight and every other block as one row of stage_samples
+// with its sample index, stage values and boundary rows (no secant).  An
+// identical replay is accepted, and a replay whose levels list other samples
+// is refused.
+TEST(AcceptedInterfaceRecords, ARecordOfASampledLevelChecksNamesAndReplaysEachBlock)
+{
+    {
+        GroupSystem s;
+        const auto record = sampledRecordAt(s, 0.15);
+        ASSERT_EQ(record.stages.size(), 2u);
+        EXPECT_EQ(ownStage(record), &record.stages.back());
+        EXPECT_EQ(ownStage(record)->sample_index, std::optional<std::uint32_t>{1u});
+        const auto& d = record.declaration;
+        const auto values = functionalGroupRecordValues(record, d, *d.catalogue);
+        EXPECT_EQ(values.real("stage_time"), std::optional<Real>(0.1));
+        EXPECT_EQ(values.real("stage_sample_weight"), std::optional<Real>(0.5));
+        ASSERT_EQ(values.rows("stage_rows").size(), 1u);
+        const auto samples = values.rows("stage_samples");
+        ASSERT_EQ(samples.size(), 1u);
+        const auto& sample = samples.front();
+        EXPECT_EQ(std::get<std::uint64_t>(*sample.find("sample_index")), 0u);
+        EXPECT_EQ(sample.real("stage_time"), std::optional<Real>(0.0));
+        EXPECT_EQ(sample.real("stage_fraction"), std::optional<Real>(0.0));
+        EXPECT_EQ(sample.real("stage_sample_weight"), std::optional<Real>(0.5));
+        EXPECT_EQ(sample.real("stage_total"), std::optional<Real>(0.5));
+        ASSERT_EQ(sample.rows("stage_rows").size(), 1u);
+        EXPECT_EQ(std::get<std::vector<Real>>(*sample.rows("stage_rows").front().find("mean_position")),
+                  (std::vector<Real>{0.15, 0.0, 0.0}));
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(
+            *sample.rows("stage_rows").front().find("secant.previous_accepted_step")));
+        // A record whose level has no samples names no sample weight and no sample row.
+        const auto plain = functionalGroupRecordValues(recordAt(s, 0.1, 0.2, 0.3), d, *d.catalogue);
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(*plain.find("stage_sample_weight")));
+        EXPECT_TRUE(plain.rows("stage_samples").empty());
+    }
+    using Change = std::function<void(FunctionalGroupRecord&)>;
+    const std::vector<std::pair<std::string, Change>> cases{
+        {"stage provenance incomplete", [](auto& g) { g.stages[0].stage_level.state_time += 0.01; }},
+        {"stage provenance incomplete", [](auto& g) { g.stages[0].sample_index = 1u; }},
+        {"stage provenance incomplete", [](auto& g) { g.stages[0].sample_index.reset(); }},
+        {"stage provenance incomplete", [](auto& g) { g.stages[0].stage_level.evaluation_samples.clear(); }},
+        {"stage provenance incomplete", [](auto& g) { g.stages[1].stage_level.evaluation_samples[0].weight = 0.25; }},
+        {"stage endpoint revision", [](auto& g) { g.stages[0].endpoint_state_revision = 6u; }},
+        {"stage geometry", [](auto& g) { g.stages[0].geometry_revision.interface_marker = 4; }},
+        {"the stage rows do not match", [](auto& g) { g.stages[0].boundaries.clear(); }},
+        {"accepted", [](auto&) {}},
+    };
+    for (const auto& [text, change] : cases) {
+        RecordedSystem r;
+        auto record = sampledRecordAt(r.s, 0.15);
+        change(record);
+        EXPECT_EQ(r.recorded(endpointAt(1u, 0.1, 0.1), {record}), text) << text;
+    }
+    RecordedSystem r;
+    ASSERT_EQ(r.recorded(endpointAt(1u, 0.1, 0.1), {sampledRecordAt(r.s, 0.15)}), "accepted");
+    EXPECT_EQ(r.recorded(endpointAt(1u, 0.1, 0.1), {sampledRecordAt(r.s, 0.15)}), "accepted");
+    EXPECT_EQ(r.history.history().size(), 1u);
+    auto reweighted = sampledRecordAt(r.s, 0.15);
+    for (auto& block : reweighted.stages) {
+        block.stage_level.evaluation_samples[0].weight = 0.25;
+        block.stage_level.evaluation_samples[1].weight = 0.75;
+    }
+    EXPECT_EQ(r.recorded(endpointAt(1u, 0.1, 0.1), {reweighted}), "replay differs");
+    EXPECT_EQ(r.recorded(endpointAt(1u, 0.1, 0.1), {sampledRecordAt(r.s, 0.125)}), "replay differs");
+}
+
 TEST(AcceptedInterfaceRecords, TheFirstGroupCarriesNoSecantAndNoRecordsWithoutDeclarations)
 {
     RecordedSystem r;
@@ -1087,7 +1179,7 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
     RecordedSystem r;
     const systems::CollectiveCommunicator serial{};
     const systems::OperatorStageCapabilities row{};
-    const auto context = stageCaptureContext(*r.s.system, serial, true, row, "row", r.history.declarations(), 3);
+    const auto context = stageCaptureContext(*r.s.system, serial, true, row, "row", {}, r.history.declarations(), 3);
     EXPECT_EQ(context.captured_fields, (std::vector<FieldId>{r.s.phi, r.s.w}));
     EXPECT_EQ(context.boundary_fingerprint(*r.s.mesh), interfaceStageBoundaryFingerprint(*r.s.mesh, r.history.declarations(), data));
     EXPECT_EQ(context.identity_factor, 512.0);
@@ -1129,10 +1221,62 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
     GroupSystem plain;
     EXPECT_NO_THROW(functionalGroupHistory(*plain.system).bindPendingStagesToEndpoint(endpoint, 11u, serial));
     EXPECT_THROW(functionalGroupHistory(*plain.system).stagePendingStages({}, {}, serial), std::invalid_argument);
-    EXPECT_THROW((void)stageCaptureContext(*plain.system, serial, true, row, "row", {}, 3), std::invalid_argument);
-    const auto undeclared = stageCaptureContext(*plain.system, serial, false, row, "row", {}, 3);
+    EXPECT_THROW((void)stageCaptureContext(*plain.system, serial, true, row, "row", {}, {}, 3), std::invalid_argument);
+    const auto undeclared = stageCaptureContext(*plain.system, serial, false, row, "row", {}, {}, 3);
     EXPECT_TRUE(undeclared.captured_fields.empty());
     EXPECT_FALSE(undeclared.declared);
+}
+
+// The pending blocks of a level with evaluation samples are bound block by
+// block, each with the state of the evaluation point whose sample index is its
+// own, whatever the order of the points; the own stage block is the last.  A
+// block whose sample index no point carries is a defect, refused before any
+// block changes.
+TEST(AcceptedInterfaceRecords, EachPendingBlockIsBoundWithTheStateOfItsOwnSample)
+{
+    RecordedSystem r;
+    const systems::CollectiveCommunicator serial{};
+    const std::vector<Real> endpoint{1.0, -2.0, 0.5};
+    const auto record = sampledRecordAt(r.s, 0.15);
+    // The blocks carry the sample indices {1, 0}: the own stage block, an end sample, is the last.
+    auto pending = record;
+    std::swap(pending.stages[0], pending.stages[1]);
+    ASSERT_EQ(ownStage(pending), &pending.stages.back());
+    std::vector<timestepping::AttemptStageState> points(2u);
+    points[0].sample_index = 0u;
+    points[0].state = {0.25, -0.0, 4.0};
+    points[1].sample_index = 1u;
+    points[1].state = {0.5, 1.0, -4.0};
+    const auto staged = [&](std::vector<timestepping::AttemptStageState> evidence_points) {
+        r.history.discardPendingStages();
+        r.history.stagePendingStages({pending},
+                                     PendingStageEvidence{.stage_states = std::move(evidence_points),
+                                                          .endpoint_state_revision = systems::stateRevision(endpoint)},
+                                     serial);
+    };
+    staged(points);
+    r.history.bindPendingStagesToEndpoint(endpoint, 11u, serial);
+    const auto& bound = r.history.pendingStages()[0].stages;
+    ASSERT_EQ(bound.size(), 2u);
+    for (const auto& block : bound) {
+        SCOPED_TRACE(*block.sample_index);
+        const auto& state = points[*block.sample_index].state;
+        EXPECT_EQ(block.endpoint_state_revision, 11u);
+        EXPECT_EQ(block.stage_state_revision,
+                  systems::acceptedStageRevision(11u, 11u, 99u, block.stage_level, state));
+    }
+    EXPECT_NE(bound[0].stage_state_revision, bound[1].stage_state_revision);
+    // The points in the other order bind the same revisions.
+    const std::vector<std::uint64_t> revisions{bound[0].stage_state_revision, bound[1].stage_state_revision};
+    staged({points[1], points[0]});
+    r.history.bindPendingStagesToEndpoint(endpoint, 11u, serial);
+    EXPECT_EQ(r.history.pendingStages()[0].stages[0].stage_state_revision, revisions[0]);
+    EXPECT_EQ(r.history.pendingStages()[0].stages[1].stage_state_revision, revisions[1]);
+    // Without the point of sample 0.
+    staged({points[1]});
+    EXPECT_THROW(r.history.bindPendingStagesToEndpoint(endpoint, 11u, serial), std::logic_error);
+    EXPECT_EQ(r.history.pendingStages()[0].stages[0].endpoint_state_revision, 7u) << "no block changed";
+    r.history.discardPendingStages();
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,6 +1799,7 @@ TEST(AcceptedInterfaceRecords, TheStageEvaluationReducesStampsAndReplacesItsFunc
             EXPECT_EQ(bitsOf(block.declared_functional_masses[0].second), bitsOf(value.absolute_mass));
             // The provenance.
             EXPECT_EQ(block.stage_level, point.level);
+            EXPECT_EQ(block.sample_index, point.sample_index);
             EXPECT_EQ(ts_test::realWords(block.stage_level), ts_test::realWords(point.level));
             EXPECT_EQ(block.previous_state_revision, previous);
             EXPECT_EQ(block.endpoint_state_revision, endpoint);
@@ -1689,6 +1834,57 @@ TEST(AcceptedInterfaceRecords, TheStageEvaluationReducesStampsAndReplacesItsFunc
         expect_block(two[0][0], points[0]);
         expect_block(two[0][1], points[1]);
         EXPECT_NE(two[0][0].stage_state_revision, two[0][1].stage_state_revision);
+
+        // The points of a level with evaluation samples (a first step over [0.25, 0.5] evaluated at its start and
+        // end states): the start sample's level, at stage fraction 0, passes the provenance check that the level
+        // without its samples fails, and each block carries its point's level and sample index.  The own stage's
+        // block is bit for bit the block of the one point of the issued level without samples, but for the sample
+        // list its level carries.
+        auto issued = ts_test::issuedEndpointLevel(
+            timestepping::SchemeKind::BDF2, {.step = 1u, .attempt = 0u, .start = 0.25, .end = 0.5, .dt = 0.25});
+        issued.evaluation_samples =
+            ts_test::issuedRow(timestepping::SchemeKind::BDF2).integration_source.samples(issued, 0);
+        ASSERT_EQ(issued.evaluation_samples.size(), 2u);
+        std::vector<timestepping::AttemptStageState> sampled(2u);
+        for (std::uint32_t k = 0u; k < 2u; ++k) {
+            sampled[k].level = systems::operatorStageSampleLevel(issued, k);
+            sampled[k].sample_index = k;
+            sampled[k].state = points[k].state;
+        }
+        transaction.refreshes = 0;
+        transaction.candidates.clear();
+        const auto at_samples = evaluateAcceptedInterfaceStages(system, declarations, sampled, &transaction,
+                                                                step_length, previous, endpoint);
+        EXPECT_EQ(transaction.refreshes, 2);
+        ASSERT_EQ(at_samples[0].size(), 2u);
+        EXPECT_TRUE(at_samples[1].empty());
+        expect_block(at_samples[0][0], sampled[0]);
+        expect_block(at_samples[0][1], sampled[1]);
+        EXPECT_EQ(at_samples[0][1].stage_level, issued);
+        auto bare = sampled[1];
+        bare.level.evaluation_samples.clear();
+        bare.sample_index.reset();
+        const auto own_alone = evaluateAcceptedInterfaceStages(
+            system, declarations, std::span<const timestepping::AttemptStageState>(&bare, 1u), &transaction,
+            step_length, previous, endpoint);
+        ASSERT_EQ(own_alone[0].size(), 1u);
+        const auto& alone = own_alone[0][0];
+        const auto& own = at_samples[0][1];
+        EXPECT_EQ(own.stage_state_revision, alone.stage_state_revision);
+        EXPECT_EQ(own.values, alone.values);
+        EXPECT_EQ(realBits(own.values), realBits(alone.values));
+        ASSERT_EQ(own.boundaries.size(), alone.boundaries.size());
+        for (std::size_t i = 0; i < own.boundaries.size(); ++i) {
+            EXPECT_EQ(realBits(own.boundaries[i].values), realBits(alone.boundaries[i].values));
+        }
+        EXPECT_EQ(own.declared_functional_masses, alone.declared_functional_masses);
+        auto bare_start = sampled[0];
+        bare_start.level.evaluation_samples.clear();
+        EXPECT_THROW((void)evaluateAcceptedInterfaceStages(
+                         system, declarations, std::span<const timestepping::AttemptStageState>(&bare_start, 1u),
+                         &transaction, step_length, previous, endpoint),
+                     std::runtime_error)
+            << "a start sample's level without its samples";
     };
     {
         SCOPED_TRACE("Quad4");

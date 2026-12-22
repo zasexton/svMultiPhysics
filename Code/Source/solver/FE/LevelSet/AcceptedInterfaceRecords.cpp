@@ -341,6 +341,42 @@ void enterCheckDerives(const RecordCatalogue& catalogue, RecordValues& table)
     systems::deriveChannels(table_derives, table);
 }
 
+/// Enters the provenance and table row of the stage block @p stage of a
+/// record of @p declaration under the stage names (stage_time,
+/// stage_fraction, stage_sample_weight, absent without a sample index, the
+/// revisions and stage_integrator_parameters) and its boundary rows as child
+/// rows of the stage catalogue's instance_group, each with the centroid
+/// secant @p enter_secant enters for its marker.
+template <class Secant>
+void enterStageBlockValues(RecordValues& values, const AcceptedInterfaceStage& stage,
+                           const FunctionalGroupDeclaration& declaration, const RecordCatalogue& catalogue,
+                           Secant&& enter_secant)
+{
+    const auto& stage_catalogue = stageCatalogueOf(declaration);
+    values.set("stage_time", stage.stage_level.state_time)
+        .set("stage_fraction", stage.stage_level.stage_fraction)
+        .set("stage_previous_state_revision", stage.previous_state_revision)
+        .set("stage_endpoint_state_revision", stage.endpoint_state_revision)
+        .set("stage_state_revision", stage.stage_state_revision)
+        .set("stage_snapshot_revision", stage.geometry_revision.snapshot_revision_key)
+        .set("stage_source_value_revision", stage.geometry_revision.source_value_revision)
+        .set("stage_integrator_parameters", stage.stage_level.integrator_parameters);
+    const auto& samples = stage.stage_level.evaluation_samples;
+    if (stage.sample_index.has_value() && *stage.sample_index < samples.size()) {
+        values.set("stage_sample_weight", samples[*stage.sample_index].weight);
+    } else {
+        values.setAbsent("stage_sample_weight");
+    }
+    systems::setRowValues(values, stage_catalogue, stage.values);
+    // The stage rows print as child rows only; their flat names are the stage check's.
+    RecordValues stage_rows;
+    enterBoundaryRows(stage_rows, stage.boundaries, declaration, stage_catalogue, catalogue, true,
+                      std::forward<Secant>(enter_secant));
+    for (const auto& row : stage_rows.rows(stage_catalogue.instance_group)) {
+        values.addRow(stage_catalogue.instance_group) = row;
+    }
+}
+
 /// The check table of a stage block: its table row, its rows with the
 /// declared values, and the declaration's switches and coefficients.
 RecordValues stageCheckValues(const AcceptedInterfaceStage& stage, const FunctionalGroupDeclaration& declaration)
@@ -430,13 +466,13 @@ bool sameBoundaryRows(const RecordCatalogue& catalogue, std::span<const GroupBou
     return true;
 }
 
-/// Two stage blocks record the same stage: the same recorded level, the same
-/// revisions and geometry, and the same values and rows (the absolute masses
-/// are not compared).
+/// Two stage blocks record the same stage: the same recorded level and sample
+/// index, the same revisions and geometry, and the same values and rows (the
+/// absolute masses are not compared).
 bool sameStage(const RecordCatalogue& stage_catalogue, const AcceptedInterfaceStage& a,
                const AcceptedInterfaceStage& b)
 {
-    return timestepping::sameRecordedTimeLevel(a.stage_level, b.stage_level) &&
+    return timestepping::sameRecordedTimeLevel(a.stage_level, b.stage_level) && a.sample_index == b.sample_index &&
            a.previous_state_revision == b.previous_state_revision &&
            a.endpoint_state_revision == b.endpoint_state_revision &&
            a.stage_state_revision == b.stage_state_revision &&
@@ -607,27 +643,22 @@ RecordValues functionalGroupRecordValues(const FunctionalGroupRecord& record,
         }
         return values;
     }
-    const auto& stage_catalogue = stageCatalogueOf(declaration);
-    values.set("stage_time", stage->stage_level.state_time)
-        .set("stage_fraction", stage->stage_level.stage_fraction)
-        .set("stage_previous_state_revision", stage->previous_state_revision)
-        .set("stage_endpoint_state_revision", stage->endpoint_state_revision)
-        .set("stage_state_revision", stage->stage_state_revision)
-        .set("stage_snapshot_revision", stage->geometry_revision.snapshot_revision_key)
-        .set("stage_source_value_revision", stage->geometry_revision.source_value_revision)
-        .set("stage_integrator_parameters", stage->stage_level.integrator_parameters);
-    systems::setRowValues(values, stage_catalogue, stage->values);
-    // The stage rows print as child rows only; their flat names are the stage check's.
-    RecordValues stage_rows;
-    enterBoundaryRows(stage_rows, stage->boundaries, declaration, stage_catalogue, catalogue, true,
-                      [&](RecordValues& row, int marker) {
-                          const auto secant = std::find_if(
-                              record.centroid_secants.begin(), record.centroid_secants.end(),
-                              [&](const auto& candidate) { return candidate.boundary_marker == marker; });
-                          enterSecant(row, secant == record.centroid_secants.end() ? nullptr : &*secant);
-                      });
-    for (const auto& row : stage_rows.rows(stage_catalogue.instance_group)) {
-        values.addRow(stage_catalogue.instance_group) = row;
+    enterStageBlockValues(values, *stage, declaration, catalogue, [&](RecordValues& row, int marker) {
+        const auto secant =
+            std::find_if(record.centroid_secants.begin(), record.centroid_secants.end(),
+                         [&](const auto& candidate) { return candidate.boundary_marker == marker; });
+        enterSecant(row, secant == record.centroid_secants.end() ? nullptr : &*secant);
+    });
+    // Every other stage block (an evaluation sample other than the own stage), in block order, as one row of
+    // stage_samples with its sample index; a sample carries no centroid secant.
+    for (const auto& block : record.stages) {
+        if (&block == stage) {
+            continue;
+        }
+        auto& row = values.addRow("stage_samples");
+        row.set("sample_index", block.sample_index);
+        enterStageBlockValues(row, block, declaration, catalogue,
+                              [](RecordValues& boundary_row, int) { enterSecant(boundary_row, nullptr); });
     }
     return values;
 }
@@ -1017,30 +1048,36 @@ void FunctionalGroupHistory::record(const FunctionalGroupEndpoint& endpoint,
             }
         }
 
-        // The own stage block: presence, recorded level, revisions, geometry, then its checks.
+        // The stage blocks: the own stage's presence, then each block in order: its recorded level and the
+        // sample it names, its revisions and geometry, then its checks.
         const AcceptedInterfaceStage* stage = ownStage(record);
         refuseIf((stage != nullptr) != hasStageBoundary(declaration), texts.stage_presence);
-        if (stage != nullptr) {
-            const auto level_check = timestepping::checkRecordedTimeLevel(stage->stage_level, stamp.time, stamp.dt,
+        for (const auto& block : record.stages) {
+            const auto level_check = timestepping::checkRecordedTimeLevel(block.stage_level, stamp.time, stamp.dt,
                                                                           kRecordedStageTimeFactor);
-            refuseIf(!level_check.complete || stage->previous_state_revision == 0u ||
-                         stage->endpoint_state_revision == 0u || stage->stage_state_revision == 0u,
+            const auto named_sample = block.stage_level.evaluation_samples.empty()
+                                          ? std::nullopt
+                                          : systems::ownStageSampleIndex(block.stage_level);
+            refuseIf(!level_check.complete || block.previous_state_revision == 0u ||
+                         block.endpoint_state_revision == 0u || block.stage_state_revision == 0u ||
+                         block.sample_index.has_value() != named_sample.has_value() ||
+                         (named_sample.has_value() && *block.sample_index != *named_sample),
                      texts.stage_provenance_incomplete);
-            refuseIf(stage->endpoint_state_revision != endpoint.pre_maintenance_state_revision,
+            refuseIf(block.endpoint_state_revision != endpoint.pre_maintenance_state_revision,
                      texts.stage_endpoint_revision);
             refuseIf(!level_check.stage_time, texts.stage_time);
             refuseIf(!level_check.shape, texts.stage_shape);
             refuseIf(!level_check.parameters.family, texts.stage_parameter_family);
             refuseIf(!level_check.parameters.stage_fraction, texts.stage_fraction);
             refuseIf(!level_check.parameters.step, texts.stage_step);
-            const auto& stage_revision = stage->geometry_revision;
+            const auto& stage_revision = block.geometry_revision;
             refuseIf(!stage_revision.complete() ||
                          stage_revision.interface_marker != declaration.interface.interface_marker ||
                          stage_revision.source_id != expected_source ||
                          stage_revision.domain_id != declaration.interface.domain_id,
                      texts.stage_geometry);
             const auto& stage_catalogue = stageCatalogueOf(declaration);
-            auto table = stageCheckValues(*stage, declaration);
+            auto table = stageCheckValues(block, declaration);
             enterCheckDerives(stage_catalogue, table);
             if (const auto failure = systems::firstCatalogueCheckFailure(stage_catalogue, flags[1], table)) {
                 refuse(std::string(*failure));
@@ -1205,14 +1242,29 @@ void FunctionalGroupHistory::bindPendingStagesToEndpoint(std::span<const Real> e
     auto& evidence = store_->pending_stage_evidence;
     systems::requireEndpointUnchanged(evidence.endpoint_state_revision, endpoint_state, comm,
                                       kMaintenanceAlgebraicRevisionDivergenceText, texts.endpoint_changed);
-    // Every block was evaluated at the level's own stage, the last state.
-    const std::span<const Real> own_stage_state =
-        evidence.stage_states.empty() ? std::span<const Real>{} : std::span<const Real>(evidence.stage_states.back().state);
+    // Each block was evaluated at the state of the point with its sample index (the level's own stage, the one
+    // point, when no block carries one).
+    const auto& points = evidence.stage_states;
+    const auto state_of = [&points](const AcceptedInterfaceStage& block) {
+        const auto point = std::find_if(points.begin(), points.end(), [&](const timestepping::AttemptStageState& at) {
+            return at.sample_index == block.sample_index;
+        });
+        return point == points.end() ? std::span<const Real>{} : std::span<const Real>(point->state);
+    };
+    for (const auto& record : store_->groups.pending) {
+        for (const auto& block : record.stages) {
+            if (std::none_of(points.begin(), points.end(), [&](const timestepping::AttemptStageState& at) {
+                    return at.sample_index == block.sample_index;
+                })) {
+                throw std::logic_error("FunctionalGroupHistory::bindPendingStagesToEndpoint: a pending stage block "
+                                       "has no evaluation point of its sample index.");
+            }
+        }
+    }
     systems::bindAcceptedStagesToEndpointRevision(
         std::span<FunctionalGroupRecord>(store_->groups.pending),
-        [](FunctionalGroupRecord& record) { return std::span<AcceptedInterfaceStage>(record.stages); },
-        [own_stage_state](const AcceptedInterfaceStage&) { return own_stage_state; }, endpoint_revision, comm,
-        texts.binding);
+        [](FunctionalGroupRecord& record) { return std::span<AcceptedInterfaceStage>(record.stages); }, state_of,
+        endpoint_revision, comm, texts.binding);
 }
 
 // ---------------------------------------------------------------------------
@@ -1576,6 +1628,7 @@ AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
         finalizeInterfaceStage(stage, declaration);
         static_cast<systems::AcceptedStageProvenance&>(stage) = systems::AcceptedStageProvenance{
             .stage_level = point.level,
+            .sample_index = point.sample_index,
             .previous_state_revision = previous_state_revision,
             .endpoint_state_revision = endpoint_state_revision,
             .stage_state_revision = systems::acceptedStageRevision(previous_state_revision, endpoint_state_revision,
@@ -1626,12 +1679,12 @@ void evaluateStagesAtPoint(const systems::FESystem& system, std::span<const Func
     if (group_count == 0u) {
         return;
     }
-    // The level of the point: finite times and a stage fraction in (0, 1]; with
-    // integrator parameters, parameters of the issuing integrator's family that
-    // agree with the stage fraction and with the step length.
+    // The level of the point: finite times, a stage fraction in (0, 1] (in [0, 1] for a level with evaluation
+    // samples, whose list is well formed and names the point's stage); with integrator parameters, parameters of
+    // the issuing integrator's family that agree with the stage fraction and with the step length.
     const auto identities = systems::operatorStageTimeIdentities(point.level, stageDataOf(*first).identity_factor);
     const bool local_provenance_incomplete =
-        !(identities.finite_times && identities.stage_fraction) || !std::isfinite(step_length) ||
+        !(identities.finite_times && identities.stage_fraction && identities.samples) || !std::isfinite(step_length) ||
         step_length < 0. || previous_state_revision == 0u || endpoint_state_revision == 0u ||
         !timestepping::timeLevelParametersAgree(point.level, step_length).all();
     if (systems::collectiveAnyTrue(local_provenance_incomplete, comm)) {
@@ -1795,6 +1848,7 @@ timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& s
                                                       const systems::CollectiveCommunicator& comm, bool declared,
                                                       const systems::OperatorStageCapabilities& stage_capabilities,
                                                       std::string_view stage_record_name,
+                                                      const timestepping::StepIntegrationSource& integration_source,
                                                       std::span<const FunctionalGroupDeclaration> declarations,
                                                       GlobalIndex state_size)
 {
@@ -1811,6 +1865,7 @@ timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& s
         .declared = declared,
         .stage_capabilities = stage_capabilities,
         .stage_record_name = stage_record_name,
+        .integration_source = integration_source,
         .state_size = state_size,
         .captured_fields = interfaceStageCapturedFields(declarations),
         .boundary_fingerprint =

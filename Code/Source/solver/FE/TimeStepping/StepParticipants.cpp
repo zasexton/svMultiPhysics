@@ -69,11 +69,28 @@ std::vector<AttemptStageState> attemptStageStatesAtLevel(const systems::Operator
     if (end.size() != start.size()) {
         throw std::runtime_error(std::string(texts.state_sizes));
     }
-    std::vector<AttemptStageState> states(1u);
-    auto& own = states.front();
-    own.level = level;
-    own.state.assign(end.size(), Real{0.0});
-    operatorStageStateAtStage(level, start, end, own.state);
+    // The evaluation points: the level's own stage alone, or each sample with the own stage's last.
+    const auto& samples = level.evaluation_samples;
+    const auto own_sample = systems::ownStageSampleIndex(level);
+    std::vector<AttemptStageState> states(samples.empty() ? 1u : samples.size());
+    std::size_t point = 0u;
+    for (std::size_t k = 0; k < samples.size(); ++k) {
+        if (k != own_sample) {
+            states[point].level = systems::operatorStageSampleLevel(level, k);
+            states[point++].sample_index = static_cast<std::uint32_t>(k);
+        }
+    }
+    if (own_sample.has_value()) {
+        states[point].level = systems::operatorStageSampleLevel(level, *own_sample);
+        states[point].sample_index = static_cast<std::uint32_t>(*own_sample);
+    } else if (samples.empty()) {
+        states[point].level = level;
+    }
+    for (auto& at : states) {
+        at.state.assign(end.size(), Real{0.0});
+        operatorStageStateAtStage(at.level, start, end, at.state);
+    }
+    auto& own = states.back();
     if (!level.integrator_parameters.empty() && !capture.has_value()) {
         throw std::runtime_error(std::string(texts.capture_presence));
     }
@@ -274,6 +291,8 @@ systems::OperatorStageMeasurementMetadata AttemptStageParticipant::agreedAttempt
             context_.system->temporalOrder(),
             history,
             attempt);
+        // The evaluation samples the integrator issues for the level.
+        resolved->evaluation_samples = context_.integration_source.samples(*resolved, history.stepIndex());
     } catch (...) {
         local_failure = std::current_exception();
     }

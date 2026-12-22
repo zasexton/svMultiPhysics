@@ -202,8 +202,9 @@ struct AcceptedInterfaceStage : systems::AcceptedStageProvenance {
  * FunctionalGroupHistory::record writes the accepted endpoint and the
  * installed declaration into the records it appends.  @p values is a table
  * row of the declaration's catalogue (an absent optional channel holds the
- * absent value); @p stages is empty, or holds the record's stage blocks (the
- * last one the record's own stage).
+ * absent value); @p stages is empty, or holds the record's stage blocks in
+ * evaluation order, one per evaluation point of its level (the last one the
+ * record's own stage, ownStage).
  */
 struct FunctionalGroupRecord {
     systems::AcceptedGroupStamp stamp{};
@@ -220,8 +221,12 @@ struct FunctionalGroupRecord {
     std::vector<interfaces::CentroidSecantKinematics> centroid_secants{};
 };
 
-/// The own stage block of @p record (the last of its stage blocks), or
-/// nullptr when it carries none.
+/// The own stage block of @p record, or nullptr when it carries none: the
+/// only block when none carries a sample index, otherwise the last block.  The
+/// points of a level with evaluation samples are evaluated with the own
+/// stage's sample (systems::ownStageSampleIndex of the issued level) last, and
+/// the record keeps the evaluation order, so the last block is the own stage's
+/// wherever that sample sits in the level's list.
 [[nodiscard]] const AcceptedInterfaceStage* ownStage(const FunctionalGroupRecord& record) noexcept;
 
 /// The accepted endpoint a group is recorded for: its accepted step, the
@@ -622,9 +627,11 @@ public:
      *        (texts.record_layout).
      *
      * Per record: its interface, its geometry provenance, its catalogue's
-     * check derives and ordered checks; for a group with stage boundaries its
-     * own stage block (presence, recorded time level, revisions, geometry
-     * provenance) and the stage catalogue's checks; its centroid secants.
+     * check derives and ordered checks; for a group with stage boundaries the
+     * presence of its own stage block, then per stage block in order its
+     * recorded time level and the sample index it names, its revisions, its
+     * geometry provenance and the stage catalogue's checks; the centroid
+     * secants of its own stage block.
      * Then against the history: the latest group whole and aligned, the order
      * of the accepted steps, and either the secants of a new step or the
      * identical replay of the latest one.  Without declarations it records
@@ -669,8 +676,9 @@ public:
      * texts.pending_stages.endpoint_changed), then
      * systems::bindAcceptedStagesToEndpointRevision of every pending
      * record's blocks to @p endpoint_revision, each with the state of the
-     * level's own stage (the evidence's last stage state), with
-     * texts.pending_stages.binding.
+     * evaluation point whose sample index is the block's (the evidence's one
+     * point when no block carries one), with texts.pending_stages.binding.  A
+     * block without such a point is a defect (std::logic_error).
      */
     void bindPendingStagesToEndpoint(std::span<const Real> endpoint_state,
                                      std::uint64_t endpoint_revision,
@@ -777,8 +785,9 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
  * revisions, the snapshot, the level and the state) in an agreed phase, and
  * its declared per-boundary functionals evaluated at the level
  * (systems::evaluateFunctionalFormsAtLevel).  One list of blocks per
- * declaration, in declaration order, one block per point (empty for a
- * declaration without a stage boundary).
+ * declaration, in declaration order, one block per point in point order
+ * (empty for a declaration without a stage boundary); each block carries its
+ * point's level and sample index.
  */
 [[nodiscard]] std::vector<std::vector<AcceptedInterfaceStage>> evaluateAcceptedInterfaceStages(
     const systems::FESystem& system,
@@ -816,8 +825,9 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
  *        operator stage of the groups with a boundary evaluated at a stage.
  *
  * The run's FE system @p system and active communicator @p comm, @p declared
- * (the run declares such a group on every rank), the capability row and
- * record name of the run's integrator, @p state_size, the captured fields
+ * (the run declares such a group on every rank), the capability row, record
+ * name and integration source of the run's integrator (the step context's
+ * transient_scheme), @p state_size, the captured fields
  * (interfaceStageCapturedFields), the boundary fingerprint
  * (interfaceStageBoundaryFingerprint over @p declarations, which must outlive
  * the context), and the factor and texts of the owner's capture data
@@ -831,6 +841,7 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
     bool declared,
     const systems::OperatorStageCapabilities& stage_capabilities,
     std::string_view stage_record_name,
+    const timestepping::StepIntegrationSource& integration_source,
     std::span<const FunctionalGroupDeclaration> declarations,
     GlobalIndex state_size);
 
@@ -888,7 +899,8 @@ struct FunctionalGroupCoverage {
  * out_of_order (0 when the marker is nonnegative and above the row before);
  * boundary_row_count, declared_boundary_count and
  * listed_declared_boundary_count.  The record's own stage block: stage_time
- * (absent without a stage), stage_fraction, stage_previous_state_revision,
+ * (absent without a stage), stage_fraction, stage_sample_weight (absent when
+ * the block carries no sample index), stage_previous_state_revision,
  * stage_endpoint_state_revision, stage_state_revision,
  * stage_snapshot_revision, stage_source_value_revision and
  * stage_integrator_parameters, the table row of the stage catalogue (without
@@ -901,7 +913,11 @@ struct FunctionalGroupCoverage {
  * secant.previous_stage_state_revision, secant.previous_snapshot_revision,
  * secant.stage_time_interval, secant.projected_centroid_speed,
  * secant.mean_field_speed, secant.field_minus_geometric_speed,
- * secant.previous_mean_position, secant.projection_direction).
+ * secant.previous_mean_position, secant.projection_direction).  Every other
+ * stage block (an evaluation sample other than the own stage), in block
+ * order, is one row of the child group stage_samples: sample_index and the
+ * stage names above for that block, with its boundary rows as child rows of
+ * the stage catalogue's instance_group (no centroid secant).
  */
 [[nodiscard]] RecordValues functionalGroupRecordValues(const FunctionalGroupRecord& record,
                                                        const FunctionalGroupDeclaration& declaration,

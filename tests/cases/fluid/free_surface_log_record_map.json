@@ -123,7 +123,12 @@
     "accepted_step",
     "interface_marker"
    ],
-   "special": null
+   "special": null,
+   "note": "a contact stage with evaluation samples: one free_surface_contact_stage_sample_history child per other sample, each followed by its free_surface_contact_stage_sample_wall_history children",
+   "other_children": [
+    "free_surface_contact_stage_sample_history",
+    "free_surface_contact_stage_sample_wall_history"
+   ]
   },
   {
    "id": "S8.7",

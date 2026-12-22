@@ -213,20 +213,24 @@ inline constexpr std::array<SchemeKind, 13> kSchemeKinds{
 }
 
 /// What the integrator stamps on every level it issues under a run's options:
-/// its capability row and the record name of its levels.
+/// its capability row and the record name of its levels, and the source of
+/// what it issues for each attempt.
 struct IssuedRow {
     systems::OperatorStageCapabilities capabilities{};
     std::string_view record_name{};
+    StepIntegrationSource integration_source{};
 };
 
 /// The row of the integrator of @p scheme for a system of temporal order
 /// @p temporal_order (one unless a test says otherwise):
-/// operatorStageCapabilities and operatorStageRecordName of
-/// schemeOptions(scheme).  The record name views static storage.
+/// operatorStageCapabilities, operatorStageRecordName and
+/// stepIntegrationSource of schemeOptions(scheme).  The record name views
+/// static storage.
 [[nodiscard]] inline IssuedRow issuedRow(SchemeKind scheme, int temporal_order = 1)
 {
     const auto options = schemeOptions(scheme);
-    return {operatorStageCapabilities(options, temporal_order), operatorStageRecordName(options)};
+    return {operatorStageCapabilities(options, temporal_order), operatorStageRecordName(options),
+            stepIntegrationSource(options)};
 }
 
 // The bit words of every real of a level, in member order, then its
@@ -389,10 +393,10 @@ inline void addFirstOrderOperator(systems::FESystem& system, FieldId field,
                          std::make_shared<forms::NonlinearFormKernel>(std::move(ir), forms::ADMode::Forward));
 }
 
-/// @p context of a run that declares a captured stage, with the row and record
-/// name of the integrator of @p scheme at temporal order one (issuedRow); by
-/// default an integrator that captures every stage exactly
-/// (GeneralizedAlpha).
+/// @p context of a run that declares a captured stage, with the row, record
+/// name and integration source of the integrator of @p scheme at temporal
+/// order one (issuedRow); by default an integrator that captures every stage
+/// exactly (GeneralizedAlpha).
 [[nodiscard]] inline AttemptStageContext declaredStageContext(AttemptStageContext context,
                                                               SchemeKind scheme = SchemeKind::GeneralizedAlpha)
 {
@@ -400,6 +404,7 @@ inline void addFirstOrderOperator(systems::FESystem& system, FieldId field,
     context.declared = true;
     context.stage_capabilities = row.capabilities;
     context.stage_record_name = row.record_name;
+    context.integration_source = row.integration_source;
     return context;
 }
 

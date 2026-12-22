@@ -101,8 +101,9 @@ using svmp::Physics::test::rowValue;
 namespace {
 // The capture context of the contact stage of @p system's declared functional
 // groups, as the driver builds it (level_set::stageCaptureContext), for a run
-// of temporal order one with the row the integrator of @p scheme answers (by
-// default a row that requires exact capture of its stages).
+// of temporal order one with the row and integration source the integrator of
+// @p scheme answers (by default a row that requires exact capture of its
+// stages).
 svmp::FE::timestepping::AttemptStageContext contactCaptureContext(
     const svmp::FE::systems::FESystem& system,
     svmp::FE::timestepping::SchemeKind scheme =
@@ -111,7 +112,7 @@ svmp::FE::timestepping::AttemptStageContext contactCaptureContext(
   const auto row = svmp::FE::timestepping::test::issuedRow(scheme);
   return svmp::FE::level_set::stageCaptureContext(
       system, activeFESystemCommunicator(system), true, row.capabilities,
-      row.record_name,
+      row.record_name, row.integration_source,
       svmp::FE::level_set::functionalGroupHistory(system).declarations(),
       system.dofHandler().getNumDofs());
 }
@@ -126,7 +127,8 @@ svmp::FE::timestepping::AttemptStageContext contactStageContext(
   return svmp::FE::level_set::stageCaptureContext(
       *context.sim.fe_system, context.active_comm, declared,
       context.transient_scheme.stage_capabilities,
-      context.transient_scheme.stage_record_name, declarations, state_size);
+      context.transient_scheme.stage_record_name,
+      context.transient_scheme.integration_source, declarations, state_size);
 }
 
 // @p capture as the optional capture of an attempt.
@@ -10525,6 +10527,327 @@ TEST(ApplicationDriverLevelSetWorkflows,
   RecordProperty("od13_contact_position_gap", gap);
   contact.clearPendingCapture();
   contact.requireCaptureConsumed();
+#endif
+}
+
+// The contact stage of the first step of a run whose integrator evaluates that
+// step's residual at two states, each with its weight: the start state and the
+// end state, the level's own stage.  The integrator's source hands the
+// contact-stage participant the level's two evaluation samples, and the stage
+// is evaluated
+// at each, the start sample first and the own stage last, each on its own
+// geometry installed through the stage's transaction: one stage-only record
+// per declaration with one block per sample, each with its sample's level and
+// index.  The own stage's values, the stage state and the boundary
+// constraints (captured on the geometry installed last) are bit for bit those
+// of the stage built at the endpoint level alone, and its geometry revision is
+// that stage's but for the later install's value and snapshot revisions; the
+// start block holds the start state's contact position.  The record prints the own stage's line with its sample
+// weight and one sample child line with its contact-wall child lines.  The
+// next step's level carries no samples and has one block.
+TEST(ApplicationDriverLevelSetWorkflows,
+     ContactStageOfAStepEvaluatedAtTwoStatesHasABlockPerEvaluationSample)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace ts = svmp::FE::timestepping;
+  using Real = svmp::FE::Real;
+  constexpr int wall_marker = 17;
+  constexpr int interface_marker = 714;
+  auto mesh = makeWorkflowBiquadraticQuadMesh();
+  for (const auto face : mesh->local_mesh().boundary_faces()) {
+    mesh->local_mesh().set_boundary_label(face, wall_marker);
+  }
+  ASSERT_NE(svmp::MeshFields::field_data_as<svmp::real_t>(
+                mesh->local_mesh(),
+                svmp::MeshFields::attach_field(mesh->local_mesh(),
+                                               svmp::EntityKind::Vertex,
+                                               "phi",
+                                               svmp::FieldScalarType::Float64,
+                                               1)),
+            nullptr);
+  auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+      svmp::FE::ElementType::Quad4, /*order=*/2);
+  auto velocity_space =
+      std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
+  auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+  const auto phi = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "phi", .space = scalar_space, .components = 1});
+  const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "velocity", .space = velocity_space, .components = 2});
+  application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
+      *system,
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          interface_marker, phi, "sampled_contact_stage",
+          "ApplicationDriverLevelSetWorkflows.SampledContactStage")
+          .velocityField(velocity)
+          .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+          .coefficient("surface_tension", Real{0.8})
+          .wall(wall_marker, Real{1.04719755119659774615421446109316763})
+          .contactWall(wall_marker, Real{1.04719755119659774615421446109316763},
+                       svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::DynamicRenE,
+                       Real{0.5}, Real{0.2}, Real{0.4})
+          .build(),
+      velocity_space.get(),
+      /*dimension=*/2);
+  svmp::FE::interfaces::GeneratedInterfaceBoundaryIntersectionMarkerKey key{};
+  key.source = svmp::FE::interfaces::LevelSetInterfaceSource::fromField(phi);
+  key.domain_id = "sampled_contact_stage";
+  key.isovalue = 0.0;
+  key.interface_marker = interface_marker;
+  key.boundary_marker = wall_marker;
+  system->registerGeneratedEmbeddedInterfaceMarker(
+      svmp::FE::interfaces::stableGeneratedInterfaceBoundaryIntersectionMarker(
+          key));
+  // A system of temporal order one, the order the row below is issued for.
+  ts::test::addFirstOrderOperator(*system, phi, scalar_space);
+  ASSERT_NO_THROW(system->setup({}));
+  ASSERT_EQ(system->temporalOrder(), 1);
+
+  const auto size = static_cast<std::size_t>(
+      system->dofHandler().getNumDofs());
+  const auto velocity_count = static_cast<std::size_t>(
+      system->fieldDofHandler(velocity).getNumDofs());
+  const auto make_state = [&](Real crossing, Real speed) {
+    std::vector<Real> vertex_values(mesh->n_vertices(), 0.0);
+    for (std::size_t vertex = 0u; vertex < mesh->n_vertices(); ++vertex) {
+      vertex_values[vertex] =
+          Real{2.0} * (workflowVertexPoint(*mesh, vertex)[0] - crossing);
+    }
+    std::vector<Real> state(size, 0.0);
+    writeWorkflowFieldSlice(
+        *system, phi,
+        projectWorkflowVertexValues(*system, phi, vertex_values, 1u,
+                                    "ApplicationDriver sampled contact-stage phi"),
+        state);
+    std::vector<Real> velocity_values(velocity_count, speed);
+    velocity_values[0] = Real{0.35};
+    writeWorkflowFieldSlice(*system, velocity, velocity_values, state);
+    return state;
+  };
+  // The accepted start of the step and its endpoint.
+  const auto previous_solution = make_state(0.30, 0.2);
+  const auto endpoint_solution = make_state(0.40, 0.25);
+
+  application::core::SimulationComponents sim;
+  sim.primary_mesh = mesh;
+  sim.fe_system = std::move(system);
+  auto params = parseWorkflowParametersXml(R"xml(
+<svMultiPhysicsFile>
+  <Add_equation type="fluid">
+    <Add_BC name="free_surface">
+      <Type>Free_surface</Type>
+      <Implementation>UnfittedLevelSet</Implementation>
+      <Level_set_field_name>phi</Level_set_field_name>
+      <Generated_interface_domain_id>sampled_contact_stage</Generated_interface_domain_id>
+      <Interface_marker>714</Interface_marker>
+      <Allow_corner_linearized_cut_geometry>true</Allow_corner_linearized_cut_geometry>
+      <Active_domain>LevelSetNegative</Active_domain>
+    </Add_BC>
+  </Add_equation>
+</svMultiPhysicsFile>
+)xml");
+  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+  ActiveCutContextRefreshCache refresh_cache;
+  const auto active_cut_requests = activeCutVolumeRequests(*params);
+  const auto comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto previous_state_revision =
+      collectiveLevelSetMaintenanceAlgebraicRevision(previous_solution, comm);
+  const auto endpoint_state_revision =
+      collectiveLevelSetMaintenanceAlgebraicRevision(endpoint_solution, comm);
+  const auto bits = [](Real value) { return std::bit_cast<std::uint64_t>(value); };
+  const auto state_bits = [&](std::span<const Real> state) {
+    std::vector<std::uint64_t> words;
+    for (const auto x : state) words.push_back(bits(x));
+    return words;
+  };
+
+  // The run's row certifies an endpoint stage and no observation, and its
+  // integration source issues two evaluation samples at step index 0.
+  const auto run_row = ts::test::issuedRow(ts::SchemeKind::BDF2);
+  const auto capture_context =
+      contactCaptureContext(*sim.fe_system, ts::SchemeKind::BDF2);
+  ASSERT_EQ(capture_context.integration_source, run_row.integration_source);
+  const ts::AttemptStageParticipant contact(capture_context);
+  ASSERT_FALSE(contact.armed());
+  ts::TimeHistory history;
+  history.setStepIndex(0);
+  history.setTime(0.0);
+  history.setAttemptInterval(0.05, 0.05);
+  const auto stage_level = contact.agreedAttemptTimeLevel(
+      history, 0, "sampled_contact_stage_test");
+  ASSERT_EQ(stage_level.evaluation_samples.size(), 2u);
+  auto endpoint_level = stage_level;
+  endpoint_level.evaluation_samples.clear();
+  EXPECT_EQ(endpoint_level, ts::endpointTimeLevel(run_row.capabilities,
+                                                  run_row.record_name, 1,
+                                                  history, 0));
+  EXPECT_EQ(bits(stage_level.evaluation_samples[0].state_time), bits(Real{0.0}));
+  EXPECT_EQ(bits(stage_level.evaluation_samples[0].weight), bits(Real{0.5}));
+  EXPECT_EQ(bits(stage_level.evaluation_samples[1].state_time), bits(Real{0.05}));
+  EXPECT_EQ(bits(stage_level.evaluation_samples[1].weight), bits(Real{0.5}));
+
+  const auto build = [&](const svmp::FE::systems::OperatorStageMeasurementMetadata& level) {
+    return buildAcceptedFreeSurfaceContactStageCandidate(
+        sim, *params, lifecycle, refresh_cache, active_cut_requests, level,
+        Real{0.05}, previous_state_revision, endpoint_state_revision,
+        previous_solution, endpoint_solution, nullptr, capture_context,
+        std::nullopt);
+  };
+  ASSERT_NO_THROW((void)refreshActiveCutIntegrationContextFromSolution(
+      sim, *params, endpoint_solution, lifecycle,
+      "application-driver-sampled-contact-stage-endpoint"));
+  const auto alone = build(endpoint_level);
+  const auto sampled = build(stage_level);
+  ASSERT_EQ(alone.records.size(), 1u);
+  ASSERT_EQ(sampled.records.size(), 1u);
+  ASSERT_EQ(alone.records[0].stages.size(), 1u);
+  const auto& blocks = sampled.records[0].stages;
+  ASSERT_EQ(blocks.size(), 2u);
+  EXPECT_EQ(blocks[0].sample_index, std::optional<std::uint32_t>{0u});
+  EXPECT_EQ(blocks[1].sample_index, std::optional<std::uint32_t>{1u});
+  EXPECT_EQ(blocks[0].stage_level,
+            svmp::FE::systems::operatorStageSampleLevel(stage_level, 0u));
+  EXPECT_EQ(blocks[1].stage_level, stage_level);
+  EXPECT_EQ(svmp::FE::level_set::ownStage(sampled.records[0]), &blocks.back());
+  ASSERT_EQ(sampled.evidence.stage_states.size(), 2u);
+  EXPECT_EQ(sampled.evidence.stage_states[0].sample_index, std::optional<std::uint32_t>{0u});
+  std::vector<Real> start_state(size);
+  ts::operatorStageStateAtStage(blocks[0].stage_level, previous_solution,
+                                endpoint_solution, start_state);
+  EXPECT_EQ(state_bits(sampled.evidence.stage_states[0].state), state_bits(start_state));
+  EXPECT_EQ(state_bits(ownStageState(sampled)), state_bits(ownStageState(alone)));
+
+  // The own stage's block holds the values of the block of the endpoint
+  // level alone, bit for bit.  Its geometry is the endpoint state's, installed
+  // after the start sample's, so only the value revision of that install, the
+  // snapshot revision and the stage revision that digests it are the later
+  // install's.
+  const auto& own = blocks[1];
+  const auto& single = alone.records[0].stages[0];
+  EXPECT_EQ(own.previous_state_revision, single.previous_state_revision);
+  EXPECT_EQ(own.endpoint_state_revision, single.endpoint_state_revision);
+  auto own_geometry = own.geometry_revision;
+  own_geometry.source_value_revision = single.geometry_revision.source_value_revision;
+  own_geometry.snapshot_revision_key = single.geometry_revision.snapshot_revision_key;
+  EXPECT_TRUE(own_geometry.sameSourceState(single.geometry_revision));
+  EXPECT_EQ(own.stage_state_revision,
+            svmp::FE::systems::acceptedStageRevision(
+                previous_state_revision, endpoint_state_revision,
+                own.geometry_revision.snapshot_revision_key, own.stage_level,
+                ownStageState(sampled)));
+  EXPECT_EQ(single.stage_state_revision,
+            svmp::FE::systems::acceptedStageRevision(
+                previous_state_revision, endpoint_state_revision,
+                single.geometry_revision.snapshot_revision_key, single.stage_level,
+                ownStageState(alone)));
+  EXPECT_EQ(own.values, single.values);
+  ASSERT_EQ(own.boundaries.size(), single.boundaries.size());
+  for (std::size_t i = 0u; i < own.boundaries.size(); ++i) {
+    EXPECT_EQ(own.boundaries[i].marker, single.boundaries[i].marker);
+    EXPECT_EQ(own.boundaries[i].values, single.boundaries[i].values);
+  }
+  EXPECT_EQ(own.declared_functional_masses, single.declared_functional_masses);
+  EXPECT_NE(blocks[0].geometry_revision.snapshot_revision_key,
+            own.geometry_revision.snapshot_revision_key)
+      << "each sample is evaluated on its own geometry";
+  const auto constraint_cells = [](const ConservativePhaseContactStageCandidate& candidate) {
+    std::vector<std::array<std::int64_t, 3>> cells;
+    for (const auto& constraint : candidate.evidence.boundary_constraints) {
+      cells.push_back({constraint.interface_marker, constraint.boundary_marker,
+                       static_cast<std::int64_t>(constraint.parent_cell_global_id)});
+    }
+    return cells;
+  };
+  EXPECT_FALSE(constraint_cells(alone).empty());
+  EXPECT_EQ(constraint_cells(sampled), constraint_cells(alone));
+  const auto contact_position = [](const svmp::FE::level_set::AcceptedInterfaceStage& block) {
+    return rowValue<std::vector<Real>>(block.boundaries.front().values,
+                                       StageWall::contact_mean_position);
+  };
+  ASSERT_FALSE(blocks[0].boundaries.empty());
+  ASSERT_FALSE(own.boundaries.empty());
+  EXPECT_NEAR(contact_position(blocks[0])[0], 0.30, 1.0e-12);
+  EXPECT_NEAR(contact_position(own)[0], 0.40, 1.0e-12);
+
+  // The record of the step: the own stage's line with its sample weight, then
+  // the walls, the own stage's contact walls, and one child line for the start
+  // sample followed by its contact walls.
+  const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+    ASSERT_NO_THROW((void)recordAcceptedFunctionals(
+        sim, 1u, 0.05, 0.05, endpoint_state_revision, endpoint_state_revision,
+        sampled.records,
+        std::span<const Real>(endpoint_solution.data(), endpoint_solution.size())));
+  });
+  const auto line_of = [&](std::string_view diagnostic) {
+    std::vector<std::string> found;
+    for (const auto& line : lines) {
+      if (line.find("diagnostic=" + std::string(diagnostic) + " ") != std::string::npos) {
+        found.push_back(line);
+      }
+    }
+    return found;
+  };
+  const auto parent = line_of("free_surface_discrete_functional_history");
+  const auto sample_lines = line_of("free_surface_contact_stage_sample_history");
+  const auto sample_walls = line_of("free_surface_contact_stage_sample_wall_history");
+  const auto own_walls = line_of("free_surface_contact_stage_wall_history");
+  ASSERT_EQ(parent.size(), 1u);
+  ASSERT_EQ(sample_lines.size(), 1u);
+  ASSERT_EQ(own_walls.size(), 1u);
+  ASSERT_EQ(sample_walls.size(), 1u);
+  EXPECT_NE(parent[0].find(" contact_stage_time=0.05 contact_stage_alpha_f=1 contact_stage_sample_weight=0.5 "
+                           "contact_stage_previous_state_revision="),
+            std::string::npos)
+      << parent[0];
+  EXPECT_NE(sample_lines[0].find("FunctionalRecords: accepted free-surface functionals "
+                                 "diagnostic=free_surface_contact_stage_sample_history accepted_step=1 "
+                                 "interface_marker=714 sample_index=0 contact_stage_time=0 "
+                                 "contact_stage_alpha_f=0 contact_stage_sample_weight=0.5 "
+                                 "contact_stage_previous_state_revision=" +
+                                 std::to_string(previous_state_revision) + " "),
+            std::string::npos)
+      << sample_lines[0];
+  EXPECT_NE(sample_lines[0].find(" contact_stage_generalized_alpha=none"), std::string::npos);
+  EXPECT_NE(sample_walls[0].find("diagnostic=free_surface_contact_stage_sample_wall_history accepted_step=1 "
+                                 "interface_marker=714 sample_index=0 contact_wall_marker=17 "
+                                 "contact_law=DynamicRenE "),
+            std::string::npos)
+      << sample_walls[0];
+  EXPECT_NE(sample_walls[0].find(" contact_geometric_kinematics_available=false "), std::string::npos);
+  // The order of the lines: the record, the own stage's contact wall, the
+  // sample, then the sample's contact wall.
+  const auto position = [&](const std::string& line) {
+    return std::find(lines.begin(), lines.end(), line) - lines.begin();
+  };
+  EXPECT_LT(position(parent[0]), position(own_walls[0]));
+  EXPECT_LT(position(own_walls[0]), position(sample_lines[0]));
+  EXPECT_LT(position(sample_lines[0]), position(sample_walls[0]));
+  const auto recorded =
+      svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history();
+  ASSERT_EQ(recorded.size(), 1u);
+  EXPECT_EQ(recorded.front().stages.size(), 2u);
+
+  // The next step's level carries no samples, and its stage has one block.
+  history.setStepIndex(1);
+  history.setTime(0.05);
+  history.setAttemptInterval(0.05, 0.10);
+  const auto next_level = contact.agreedAttemptTimeLevel(
+      history, 0, "sampled_contact_stage_test");
+  EXPECT_TRUE(next_level.evaluation_samples.empty());
+  EXPECT_EQ(next_level, ts::endpointTimeLevel(run_row.capabilities,
+                                              run_row.record_name, 1, history, 0));
+  const auto next = buildAcceptedFreeSurfaceContactStageCandidate(
+      sim, *params, lifecycle, refresh_cache, active_cut_requests, next_level,
+      Real{0.05}, endpoint_state_revision, endpoint_state_revision,
+      endpoint_solution, endpoint_solution, nullptr, capture_context,
+      std::nullopt);
+  ASSERT_EQ(next.records.size(), 1u);
+  ASSERT_EQ(next.records[0].stages.size(), 1u);
+  EXPECT_FALSE(next.records[0].stages[0].sample_index.has_value());
+  ASSERT_EQ(next.evidence.stage_states.size(), 1u);
+  EXPECT_FALSE(next.evidence.stage_states[0].sample_index.has_value());
 #endif
 }
 

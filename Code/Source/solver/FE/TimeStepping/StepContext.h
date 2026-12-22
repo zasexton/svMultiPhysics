@@ -18,7 +18,8 @@
  * host's transient loop keeps the names it used there (sim, transient,
  * transient_scheme, active_comm and the service functions).  A participant
  * decides by what the run's integrator certifies about its attempts
- * (transient_scheme.stage_capabilities), never by the scheme.
+ * (transient_scheme.stage_capabilities) and by what it issues for each
+ * attempt (transient_scheme.integration_source), never by the scheme.
  * A service becomes an FE call once FE provides it.
  */
 
@@ -27,6 +28,7 @@
 #include "Systems/FESystem.h"
 #include "Systems/OperatorStageMetadata.h"
 #include "Systems/TransientSystem.h"
+#include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
 
@@ -89,6 +91,9 @@ struct StepContext {
         /// The record name of the levels it issues
         /// (operatorStageRecordName of the run's options).
         std::string_view stage_record_name{};
+        /// What it issues for each attempt (stepIntegrationSource of the
+        /// run's options; a default source issues nothing).
+        StepIntegrationSource integration_source{};
     };
 
     /// The run's FE system, solution history and backend factory.

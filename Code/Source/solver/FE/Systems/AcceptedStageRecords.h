@@ -808,7 +808,11 @@ template <class Store>
  *        snapshot.
  *
  * A record of such a stage derives from this block.  It holds the time
- * level the integrator issued and adds no time of its own.
+ * level the integrator issued and adds no time of its own.  A block
+ * evaluated at one of the level's evaluation samples holds
+ * operatorStageSampleLevel of the issued level (the sample's time and
+ * fraction, both issued in the level's list) and the sample's index, so it
+ * still adds no time of its own.
  */
 struct AcceptedStageProvenance {
     /// The time level the integrator issued for the stage's attempt, or the
@@ -816,6 +820,10 @@ struct AcceptedStageProvenance {
     /// steady state).  The stage keeps its stage time, stage fraction and
     /// integrator parameters.
     OperatorStageMeasurementMetadata stage_level{};
+    /// The index of the evaluation sample of stage_level the block was
+    /// evaluated at (its weight is that sample's); absent for a level without
+    /// evaluation samples.
+    std::optional<std::uint32_t> sample_index{};
     /// Rank-consistent revisions of the FE-ordered states the stage was
     /// reconstructed from: the previous state and the endpoint state.
     std::uint64_t previous_state_revision{0};

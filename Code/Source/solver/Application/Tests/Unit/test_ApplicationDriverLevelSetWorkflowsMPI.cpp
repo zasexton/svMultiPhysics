@@ -6316,6 +6316,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           energy->has_dynamic_contact_stage,
           context.transient_scheme.stage_capabilities,
           context.transient_scheme.stage_record_name,
+          context.transient_scheme.integration_source,
           energy->free_surface_declarations,
           fitted_ale->fitted_ale_operator_stage_state_size));
   EXPECT_EQ(contact->hooks(), ts::StepHook::None);

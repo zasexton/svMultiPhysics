@@ -23,6 +23,7 @@
 #include "Systems/SummationRounding.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -79,6 +80,22 @@ struct OperatorStageCapabilities {
     [[nodiscard]] friend bool operator==(
         const OperatorStageCapabilities&,
         const OperatorStageCapabilities&) = default;
+};
+
+/**
+ * @brief One evaluation sample of a time level: a state at which the converged
+ *        operator evaluated the attempt's residual, and the weight of that
+ *        residual in the attempt's step.
+ *
+ * Its state time is step_start_time + stage_fraction dt, as a level's own.
+ */
+struct OperatorStageSample {
+    Real state_time{0.0};
+    Real stage_fraction{1.0};
+    Real weight{1.0};
+
+    [[nodiscard]] friend bool operator==(const OperatorStageSample&,
+                                         const OperatorStageSample&) = default;
 };
 
 /**
@@ -141,11 +158,48 @@ struct OperatorStageMeasurementMetadata {
      * entry by name.
      */
     std::vector<std::pair<std::string, Real>> integrator_parameters{};
+    /**
+     * The states at which the converged operator evaluated the attempt's
+     * residual, with their weights, in increasing stage fraction; the level's
+     * own stage is one of them.  Empty when the operator evaluated it at the
+     * level's own stage alone.  Filled only by FE/TimeStepping (the
+     * integrator's sample source); a consumer attaches what it is handed.
+     */
+    std::vector<OperatorStageSample> evaluation_samples{};
 
     [[nodiscard]] friend bool operator==(
         const OperatorStageMeasurementMetadata&,
         const OperatorStageMeasurementMetadata&) = default;
 };
+
+/// The index of the evaluation sample of @p level whose state time and stage
+/// fraction equal the level's own exactly; empty for a level without samples
+/// or when no sample does.  Unique when the fractions strictly increase.
+[[nodiscard]] inline std::optional<std::size_t> ownStageSampleIndex(
+    const OperatorStageMeasurementMetadata& level) noexcept
+{
+    for (std::size_t k = 0; k < level.evaluation_samples.size(); ++k) {
+        const auto& sample = level.evaluation_samples[k];
+        if (sample.state_time == level.state_time &&
+            sample.stage_fraction == level.stage_fraction) {
+            return k;
+        }
+    }
+    return std::nullopt;
+}
+
+/// The level of an evaluation at sample @p k of @p level (k below the sample
+/// count): the level with the sample's state time and stage fraction, every
+/// other member kept, the sample list included.  For the level's own sample
+/// (ownStageSampleIndex) it equals @p level.
+[[nodiscard]] inline OperatorStageMeasurementMetadata operatorStageSampleLevel(
+    const OperatorStageMeasurementMetadata& level, std::size_t k)
+{
+    auto sample_level = level;
+    sample_level.state_time = level.evaluation_samples.at(k).state_time;
+    sample_level.stage_fraction = level.evaluation_samples.at(k).stage_fraction;
+    return sample_level;
+}
 
 /**
  * @brief Which scheme-neutral identities of a time level hold.
@@ -159,15 +213,21 @@ struct OperatorStageTimeIdentities {
     bool finite_times{false};
     /// dt > 0.
     bool positive_step{false};
-    /// 0 < stage_fraction <= 1 (false for NaN).
+    /// 0 < stage_fraction <= 1 (false for NaN); for a level with evaluation
+    /// samples 0 <= stage_fraction <= 1, since a sample may sit at the step's
+    /// start.
     bool stage_fraction{false};
     /// Exact capture exactly when there are integrator parameters, and a
-    /// level without parameters has both fractions equal to one.
+    /// level without parameters has a rate fraction of one and, unless it
+    /// has evaluation samples (which state its stage), a stage fraction of
+    /// one.
     bool shape{false};
     /// step_end_time ~ step_start_time + dt.
     bool end_time{false};
-    /// Without parameters state_time ~ step_end_time; with them
-    /// state_time ~ step_start_time + stage_fraction dt.
+    /// With evaluation samples state_time ~ step_end_time - (1 -
+    /// stage_fraction) dt; otherwise, without parameters state_time ~
+    /// step_end_time, with them state_time ~ step_start_time +
+    /// stage_fraction dt.
     bool state_time{false};
     /// Without parameters rate_time ~ step_end_time; with them
     /// rate_time ~ step_start_time + rate_fraction dt.
@@ -175,6 +235,12 @@ struct OperatorStageTimeIdentities {
     /// Without parameters true; with them rate_stencil_time is finite and
     /// positive.
     bool rate_stencil_time{false};
+    /// Without evaluation samples true.  With them: every sample's stage
+    /// fraction in [0, 1], strictly increasing in list order; every sample's
+    /// state time ~ step_end_time - (1 - its fraction) dt; every weight finite
+    /// and nonnegative, their sum in list order ~ 1; and the level's own
+    /// stage is one of the samples (ownStageSampleIndex).
+    bool samples{false};
 };
 
 /// The identities of @p level, with "~" at @p factor machine epsilons.
@@ -182,6 +248,7 @@ struct OperatorStageTimeIdentities {
     const OperatorStageMeasurementMetadata& level, Real factor) noexcept
 {
     const bool parameters = !level.integrator_parameters.empty();
+    const auto& samples = level.evaluation_samples;
     OperatorStageTimeIdentities identities;
     identities.finite_times =
         std::isfinite(level.step_start_time) &&
@@ -189,16 +256,31 @@ struct OperatorStageTimeIdentities {
         std::isfinite(level.state_time) && std::isfinite(level.rate_time) &&
         std::isfinite(level.dt);
     identities.positive_step = level.dt > Real{0.0};
-    identities.stage_fraction = level.stage_fraction > Real{0.0} &&
-                                level.stage_fraction <= Real{1.0};
+    identities.stage_fraction =
+        samples.empty()
+            ? level.stage_fraction > Real{0.0} &&
+                  level.stage_fraction <= Real{1.0}
+            : level.stage_fraction >= Real{0.0} &&
+                  level.stage_fraction <= Real{1.0};
     identities.shape =
-        level.capabilities.exact_capture_required == parameters &&
-        (parameters || (level.stage_fraction == Real{1.0} &&
-                        level.rate_fraction == Real{1.0}));
+        samples.empty()
+            ? level.capabilities.exact_capture_required == parameters &&
+                  (parameters || (level.stage_fraction == Real{1.0} &&
+                                  level.rate_fraction == Real{1.0}))
+            : level.capabilities.exact_capture_required == parameters &&
+                  (parameters || level.rate_fraction == Real{1.0});
     identities.end_time = finiteValuesAgree(
         level.step_end_time, level.step_start_time + level.dt, factor);
+    // The stage time of a sampled level, and of each of its samples, counted
+    // back from the step's end.
+    const auto sampled_time = [&](Real stage_fraction) {
+        return level.step_end_time - (Real{1.0} - stage_fraction) * level.dt;
+    };
     identities.state_time =
-        parameters
+        !samples.empty()
+            ? finiteValuesAgree(level.state_time,
+                                sampled_time(level.stage_fraction), factor)
+        : parameters
             ? finiteValuesAgree(
                   level.state_time,
                   level.step_start_time + level.stage_fraction * level.dt,
@@ -216,6 +298,28 @@ struct OperatorStageTimeIdentities {
     identities.rate_stencil_time =
         !parameters || (std::isfinite(level.rate_stencil_time) &&
                         level.rate_stencil_time > Real{0.0});
+    identities.samples = true;
+    if (!samples.empty()) {
+        Real weight_sum{0.0};
+        for (std::size_t k = 0; k < samples.size(); ++k) {
+            const auto& sample = samples[k];
+            identities.samples =
+                identities.samples &&
+                sample.stage_fraction >= Real{0.0} &&
+                sample.stage_fraction <= Real{1.0} &&
+                (k == 0u ||
+                 samples[k - 1u].stage_fraction < sample.stage_fraction) &&
+                finiteValuesAgree(sample.state_time,
+                                  sampled_time(sample.stage_fraction),
+                                  factor) &&
+                std::isfinite(sample.weight) && sample.weight >= Real{0.0};
+            weight_sum += sample.weight;
+        }
+        identities.samples =
+            identities.samples &&
+            finiteValuesAgree(weight_sum, Real{1.0}, factor) &&
+            ownStageSampleIndex(level).has_value();
+    }
     return identities;
 }
 

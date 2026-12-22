@@ -12,6 +12,7 @@
 #include "Assembly/TimeIntegrationContext.h"
 #include "Systems/OperatorStageMetadata.h"
 #include "TimeStepping/GeneralizedAlpha.h"
+#include "TimeStepping/MultiStageScheme.h"
 #include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeSteppingUtils.h"
@@ -25,6 +26,7 @@
 #include <initializer_list>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -348,6 +350,53 @@ TEST(TimeLevel, StartingStepThetaIsIssuedForTheStartingStepOnly)
     const auto bdf2 = schemeOptions(ts::SchemeKind::BDF2);
     EXPECT_THROW((void)ts::stepIntegrationForStep(bdf2, 0, 0.1, 0.1), svmp::FE::InvalidArgumentException);
     EXPECT_NO_THROW((void)ts::stepIntegrationForStep(bdf2, 1, 0.1, 0.1));
+}
+
+// The integration source issues the evaluation samples of a level: the two
+// samples of the theta step that starts a BDF2 run (its start state with the
+// weight 1 - theta, its end state, the level's own stage, with theta), built
+// from the level's start and end times and the weight functions the solve
+// reads, bit for bit; none for any later step of BDF2 and none for any step of
+// an integrator whose level is evaluated at its own stage alone (BackwardEuler,
+// DG0, GeneralizedAlpha, VSVO_BDF).  The eight integrators whose row certifies
+// no stage are issued no level, so they are outside the source's domain: the
+// entries below pin the body's answer on a level built with their row and
+// assert no evaluation point for them.  A default source issues none, and two
+// sources of equal options compare equal.
+TEST(TimeLevel, TheIntegrationSourceIssuesTheStartingThetaStepsSamples)
+{
+    const ts_test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = fromBits(kOne), .end = fromBits(kT11),
+                                         .dt = fromBits(kTenth)};
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto row = ts_test::issuedRow(scheme);
+        SCOPED_TRACE(std::string(row.record_name));
+        const auto level = ts_test::issuedEndpointLevel(scheme, attempt);
+        EXPECT_EQ(row.integration_source, ts::stepIntegrationSource(schemeOptions(scheme)));
+        for (const int step_index : {0, 1, 2}) {
+            const auto samples = row.integration_source.samples(level, step_index);
+            if (scheme != ts::SchemeKind::BDF2 || step_index != 0) {
+                EXPECT_TRUE(samples.empty()) << "step " << step_index;
+                continue;
+            }
+            ASSERT_EQ(samples.size(), 2u);
+            const double theta = *ts::startingStepTheta(schemeOptions(scheme));
+            EXPECT_EQ(bits(samples[0].state_time), kOne);
+            EXPECT_EQ(bits(samples[0].stage_fraction), bits(0.0));
+            EXPECT_EQ(bits(samples[0].weight), bits(ts::thetaStepAdditionWeights(theta).non_time_derivative));
+            EXPECT_EQ(bits(samples[1].state_time), kT11);
+            EXPECT_EQ(bits(samples[1].stage_fraction), kOne);
+            EXPECT_EQ(bits(samples[1].weight), bits(ts::thetaStepStageWeights(theta).non_time_derivative));
+            EXPECT_EQ(samples[0].weight, 0.5);
+            EXPECT_EQ(samples[1].weight, 0.5);
+            // The level's own stage is the end sample.
+            auto sampled = level;
+            sampled.evaluation_samples = samples;
+            EXPECT_EQ(systems::ownStageSampleIndex(sampled), std::optional<std::size_t>{1u});
+        }
+    }
+    EXPECT_TRUE(ts::StepIntegrationSource{}.samples(ts_test::issuedEndpointLevel(ts::SchemeKind::BDF2), 0).empty());
+    EXPECT_EQ(ts::StepIntegrationSource{}, ts::StepIntegrationSource{});
+    EXPECT_FALSE(ts::stepIntegrationSource(schemeOptions(ts::SchemeKind::BDF2)) == ts::StepIntegrationSource{});
 }
 
 // A requested first-rate initialization is applied only by the integrator that
@@ -705,8 +754,44 @@ TEST(TimeLevel, IssuedRowsHaveTheirShape)
         const auto identities = systems::operatorStageTimeIdentities(level, 64.0);
         EXPECT_TRUE(identities.finite_times && identities.positive_step && identities.stage_fraction &&
                     identities.shape && identities.end_time && identities.state_time && identities.rate_time &&
-                    identities.rate_stencil_time);
+                    identities.rate_stencil_time && identities.samples);
     }
+    // The level of the theta step that starts a BDF2 run, with the two samples its integrator issues, and the level
+    // of an evaluation at each sample: every identity holds.  The level of the end sample is the issued level.
+    const auto bdf2 = schemeOptions(ts::SchemeKind::BDF2);
+    auto starter = ts::endpointTimeLevel(ts::operatorStageCapabilities(bdf2, 1), ts::operatorStageRecordName(bdf2), 1,
+                                         history, 0);
+    starter.evaluation_samples = ts::stepIntegrationSource(bdf2).samples(starter, history.stepIndex());
+    ASSERT_EQ(starter.evaluation_samples.size(), 2u);
+    EXPECT_TRUE(starter.integrator_parameters.empty());
+    EXPECT_EQ(starter.stage_fraction, 1.0);
+    EXPECT_EQ(starter.rate_fraction, 1.0);
+    const auto start_level = systems::operatorStageSampleLevel(starter, 0u);
+    const auto end_level = systems::operatorStageSampleLevel(starter, 1u);
+    EXPECT_EQ(end_level, starter);
+    EXPECT_EQ(bits(start_level.state_time), bits(1.0));
+    EXPECT_EQ(bits(start_level.stage_fraction), bits(0.0));
+    EXPECT_EQ(start_level.evaluation_samples, starter.evaluation_samples);
+    EXPECT_EQ(ts_test::realWords(start_level)[3], ts_test::realWords(starter)[3]) << "the rate time is kept";
+    EXPECT_THROW((void)systems::operatorStageSampleLevel(starter, 2u), std::out_of_range);
+    for (const Level* level : std::initializer_list<const Level*>{&starter, &start_level, &end_level}) {
+        SCOPED_TRACE(::testing::Message() << "stage fraction " << level->stage_fraction);
+        const auto identities = systems::operatorStageTimeIdentities(*level, 64.0);
+        EXPECT_TRUE(identities.finite_times && identities.positive_step && identities.stage_fraction &&
+                    identities.shape && identities.end_time && identities.state_time && identities.rate_time &&
+                    identities.rate_stencil_time && identities.samples);
+        EXPECT_EQ(systems::ownStageSampleIndex(*level),
+                  std::optional<std::size_t>{level == &start_level ? 0u : 1u});
+    }
+    // Without its samples the start level is refused: its stage fraction is outside (0, 1], it is not the end and
+    // its state time is not the end time.
+    auto bare = start_level;
+    bare.evaluation_samples.clear();
+    const auto bare_identities = systems::operatorStageTimeIdentities(bare, 64.0);
+    EXPECT_FALSE(bare_identities.stage_fraction);
+    EXPECT_FALSE(bare_identities.shape);
+    EXPECT_FALSE(bare_identities.state_time);
+    EXPECT_TRUE(bare_identities.samples);
 }
 
 // The state at the stage is the expression (1 - theta) u_start + theta u_end,
@@ -812,6 +897,17 @@ TEST(TimeLevel, StagePathFollowsTheIssuedRow)
                        StagePathKind::StageValue);
     EXPECT_EQ(bits(path.elapsed), kTenth);
     EXPECT_EQ(bits(path.stage_weight), kTenth);
+
+    // The level of the theta step that starts a BDF2 run carries evaluation samples; its path is decided from its
+    // row, which certifies no observation, so no participant that reads the path is handed it.  The path reads no
+    // sample: the stage value held over the step.
+    auto starter = ts_test::issuedEndpointLevel(ts::SchemeKind::BDF2, attempts[0]);
+    starter.evaluation_samples =
+        ts::stepIntegrationSource(schemeOptions(ts::SchemeKind::BDF2)).samples(starter, 0);
+    ASSERT_EQ(starter.evaluation_samples.size(), 2u);
+    ASSERT_FALSE(starter.capabilities.observation_available);
+    path = expect_path(starter, StagePathKind::StageValue);
+    EXPECT_EQ(bits(path.elapsed), kTenth);
 
     // The row decides, not the body: an endpoint body under a row that requires exact capture is linear, and a
     // parameter body under a row that does not is held.
@@ -1327,6 +1423,74 @@ TEST(TimeLevel, RecordedCheckReportsEachPart)
                   (Parts{true, true, false, true, true, true}));
     }
 
+    // A level with evaluation samples (the theta step that starts a BDF2 run, on the remainder interval): the
+    // issued level and the level of each sample pass every part against the accepted end and step.
+    const auto bdf2 = schemeOptions(ts::SchemeKind::BDF2);
+    auto starter = ts::endpointTimeLevel(ts::operatorStageCapabilities(bdf2, 1), ts::operatorStageRecordName(bdf2), 1,
+                                         3u, 0u, start, end, dt);
+    starter.evaluation_samples = ts::stepIntegrationSource(bdf2).samples(starter, 0);
+    ASSERT_EQ(starter.evaluation_samples.size(), 2u);
+    for (const auto& sampled : {starter, systems::operatorStageSampleLevel(starter, 0u),
+                                systems::operatorStageSampleLevel(starter, 1u)}) {
+        SCOPED_TRACE(::testing::Message() << "stage fraction " << sampled.stage_fraction);
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(sampled, end, dt, 512.0)), all);
+        EXPECT_TRUE(systems::operatorStageTimeIdentities(sampled, 512.0).samples);
+    }
+    // Four malformed lists make samples and complete false: fractions out of order, a fraction outside [0, 1],
+    // weights that do not sum to one, and a level whose own time and fraction are no sample's.
+    const auto malformed = [&](const auto& change) {
+        auto level_with = starter;
+        change(level_with);
+        const auto identities = systems::operatorStageTimeIdentities(level_with, 512.0);
+        const auto check = ts::checkRecordedTimeLevel(level_with, end, dt, 512.0);
+        return std::array<bool, 3>{identities.samples, check.complete, check.all()};
+    };
+    const std::array<bool, 3> refused{false, false, false};
+    EXPECT_EQ(malformed([](Level& l) { std::swap(l.evaluation_samples[0], l.evaluation_samples[1]); }), refused);
+    EXPECT_EQ(malformed([&](Level& l) {
+                  l.evaluation_samples.insert(
+                      l.evaluation_samples.begin(),
+                      systems::OperatorStageSample{.state_time = start - dt, .stage_fraction = -1.0, .weight = 0.0});
+              }),
+              refused);
+    EXPECT_EQ(malformed([](Level& l) { l.evaluation_samples[0].weight = 0.25; }), refused);
+    EXPECT_EQ(malformed([](Level& l) { l.evaluation_samples[1].weight = -0.5; }), refused);
+    EXPECT_EQ(malformed([&](Level& l) {
+                  l.evaluation_samples[1].stage_fraction = 0.75;
+                  l.evaluation_samples[1].state_time = end - 0.25 * dt;
+              }),
+              refused)
+        << "the own stage is no sample";
+    EXPECT_EQ(malformed([](Level& l) { l.evaluation_samples[0].state_time += 0.125; }), refused);
+    // Two lists are admitted: a level whose own stage is an interior sample, with no sample at the step's end, and
+    // one whose own stage is the first of three samples.  Neither needs its own stage to be the step's end.
+    {
+        auto interior = starter;
+        interior.state_time = end - 0.5 * dt;
+        interior.stage_fraction = 0.5;
+        interior.evaluation_samples = {{.state_time = start, .stage_fraction = 0.0, .weight = 0.25},
+                                       {.state_time = end - 0.5 * dt, .stage_fraction = 0.5, .weight = 0.75}};
+        EXPECT_TRUE(systems::operatorStageTimeIdentities(interior, 512.0).samples);
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(interior, end, dt, 512.0)), all);
+        EXPECT_EQ(systems::ownStageSampleIndex(interior), std::optional<std::size_t>{1u});
+        auto first = starter;
+        first.state_time = start;
+        first.stage_fraction = 0.0;
+        first.evaluation_samples = {{.state_time = start, .stage_fraction = 0.0, .weight = 0.5},
+                                    {.state_time = end - 0.5 * dt, .stage_fraction = 0.5, .weight = 0.25},
+                                    {.state_time = end, .stage_fraction = 1.0, .weight = 0.25}};
+        EXPECT_TRUE(systems::operatorStageTimeIdentities(first, 512.0).samples);
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(first, end, dt, 512.0)), all);
+        EXPECT_EQ(systems::ownStageSampleIndex(first), std::optional<std::size_t>{0u});
+        EXPECT_EQ(systems::ownStageSampleIndex(systems::operatorStageSampleLevel(first, 2u)),
+                  std::optional<std::size_t>{2u});
+    }
+    // Every level without samples has its own stage in no sample, and samples true.
+    EXPECT_FALSE(systems::ownStageSampleIndex(level).has_value());
+    EXPECT_FALSE(systems::ownStageSampleIndex(endpoint).has_value());
+    EXPECT_TRUE(systems::operatorStageTimeIdentities(level, 512.0).samples);
+    EXPECT_TRUE(systems::operatorStageTimeIdentities(endpoint, 512.0).samples);
+
     // The stage time off by 300 machine epsilons of its scale: rejected at 256,
     // accepted at 512.
     const double expected = end - (1.0 - level.stage_fraction) * dt;
@@ -1383,4 +1547,14 @@ TEST(TimeLevel, SameRecordedLevelComparesTheStageTimeFractionAndParameters)
     EXPECT_TRUE(ts::sameRecordedTimeLevel(endpoint, negative_zero));
     negative_zero.state_time = std::numeric_limits<double>::quiet_NaN();
     EXPECT_FALSE(ts::sameRecordedTimeLevel(negative_zero, negative_zero));
+
+    // The evaluation samples are compared in list order.
+    const auto bdf2 = schemeOptions(ts::SchemeKind::BDF2);
+    auto starter = ts_test::issuedEndpointLevel(ts::SchemeKind::BDF2);
+    starter.evaluation_samples = ts::stepIntegrationSource(bdf2).samples(starter, 0);
+    EXPECT_TRUE(ts::sameRecordedTimeLevel(starter, starter));
+    EXPECT_FALSE(ts::sameRecordedTimeLevel(starter, ts_test::issuedEndpointLevel(ts::SchemeKind::BDF2)));
+    auto reweighted = starter;
+    reweighted.evaluation_samples[0].weight = 0.25;
+    EXPECT_FALSE(ts::sameRecordedTimeLevel(starter, reweighted));
 }

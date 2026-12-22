@@ -7896,7 +7896,9 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           {.canonical_name = transient_scheme.canonical_name,
            .stage_capabilities = stage_capabilities,
            .stage_record_name =
-               svmp::FE::timestepping::operatorStageRecordName(opts)},
+               svmp::FE::timestepping::operatorStageRecordName(opts),
+           .integration_source =
+               svmp::FE::timestepping::stepIntegrationSource(opts)},
       .active_comm = velocity_extension_artifact_comm,
       .collectiveMeshBoundaryStateFingerprint =
           [](const svmp::FE::backends::GenericVector& state,
@@ -7968,6 +7970,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
               has_dynamic_contact_stage,
               free_surface_step_context.transient_scheme.stage_capabilities,
               free_surface_step_context.transient_scheme.stage_record_name,
+              free_surface_step_context.transient_scheme.integration_source,
               free_surface_declarations,
               fitted_ale_operator_stage_state_size));
   auto& contact_stage = *contact_stage_participant;

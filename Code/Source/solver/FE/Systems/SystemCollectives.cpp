@@ -373,6 +373,16 @@ void requireTimeLevelValueConsensus(
   for (const auto& parameter : level.integrator_parameters) {
     requireCoefficientWordConsensus(std::span<const Real>(&parameter.second, 1u), comm, texts.parameters);
   }
+  // Every rank's level has samples or none: their presence and count depend
+  // only on the run's options and the step index.
+  if (!level.evaluation_samples.empty()) {
+    const auto sample_count = static_cast<std::uint64_t>(level.evaluation_samples.size());
+    requireWordConsensus(std::span<const std::uint64_t>(&sample_count, 1u), comm, texts.parameters);
+    for (const auto& sample : level.evaluation_samples) {
+      const std::array<Real, 3> values{sample.state_time, sample.stage_fraction, sample.weight};
+      requireCoefficientWordConsensus(values, comm, texts.parameters);
+    }
+  }
 }
 
 void requireCollectiveDeclarationCoverage(

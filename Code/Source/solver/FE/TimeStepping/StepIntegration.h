@@ -35,6 +35,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace svmp {
 namespace FE {
@@ -79,6 +80,47 @@ struct StepIntegration {
 /// starting step of its run (step_index < 1); otherwise empty.  The one statement of which step starts a run.
 [[nodiscard]] std::optional<double> startingThetaAtStep(std::optional<double> starting_theta,
                                                         int step_index) noexcept;
+
+/**
+ * @brief What the integrator of a run issues for each of its attempts, as one value that a participant holds
+ *        (StepContext::TransientScheme::integration_source)
+ *
+ * Built only by stepIntegrationSource from the run's options; a default-constructed source issues nothing.
+ *
+ * The evaluation samples (samples): where the converged operator evaluated an attempt's residual, with weights
+ * (systems::OperatorStageSample).  The source answers for the levels the run's integrator issues for its attempts,
+ * and only for them: the level the TimeLoop observes, the level resolveAttemptTimeLevel resolves and the level
+ * nextAttemptTimeLevel returns.  Those exist only under a capability row that certifies a stage
+ * (observation_available or endpoint_stage).  A run whose row certifies no stage is issued no level, and the
+ * source issues no samples for it either; that empty list states nothing about where such an integrator evaluates
+ * its residual.  The row states the limit and every integrator answers it; the rows and this source are widened
+ * together.  For an issued level the list is empty exactly when the operator evaluated the attempt's residual at
+ * the level's own stage alone.  Whether a level has samples, and how many, depends only on the run's options and
+ * the step index, never on a value of the level, so every rank of a run gets the same count.
+ */
+class StepIntegrationSource {
+public:
+    StepIntegrationSource() = default;
+
+    /// The evaluation samples of @p level, a level the run's integrator issued for an attempt of the step with
+    /// index @p step_index (TimeHistory::stepIndex() of that attempt): times from the level's step_start_time and
+    /// step_end_time, fractions increasing, weights summing to one, the level's own stage among them.  Empty when
+    /// the issued level's residual was evaluated at its own stage alone.  A level the integrator did not issue for
+    /// an attempt (one a caller builds from a level body, or the level of a state that no attempt produced) is
+    /// outside the source's domain.
+    [[nodiscard]] std::vector<systems::OperatorStageSample>
+    samples(const systems::OperatorStageMeasurementMetadata& level, int step_index) const;
+
+    [[nodiscard]] friend bool operator==(const StepIntegrationSource&, const StepIntegrationSource&) = default;
+
+private:
+    friend StepIntegrationSource stepIntegrationSource(const TimeLoopOptions& options) noexcept;
+    /// startingStepTheta of the run's options; absent in a default source.
+    std::optional<double> starting_theta_{};
+};
+
+/// The source of what the integrator of a run with @p options issues for each attempt.
+[[nodiscard]] StepIntegrationSource stepIntegrationSource(const TimeLoopOptions& options) noexcept;
 
 /**
  * @brief Whether (alpha_m, alpha_f, gamma) are parameters this time loop issues for a first-order
@@ -283,7 +325,7 @@ timeLevelParametersAgree(const systems::OperatorStageMeasurementMetadata& level,
 
 /// A recorded level against the accepted end time and step it is recorded for.
 struct RecordedTimeLevelCheck {
-    bool complete{false};    ///< operatorStageTimeIdentities: finite_times and stage_fraction
+    bool complete{false};    ///< operatorStageTimeIdentities: finite_times, stage_fraction and samples
     bool shape{false};       ///< operatorStageTimeIdentities: shape
     bool stage_time{false};  ///< state_time ~ accepted_end_time - (1 - stage_fraction) accepted_step
     TimeLevelParameterAgreement parameters{};  ///< timeLevelParametersAgree(level, accepted_step)
@@ -296,8 +338,9 @@ struct RecordedTimeLevelCheck {
                                                             Real accepted_end_time, Real accepted_step,
                                                             Real stage_time_factor) noexcept;
 
-/// Whether two recorded levels name the same stage: equal state times, equal stage fractions and equal integrator
-/// parameter lists (names and values, in list order).  The attempt and the other members are not compared.
+/// Whether two recorded levels name the same stage: equal state times, equal stage fractions, equal integrator
+/// parameter lists (names and values, in list order) and equal evaluation sample lists (in list order).  The attempt
+/// and the other members are not compared.
 [[nodiscard]] bool sameRecordedTimeLevel(const systems::OperatorStageMeasurementMetadata& a,
                                          const systems::OperatorStageMeasurementMetadata& b) noexcept;
 

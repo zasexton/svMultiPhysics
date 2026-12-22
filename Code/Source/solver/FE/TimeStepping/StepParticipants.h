@@ -44,6 +44,7 @@
 #include "Systems/OperatorStageMetadata.h"
 #include "Systems/SystemCollectives.h"
 #include "TimeStepping/StepController.h"
+#include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/TimeLoop.h"
 
 #include <cstddef>
@@ -283,6 +284,10 @@ struct AttemptStageContext {
     /// temporal order) and the record name of the levels it issues.
     systems::OperatorStageCapabilities stage_capabilities{};
     std::string_view stage_record_name{};
+    /// What the run's integrator issues for each attempt
+    /// (stepIntegrationSource of the run's options): the evaluation samples
+    /// agreedAttemptTimeLevel attaches to the level.
+    StepIntegrationSource integration_source{};
     /// The size of the state and rate vectors of a ready observation.
     GlobalIndex state_size{0};
     /// The fields whose slices are captured (captureFieldSlicesCollectively).
@@ -299,7 +304,10 @@ struct AttemptStageContext {
 };
 
 /// The state at one evaluation point of an attempt's level: the level's own
-/// stage, the one point of a level without evaluation samples.
+/// stage, the one point of a level without evaluation samples, or one sample
+/// of a level with evaluation samples (its level is
+/// systems::operatorStageSampleLevel of the attempt's level and its
+/// sample_index the sample's index).
 struct AttemptStageState {
     systems::OperatorStageMeasurementMetadata level{};
     std::optional<std::uint32_t> sample_index{};
@@ -312,20 +320,27 @@ struct AttemptStageState {
  *        @p capture of its operator stage laid over them (rank-local).
  *
  * In order, each refusal throwing with its text from context.texts: @p start
- * and @p end of one size (state_sizes, std::runtime_error); one point, the
- * level's own stage, whose state is operatorStageStateAtStage(@p level,
- * @p start, @p end); a level with integrator parameters comes with a capture
- * (capture_presence, std::runtime_error), and a level without them may come
- * with one or without.  With a capture: its level's parameters equal the
- * level's, its state time and stage fraction agree with the level's
+ * and @p end of one size (state_sizes, std::runtime_error); the points: for a
+ * level without evaluation samples one point, the level's own stage; for a
+ * level with them one point per sample, in evaluation order (every sample
+ * other than the level's own stage in list order, then the own stage's,
+ * systems::ownStageSampleIndex; all in list order when the list lacks the own
+ * stage), each at operatorStageSampleLevel of @p level with its sample index;
+ * each point's state is operatorStageStateAtStage(its level, @p start,
+ * @p end).  The level's own stage is evaluated last, so a caller that
+ * installs each point in turn leaves the own stage installed.  A level with
+ * integrator parameters comes with a capture (capture_presence,
+ * std::runtime_error), and a level without them may come with one or
+ * without.  With a capture: its level's parameters equal the level's, its
+ * state time and stage fraction agree with the level's
  * (systems::finiteValuesAgree with context.identity_factor), and it still
  * belongs to the system's mesh (attemptStageProvenanceMatches with
  * context.boundary_fingerprint) (stale_level_capture, std::runtime_error);
- * then its slices replace the values of the captured fields in the point's
- * state (systems::overlayFieldSlices with context.captured_fields and
- * context.slice_texts), so that the point holds the captured fields as the
- * converged operator sampled them, whatever was done to the end state after
- * the solve.
+ * then its slices replace the values of the captured fields in the state of
+ * the last point, the own stage's (systems::overlayFieldSlices with
+ * context.captured_fields and context.slice_texts), so that the point holds
+ * the captured fields as the converged operator sampled them, whatever was
+ * done to the end state after the solve.
  *
  * The capture is an argument, not the participant's, so that a caller may
  * pass any capture it holds.
@@ -437,7 +452,9 @@ public:
      * with @p phase): a pending capture still belongs to the system's mesh
      * (captureProvenanceMatches; std::logic_error(texts.stale_provenance)),
      * then attemptTimeLevel with the context's capability row and record
-     * name and the system's temporal order.  Then
+     * name and the system's temporal order, and the evaluation samples
+     * context.integration_source issues for the level at
+     * history.stepIndex() attached to it.  Then
      * std::logic_error(texts.level_unavailable) if no level resulted, and
      * systems::requireTimeLevelValueConsensus of the level with
      * texts.level_differs for each part.

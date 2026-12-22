@@ -958,6 +958,51 @@ TEST(SystemCollectivesMPI, TimeLevelValueConsensusNamesThePartThatDiffers)
     expect(parameter, words, "parameters");
 }
 
+// A level with evaluation samples (the start and end states of a first step)
+// agrees, after its parameters, the sample count and each sample's state time,
+// stage fraction and weight, in list order, under the parameter text; each is
+// planted on the last rank.  Every rank's level carries samples, as its issuer
+// gives them on every rank or on none.
+TEST(SystemCollectivesMPI, TimeLevelValueConsensusAgreesTheEvaluationSamples)
+{
+    namespace ts = svmp::FE::timestepping;
+    const auto comm = world();
+    const int size = worldSize();
+    const systems::TimeLevelValueConsensusTexts texts{.words = "words", .clock = "clock", .parameters = "parameters"};
+    const auto row = ts::test::issuedRow(ts::SchemeKind::BDF2);
+    auto level = ts::test::issuedEndpointLevel(ts::SchemeKind::BDF2, {.step = 1u, .attempt = 0u});
+    level.evaluation_samples = row.integration_source.samples(level, 0);
+    ASSERT_EQ(level.evaluation_samples.size(), 2u);
+    const std::array<std::uint64_t, 1> words{7u};
+    EXPECT_NO_THROW(systems::requireTimeLevelValueConsensus(level, words, comm, texts));
+    if (size < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    const bool last = worldRank() == size - 1;
+    const auto expect = [&](const systems::OperatorStageMeasurementMetadata& planted, const std::string& text) {
+        try {
+            systems::requireTimeLevelValueConsensus(planted, words, comm, texts);
+            ADD_FAILURE() << "expected " << text;
+        } catch (const std::runtime_error& error) {
+            EXPECT_EQ(std::string(error.what()), text);
+        }
+    };
+    auto count = level;
+    auto time = level;
+    auto fraction = level;
+    auto weight = level;
+    if (last) {
+        count.evaluation_samples.push_back(count.evaluation_samples.back());
+        time.evaluation_samples[0].state_time += 1.0e-3;
+        fraction.evaluation_samples[0].stage_fraction += 1.0e-3;
+        weight.evaluation_samples[1].weight += 1.0e-3;
+    }
+    expect(count, "parameters");
+    expect(time, "parameters");
+    expect(fraction, "parameters");
+    expect(weight, "parameters");
+}
+
 // The incidence fingerprint of a boundary marker set, bit for bit: the tag,
 // the marker count and, per marker in increasing order, the marker, its face
 // count and its sorted (face, parent cell) pairs.  On a quadrilateral the

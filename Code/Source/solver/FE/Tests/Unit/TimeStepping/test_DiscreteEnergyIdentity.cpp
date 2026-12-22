@@ -381,6 +381,32 @@ TEST(DiscreteEnergyIdentity, EndpointTrapezoidalLawReadsTheThetaStepWeights)
     }
 }
 
+// The two statements of where the starting theta step of a BDF2 run
+// evaluates its spatial terms agree: the integration source's two samples
+// have the time fractions of the step's energy law's two pairing terms, and
+// their weights are those terms' weights divided by the step, bit for bit
+// (both read the theta step's weight functions).  Every later step's level
+// carries no samples.
+TEST(DiscreteEnergyIdentity, TheStartingStepsSamplesAreItsEnergyLawsPairingTerms)
+{
+    const auto options = schemeOptions(SchemeKind::BDF2);
+    const auto source = stepIntegrationSource(options);
+    for (const double dt : {0.1, 0.05, 1.0}) {
+        SCOPED_TRACE(::testing::Message() << "dt = " << dt);
+        const auto law = energyLawForStep(options, 0, dt, dt);
+        const auto level = endpointTimeLevel(operatorStageCapabilities(options, 1), operatorStageRecordName(options), 1,
+                                             1u, 0u, 0.0, dt, dt);
+        const auto samples = source.samples(level, 0);
+        ASSERT_EQ(samples.size(), law.pairing.size());
+        for (std::size_t k = 0; k < samples.size(); ++k) {
+            SCOPED_TRACE(k);
+            EXPECT_EQ(bits(samples[k].stage_fraction), bits(law.pairing[k].time_fraction));
+            EXPECT_EQ(bits(samples[k].weight), bits(law.pairing[k].weight / Real{dt}));
+        }
+        EXPECT_TRUE(source.samples(level, 1).empty());
+    }
+}
+
 TEST(DiscreteEnergyIdentity, BackwardEulerHoldsOnTheTimeLoopSequence)
 {
 #if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN

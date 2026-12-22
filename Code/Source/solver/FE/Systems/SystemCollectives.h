@@ -610,8 +610,11 @@ struct TimeLevelValueConsensusTexts {
  * (texts.words); requireCoefficientWordConsensus of the state time and the
  * stage fraction (texts.clock); then of each integrator parameter value in
  * the level's order (texts.parameters).  The parameter values are agreed only
- * after their count, so every rank runs the same reductions.  Reads no
- * parameter by name and allocates nothing.
+ * after their count, so every rank runs the same reductions.  A level with
+ * evaluation samples then agrees their count and, per sample in list order,
+ * its state time, stage fraction and weight (texts.parameters); its issuer
+ * gives it samples on every rank or on none.  Reads no parameter by name and
+ * allocates nothing.
  */
 void requireTimeLevelValueConsensus(
     const OperatorStageMeasurementMetadata& level,
