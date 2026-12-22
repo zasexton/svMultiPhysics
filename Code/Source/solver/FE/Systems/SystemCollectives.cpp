@@ -359,6 +359,22 @@ void requireWordConsensus(
   }
 }
 
+void requireTimeLevelValueConsensus(
+    const OperatorStageMeasurementMetadata& level,
+    std::span<const std::uint64_t> leading_words,
+    const CollectiveCommunicator& comm,
+    const TimeLevelValueConsensusTexts& texts)
+{
+  requireWordConsensus(leading_words, comm, texts.words);
+  const auto parameter_count = static_cast<std::uint64_t>(level.integrator_parameters.size());
+  requireWordConsensus(std::span<const std::uint64_t>(&parameter_count, 1u), comm, texts.words);
+  const std::array<Real, 2> clock{level.state_time, level.stage_fraction};
+  requireCoefficientWordConsensus(clock, comm, texts.clock);
+  for (const auto& parameter : level.integrator_parameters) {
+    requireCoefficientWordConsensus(std::span<const Real>(&parameter.second, 1u), comm, texts.parameters);
+  }
+}
+
 void requireCollectiveDeclarationCoverage(
     std::span<const DeclarationWords> declarations,
     std::size_t selected_count,

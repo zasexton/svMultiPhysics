@@ -94,9 +94,6 @@ ContactStageParticipant::resolveTimeLevelCollectively(
     std::string_view phase)
 {
   std::optional<svmp::FE::systems::OperatorStageMeasurementMetadata> resolved;
-  // The values of the level agreement below: state time, stage fraction and
-  // each parameter in issue order, built inside the phase.
-  std::vector<svmp::FE::Real> level_values;
   std::exception_ptr local_failure;
   try {
     if (pendingCapture().has_value() &&
@@ -112,12 +109,6 @@ ContactStageParticipant::resolveTimeLevelCollectively(
         sim.fe_system->temporalOrder(),
         history,
         expected_attempt_index);
-    if (resolved.has_value()) {
-      level_values = {resolved->state_time, resolved->stage_fraction};
-      for (const auto& [name, value] : resolved->integrator_parameters) {
-        level_values.push_back(value);
-      }
-    }
   } catch (...) {
     local_failure = std::current_exception();
   }
@@ -128,17 +119,13 @@ ContactStageParticipant::resolveTimeLevelCollectively(
         "[svMultiPhysics::Application] Contact-stage temporal "
         "coordinates remained unavailable after collective validation.");
   }
-  // Every rank holds the same level: the same parameter count first, so the
-  // per-parameter agreements run equally often on every rank.
+  // Every rank holds the same level.
   constexpr std::string_view provenance_text =
       "[svMultiPhysics::Application] Contact-stage temporal "
       "provenance differs across the active FE communicator.";
-  const std::uint64_t parameter_count = resolved->integrator_parameters.size();
-  svmp::FE::systems::requireWordConsensus(
-      std::span<const std::uint64_t>(&parameter_count, 1u), active_comm,
-      provenance_text);
-  svmp::FE::systems::requireCoefficientWordConsensus(
-      level_values, active_comm, provenance_text);
+  svmp::FE::systems::requireTimeLevelValueConsensus(
+      *resolved, {}, active_comm,
+      {.words = provenance_text, .clock = provenance_text, .parameters = provenance_text});
   return *resolved;
 }
 

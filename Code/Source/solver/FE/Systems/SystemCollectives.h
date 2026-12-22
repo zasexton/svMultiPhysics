@@ -593,6 +593,32 @@ void requireFieldSliceSnapshotConsensus(
     const CollectiveCommunicator& comm,
     const FieldSliceTexts& texts);
 
+/// The texts of requireTimeLevelValueConsensus: data of the caller; each
+/// refusal throws std::runtime_error with its text.
+struct TimeLevelValueConsensusTexts {
+    std::string_view words;       ///< a leading word or the parameter count differs
+    std::string_view clock;       ///< the state time or the stage fraction differs
+    std::string_view parameters;  ///< an integrator parameter value differs
+};
+
+/**
+ * @brief Every rank holds the same issued @p level and the same
+ * @p leading_words (collective).
+ *
+ * In order, one minimum and maximum per value: requireWordConsensus of
+ * @p leading_words, then of the level's integrator parameter count
+ * (texts.words); requireCoefficientWordConsensus of the state time and the
+ * stage fraction (texts.clock); then of each integrator parameter value in
+ * the level's order (texts.parameters).  The parameter values are agreed only
+ * after their count, so every rank runs the same reductions.  Reads no
+ * parameter by name and allocates nothing.
+ */
+void requireTimeLevelValueConsensus(
+    const OperatorStageMeasurementMetadata& level,
+    std::span<const std::uint64_t> leading_words,
+    const CollectiveCommunicator& comm,
+    const TimeLevelValueConsensusTexts& texts);
+
 /**
  * @brief Rank-local revision of an algebraic state: the byte-wise word digest
  * (kBytesShortBasis) of its length and of the bit patterns of its values, in

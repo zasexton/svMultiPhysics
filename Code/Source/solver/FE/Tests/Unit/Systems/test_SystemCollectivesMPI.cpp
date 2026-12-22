@@ -902,6 +902,62 @@ TEST(SystemCollectivesMPI, DeclarationCoverageNamesTheFirstCheckThatDiffers)
     expect(two, last ? 2u : 1u, "selected");
 }
 
+// The agreement of an issued time level and the caller's leading words, each
+// part with its text: a leading word, the parameter count, the state time,
+// the stage fraction and one parameter value planted on the last rank.  An
+// equal level agrees, -0 and +0 included, and so does an endpoint level
+// without parameters.
+TEST(SystemCollectivesMPI, TimeLevelValueConsensusNamesThePartThatDiffers)
+{
+    namespace ts = svmp::FE::timestepping;
+    const auto comm = world();
+    const int rank = worldRank();
+    const int size = worldSize();
+    const systems::TimeLevelValueConsensusTexts texts{.words = "words", .clock = "clock", .parameters = "parameters"};
+    const auto level = ts::test::issuedParameterLevel(0.5, {.step = 2u, .attempt = 1u, .start = 0.2, .end = 0.3, .dt = 0.1});
+    ASSERT_FALSE(level.integrator_parameters.empty());
+    const std::array<std::uint64_t, 3> words{7u, 8u, 9u};
+    EXPECT_NO_THROW(systems::requireTimeLevelValueConsensus(level, words, comm, texts));
+    EXPECT_NO_THROW(systems::requireTimeLevelValueConsensus(level, {}, comm, texts));
+    auto signed_zero = level;
+    signed_zero.stage_fraction = rank == 0 ? 0.0 : -0.0;
+    EXPECT_NO_THROW(systems::requireTimeLevelValueConsensus(signed_zero, words, comm, texts));
+    EXPECT_NO_THROW(systems::requireTimeLevelValueConsensus(
+        ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, {.step = 2u, .attempt = 1u}), words, comm, texts));
+    if (size < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    const bool last = rank == size - 1;
+    const auto expect = [&](const systems::OperatorStageMeasurementMetadata& planted,
+                            std::span<const std::uint64_t> leading, const std::string& text) {
+        try {
+            systems::requireTimeLevelValueConsensus(planted, leading, comm, texts);
+            ADD_FAILURE() << "expected " << text;
+        } catch (const std::runtime_error& error) {
+            EXPECT_EQ(std::string(error.what()), text);
+        }
+    };
+    auto leading = words;
+    if (last) {
+        leading[2] += 1u;
+    }
+    expect(level, leading, "words");
+    auto count = level;
+    auto time = level;
+    auto fraction = level;
+    auto parameter = level;
+    if (last) {
+        count.integrator_parameters.pop_back();
+        time.state_time += 1.0e-3;
+        fraction.stage_fraction += 1.0e-3;
+        parameter.integrator_parameters.back().second += 1.0e-3;
+    }
+    expect(count, words, "words");
+    expect(time, words, "clock");
+    expect(fraction, words, "clock");
+    expect(parameter, words, "parameters");
+}
+
 // The incidence fingerprint of a boundary marker set, bit for bit: the tag,
 // the marker count and, per marker in increasing order, the marker, its face
 // count and its sorted (face, parent cell) pairs.  On a quadrilateral the

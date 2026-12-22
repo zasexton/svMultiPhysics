@@ -3317,34 +3317,21 @@ resolveLevelSetWallAwareMaintenanceContext(
       }
       const auto& stage_level = accepted_dynamic_stage->stage_level;
       const auto stage_comm = feCollectiveCommunicator(comm);
-      // The texts and lists of the agreements below are built before the
-      // first of them, so no rank allocates between two of them.
+      // The texts of the agreements below are built before the first of
+      // them, so no rank allocates between two of them.
       const std::string stage_text =
           "[svMultiPhysics::Application] Wall-aware level-set maintenance received different accepted dynamic stages across ranks for interface marker " +
           std::to_string(interface_marker) + ".";
       const std::string parameter_text =
           "[svMultiPhysics::Application] Wall-aware level-set maintenance received different generalized-alpha contact-stage parameters across ranks for interface marker " +
           std::to_string(interface_marker) + ".";
-      std::vector<svmp::FE::Real> stage_parameters;
-      for (const auto& parameter : stage_level.integrator_parameters) {
-        stage_parameters.push_back(parameter.second);
-      }
-      const std::array<std::uint64_t, 4> stage_words{
+      const std::array<std::uint64_t, 3> stage_words{
           accepted_dynamic_stage->stage_state_revision,
           accepted_dynamic_stage->previous_state_revision,
-          accepted_dynamic_stage->endpoint_state_revision,
-          static_cast<std::uint64_t>(
-              stage_level.integrator_parameters.size())};
-      svmp::FE::systems::requireWordConsensus(stage_words, stage_comm, stage_text);
-      const std::array<svmp::FE::Real, 2> stage_clock{
-          stage_level.state_time, stage_level.stage_fraction};
-      svmp::FE::systems::requireCoefficientWordConsensus(
-          stage_clock, stage_comm, stage_text);
-      // Every rank holds the same number of integrator parameters, so each
-      // value is agreed in list order with the same collectives on every
-      // rank.
-      svmp::FE::systems::requireCoefficientWordConsensus(
-          stage_parameters, stage_comm, parameter_text);
+          accepted_dynamic_stage->endpoint_state_revision};
+      svmp::FE::systems::requireTimeLevelValueConsensus(
+          stage_level, stage_words, stage_comm,
+          {.words = stage_text, .clock = stage_text, .parameters = parameter_text});
       if (!dynamic_stage_initialized) {
         resolved.stage =
             static_cast<const svmp::FE::systems::AcceptedStageProvenance&>(
