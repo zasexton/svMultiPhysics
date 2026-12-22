@@ -215,6 +215,30 @@ TEST(LevelSetMaintenanceWorkLedger, RowsMustChainAndValuesMustCloseTheirIdentiti
     EXPECT_DOUBLE_EQ(ledger.acceptedAttempts().front().numerical_work, 0.25);
 }
 
+TEST(LevelSetMaintenanceWorkLedger, ValuesAcceptAnOverflowedIdentitySum)
+{
+    // Every operand of each identity is finite, but the sum it is compared
+    // with overflows: the total potential's (surface + Young wall) + volume
+    // constraint, and the modeled stored energy's ((kinetic + gravitational) +
+    // surface) + Young wall.  Each value is accepted.
+    auto overflowed_total = functionalValue(1e308, 701u, 407, 1e308, 1e308);
+    overflowed_total.volume_constraint_potential = 0.0;
+    auto overflowed_owner = ownerValue(0.0, 703u, 1e308, 0.0, 409, 1e308, -1e308);
+    overflowed_owner.modeled_stored_energy = 1e308;
+
+    LevelSetMaintenanceWorkLedger ledger;
+    ledger.beginTransaction(transaction(121u));
+    ledger.stageRow(Substage::Reinitialization, 2001u, 2002u, {overflowed_total}, {overflowed_total});
+    ledger.commitTransaction();
+    ledger.beginTransaction(transaction(122u));
+    ledger.stageRow(Substage::Reinitialization, 2002u, 2003u, {overflowed_owner}, {overflowed_owner});
+    ASSERT_EQ(ledger.trialRows().size(), 1u);
+    ASSERT_TRUE(ledger.trialRows().front().modeled_energy_numerical_work.has_value());
+    EXPECT_EQ(*ledger.trialRows().front().modeled_energy_numerical_work, 0.0);
+    ledger.commitTransaction();
+    EXPECT_EQ(ledger.acceptedRows().size(), 2u);
+}
+
 TEST(LevelSetMaintenanceWorkLedger, ModeledEnergyCountsOneActiveVolumeOwnerAcrossInterfaces)
 {
     LevelSetMaintenanceWorkLedger ledger;
