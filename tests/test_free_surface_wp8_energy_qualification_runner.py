@@ -304,8 +304,13 @@ def test_wp8_production_source_contract_is_fail_closed(tmp_path):
             "selection.generalized_alpha_rho_inf = 0.5;",
         ),
         "resolver-binding": (
-            "contact_stage.resolveTimeLevelCollectively(",
-            "contact_stage.resolveTimeLevel(",
+            "contact_stage.agreedAttemptTimeLevel(",
+            "contact_stage.attemptTimeLevel(",
+        ),
+        "nominal-context-capabilities": (
+            "free_surface_step_context.transient_scheme.stage_capabilities,",
+            "svmp::FE::timestepping::operatorStageCapabilities("
+            "svmp::FE::timestepping::TimeLoopOptions{}),",
         ),
         "unsupported-scheme-diagnostic": (
             "currently supports backward Euler, BDF2, VSVO BDF, and "
@@ -447,12 +452,12 @@ def test_wp8_production_source_contract_is_fail_closed(tmp_path):
     (collective_path, collective_definition) = (
         runner._isolate_production_definition(
             runner.COLLECTIVE_CONTACT_STAGE_TIME_LEVEL_RESOLVER,
-            "resolveTimeLevelCollectively",
+            "agreedAttemptTimeLevel",
             "collective contact stage time-level resolver",
         )
     )
     collective_source = collective_path.read_text(encoding="utf-8")
-    anchor = "        transient_scheme.stage_capabilities,\n"
+    anchor = "            context_.stage_capabilities,\n"
     participant_mutations = {
         "nominal-stage": (
             anchor,

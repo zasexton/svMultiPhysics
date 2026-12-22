@@ -530,15 +530,16 @@ def _isolate_production_definition(
 
 # The contact stage of an attempt is the time level the integrator issued for
 # it: FE's attempt-stage participant maps FE's attempt resolution to its
-# texts (AttemptStageParticipant::attemptTimeLevel), and the contact-stage
-# step participant, derived from it, applies it with the run's own
-# capabilities.
+# texts (AttemptStageParticipant::attemptTimeLevel), and its agreed resolver
+# (AttemptStageParticipant::agreedAttemptTimeLevel) applies it with the run's
+# own capability row and record name, which the driver hands to the
+# participant's context from the run's integrator.
 CONTACT_STAGE_TIME_LEVEL_RESOLVER = re.compile(
     r"\b(?:\w+::)*OperatorStageMeasurementMetadata\s+"
     r"(?:\w+::)*attemptTimeLevel\s*\("
 )
 COLLECTIVE_CONTACT_STAGE_TIME_LEVEL_RESOLVER = re.compile(
-    r"\b(?:\w+::)*resolveTimeLevelCollectively\s*\("
+    r"\b(?:\w+::)*agreedAttemptTimeLevel\s*\("
 )
 # FE/TimeStepping: the time level of an attempt, the membership of a captured
 # level in an attempt, and what each integrator certifies about its stages.
@@ -896,28 +897,38 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
         ),
         "resolved prospective and final contact stages",
     )
-    # Both contact-stage sites resolve through the collective resolver of
-    # the contact-stage step participant, which applies the resolver above
-    # with the capabilities of the run's actual integrator.
+    # Both contact-stage sites resolve through the agreed resolver of the
+    # contact stage's attempt-stage participant, which applies the resolver
+    # above with the capability row and record name of its context; the
+    # driver fills them from the run's actual integrator.
     _, collective_resolver = _isolate_production_definition(
         COLLECTIVE_CONTACT_STAGE_TIME_LEVEL_RESOLVER,
-        "resolveTimeLevelCollectively",
+        "agreedAttemptTimeLevel",
         "collective contact stage time-level resolver",
     )
     _require_tokens_in_order(
         collective_resolver,
         (
             "attemptTimeLevel(",
-            "transient_scheme.stage_capabilities,",
-            "transient_scheme.stage_record_name,",
+            "context_.stage_capabilities,",
+            "context_.stage_record_name,",
         ),
         "collective resolution of the actual scheme's contact stage",
     )
     _require_tokens_in_order(
         transient,
         (
+            "svmp::FE::level_set::stageCaptureContext(",
+            "free_surface_step_context.transient_scheme.stage_capabilities,",
+            "free_surface_step_context.transient_scheme.stage_record_name,",
+        ),
+        "contact-stage capture context from the actual scheme",
+    )
+    _require_tokens_in_order(
+        transient,
+        (
             "const auto resolve_contact_stage_time_level_collectively =",
-            "resolveTimeLevelCollectively(",
+            "agreedAttemptTimeLevel(",
         ),
         "contact-stage sites bound to the collective resolver",
     )

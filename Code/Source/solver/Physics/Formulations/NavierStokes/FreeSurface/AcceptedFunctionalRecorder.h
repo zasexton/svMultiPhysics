@@ -167,8 +167,8 @@ recordAcceptedFunctionals(
     FE::Real dt,
     std::uint64_t pre_maintenance_endpoint_state_revision,
     std::uint64_t state_revision,
-    std::span<const FE::level_set::AcceptedInterfaceStage>
-        contact_stages = {},
+    std::span<const FE::level_set::FunctionalGroupRecord>
+        stage_records = {},
     std::span<const FE::Real> accepted_solution = {},
     std::span<const FE::Real> backward_euler_previous_solution = {},
     std::optional<std::uint64_t> accepted_extension_map_revision =

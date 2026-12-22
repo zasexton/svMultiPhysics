@@ -29,7 +29,6 @@
 #include "FE/Constraints/AffineConstraints.h"
 #include "FE/Dofs/EntityDofMap.h"
 #include "FE/LevelSet/LevelSetCutTopology.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/ContactStageParticipant.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
@@ -86,7 +85,6 @@
 #include "FE/TimeStepping/FieldRepairPublication.h"
 #include "FE/TimeStepping/GeneratedState.h"
 #include "FE/TimeStepping/MeshNormalStageParticipant.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/ContactOperatorStageCapture.h"
 #include "FE/Analysis/ConstraintRangeCertificate.h"
 #include "FE/TimeStepping/NewtonSolver.h"
 #include "FE/TimeStepping/OverlappingFieldInitialization.h"
@@ -2701,7 +2699,6 @@ void requireCollectivePhasePreparation(
 // observables (FE/Interfaces/ContactLineStageObservables.h), the accepted
 // wall-contact cells (FE/LevelSet/Maintenance/LevelSetWallAwareMaintenance.h)
 // and the step participant (FE/LevelSet/LevelSetContactStageParticipant.h).
-using svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactWallBoundaryFingerprint;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateAcceptedFreeSurfaceContactStages;
 using svmp::FE::level_set::makeAcceptedSnapshotContactConstraint;
 using svmp::FE::level_set::canonicalizeAcceptedContactConstraints;
@@ -3134,7 +3131,7 @@ resolveLevelSetWallAwareMaintenanceContext(
     svmp::FE::timestepping::TimeHistory& history,
     svmp::FE::FieldId level_set_field,
     svmp::FE::Real endpoint_time,
-    std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
+    std::span<const svmp::FE::level_set::FunctionalGroupRecord>
         accepted_contact_stages,
     std::span<const svmp::FE::level_set::LevelSetContactCellConstraint>
         accepted_contact_stage_constraints)
@@ -3218,8 +3215,17 @@ resolveLevelSetWallAwareMaintenanceContext(
     return resolved;
   }
 
+  // The own stage of each stage-only record that carries a stage, in record
+  // order.
+  std::vector<const svmp::FE::level_set::AcceptedInterfaceStage*>
+      accepted_own_stages;
+  for (const auto& stage_record : accepted_contact_stages) {
+    if (const auto* own_stage = svmp::FE::level_set::ownStage(stage_record)) {
+      accepted_own_stages.push_back(own_stage);
+    }
+  }
   const double local_stage_count =
-      static_cast<double>(accepted_contact_stages.size());
+      static_cast<double>(accepted_own_stages.size());
   if (globalMinDouble(local_stage_count, comm) !=
       globalMaxDouble(local_stage_count, comm)) {
     throw std::runtime_error(
@@ -3230,10 +3236,10 @@ resolveLevelSetWallAwareMaintenanceContext(
       const svmp::FE::level_set::AcceptedInterfaceStage*>
       stage_by_interface;
   bool local_stage_map_valid = true;
-  for (const auto& stage : accepted_contact_stages) {
-    const int marker = stage.geometry_revision.interface_marker;
+  for (const auto* stage : accepted_own_stages) {
+    const int marker = stage->geometry_revision.interface_marker;
     local_stage_map_valid =
-        marker >= 0 && stage_by_interface.emplace(marker, &stage).second &&
+        marker >= 0 && stage_by_interface.emplace(marker, stage).second &&
         local_stage_map_valid;
   }
   if (globalMinDouble(local_stage_map_valid ? 1.0 : 0.0, comm) != 1.0) {
@@ -3448,14 +3454,6 @@ bool applyLevelSetMaintenance(
     application::core::SimulationComponents& sim,
     svmp::FE::timestepping::TimeHistory& history,
     std::vector<LevelSetMaintenanceRequest>& requests,
-    // The accepted contact-stage inputs fed the retired projection
-    // reinitialization (decision D47); the slots stay while the driver keeps
-    // its call sites.
-    std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
-        /*accepted_contact_stages*/ = {},
-    std::span<const svmp::FE::level_set::LevelSetContactCellConstraint>
-        /*accepted_contact_stage_constraints*/ = {},
-    std::span<const svmp::FE::Real> /*accepted_contact_stage_solution*/ = {},
     const LevelSetMaintenanceCandidateValidator& validate_candidate = {},
     const LevelSetMaintenanceStageObserver& observe_stage = {},
     std::vector<svmp::FE::LogRecord>* deferred_commit_logs = nullptr,
@@ -4210,10 +4208,12 @@ const char* levelSetMaintenancePublicationStateName(
 // the contact-stage builder below.
 using svmp::FE::level_set::ConservativePhaseCandidateResult;
 using svmp::FE::level_set::ConservativePhaseCandidateStageSnapshot;
+// The contact stages of a candidate: one stage-only record per functional
+// group declaration and the evidence they were evaluated from
+// (FE/LevelSet/AcceptedInterfaceRecords.h).
 struct ConservativePhaseContactStageCandidate {
-  std::vector<svmp::FE::level_set::AcceptedInterfaceStage> stages{};
-  std::vector<svmp::FE::level_set::LevelSetContactCellConstraint> constraints{};
-  std::vector<svmp::FE::Real> stage_solution{};
+  std::vector<svmp::FE::level_set::FunctionalGroupRecord> records{};
+  svmp::FE::level_set::PendingStageEvidence evidence{};
 };
 using svmp::FE::level_set::ConservativePhaseFixedGraphBinding;
 using svmp::FE::level_set::ConservativePhaseGeometryReconciliationResult;
@@ -4267,8 +4267,8 @@ buildAcceptedFreeSurfaceContactStageCandidate(
     std::span<const svmp::FE::Real> previous_solution,
     std::span<const svmp::FE::Real> endpoint_solution,
     LevelSetMaintenanceGeometryTransaction* active_transaction,
-    const svmp::FE::timestepping::AttemptStageSnapshot*
-        exact_operator_stage_observation = nullptr)
+    const svmp::FE::timestepping::AttemptStageContext& capture_context,
+    const std::optional<svmp::FE::timestepping::AttemptStageSnapshot>& capture)
 {
   const auto comm = activeFESystemCommunicator(*sim.fe_system);
   ConservativePhaseContactStageCandidate contact_stage;
@@ -4290,54 +4290,12 @@ buildAcceptedFreeSurfaceContactStageCandidate(
       throw std::logic_error(
           "[svMultiPhysics::Application] Contact-stage reconstruction received an inactive geometry transaction.");
     }
-    if (endpoint_solution.size() != previous_solution.size()) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Contact-stage reconstruction requires equal endpoint and previous solution layouts.");
-    }
-    contact_stage.stage_solution.assign(
-        endpoint_solution.size(), svmp::FE::Real{0.0});
-    svmp::FE::timestepping::operatorStageStateAtStage(
-        stage_level, previous_solution, endpoint_solution,
-        contact_stage.stage_solution);
-    if (!stage_level.integrator_parameters.empty() !=
-        (exact_operator_stage_observation != nullptr)) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] First-order generalized-alpha "
-          "contact-stage construction requires its exact operator-stage "
-          "field snapshot.");
-    }
-    if (exact_operator_stage_observation != nullptr) {
-      const auto& observation = *exact_operator_stage_observation;
-      const auto& captured_level = observation.time_level;
-      if (captured_level.integrator_parameters !=
-              stage_level.integrator_parameters ||
-          !svmp::FE::systems::finiteValuesAgree(
-              captured_level.state_time, stage_level.state_time,
-              svmp::FE::Real{512.0}) ||
-          !svmp::FE::systems::finiteValuesAgree(
-              captured_level.stage_fraction, stage_level.stage_fraction,
-              svmp::FE::Real{512.0}) ||
-          !svmp::FE::timestepping::attemptStageProvenanceMatches(
-              observation,
-              sim.fe_system->meshAccess(),
-              [&mesh = sim.fe_system->meshAccess(),
-               declarations = svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations()] {
-                return dynamicContactWallBoundaryFingerprint(mesh, declarations);
-              })) {
-        throw std::runtime_error(
-            "[svMultiPhysics::Application] Exact generalized-alpha "
-            "operator-stage base-mesh or contact-wall snapshot is stale "
-            "for contact-stage "
-            "construction.");
-      }
-      svmp::FE::systems::overlayFieldSlices(
-          *sim.fe_system,
-          svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageFields(
-              svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations()),
-          observation.slices,
-          contact_stage.stage_solution,
-          svmp::Physics::formulations::navier_stokes::free_surface::kDynamicContactStageSliceTexts);
-    }
+    // The state at the level's stage, checked against and overlaid with the
+    // capture of the attempt's operator stage (FE/TimeStepping).
+    contact_stage.evidence.stage_states =
+        svmp::FE::timestepping::attemptStageStatesAtLevel(
+            stage_level, capture, previous_solution, endpoint_solution,
+            capture_context);
   } catch (...) {
     local_preparation_failure = std::current_exception();
   }
@@ -4345,22 +4303,8 @@ buildAcceptedFreeSurfaceContactStageCandidate(
       local_preparation_failure,
       comm,
       "accepted_contact_stage_geometry_refresh");
-  const auto [minimum_exact_stage_present,
-              maximum_exact_stage_present] =
-      globalMinMaxUint64(
-          exact_operator_stage_observation != nullptr ? 1u : 0u, comm);
-  if (minimum_exact_stage_present != maximum_exact_stage_present) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Exact generalized-alpha "
-        "operator-stage snapshot presence differs across the FE "
-        "communicator.");
-  }
-  if (exact_operator_stage_observation != nullptr) {
-    svmp::FE::systems::requireFieldSliceSnapshotConsensus(
-        exact_operator_stage_observation->time_level,
-        exact_operator_stage_observation->slices, comm,
-        svmp::Physics::formulations::navier_stokes::free_surface::kDynamicContactStageSliceTexts);
-  }
+  svmp::FE::timestepping::requireAttemptStageCaptureConsensus(
+      capture, capture_context);
 
   std::exception_ptr local_transaction_begin_failure;
   try {
@@ -4381,24 +4325,26 @@ buildAcceptedFreeSurfaceContactStageCandidate(
 
   std::exception_ptr local_stage_failure;
   try {
-    (void)active_transaction->refresh(
-        params,
-        std::span<const svmp::FE::Real>(
-            contact_stage.stage_solution.data(),
-            contact_stage.stage_solution.size()));
-    contact_stage.stages = evaluateAcceptedFreeSurfaceContactStages(
+    // The level's own stage is the last evaluation point.
+    const std::span<const svmp::FE::Real> stage_solution(
+        contact_stage.evidence.stage_states.back().state);
+    (void)active_transaction->refresh(params, stage_solution);
+    const auto declarations =
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
+    auto stages = evaluateAcceptedFreeSurfaceContactStages(
         *sim.fe_system,
-        svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
+        declarations,
         stage_level,
         step_length,
         previous_state_revision,
         endpoint_state_revision,
-        contact_stage.stage_solution);
-    contact_stage.constraints =
+        stage_solution);
+    contact_stage.evidence.boundary_constraints =
         captureAcceptedContactStageWallConstraints(
-            *sim.fe_system,
-            svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
-            contact_stage.stages);
+            *sim.fe_system, declarations, stages);
+    contact_stage.records = svmp::FE::level_set::stageOnlyRecords(
+        declarations, std::move(stages));
+    contact_stage.evidence.endpoint_state_revision = endpoint_state_revision;
   } catch (...) {
     local_stage_failure = std::current_exception();
   }
@@ -4563,8 +4509,8 @@ conservativePhaseWorkflowHost(
                    history,
                    level_set_field,
                    endpoint_time,
-                   stage.stages,
-                   stage.constraints)
+                   stage.records,
+                   stage.evidence.boundary_constraints)
             .local_constraints;
       };
   return host;
@@ -7235,17 +7181,20 @@ void ApplicationDriver::runSteadyState(SimulationComponents& sim, const Paramete
             steady_solution, steady_comm);
     // A steady solve is no attempt's stage: its level is the endpoint level
     // of the solve time.
-    const auto steady_contact_stages =
+    const auto steady_declarations =
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
+    const auto steady_contact_stages = svmp::FE::level_set::stageOnlyRecords(
+        steady_declarations,
         evaluateAcceptedFreeSurfaceContactStages(
             *sim.fe_system,
-            svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
+            steady_declarations,
             svmp::FE::timestepping::endpointTimeLevel(
                 static_cast<svmp::FE::Real>(solve_time)),
             sim.time_history->dt(),
             steady_state_revision,
             steady_state_revision,
             std::span<const svmp::FE::Real>(
-                steady_solution.data(), steady_solution.size()));
+                steady_solution.data(), steady_solution.size())));
     (void)recordAcceptedFunctionals(
         sim,
         /*accepted_step=*/1u,
@@ -7982,30 +7931,28 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       energy.evaluate_free_surface_residual_work;
   const std::uint64_t& free_surface_energy_attempt =
       energy.free_surface_energy_attempt;
-  // Accepted contact stages: FE step participant
-  // (FE/LevelSet/LevelSetContactStageParticipant.h).
+  // Accepted contact stages: FE's attempt-stage participant
+  // (FE/TimeStepping/StepParticipants.h) with the capture context of the
+  // declared functional groups; their pending stages are the functional group
+  // store's (FE/LevelSet/AcceptedInterfaceRecords.h).
   const auto contact_stage_participant =
-      std::make_shared<svmp::Physics::formulations::navier_stokes::free_surface::ContactStageParticipant>(
-          free_surface_step_context,
-          has_dynamic_contact_stage,
-          free_surface_declarations,
-          fitted_ale_operator_stage_state_size);
+      std::make_shared<svmp::FE::timestepping::AttemptStageParticipant>(
+          svmp::FE::level_set::stageCaptureContext(
+              *sim.fe_system,
+              free_surface_step_context.active_comm,
+              has_dynamic_contact_stage,
+              free_surface_step_context.transient_scheme.stage_capabilities,
+              free_surface_step_context.transient_scheme.stage_record_name,
+              free_surface_declarations,
+              fitted_ale_operator_stage_state_size));
   auto& contact_stage = *contact_stage_participant;
-  const bool capture_dynamic_contact_operator_stage = contact_stage.armed();
   const int& dynamic_contact_solve_attempt_index =
       contact_stage.attemptIndex();
-  auto& pending_contact_stages = contact_stage.pending_contact_stages;
-  auto& pending_contact_stage_constraints =
-      contact_stage.pending_contact_stage_constraints;
-  auto& pending_contact_stage_solution =
-      contact_stage.pending_contact_stage_solution;
-  auto& pending_contact_stage_endpoint_algebraic_revision =
-      contact_stage.pending_contact_stage_endpoint_algebraic_revision;
   const auto resolve_contact_stage_time_level_collectively =
       [&](const svmp::FE::timestepping::TimeHistory& history,
           int expected_attempt_index,
           std::string_view phase) {
-        return contact_stage.resolveTimeLevelCollectively(
+        return contact_stage.agreedAttemptTimeLevel(
             history, expected_attempt_index, phase);
       };
   const bool track_transient_cut_topology =
@@ -8203,7 +8150,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   bool pending_phase_ledger_transaction_inactive{false};
   svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceWorkMark pending_phase_work_mark{};
   const auto clear_pending_contact_provenance = [&] {
-    contact_stage.clearPendingProvenance();
+    if (has_dynamic_contact_stage) {
+      svmp::FE::level_set::functionalGroupHistory(*sim.fe_system)
+          .discardPendingStages();
+    }
     energy.clearPendingAccount();
   };
   const auto reject_pending_phase_work = [&] {
@@ -8439,10 +8389,6 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     collectiveLevelSetMaintenanceAlgebraicRevision(
                         endpoint_solution,
                         velocity_extension_artifact_comm);
-                const auto* exact_operator_stage_observation =
-                    !stage_level.integrator_parameters.empty()
-                        ? &contact_stage.pendingCapture().value()
-                        : nullptr;
                 return buildAcceptedFreeSurfaceContactStageCandidate(
                     sim,
                     params,
@@ -8456,7 +8402,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     previous_solution,
                     endpoint_solution,
                     active_transaction,
-                    exact_operator_stage_observation);
+                    contact_stage.context(),
+                    contact_stage.pendingCapture());
               };
           ConservativePhaseContactStageBuilder contact_stage_builder;
           if (has_dynamic_contact_stage) {
@@ -8637,11 +8584,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     h,
                     dynamic_contact_solve_attempt_index,
                     "final_candidate_contact_stage_temporal_provenance");
-            const auto* exact_operator_stage_observation =
-                !stage_level.integrator_parameters.empty()
-                    ? &contact_stage.pendingCapture().value()
-                    : nullptr;
-            auto contact_stage =
+            auto candidate =
                 buildAcceptedFreeSurfaceContactStageCandidate(
                     sim,
                     params,
@@ -8656,26 +8599,14 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     endpoint_solution,
                     driverGeometryTransaction(
                         pending_phase_candidate.geometry_transaction.get()),
-                    exact_operator_stage_observation);
-            std::exception_ptr local_stage_storage_failure;
-            try {
-              pending_contact_stages =
-                  std::move(contact_stage.stages);
-              pending_contact_stage_constraints =
-                  std::move(contact_stage.constraints);
-              pending_contact_stage_solution =
-                  std::move(contact_stage.stage_solution);
-              pending_contact_stage_endpoint_algebraic_revision =
-                  endpoint_state_revision;
-            } catch (...) {
-              local_stage_storage_failure =
-                  std::current_exception();
-            }
-            requireCollectivePhasePreparation(
-                local_stage_storage_failure,
-                velocity_extension_artifact_comm,
-                "final_candidate_cut_context_refresh");
-            contact_stage_participant->clearPendingCapture();
+                    contact_stage.context(),
+                    contact_stage.pendingCapture());
+            svmp::FE::level_set::functionalGroupHistory(*sim.fe_system)
+                .stagePendingStages(
+                    std::move(candidate.records),
+                    std::move(candidate.evidence),
+                    velocity_extension_artifact_comm);
+            contact_stage.clearPendingCapture();
           }
 
           // The reinstall window of the endpoint/contact-stage geometry ends
@@ -8745,19 +8676,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       [&](svmp::FE::timestepping::TimeHistory& h) {
         energy.requireStagedResidualWorkAtCommitReady(
             h, step_acceptance_attempt);
-        if (capture_dynamic_contact_operator_stage) {
-          const auto [minimum_pending_stage, maximum_pending_stage] =
-              globalMinMaxUint64(
-                  contact_stage.pendingCapture().has_value() ? 1u : 0u,
-                  velocity_extension_artifact_comm);
-          if (minimum_pending_stage != maximum_pending_stage ||
-              maximum_pending_stage != 0u) {
-            throw std::logic_error(
-                "[svMultiPhysics::Application] Dynamic-contact generalized-"
-                "alpha provenance reached commit-ready without one-shot "
-                "consumption.");
-          }
-        }
+        contact_stage.requireCaptureConsumed();
         if (has_conservative_phase) {
           const auto [minimum_pending_stage, maximum_pending_stage] =
               globalMinMaxUint64(
@@ -9090,7 +9009,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     energy.requireAcceptedResidualWorkStage(h);
     fitted_ale_stage.commitAccepted(h);
     two_fluid_stage.commitAccepted(h);
-    energy.bindAcceptedEndpoint(h, contact_stage);
+    energy.bindAcceptedEndpoint(h);
     oopCout() << "[svMultiPhysics::Application] TimeLoop: step_accepted step=" << h.stepIndex()
               << " time=" << h.time() << " dt=" << h.dt() << std::endl;
     logCutGeometryMemory("step_accepted");
@@ -9803,9 +9722,6 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           sim,
           h,
           level_set_maintenance,
-          pending_contact_stages,
-          pending_contact_stage_constraints,
-          pending_contact_stage_solution,
           validate_candidate,
           observe_stage,
           &maintenance_commit_logs,
@@ -10151,7 +10067,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         static_cast<std::uint64_t>(h.stepIndex()),
         h.time(),
         h.dt());
-    energy.publishAcceptedEnergy(h, pending_contact_stages);
+    energy.publishAcceptedEnergy(h);
     clear_pending_contact_provenance();
     if (level_set_maintenance_changed && cut_report.refreshed) {
       svmp::FE::logRecord(

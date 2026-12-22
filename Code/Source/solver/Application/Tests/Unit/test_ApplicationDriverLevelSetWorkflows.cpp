@@ -94,6 +94,64 @@ using StageTotal = svmp::Physics::formulations::navier_stokes::post::FreeSurface
 using svmp::Physics::test::rowValue;
 
 namespace {
+// The capture context of the contact stage of @p system's declared functional
+// groups, as the driver builds it (level_set::stageCaptureContext), for a
+// generalized-alpha run of temporal order one.
+svmp::FE::timestepping::AttemptStageContext contactCaptureContext(
+    const svmp::FE::systems::FESystem& system)
+{
+  const auto row = svmp::FE::timestepping::test::issuedRow(
+      svmp::FE::timestepping::SchemeKind::GeneralizedAlpha);
+  return svmp::FE::level_set::stageCaptureContext(
+      system, activeFESystemCommunicator(system), true, row.capabilities,
+      row.record_name,
+      svmp::FE::level_set::functionalGroupHistory(system).declarations(),
+      system.dofHandler().getNumDofs());
+}
+
+// The context of the contact-stage participant of a run with step context
+// @p context, as the driver builds it (level_set::stageCaptureContext).
+svmp::FE::timestepping::AttemptStageContext contactStageContext(
+    const svmp::FE::timestepping::StepContext& context, bool declared,
+    std::span<const svmp::FE::level_set::FunctionalGroupDeclaration> declarations,
+    svmp::FE::GlobalIndex state_size)
+{
+  return svmp::FE::level_set::stageCaptureContext(
+      *context.sim.fe_system, context.active_comm, declared,
+      context.transient_scheme.stage_capabilities,
+      context.transient_scheme.stage_record_name, declarations, state_size);
+}
+
+// @p capture as the optional capture of an attempt.
+std::optional<svmp::FE::timestepping::AttemptStageSnapshot> captureOf(
+    const svmp::FE::timestepping::AttemptStageSnapshot* capture)
+{
+  return capture != nullptr
+             ? std::optional<svmp::FE::timestepping::AttemptStageSnapshot>(*capture)
+             : std::nullopt;
+}
+
+// The own stage block of each stage-only record of a contact-stage candidate
+// that carries one, in record order.
+std::vector<svmp::FE::level_set::AcceptedInterfaceStage> ownStageBlocks(
+    const ConservativePhaseContactStageCandidate& candidate)
+{
+  std::vector<svmp::FE::level_set::AcceptedInterfaceStage> blocks;
+  for (const auto& record : candidate.records) {
+    if (const auto* own_stage = svmp::FE::level_set::ownStage(record)) {
+      blocks.push_back(*own_stage);
+    }
+  }
+  return blocks;
+}
+
+// The state of a contact-stage candidate's own stage.
+const std::vector<svmp::FE::Real>& ownStageState(
+    const ConservativePhaseContactStageCandidate& candidate)
+{
+  return candidate.evidence.stage_states.back().state;
+}
+
 // Every small-cut aggregation prolongation report requested in this test
 // binary is also built at its closure and compared bit for bit with the
 // report built on request.
@@ -2844,15 +2902,15 @@ TEST(ApplicationDriverLevelSetWorkflows,
   // DOFs.
   const auto capture_of = [](const ts::CandidateStageObservation& issued) {
     auto run = ts::test::attemptStageRun(
-        fs::kDynamicContactAttemptStageTexts, fs::kDynamicContactStageSliceTexts);
+        svmp::Physics::formulations::navier_stokes::free_surface::contactAttemptStageTexts, svmp::Physics::formulations::navier_stokes::free_surface::contactStageSliceTexts);
     return ts::test::attemptStageSnapshotOf(run, issued);
   };
   const auto resolve =
       [&](ts::SchemeKind scheme, int expected_attempt_index,
           const std::optional<ts::CandidateStageObservation>& issued) {
         auto run = ts::test::attemptStageRun(
-            fs::kDynamicContactAttemptStageTexts,
-            fs::kDynamicContactStageSliceTexts);
+            svmp::Physics::formulations::navier_stokes::free_surface::contactAttemptStageTexts,
+            svmp::Physics::formulations::navier_stokes::free_surface::contactStageSliceTexts);
         if (issued.has_value()) {
           (void)ts::test::attemptStageSnapshotOf(run, *issued);
         }
@@ -2959,8 +3017,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const svmp::FE::timestepping::AttemptStageSnapshot observation{
       .stamp = captured,
       .boundary_fingerprint =
-          dynamicContactWallBoundaryFingerprint(
-              live_mesh, declarations),
+          svmp::FE::level_set::interfaceStageBoundaryFingerprint(live_mesh, declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture),
   };
   // The base-mesh match and the provenance check of the attempt-stage
   // participant with the live wall fingerprint of the declarations.
@@ -2971,8 +3028,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto provenance_matches = [&] {
     return svmp::FE::timestepping::attemptStageProvenanceMatches(
         observation, live_mesh, [&] {
-          return dynamicContactWallBoundaryFingerprint(live_mesh,
-                                                       declarations);
+          return svmp::FE::level_set::interfaceStageBoundaryFingerprint(live_mesh, declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture);
         });
   };
   EXPECT_TRUE(base_matches());
@@ -9214,8 +9270,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
                   contact_stage_mesh.coordinateConfigurationKey(),
           },
           .boundary_fingerprint =
-              dynamicContactWallBoundaryFingerprint(
-                  contact_stage_mesh, contact_stage_declarations),
+              svmp::FE::level_set::interfaceStageBoundaryFingerprint(contact_stage_mesh, contact_stage_declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture),
       };
   auto exact_operator_stage_history =
       svmp::FE::timestepping::TimeHistory::allocate(
@@ -9228,12 +9283,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
   exact_operator_stage_observation.slices =
       svmp::FE::systems::captureFieldSlicesCollectively(
           *sim.fe_system,
-          svmp::Physics::formulations::navier_stokes::free_surface::
-              dynamicContactStageFields(contact_stage_declarations),
+          svmp::FE::level_set::interfaceStageCapturedFields(contact_stage_declarations),
           exact_operator_stage_history.u(),
           activeFESystemCommunicator(*sim.fe_system),
-          svmp::Physics::formulations::navier_stokes::free_surface::
-              kDynamicContactStageSliceTexts);
+          svmp::Physics::formulations::navier_stokes::free_surface::contactStageSliceTexts);
   std::optional<std::size_t> retained_phi_entry;
   std::optional<std::size_t> retained_velocity_entry;
   for (auto& field :
@@ -9268,10 +9321,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
           candidate_ready_previous_solution,
           finalized_endpoint_solution,
           nullptr,
-          &exact_operator_stage_observation);
-  auto& contact_stages = contact_stage_candidate.stages;
+          contactCaptureContext(*sim.fe_system),
+          exact_operator_stage_observation);
+  auto contact_stages = ownStageBlocks(contact_stage_candidate);
   const auto& contact_stage_constraints =
-      contact_stage_candidate.constraints;
+      contact_stage_candidate.evidence.boundary_constraints;
   ASSERT_EQ(contact_stages.size(), 1u);
   ASSERT_FALSE(
       contact_stages.front().stage_level.integrator_parameters.empty());
@@ -9279,18 +9333,18 @@ TEST(ApplicationDriverLevelSetWorkflows,
       contact_stages.front().stage_level.integrator_parameters,
       generalized_alpha_level.integrator_parameters);
   EXPECT_DOUBLE_EQ(
-      contact_stage_candidate.stage_solution[*retained_velocity_entry],
+      ownStageState(contact_stage_candidate)[*retained_velocity_entry],
       svmp::FE::Real{0.35});
   EXPECT_NE(
-      contact_stage_candidate.stage_solution[*retained_velocity_entry],
+      ownStageState(contact_stage_candidate)[*retained_velocity_entry],
       svmp::FE::Real{0.5} *
           (candidate_ready_previous_solution[*retained_velocity_entry] +
            finalized_endpoint_solution[*retained_velocity_entry]));
   EXPECT_DOUBLE_EQ(
-      contact_stage_candidate.stage_solution[*retained_phi_entry],
+      ownStageState(contact_stage_candidate)[*retained_phi_entry],
       exact_operator_stage_solution[*retained_phi_entry]);
   EXPECT_NE(
-      contact_stage_candidate.stage_solution[*retained_phi_entry],
+      ownStageState(contact_stage_candidate)[*retained_phi_entry],
       svmp::FE::Real{0.5} *
           (candidate_ready_previous_solution[*retained_phi_entry] +
            finalized_endpoint_solution[*retained_phi_entry]));
@@ -9319,8 +9373,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
           endpoint_state_revision,
           contact_stages.front().geometry_revision.snapshot_revision_key,
           generalized_alpha_level,
-          contact_stage_candidate.stage_solution));
-  auto changed_stage_solution = contact_stage_candidate.stage_solution;
+          ownStageState(contact_stage_candidate)));
+  auto changed_stage_solution = ownStageState(contact_stage_candidate);
   ASSERT_FALSE(changed_stage_solution.empty());
   changed_stage_solution.back() += svmp::FE::Real{0.125};
   EXPECT_NE(
@@ -9341,7 +9395,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           endpoint_state_revision,
           contact_stages.front().geometry_revision.snapshot_revision_key,
           changed_step_level,
-          contact_stage_candidate.stage_solution));
+          ownStageState(contact_stage_candidate)));
   const auto raw_endpoint_revision_before_accept =
       acceptance_order_history.u().valueRevision();
   acceptance_order_history.acceptStep(0.05);
@@ -9367,14 +9421,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
           accepted_callback_endpoint,
           activeFESystemCommunicator(*sim.fe_system),
           svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText,
-          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageEndpointChangedText));
+          svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageTexts.endpoint_changed));
   ASSERT_NO_THROW(
       svmp::FE::systems::bindAcceptedStagesToEndpointRevision(
           std::span(contact_stages),
           pre_maintenance_endpoint_state_revision,
-          contact_stage_candidate.stage_solution,
+          ownStageState(contact_stage_candidate),
           activeFESystemCommunicator(*sim.fe_system),
-          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageBindingTexts));
+          svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageTexts.binding));
   EXPECT_EQ(
       contact_stages.front().endpoint_state_revision,
       pre_maintenance_endpoint_state_revision);
@@ -9393,14 +9447,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
           contact_stages.front()
               .geometry_revision.snapshot_revision_key,
           bound_stage_level,
-          contact_stage_candidate.stage_solution));
+          ownStageState(contact_stage_candidate)));
   ASSERT_NO_THROW(
       svmp::FE::systems::requireEndpointUnchanged(
           pre_maintenance_endpoint_state_revision,
           accepted_callback_endpoint,
           activeFESystemCommunicator(*sim.fe_system),
           svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText,
-          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageEndpointChangedText));
+          svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageTexts.endpoint_changed));
   auto stale_endpoint_solution = endpoint_solution;
   ASSERT_FALSE(stale_endpoint_solution.empty());
   stale_endpoint_solution.back() += svmp::FE::Real{0.125};
@@ -9410,7 +9464,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           stale_endpoint_solution,
           activeFESystemCommunicator(*sim.fe_system),
           svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText,
-          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageEndpointChangedText),
+          svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageTexts.endpoint_changed),
       std::runtime_error);
   const auto endpoint_contact_stages =
       evaluateAcceptedFreeSurfaceContactStages(
@@ -9474,15 +9528,17 @@ TEST(ApplicationDriverLevelSetWorkflows,
           pre_maintenance_endpoint_state_revision,
           previous_solution,
           endpoint_solution,
-          nullptr);
-  auto& endpoint_maintenance_stages =
-      endpoint_maintenance_stage_candidate.stages;
+          nullptr,
+          contactCaptureContext(*sim.fe_system),
+          std::nullopt);
+  const auto endpoint_maintenance_stages =
+      ownStageBlocks(endpoint_maintenance_stage_candidate);
   const auto& endpoint_maintenance_constraints =
-      endpoint_maintenance_stage_candidate.constraints;
+      endpoint_maintenance_stage_candidate.evidence.boundary_constraints;
   ASSERT_EQ(endpoint_maintenance_stages.size(), 1u);
   ASSERT_EQ(endpoint_maintenance_stages.front().boundaries.size(), 1u);
   EXPECT_EQ(
-      endpoint_maintenance_stage_candidate.stage_solution,
+      ownStageState(endpoint_maintenance_stage_candidate),
       endpoint_solution);
   EXPECT_DOUBLE_EQ(
       endpoint_maintenance_stages.front().stage_level.state_time,
@@ -9518,7 +9574,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FE::Real{0.05},
       pre_maintenance_endpoint_state_revision,
       accepted_state_revision,
-      endpoint_maintenance_stages));
+      endpoint_maintenance_stage_candidate.records));
   const auto history =
       svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history();
   ASSERT_EQ(history.size(), 1u);
@@ -9595,7 +9651,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FE::Real{0.05},
       next_state_revision,
       next_state_revision,
-      next_contact_stages));
+      svmp::FE::level_set::stageOnlyRecords(
+          svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
+          next_contact_stages)));
   const auto contact_kinematics_output =
       testing::internal::GetCapturedStdout();
   EXPECT_NE(
@@ -9680,7 +9738,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FE::Real{0.05},
       next_state_revision,
       next_state_revision,
-      next_contact_stages));
+      svmp::FE::level_set::stageOnlyRecords(
+          svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
+          next_contact_stages)));
   EXPECT_EQ(
       svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history().size(), 2u);
 #endif
@@ -9857,12 +9917,14 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       endpoint_state_revision,
       previous_solution,
       edited_endpoint,
-      nullptr);
-  ASSERT_EQ(endpoint_stage.stages.size(), 1u);
-  ASSERT_EQ(endpoint_stage.stage_solution.size(), size);
+      nullptr,
+      contactCaptureContext(*sim.fe_system),
+      std::nullopt);
+  ASSERT_EQ(ownStageBlocks(endpoint_stage).size(), 1u);
+  ASSERT_EQ(ownStageState(endpoint_stage).size(), size);
   for (std::size_t i = 0u; i < size; ++i) {
     SCOPED_TRACE(i);
-    EXPECT_EQ(bits(endpoint_stage.stage_solution[i]),
+    EXPECT_EQ(bits(ownStageState(endpoint_stage)[i]),
               bits((svmp::FE::Real{1.0} - svmp::FE::Real{1.0}) *
                        previous_solution[i] +
                    svmp::FE::Real{1.0} * edited_endpoint[i]));
@@ -9873,11 +9935,11 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       0x3fb999999999999au, 0x401c000000000000u, 0xbfd5555555555555u};
   for (std::size_t i = 0u; i < passive_count; ++i) {
     SCOPED_TRACE(i);
-    EXPECT_EQ(bits(endpoint_stage.stage_solution[passive_offset + i]),
+    EXPECT_EQ(bits(ownStageState(endpoint_stage)[passive_offset + i]),
               endpoint_passive_bits[i]);
   }
-  EXPECT_EQ(bits(endpoint_stage.stage_solution[velocity_offset]), 0u);
-  EXPECT_EQ(bits(endpoint_stage.stage_solution[velocity_offset + 1u]), 0u);
+  EXPECT_EQ(bits(ownStageState(endpoint_stage)[velocity_offset]), 0u);
+  EXPECT_EQ(bits(ownStageState(endpoint_stage)[velocity_offset + 1u]), 0u);
 
   // First-order generalized-alpha stage of the step from 0.05 to 0.10.
   const svmp::FE::timestepping::utils::GeneralizedAlphaFirstOrderParams
@@ -9927,13 +9989,13 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
           .coordinate_configuration_key = live_mesh.coordinateConfigurationKey(),
       },
       .boundary_fingerprint =
-          dynamicContactWallBoundaryFingerprint(live_mesh, declarations),
+          svmp::FE::level_set::interfaceStageBoundaryFingerprint(live_mesh, declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture),
   };
   observation.slices = svmp::FE::systems::captureFieldSlicesCollectively(
       *sim.fe_system,
-      svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageFields(declarations),
+      svmp::FE::level_set::interfaceStageCapturedFields(declarations),
       operator_stage_history.u(), comm,
-      svmp::Physics::formulations::navier_stokes::free_surface::kDynamicContactStageSliceTexts);
+      svmp::Physics::formulations::navier_stokes::free_surface::contactStageSliceTexts);
   const auto generalized_alpha_stage = buildAcceptedFreeSurfaceContactStageCandidate(
       sim,
       *params,
@@ -9947,15 +10009,16 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       previous_solution,
       edited_endpoint,
       nullptr,
-      &observation);
-  ASSERT_EQ(generalized_alpha_stage.stages.size(), 1u);
-  ASSERT_EQ(generalized_alpha_stage.stage_solution.size(), size);
+      contactCaptureContext(*sim.fe_system),
+      observation);
+  ASSERT_EQ(ownStageBlocks(generalized_alpha_stage).size(), 1u);
+  ASSERT_EQ(ownStageState(generalized_alpha_stage).size(), size);
   const auto theta = provenance.alpha_f;
   for (std::size_t i = 0u; i < size; ++i) {
     SCOPED_TRACE(i);
     const bool captured =
         i < passive_offset || i >= passive_offset + passive_count;
-    EXPECT_EQ(bits(generalized_alpha_stage.stage_solution[i]),
+    EXPECT_EQ(bits(ownStageState(generalized_alpha_stage)[i]),
               captured ? bits(operator_stage_solution[i])
                        : bits((svmp::FE::Real{1.0} - theta) *
                                   previous_solution[i] +
@@ -9967,12 +10030,12 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       0x3fea222222222223u, 0x400bfffffffffffeu, 0x4008e38e38e38e3au};
   for (std::size_t i = 0u; i < passive_count; ++i) {
     SCOPED_TRACE(i);
-    EXPECT_EQ(bits(generalized_alpha_stage.stage_solution[passive_offset + i]),
+    EXPECT_EQ(bits(ownStageState(generalized_alpha_stage)[passive_offset + i]),
               stage_passive_bits[i]);
   }
-  EXPECT_EQ(bits(generalized_alpha_stage.stage_solution[velocity_offset]),
+  EXPECT_EQ(bits(ownStageState(generalized_alpha_stage)[velocity_offset]),
             bits(svmp::FE::Real{0.35}));
-  EXPECT_EQ(bits(generalized_alpha_stage.stage_solution[velocity_offset + 1u]),
+  EXPECT_EQ(bits(ownStageState(generalized_alpha_stage)[velocity_offset + 1u]),
             0x8000000000000000u);
 
   // First-order generalized-alpha stage at alpha_f = 1 (rho_inf = 0) of the
@@ -10006,16 +10069,17 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       previous_solution,
       edited_endpoint,
       nullptr,
-      &unit_observation);
-  ASSERT_EQ(unit_stage.stages.size(), 1u);
-  ASSERT_EQ(unit_stage.stage_solution.size(), size);
-  EXPECT_EQ(bits(unit_stage.stages.front().stage_level.state_time),
+      contactCaptureContext(*sim.fe_system),
+      unit_observation);
+  ASSERT_EQ(ownStageBlocks(unit_stage).size(), 1u);
+  ASSERT_EQ(ownStageState(unit_stage).size(), size);
+  EXPECT_EQ(bits(ownStageBlocks(unit_stage).front().stage_level.state_time),
             0x3fb999999999999au);
-  EXPECT_EQ(bits(unit_stage.stages.front().stage_level.stage_fraction),
+  EXPECT_EQ(bits(ownStageBlocks(unit_stage).front().stage_level.stage_fraction),
             0x3ff0000000000000u);
   ASSERT_FALSE(
-      unit_stage.stages.front().stage_level.integrator_parameters.empty());
-  EXPECT_EQ(unit_stage.stages.front().stage_level.integrator_parameters,
+      ownStageBlocks(unit_stage).front().stage_level.integrator_parameters.empty());
+  EXPECT_EQ(ownStageBlocks(unit_stage).front().stage_level.integrator_parameters,
             unit_observation.time_level.integrator_parameters);
   // Every captured entry is the operator-stage bits.  They differ from the
   // stage-fraction-1 interpolation in every level-set entry (crossing 0.40
@@ -10030,26 +10094,26 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
                  previous_solution[i] +
              svmp::FE::Real{1.0} * edited_endpoint[i]);
     if (captured) {
-      EXPECT_EQ(bits(unit_stage.stage_solution[i]),
+      EXPECT_EQ(bits(ownStageState(unit_stage)[i]),
                 bits(operator_stage_solution[i]));
       captured_entries_unlike_interpolation +=
           bits(operator_stage_solution[i]) != interpolated ? 1u : 0u;
     } else {
-      EXPECT_EQ(bits(unit_stage.stage_solution[i]), interpolated);
+      EXPECT_EQ(bits(ownStageState(unit_stage)[i]), interpolated);
     }
   }
   EXPECT_EQ(captured_entries_unlike_interpolation,
             size - velocity_count - passive_count + 2u);
   for (std::size_t i = 0u; i < passive_count; ++i) {
     SCOPED_TRACE(i);
-    EXPECT_EQ(bits(unit_stage.stage_solution[passive_offset + i]),
+    EXPECT_EQ(bits(ownStageState(unit_stage)[passive_offset + i]),
               endpoint_passive_bits[i]);
   }
   // The captured 0.35 over the endpoint's -0, and the captured -0 where the
   // interpolation gives +0 (the endpoint stage above: endpoint -0 over 0.2).
-  EXPECT_EQ(bits(unit_stage.stage_solution[velocity_offset]),
+  EXPECT_EQ(bits(ownStageState(unit_stage)[velocity_offset]),
             bits(svmp::FE::Real{0.35}));
-  EXPECT_EQ(bits(unit_stage.stage_solution[velocity_offset + 1u]),
+  EXPECT_EQ(bits(ownStageState(unit_stage)[velocity_offset + 1u]),
             0x8000000000000000u);
 #endif
 }
@@ -10552,7 +10616,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_FALSE(stages.front().declared_functional_masses.empty());
   const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
     ASSERT_NO_THROW((void)recordAcceptedFunctionals(
-        sim, 2u, 0.10, 0.05, revision, revision, stages,
+        sim, 2u, 0.10, 0.05, revision, revision,
+        svmp::FE::level_set::stageOnlyRecords(
+            svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(), stages),
         std::span<const svmp::FE::Real>(solution.data(), solution.size())));
   });
   const std::vector<std::string> expected{
@@ -10959,7 +11025,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
     try {
       (void)resolveLevelSetWallAwareMaintenanceContext(
           sim, history, phi, endpoint_time,
-          svmp::Physics::test::feForms<svmp::FE::level_set::AcceptedInterfaceStage>(stages), {});
+          svmp::Physics::test::stageCarrierRecords(stages), {});
     } catch (const std::exception& e) {
       return std::string(e.what());
     }
@@ -14295,10 +14361,6 @@ TEST(ApplicationDriverLevelSetWorkflows,
   fs::EnergyParticipant energy(
       run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
   ASSERT_TRUE(energy.complete_free_surface_energy_connector_available);
-  fs::ContactStageParticipant contact(
-      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"),
-      energy.has_dynamic_contact_stage, energy.free_surface_declarations,
-      run.sim.fe_system->dofHandler().getNumDofs());
   const auto observation = [&](int attempt_index) {
     return energy_golden::backwardEulerObservation(*run.sim.fe_system, h, 1,
                                                    attempt_index);
@@ -14329,13 +14391,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
   h.acceptStep(h.dt());
   ASSERT_EQ(h.stepIndex(), 1);
   energy.requireAcceptedResidualWorkStage(h);
-  energy.bindAcceptedEndpoint(h, contact);
+  energy.bindAcceptedEndpoint(h);
   const auto maintenance = run.acceptedStepMaintenance();
   const auto account = linesFromDefaultPrecision([&] {
     energy.recordAcceptedStepMaintenanceAccount(h, maintenance, 0u, 0u, 2u);
   });
   const auto published =
-      linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h, {}); });
+      linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h); });
   EXPECT_EQ(energy.free_surface_energy_ledger.acceptedAttempts().size(), 1u);
 
   const std::vector<std::string> expected_baseline{
@@ -14705,10 +14767,6 @@ TEST(ApplicationDriverLevelSetWorkflows,
   fs::EnergyParticipant energy(
       run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
   ASSERT_TRUE(energy.complete_free_surface_energy_connector_available);
-  fs::ContactStageParticipant contact(
-      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"),
-      energy.has_dynamic_contact_stage, energy.free_surface_declarations,
-      run.sim.fe_system->dofHandler().getNumDofs());
 
   (void)linesFromDefaultPrecision([&] { energy.recordInitialBaseline(h); });
   energy.requireNoResidualWorkStageAtStepStart();
@@ -14756,10 +14814,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
     energy.requireStagedResidualWorkAtCommitReady(h, 2u);
     h.acceptStep(h.dt());
     energy.requireAcceptedResidualWorkStage(h);
-    energy.bindAcceptedEndpoint(h, contact);
+    energy.bindAcceptedEndpoint(h);
     energy.recordAcceptedStepMaintenanceAccount(
         h, run.acceptedStepMaintenance(), 0u, 0u, 2u);
-    energy.publishAcceptedEnergy(h, {});
+    energy.publishAcceptedEnergy(h);
   });
   ASSERT_EQ(ledger.acceptedAttempts().size(), 1u);
   const auto& accepted = ledger.acceptedAttempts().front();
@@ -14803,16 +14861,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
   });
   fs::EnergyParticipant energy(
       run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
-  fs::ContactStageParticipant contact(
-      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"),
-      energy.has_dynamic_contact_stage, energy.free_surface_declarations,
-      run.sim.fe_system->dofHandler().getNumDofs());
   energy.beginAttempt(h);
   scatterFeOrderedSolution(h.u(), run.solution);
   h.acceptStep(h.dt());
-  energy.bindAcceptedEndpoint(h, contact);
+  energy.bindAcceptedEndpoint(h);
   const auto published =
-      linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h, {}); });
+      linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h); });
   EXPECT_FALSE(energy.free_surface_energy_history_contiguous);
   energy.beginAttempt(h);
   const auto rejected = linesFromDefaultPrecision([&] {
@@ -14916,7 +14970,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   h.acceptStep(h.dt());
   energy.requireAcceptedResidualWorkStage(h);
   const auto published =
-      linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h, {}); });
+      linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h); });
   EXPECT_FALSE(energy.pending_free_surface_residual_work_stage.has_value());
 
   const std::vector<std::string> expected_staged{
@@ -15187,18 +15241,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
     energy_golden::CompleteEnergyGoldenRun run;
     auto& h = run.history();
     fs::EnergyParticipant energy(run.context(scheme, name));
-    fs::ContactStageParticipant contact(
-        run.context(scheme, name), energy.has_dynamic_contact_stage,
-        energy.free_surface_declarations,
-        run.sim.fe_system->dofHandler().getNumDofs());
     const auto baseline =
         linesFromDefaultPrecision([&] { energy.recordInitialBaseline(h); });
     energy.beginAttempt(h);
     scatterFeOrderedSolution(h.u(), run.solution);
     h.acceptStep(h.dt());
-    energy.bindAcceptedEndpoint(h, contact);
+    energy.bindAcceptedEndpoint(h);
     const auto published = linesFromDefaultPrecision(
-        [&] { energy.publishAcceptedEnergy(h, {}); });
+        [&] { energy.publishAcceptedEnergy(h); });
     const long expected = scheme == ts::SchemeKind::BackwardEuler ? 1 : 0;
     EXPECT_EQ(kinetic_lines(baseline), expected) << name;
     EXPECT_EQ(kinetic_lines(published), expected) << name;
@@ -15247,7 +15297,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
           (void)buildAcceptedFreeSurfaceContactStageCandidate(
               run.sim, *run.params, run.lifecycle, refresh_cache, requests,
               stage, 0.05, 3u, 5u, run.previous_solution, run.solution,
-              nullptr, capture);
+              nullptr, contactCaptureContext(*run.sim.fe_system),
+              captureOf(capture));
         } catch (const std::invalid_argument& error) {
           return std::string("invalid_argument: ") + error.what();
         } catch (const std::runtime_error& error) {
@@ -15318,13 +15369,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
     const auto name = ts::test::issuedRow(scheme).record_name;
     SCOPED_TRACE(std::string(name));
     const bool exact = scheme == ts::SchemeKind::GeneralizedAlpha;
-    const fs::ContactStageParticipant armed(run.context(scheme, name), true,
-                                            {}, n);
+    const svmp::FE::timestepping::AttemptStageParticipant armed(contactStageContext(run.context(scheme, name), true,
+                                            {}, n));
     EXPECT_EQ(armed.hooks(), exact ? ts::StepHook::CandidateStage
                                    : ts::StepHook::None);
     EXPECT_EQ(armed.armed(), exact);
-    const fs::ContactStageParticipant without_contact(
-        run.context(scheme, name), false, {}, n);
+    const svmp::FE::timestepping::AttemptStageParticipant without_contact(contactStageContext(
+        run.context(scheme, name), false, {}, n));
     EXPECT_EQ(without_contact.hooks(), ts::StepHook::None);
   }
 
@@ -15343,8 +15394,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
                                             "GeneralizedAlphaFirstOrder");
     order_one_row.transient_scheme.stage_capabilities =
         ts::test::issuedRow(ts::SchemeKind::GeneralizedAlpha, 1).capabilities;
-    const fs::ContactStageParticipant contact(order_one_row, true, {},
-                                              stationary_n);
+    const svmp::FE::timestepping::AttemptStageParticipant contact(contactStageContext(order_one_row, true, {},
+                                              stationary_n));
     ADD_FAILURE() << "exact capture on a stationary system was accepted";
   } catch (const std::runtime_error& error) {
     EXPECT_EQ(error.what(), refused);
@@ -15355,11 +15406,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
     EXPECT_EQ(stationary.context(scheme, name).transient_scheme
                   .stage_capabilities,
               svmp::FE::systems::OperatorStageCapabilities{});
-    const fs::ContactStageParticipant contact(
-        stationary.context(scheme, name), true, {}, stationary_n);
+    const svmp::FE::timestepping::AttemptStageParticipant contact(contactStageContext(
+        stationary.context(scheme, name), true, {}, stationary_n));
     EXPECT_EQ(contact.hooks(), ts::StepHook::None);
-    const fs::ContactStageParticipant without_contact(
-        stationary.context(scheme, name), false, {}, stationary_n);
+    const svmp::FE::timestepping::AttemptStageParticipant without_contact(contactStageContext(
+        stationary.context(scheme, name), false, {}, stationary_n));
     EXPECT_EQ(without_contact.hooks(), ts::StepHook::None);
   }
 #endif
@@ -15409,11 +15460,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto ready = observe(ts::test::issuedParameterLevel(0.5, attempt));
   const auto& level = ready.time_level;
   const auto participant = [&](ts::SchemeKind scheme) {
-    return std::make_unique<fs::ContactStageParticipant>(
+    return std::make_unique<svmp::FE::timestepping::AttemptStageParticipant>(contactStageContext(
         run.context(scheme, ts::test::issuedRow(scheme).record_name),
-        true, declarations, n);
+        true, declarations, n));
   };
-  const auto capture = [](fs::ContactStageParticipant& contact,
+  const auto capture = [](svmp::FE::timestepping::AttemptStageParticipant& contact,
                           const ts::CandidateStageObservation& observation) {
     try {
       contact.onCandidateStage(observation);
@@ -15424,10 +15475,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
     }
     return std::string("captured");
   };
-  const auto resolve = [&](fs::ContactStageParticipant& contact,
+  const auto resolve = [&](svmp::FE::timestepping::AttemptStageParticipant& contact,
                            int attempt_index) {
     try {
-      const auto stage = contact.resolveTimeLevelCollectively(
+      const auto stage = contact.agreedAttemptTimeLevel(
           h, attempt_index, "contact_stage_participant_test");
       if (stage.integrator_parameters.empty()) {
         EXPECT_EQ(bits(stage.state_time), bits(h.attemptEndTime()));
@@ -16657,9 +16708,6 @@ TEST(ApplicationDriverLevelSetWorkflows,
       sim,
       history,
       requests,
-      {},
-      {},
-      {},
       {},
       observe_stage,
       nullptr,
@@ -20223,9 +20271,6 @@ TEST(ApplicationDriverLevelSetVolumeCorrection,
           sim,
           history,
           requests,
-          {},
-          {},
-          {},
           reject_candidate,
           {},
           nullptr,
@@ -20348,9 +20393,6 @@ TEST(ApplicationDriverLevelSetVolumeCorrection,
       sim,
       history,
       requests,
-      {},
-      {},
-      {},
       accept_candidate,
       {},
       nullptr,

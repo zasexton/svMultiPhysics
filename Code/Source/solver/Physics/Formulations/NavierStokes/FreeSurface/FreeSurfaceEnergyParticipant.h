@@ -24,7 +24,6 @@
 
 #include "FE/Backends/Interfaces/GenericVector.h"
 #include "FE/Core/LogRecord.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/ContactStageParticipant.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/TimeStepping/StepContext.h"
@@ -102,10 +101,9 @@ public:
       const svmp::FE::timestepping::TimeHistory& h);
 
   /// Records the pre-maintenance endpoint revision of the accepted step and
-  /// binds the pending contact stages to it (collective).
-  void bindAcceptedEndpoint(
-      svmp::FE::timestepping::TimeHistory& h,
-      svmp::Physics::formulations::navier_stokes::free_surface::ContactStageParticipant& contact_stage);
+  /// binds the pending contact stages of the functional group store to it
+  /// (collective).
+  void bindAcceptedEndpoint(svmp::FE::timestepping::TimeHistory& h);
 
   /// Aggregates the accepted-step maintenance energy account from the
   /// maintenance work ledger and evaluates its physical-endpoint channels.
@@ -117,12 +115,10 @@ public:
       std::size_t pending_phase_accepted_row_begin,
       std::uint64_t step_acceptance_attempt);
 
-  /// Records the accepted functionals of @p h and publishes the complete
-  /// energy record and the accepted residual work (collective).
-  void publishAcceptedEnergy(
-      svmp::FE::timestepping::TimeHistory& h,
-      std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
-          pending_contact_stages);
+  /// Records the accepted functionals of @p h with the pending contact
+  /// stages of the functional group store and publishes the complete energy
+  /// record and the accepted residual work (collective).
+  void publishAcceptedEnergy(svmp::FE::timestepping::TimeHistory& h);
 
   /// Records a rejected energy attempt of the step after @p h.
   void recordRejectedAttempt(

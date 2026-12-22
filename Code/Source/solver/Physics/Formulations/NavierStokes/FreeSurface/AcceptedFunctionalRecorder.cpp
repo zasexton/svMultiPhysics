@@ -2021,8 +2021,7 @@ recordAcceptedFunctionals(
     svmp::FE::Real dt,
     std::uint64_t pre_maintenance_endpoint_state_revision,
     std::uint64_t state_revision,
-    std::span<const AcceptedInterfaceStage>
-        contact_stages,
+    std::span<const FunctionalGroupRecord> stage_records,
     std::span<const svmp::FE::Real> accepted_solution,
     std::span<const svmp::FE::Real>
         backward_euler_previous_solution,
@@ -2039,6 +2038,14 @@ recordAcceptedFunctionals(
       recorderDeclarations(*sim.fe_system);
   const auto comm = activeMeshCommunicator(*sim.fe_system);
   const auto coverage = requireFunctionalGroupCoverage(group_declarations, comm, functionalGroupCoverageTexts);
+  // The stage-only records that carry a stage, in record order; the checks
+  // below read the own stage of each.
+  std::vector<const FunctionalGroupRecord*> contact_stages;
+  for (const auto& stage_record : stage_records) {
+    if (ownStage(stage_record) != nullptr) {
+      contact_stages.push_back(&stage_record);
+    }
+  }
   if (!coverage.has_group) {
     if (!contact_stages.empty()) {
       throw std::runtime_error(
@@ -2072,10 +2079,11 @@ recordAcceptedFunctionals(
   }
   std::map<
       int,
-      const AcceptedInterfaceStage*>
+      const FunctionalGroupRecord*>
       contact_stage_by_marker;
   bool local_contact_stages_valid = true;
-  for (const auto& stage : contact_stages) {
+  for (const auto* stage_record : contact_stages) {
+    const auto& stage = *ownStage(*stage_record);
     const int marker = stage.geometry_revision.interface_marker;
     const double local_marker = static_cast<double>(marker);
     if (collectiveMinDouble(local_marker, comm) !=
@@ -2086,7 +2094,7 @@ recordAcceptedFunctionals(
         marker >= 0 &&
         stage.endpoint_state_revision ==
             pre_maintenance_endpoint_state_revision &&
-        contact_stage_by_marker.emplace(marker, &stage).second &&
+        contact_stage_by_marker.emplace(marker, stage_record).second &&
         local_contact_stages_valid;
   }
   if (collectiveMinDouble(local_contact_stages_valid ? 1.0 : 0.0, comm) != 1.0) {
@@ -2175,7 +2183,7 @@ recordAcceptedFunctionals(
           std::to_string(declaration.interface_marker) + ".");
     }
     if (contact_stage != contact_stage_by_marker.end()) {
-      accepted_record.stages = {*contact_stage->second};
+      accepted_record.stages = contact_stage->second->stages;
     }
   }
 
@@ -2332,15 +2340,18 @@ void recordInitialAcceptedFunctionalBaseline(
           activeMeshCommunicator(*sim.fe_system));
   // The initial state is no attempt's stage: its level is the endpoint
   // level of the initial time, with no step.
-  const auto initial_contact_stages =
+  const auto declarations =
+      functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
+  const auto initial_contact_stages = stageOnlyRecords(
+      declarations,
       evaluateAcceptedFreeSurfaceContactStages(
           *sim.fe_system,
-          functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
+          declarations,
           svmp::FE::timestepping::endpointTimeLevel(initial_time),
           svmp::FE::Real{0.0},
           initial_state_revision,
           initial_state_revision,
-          initial_solution);
+          initial_solution));
   (void)recordAcceptedFunctionals(
       sim,
       initial_step,

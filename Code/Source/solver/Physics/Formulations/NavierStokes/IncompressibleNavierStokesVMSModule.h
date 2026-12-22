@@ -2441,13 +2441,122 @@ inline constexpr FE::analysis::NewtonAnalysisEnvironmentAliases newtonAnalysisAl
                          .initialize = initializeAliases,
                          .record_vocabulary = &certificateRecords}};
 
+/// The tag of the incidence fingerprint of the contact-stage boundaries ("DYNWALL1") and its texts.
+inline constexpr std::uint64_t contactBoundaryFingerprintTag = 0x44594e57414c4c31ull;
+inline constexpr FE::systems::record_support::BoundaryIncidenceTexts contactBoundaryFingerprintTexts{
+    .invalid_marker = "Dynamic-contact wall provenance contains an invalid boundary marker.",
+    .empty_set = "Dynamic-contact wall provenance requires at least one wall marker.",
+    .invalid_incidence = "Dynamic-contact wall provenance encountered invalid boundary incidence.",
+};
+
+/// The texts of the capture, overlay and consensus of the contact stage's operator-stage slices.
+inline constexpr FE::systems::FieldSliceTexts contactStageSliceTexts{
+    .state_layout = "Dynamic-contact operator-stage retention requires the current full FE state layout.",
+    .no_fields = "Dynamic-contact operator-stage retention requires at least one declared level-set/velocity field "
+                 "pair.",
+    .invalid_field = "Dynamic-contact operator-stage retention found an invalid field.",
+    .slice_outside_state = "Dynamic-contact operator-stage field slice exceeds the current FE state layout.",
+    .slices_overlap = "Dynamic-contact operator-stage field slices overlap in the current FE state layout.",
+    .layout_phase = "dynamic_contact_operator_stage_layout",
+    .layout_differs = "[svMultiPhysics::Application] Dynamic-contact operator-stage field layout differs across the "
+                      "active FE communicator.",
+    .layout_digest_differs = "[svMultiPhysics::Application] Dynamic-contact operator-stage field layout digest "
+                             "differs after exact metadata consensus.",
+    .unordered_rows = "Dynamic-contact operator-stage retention requires strictly ordered, unique, in-range "
+                      "backend-owned rows.",
+    .no_read_view = "Dynamic-contact operator-stage retention requires an owned-row read view.",
+    .read_preparation_phase = "dynamic_contact_operator_stage_owned_read_preparation",
+    .read_phase = "dynamic_contact_operator_stage_owned_read",
+    .row_outside_chunk = "Dynamic-contact operator-stage owned read returned an out-of-range value.",
+    .capture_requires_mpi = "[svMultiPhysics::Application] Distributed dynamic-contact operator-stage retention "
+                            "requires MPI.",
+    .one_owner = "[svMultiPhysics::Application] Dynamic-contact operator-stage retention requires every requested FE "
+                 "row to have exactly one backend owner.",
+    .non_finite = "[svMultiPhysics::Application] Dynamic-contact operator-stage retention reconstructed a non-finite "
+                  "owned value.",
+    .state_size_differs = "Dynamic-contact operator-stage snapshot does not match the current full FE state size.",
+    .stale_coverage = "Dynamic-contact operator-stage snapshot has stale field coverage.",
+    .stale_layout = "Dynamic-contact operator-stage snapshot has stale field layout or invalid retained values.",
+    .metadata_differs = "[svMultiPhysics::Application] Dynamic-contact generalized-alpha operator-stage metadata "
+                        "differs across the active FE communicator.",
+    .values_differ = "[svMultiPhysics::Application] Dynamic-contact generalized-alpha operator-stage values differ "
+                     "across the active FE communicator.",
+    .consensus_requires_mpi = "[svMultiPhysics::Application] Distributed dynamic-contact operator-stage consensus "
+                              "requires MPI.",
+    .digest_differs = "[svMultiPhysics::Application] Dynamic-contact generalized-alpha operator-stage digest differs "
+                      "after exact consensus.",
+};
+
+/// The texts of the contact stage's attempt-stage participant: the capture, the time level of an attempt's
+/// contact stage, the stage state at that level and the one-shot checks.
+inline constexpr FE::timestepping::AttemptStageTexts contactAttemptStageTexts{
+    .not_one_shot = "Dynamic-contact generalized-alpha candidate-stage provenance is not one-shot.",
+    .incomplete_level = "Dynamic-contact generalized-alpha provenance requires one complete temporal-order-one "
+                        "candidate-stage observation.",
+    .inconsistent_level = "Dynamic-contact generalized-alpha provenance has inconsistent scheme parameters or stage "
+                          "times.",
+    .stale_stamp = "Dynamic-contact generalized-alpha provenance has a stale candidate-stage mesh revision.",
+    .other_attempt = "Dynamic-contact generalized-alpha provenance does not belong to the active solve/retry attempt.",
+    .capture_phase = "dynamic_contact_generalized_alpha_observation_capture",
+    .unavailable = "[svMultiPhysics::Application] Dynamic-contact generalized-alpha provenance remained unavailable "
+                   "after collective capture validation.",
+    .storage_phase = "dynamic_contact_generalized_alpha_observation_storage",
+    .survived_attempt = "[svMultiPhysics::Application] Dynamic-contact generalized-alpha provenance survived into a "
+                        "new solve/retry attempt.",
+    .unexpected_capture = "Endpoint contact-stage construction received generalized-alpha provenance.",
+    .stale_capture = "Dynamic-contact generalized-alpha stage provenance is stale for the current candidate step.",
+    .missing_capture = "Dynamic-contact generalized-alpha stage construction is missing its authentic "
+                       "candidate-stage provenance.",
+    .unsupported_order = "[svMultiPhysics::Application] Dynamic-contact generalized-alpha provenance currently "
+                         "requires a temporal-order-one FE system.",
+    .stale_provenance = "Dynamic-contact generalized-alpha candidate-stage base-mesh or contact-wall provenance is "
+                        "stale for the live FE mesh.",
+    .level_unavailable = "[svMultiPhysics::Application] Contact-stage temporal coordinates remained unavailable after "
+                         "collective validation.",
+    .level_differs = "[svMultiPhysics::Application] Contact-stage temporal provenance differs across the active FE "
+                     "communicator.",
+    .state_sizes = "[svMultiPhysics::Application] Contact-stage reconstruction requires equal endpoint and previous "
+                   "solution layouts.",
+    .capture_presence = "[svMultiPhysics::Application] First-order generalized-alpha contact-stage construction "
+                        "requires its exact operator-stage field snapshot.",
+    .stale_level_capture = "[svMultiPhysics::Application] Exact generalized-alpha operator-stage base-mesh or "
+                           "contact-wall snapshot is stale for contact-stage construction.",
+    .capture_presence_differs = "[svMultiPhysics::Application] Exact generalized-alpha operator-stage snapshot "
+                                "presence differs across the FE communicator.",
+    .unconsumed_capture = "[svMultiPhysics::Application] Dynamic-contact generalized-alpha provenance reached "
+                          "commit-ready without one-shot consumption.",
+};
+
+/// The texts of the accepted contact stages of an attempt: their staging at the final candidate, the check that
+/// the finalized endpoint is the one they were built from, and their binding to the accepted endpoint revision.
+inline constexpr FE::level_set::PendingStageTexts acceptedContactStageTexts{
+    .staging_phase = "final_candidate_cut_context_refresh",
+    .staging_remote = "[svMultiPhysics::Application] Accepted contact-stage storage failed on another rank of the FE "
+                      "communicator.",
+    .staging_overflow = "[svMultiPhysics::Application] Accepted contact-stage storage exceeds the functional history "
+                        "capacity.",
+    .endpoint_changed = "[svMultiPhysics::Application] The finalized endpoint state differs from the endpoint used to "
+                        "reconstruct accepted contact-stage provenance.",
+    .binding =
+        {
+            .endpoint_revision = "[svMultiPhysics::Application] The pre-maintenance endpoint state revision must be "
+                                 "nonzero and identical across the FE communicator.",
+            .coverage = "[svMultiPhysics::Application] Accepted contact-stage binding coverage differs across the FE "
+                        "communicator.",
+            .storage_phase = "accepted_contact_stage_bound_revision_storage",
+            .stage_revision = "[svMultiPhysics::Application] Accepted contact-stage composite revision differs across "
+                              "the FE communicator.",
+        },
+};
+
 // ---------------------------------------------------------------------------
 // The texts of the declared free-surface functional groups (FE level_set
 // FunctionalGroupHistory): install, record, the work-channel declarations and
 // the communicator coverage, each in the order of its checks
 // ---------------------------------------------------------------------------
 
-/// The install and record texts, the stage channels a centroid secant reads and the R2.11/R2.6 layouts.
+/// The install and record texts, the stage channels a centroid secant reads, the R2.11/R2.6 layouts and the
+/// contact stages' staging, binding and capture data.
 [[nodiscard]] inline const FE::level_set::FunctionalGroupTexts& freeSurfaceFunctionalGroupTexts()
 {
     static const FE::level_set::FunctionalGroupTexts texts{
@@ -2564,6 +2673,12 @@ inline constexpr FE::analysis::NewtonAnalysisEnvironmentAliases newtonAnalysisAl
                             .mean_field_speed = "contact_mean_speed"},
         .declaration_layout = freeSurfaceFunctionalDeclarationRecordLayout(),
         .record_layout = freeSurfaceFunctionalHistoryRecordLayout(),
+        .pending_stages = acceptedContactStageTexts,
+        .stage_capture = {.boundary_fingerprint_tag = contactBoundaryFingerprintTag,
+                          .boundary_fingerprint_texts = contactBoundaryFingerprintTexts,
+                          .identity_factor = 512.0,
+                          .texts = contactAttemptStageTexts,
+                          .slice_texts = contactStageSliceTexts},
     };
     return texts;
 }

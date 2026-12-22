@@ -608,9 +608,7 @@ void EnergyParticipant::requireAcceptedResidualWorkStage(
   }
 }
 
-void EnergyParticipant::bindAcceptedEndpoint(
-    svmp::FE::timestepping::TimeHistory& h,
-    svmp::Physics::formulations::navier_stokes::free_surface::ContactStageParticipant& contact_stage)
+void EnergyParticipant::bindAcceptedEndpoint(svmp::FE::timestepping::TimeHistory& h)
 {
   if (has_free_surface_functional) {
     const auto endpoint_solution =
@@ -620,8 +618,10 @@ void EnergyParticipant::bindAcceptedEndpoint(
         collectiveLevelSetMaintenanceAlgebraicRevision(
             endpoint_solution,
             active_comm);
-    contact_stage.bindAcceptedStagesToEndpoint(
-        endpoint_solution, pending_pre_maintenance_endpoint_state_revision);
+    svmp::FE::level_set::functionalGroupHistory(*sim.fe_system)
+        .bindPendingStagesToEndpoint(
+            endpoint_solution, pending_pre_maintenance_endpoint_state_revision,
+            active_comm);
   }
 }
 
@@ -848,10 +848,7 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
   }
 }
 
-void EnergyParticipant::publishAcceptedEnergy(
-    svmp::FE::timestepping::TimeHistory& h,
-    std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
-        pending_contact_stages)
+void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistory& h)
 {
   bool accepted_complete_energy_record_connected = false;
   if (has_free_surface_functional) {
@@ -915,7 +912,8 @@ void EnergyParticipant::publishAcceptedEnergy(
             h.dt(),
             pending_pre_maintenance_endpoint_state_revision,
             accepted_state_revision,
-            pending_contact_stages,
+            svmp::FE::level_set::functionalGroupHistory(*sim.fe_system)
+                .pendingStages(),
             std::span<const svmp::FE::Real>(
                 accepted_state_solution.data(),
                 accepted_state_solution.size()),

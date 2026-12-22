@@ -267,11 +267,18 @@ inline RecordedFunctionalGroup recordedGroup(const FE::level_set::FunctionalGrou
     return group;
 }
 
-/// The FE forms of the test forms @p values (contact stages).
-template <class FeType, class TestType>
-inline std::vector<FeType> feForms(const std::vector<TestType>& values)
+/// The stage-only records of planted contact stages @p values: one record per
+/// stage, in order, carrying only its FE form, as the functional group store
+/// carries the pending stages of an attempt (FE::level_set::stageOnlyRecords
+/// without the declarations).
+template <class TestType>
+inline std::vector<FE::level_set::FunctionalGroupRecord> stageCarrierRecords(const std::vector<TestType>& values)
 {
-    return std::vector<FeType>(values.begin(), values.end());
+    std::vector<FE::level_set::FunctionalGroupRecord> records(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        records[i].stages.push_back(FE::level_set::AcceptedInterfaceStage(values[i]));
+    }
+    return records;
 }
 
 /// The value at catalogue position @p position of @p row as @p T (std::get).

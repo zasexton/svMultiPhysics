@@ -5365,7 +5365,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           std::span<const svmp::FE::Real>(
               solution.data(), solution.size()),
           activeFESystemCommunicator(*sim.fe_system),
-          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageBindingTexts));
+          svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageTexts.binding));
   EXPECT_EQ(
       contact_stages.front().endpoint_state_revision,
       pre_maintenance_endpoint_state_revision);
@@ -5399,7 +5399,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       svmp::FE::Real{0.05},
       pre_maintenance_endpoint_state_revision,
       accepted_state_revision,
-      contact_stages));
+      svmp::FE::level_set::stageOnlyRecords(declarations, contact_stages)));
   const auto functional_history =
       svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history();
   ASSERT_EQ(functional_history.size(), 1u);
@@ -6303,11 +6303,14 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const auto energy = std::make_shared<
       svmp::Physics::formulations::navier_stokes::free_surface::EnergyParticipant>(
       context);
-  const auto contact = std::make_shared<
-      svmp::Physics::formulations::navier_stokes::free_surface::ContactStageParticipant>(
-      context, energy->has_dynamic_contact_stage,
-      energy->free_surface_declarations,
-      fitted_ale->fitted_ale_operator_stage_state_size);
+  const auto contact = std::make_shared<svmp::FE::timestepping::AttemptStageParticipant>(
+      svmp::FE::level_set::stageCaptureContext(
+          *context.sim.fe_system, context.active_comm,
+          energy->has_dynamic_contact_stage,
+          context.transient_scheme.stage_capabilities,
+          context.transient_scheme.stage_record_name,
+          energy->free_surface_declarations,
+          fitted_ale->fitted_ale_operator_stage_state_size));
   EXPECT_EQ(contact->hooks(), ts::StepHook::None);
   EXPECT_EQ(fitted_ale->hooks(), ts::StepHook::None);
   EXPECT_EQ(two_fluid->hooks(), ts::StepHook::CandidateStage);
@@ -7491,8 +7494,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         rank_inconsistent_operator_stage.time_level,
         rank_inconsistent_operator_stage.slices,
         svmp::MeshComm::world(),
-        svmp::Physics::formulations::navier_stokes::free_surface::
-            kDynamicContactStageSliceTexts);
+        svmp::Physics::formulations::navier_stokes::free_surface::contactStageSliceTexts);
   } catch (const std::runtime_error&) {
     local_operator_stage_mismatch_rejected = true;
   }
@@ -7518,8 +7520,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         rank_inconsistent_operator_stage.time_level,
         rank_inconsistent_operator_stage.slices,
         svmp::MeshComm::world(),
-        svmp::Physics::formulations::navier_stokes::free_surface::
-            kDynamicContactStageSliceTexts);
+        svmp::Physics::formulations::navier_stokes::free_surface::contactStageSliceTexts);
   } catch (const std::runtime_error&) {
     local_signed_zero_mismatch_rejected = true;
   }
@@ -7561,7 +7562,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         content_revision,
         rank_inconsistent_stage_solution,
         svmp::MeshComm::world(),
-        svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageBindingTexts);
+        svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageTexts.binding);
   } catch (const std::runtime_error&) {
     local_stage_bind_rejected = true;
   }
@@ -7609,7 +7610,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         content_revision,
         consistent_stage_solution,
         svmp::MeshComm::world(),
-        svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageBindingTexts);
+        svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageTexts.binding);
   } catch (const std::runtime_error&) {
     local_provenance_bind_rejected = true;
   }
@@ -7636,7 +7637,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           content_revision,
           consistent_stage_solution,
           svmp::MeshComm::world(),
-          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageBindingTexts));
+          svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageTexts.binding));
   EXPECT_EQ(stages.front().endpoint_state_revision, content_revision);
   EXPECT_EQ(
       stages.front().stage_state_revision,
@@ -7746,7 +7747,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
     try {
       (void)resolveLevelSetWallAwareMaintenanceContext(
           sim, history, phi, svmp::FE::Real{0.10},
-          svmp::Physics::test::feForms<svmp::FE::level_set::AcceptedInterfaceStage>(stages), {});
+          svmp::Physics::test::stageCarrierRecords(stages), {});
     } catch (const std::exception& e) {
       return std::string(e.what());
     }
