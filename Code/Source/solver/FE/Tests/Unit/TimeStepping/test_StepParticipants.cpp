@@ -1104,9 +1104,11 @@ public:
 
     [[nodiscard]] ts::StepHook hooks() const noexcept override
     {
-        return ts::StepHook::AttemptSupport | ts::StepHook::StageCorrection | ts::StepHook::EndpointSupport |
-               ts::StepHook::StepStart | ts::StepHook::CandidateStage | ts::StepHook::Rejected |
-               ts::StepHook::CandidateDiscarded | ts::StepHook::Accepted | ts::StepHook::SupportInstalled;
+        const auto provided = ts::StepHook::AttemptSupport | ts::StepHook::StageCorrection |
+                              ts::StepHook::EndpointSupport | ts::StepHook::StepStart | ts::StepHook::Rejected |
+                              ts::StepHook::CandidateDiscarded | ts::StepHook::Accepted |
+                              ts::StepHook::SupportInstalled | ts::StepHook::DtUpdated;
+        return observe_stages ? provided | ts::StepHook::CandidateStage : provided;
     }
 
     ts::AttemptSupportDecision onAttemptSupport(const ts::AttemptSupportRequest& request) override
@@ -1174,6 +1176,12 @@ public:
                        (s.role == ts::AttemptSupportRole::Stage ? " stage" : " endpoint") +
                        " attempt=" + std::to_string(s.attempt) + " correction=" + std::to_string(s.correction));
     }
+    void onDtUpdated(double old_dt, double new_dt, int step, int attempt) override
+    {
+        log_.push_back("dt old=" + svmp::FE::LogRecord::shortestReal(old_dt) +
+                       " new=" + svmp::FE::LogRecord::shortestReal(new_dt) + " step=" + std::to_string(step) +
+                       " attempt=" + std::to_string(attempt));
+    }
 
     std::function<std::optional<ts::AttemptRefusal>(const ts::AttemptSupportRequest&)> refuse_request{};
     std::function<std::optional<ts::AttemptRefusal>()> correct{};
@@ -1181,6 +1189,8 @@ public:
     std::optional<ts::AttemptRefusal> refuse_confirm{};
     /// An endpoint plan's confirmation logs "confirm" (and refuses with refuse_confirm, if set).
     bool log_confirm{false};
+    /// The provider observes its candidate stages (a candidate-stage observer of the run).
+    bool observe_stages{true};
 
 private:
     Calls& log_;
@@ -1211,6 +1221,10 @@ struct ToySetup {
     bool caller_algebra{false};
     /// Keep the text of an exception the run throws (ToyRun::thrown) instead of propagating it.
     bool catch_thrown{false};
+    /// The committed clock the run starts from (its t0).
+    double t0{0.0};
+    /// The run's step limit; 0 for the number of steps.
+    int max_steps{0};
 };
 
 struct ToyRun {
@@ -1236,7 +1250,7 @@ std::vector<std::uint64_t> clockWords(const ts::TimeHistory& history)
 }
 
 /// Two fixed steps of 0.1 from u = 1 under @p options, with @p provider (or none) in the run's composition,
-/// composed and run as @p setup says.
+/// composed, started and run as @p setup says.
 ToyRun runToy(ts::TimeLoopOptions options, std::shared_ptr<ToyProvider> provider, int steps = 2,
               ToySetup setup = {})
 {
@@ -1246,9 +1260,11 @@ ToyRun runToy(ts::TimeLoopOptions options, std::shared_ptr<ToyProvider> provider
     for (int k = 1; k <= history.historyDepth(); ++k) ts::test::setVectorByDof(history.uPrevK(k), {1., 1., 1., 1.});
     history.resetCurrentToPrevious();
     history.setPrevDt(0.1);
+    history.setTime(setup.t0);
+    options.t0 = setup.t0;
     options.dt = 0.1;
     options.t_end = options.t0 + steps * options.dt;
-    options.max_steps = steps;
+    options.max_steps = setup.max_steps > 0 ? setup.max_steps : steps;
     options.newton.residual_op = options.newton.jacobian_op = "op";
     options.newton.abs_tolerance = 1e-14;
     options.newton.rel_tolerance = 0.0;
@@ -1279,6 +1295,13 @@ ToyRun runToy(ts::TimeLoopOptions options, std::shared_ptr<ToyProvider> provider
     run.step = history.stepIndex();
     run.final_factory = algebra.factory.get();
     return run;
+}
+
+/// A recorded controller that halves a rejected step (at most @p retries retries) and keeps an accepted one.
+std::shared_ptr<svmp::FE::test::RecordingStepController> halvingController(int retries = 2)
+{
+    return std::make_shared<svmp::FE::test::RecordingStepController>(std::make_shared<ts::SimpleStepController>(
+        ts::SimpleStepControllerOptions{.max_retries = retries, .decrease_factor = 0.5, .increase_factor = 1.0}));
 }
 
 } // namespace
@@ -1579,5 +1602,276 @@ TEST(StepParticipants, AThrowingSupportNoticeEndsTheRunAfterTheSupportDiscards)
         EXPECT_EQ(run.final_factory, run.initial_factory);
         EXPECT_EQ(run.clock_after, run.clock_before);
         EXPECT_EQ(run.u, (std::vector<double>{1., 1., 1., 1.}));
+    }
+}
+
+TEST(StepParticipants, AControllerCountsItsRetriesApartFromTheProposalsAndCorrectionsOfAStep)
+{
+    // Under a controller, a proposal and a correction open the step's next attempt with no controller decision;
+    // a correction refused as Reject goes to the controller, whose retry is announced (on_dt_updated) with the
+    // controller's attempt count, which neither the proposal nor the correction advanced.  The solve ordinal, the
+    // request level's attempt word, counts every attempt opened in the step.  The retry, shorter than the
+    // proposal, ends it.
+    Calls log;
+    auto provider = std::make_shared<ToyProvider>(log);
+    provider->refuse_request = [](const ts::AttemptSupportRequest& request) -> std::optional<ts::AttemptRefusal> {
+        if (request.level.prospective_attempt != 0u || request.level.prospective_accepted_step != 1u) {
+            return std::nullopt;
+        }
+        return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Propose,
+                                  .observed_as = ts::StepRejectReason::CutTopologyChanged,
+                                  .message = "contact", .proposed_interval = 0.08};
+    };
+    int corrections = 0;
+    provider->correct = [&]() -> std::optional<ts::AttemptRefusal> {
+        switch (corrections++) {
+            case 0:
+                return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Correct,
+                                          .observed_as = ts::StepRejectReason::ErrorTooLarge};
+            case 1:
+                return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Reject,
+                                          .observed_as = ts::StepRejectReason::ErrorTooLarge, .message = "bound"};
+            default:
+                return std::nullopt;
+        }
+    };
+    auto options = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+    const auto controller = halvingController();
+    options.step_controller = controller;
+    const auto run = runToy(options, provider, 1, {.max_steps = 4});
+    ASSERT_TRUE(run.report.success) << run.report.message;
+    const Calls first_step{"request step=1 attempt=0 correction=0 proposed=0 controlled=1 dt=0.1", "start dt=0.1",
+                           "rejected CutTopologyChanged dt=0.1",
+                           "request step=1 attempt=1 correction=0 proposed=1 controlled=1 dt=0.08",
+                           "support epoch=1 stage attempt=1 correction=0", "start dt=0.08", "stage attempt=1",
+                           "correction", "discarded", "rejected ErrorTooLarge dt=0.08", "discard",
+                           "request step=1 attempt=2 correction=1 proposed=1 controlled=1 dt=0.08",
+                           "support epoch=2 stage attempt=2 correction=1", "start dt=0.08", "stage attempt=2",
+                           "correction", "discarded", "rejected ErrorTooLarge dt=0.08", "discard",
+                           "dt old=0.08 new=0.04 step=0 attempt=0",
+                           "request step=1 attempt=3 correction=0 proposed=0 controlled=1 dt=0.04",
+                           "support epoch=3 stage attempt=3 correction=0", "start dt=0.04", "stage attempt=3",
+                           "correction", "endpoint", "dt old=0.1 new=0.04 step=0 attempt=1", "adopt", "accepted",
+                           "request step=2 attempt=0 correction=0 proposed=0 controlled=1 dt=0.04",
+                           "support epoch=4 stage attempt=0 correction=0"};
+    ASSERT_GE(log.size(), first_step.size());
+    EXPECT_EQ(Calls(log.begin(), log.begin() + static_cast<std::ptrdiff_t>(first_step.size())), first_step);
+    const auto rejections = controller->rejections();
+    ASSERT_EQ(rejections.size(), 1u);
+    EXPECT_EQ(rejections[0].info.attempt_index, 0);
+    EXPECT_EQ(rejections[0].info.dt, 0.08);
+    EXPECT_TRUE(rejections[0].info.nonlinear_converged);
+    EXPECT_EQ(rejections[0].reason, ts::StepRejectReason::ErrorTooLarge);
+    const auto acceptances = controller->acceptances();
+    ASSERT_GE(acceptances.size(), 2u);
+    EXPECT_EQ(acceptances[0].info.attempt_index, 1);
+    EXPECT_EQ(acceptances[0].info.dt, 0.04);
+    EXPECT_EQ(acceptances[1].info.attempt_index, 0);
+}
+
+TEST(StepParticipants, AControllerThatExhaustsItsRetriesEndsTheRunWithTheRefusalAndItsDecision)
+{
+    Calls log;
+    auto provider = std::make_shared<ToyProvider>(log);
+    provider->correct = []() -> std::optional<ts::AttemptRefusal> {
+        return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Reject,
+                                  .observed_as = ts::StepRejectReason::ErrorTooLarge, .message = "bound"};
+    };
+    auto options = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+    const auto controller = halvingController(1);
+    options.step_controller = controller;
+    const auto run = runToy(options, provider, 1);
+    EXPECT_FALSE(run.report.success);
+    EXPECT_EQ(run.report.steps_taken, 0);
+    EXPECT_EQ(run.report.message, "bound: rejected: error too large");
+    EXPECT_EQ(log, (Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=1 dt=0.1",
+                          "support epoch=1 stage attempt=0 correction=0", "start dt=0.1", "stage attempt=0",
+                          "correction", "discarded", "rejected ErrorTooLarge dt=0.1", "discard",
+                          "dt old=0.1 new=0.05 step=0 attempt=0",
+                          "request step=1 attempt=1 correction=0 proposed=0 controlled=1 dt=0.05",
+                          "support epoch=2 stage attempt=1 correction=0", "start dt=0.05", "stage attempt=1",
+                          "correction", "discarded", "rejected ErrorTooLarge dt=0.05", "discard"}));
+    EXPECT_EQ(controller->rejections().size(), 2u);
+    EXPECT_EQ(run.final_factory, run.initial_factory);
+    EXPECT_EQ(run.clock_after, run.clock_before);
+}
+
+TEST(StepParticipants, AControllerDecidesARefusalBeforeTheSupportOnTheAcceptedHost)
+{
+    // Source B under a controller: the refused attempt is opened and rejected on the host's accepted support with
+    // the request clock, and the controller sees it at the request step, unconverged.
+    Calls log;
+    auto provider = std::make_shared<ToyProvider>(log);
+    provider->refuse_request = [refused = false](const ts::AttemptSupportRequest&) mutable
+        -> std::optional<ts::AttemptRefusal> {
+        if (std::exchange(refused, true)) return std::nullopt;
+        return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Reject,
+                                  .observed_as = ts::StepRejectReason::CutTopologyChanged, .message = "conflict"};
+    };
+    auto options = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+    const auto controller = halvingController();
+    options.step_controller = controller;
+    const auto run = runToy(options, provider, 1, {.max_steps = 2});
+    ASSERT_TRUE(run.report.success) << run.report.message;
+    const Calls first_step{"request step=1 attempt=0 correction=0 proposed=0 controlled=1 dt=0.1", "start dt=0.1",
+                           "rejected CutTopologyChanged dt=0.1", "dt old=0.1 new=0.05 step=0 attempt=0",
+                           "request step=1 attempt=1 correction=0 proposed=0 controlled=1 dt=0.05",
+                           "support epoch=1 stage attempt=1 correction=0", "start dt=0.05", "stage attempt=1",
+                           "correction", "endpoint", "dt old=0.1 new=0.05 step=0 attempt=1", "adopt", "accepted"};
+    ASSERT_GE(log.size(), first_step.size());
+    EXPECT_EQ(Calls(log.begin(), log.begin() + static_cast<std::ptrdiff_t>(first_step.size())), first_step);
+    const auto rejections = controller->rejections();
+    ASSERT_EQ(rejections.size(), 1u);
+    EXPECT_EQ(rejections[0].info.attempt_index, 0);
+    EXPECT_EQ(rejections[0].info.dt, 0.1);
+    EXPECT_FALSE(rejections[0].info.nonlinear_converged);
+    EXPECT_EQ(rejections[0].reason, ts::StepRejectReason::CutTopologyChanged);
+}
+
+TEST(StepParticipants, TheTimeLoopsOwnRejectionOfABoundAttemptIsObservedOnTheStageAndRetried)
+{
+    // Source F: a ready hook rejects the bound attempt's candidate.  The time loop observes the rejection with
+    // its own sequence on the stage support (the candidate discard presented on the endpoint support while one
+    // exists, then the endpoint support's discard), its controller decides at the solve step, and the attempt
+    // is unbound and its stage support discarded before the controller's retry opens the next one.
+    for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::GeneralizedAlpha}) {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        auto options = ts::test::schemeOptions(scheme, 0.5);
+        const auto controller = halvingController();
+        options.step_controller = controller;
+        ToySetup setup;
+        setup.max_steps = 2;
+        int ready = 0;
+        setup.base.on_step_candidate_ready = [&](ts::TimeHistory& h, const ts::NewtonReport&)
+            -> std::optional<ts::StepRejectReason> {
+            log.push_back("ready dt=" + svmp::FE::LogRecord::shortestReal(h.dt()));
+            if (ready++ == 0) return ts::StepRejectReason::ErrorTooLarge;
+            return std::nullopt;
+        };
+        const auto run = runToy(options, provider, 1, setup);
+        ASSERT_TRUE(run.report.success) << run.report.message;
+        const bool interior = scheme == ts::SchemeKind::GeneralizedAlpha;
+        const Calls first_step = interior
+            ? Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=1 dt=0.1",
+                    "support epoch=1 stage attempt=0 correction=0", "start dt=0.1", "stage attempt=0", "correction",
+                    "endpoint", "endpoint.transfer", "support epoch=2 endpoint attempt=0 correction=0",
+                    "ready dt=0.1", "discarded", "endpoint.discard", "rejected ErrorTooLarge dt=0.1",
+                    "dt old=0.1 new=0.05 step=0 attempt=0", "discard",
+                    "request step=1 attempt=1 correction=0 proposed=0 controlled=1 dt=0.05",
+                    "support epoch=3 stage attempt=1 correction=0", "start dt=0.05", "stage attempt=1", "correction",
+                    "endpoint", "endpoint.transfer", "support epoch=4 endpoint attempt=1 correction=0",
+                    "ready dt=0.05", "dt old=0.1 new=0.05 step=0 attempt=1", "endpoint.adopt", "accepted"}
+            : Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=1 dt=0.1",
+                    "support epoch=1 stage attempt=0 correction=0", "start dt=0.1", "stage attempt=0", "correction",
+                    "endpoint", "ready dt=0.1", "discarded", "rejected ErrorTooLarge dt=0.1",
+                    "dt old=0.1 new=0.05 step=0 attempt=0", "discard",
+                    "request step=1 attempt=1 correction=0 proposed=0 controlled=1 dt=0.05",
+                    "support epoch=2 stage attempt=1 correction=0", "start dt=0.05", "stage attempt=1", "correction",
+                    "endpoint", "ready dt=0.05", "dt old=0.1 new=0.05 step=0 attempt=1", "adopt", "accepted"};
+        ASSERT_GE(log.size(), first_step.size());
+        EXPECT_EQ(Calls(log.begin(), log.begin() + static_cast<std::ptrdiff_t>(first_step.size())), first_step);
+        const auto rejections = controller->rejections();
+        ASSERT_EQ(rejections.size(), 1u);
+        EXPECT_EQ(rejections[0].info.attempt_index, 0);
+        EXPECT_EQ(rejections[0].info.dt, 0.1);
+        EXPECT_TRUE(rejections[0].info.nonlinear_converged);
+        EXPECT_EQ(rejections[0].reason, ts::StepRejectReason::ErrorTooLarge);
+    }
+}
+
+TEST(StepParticipants, AThrowingHookOfABoundAttemptRestoresTheAcceptedSupport)
+{
+    // An exception from a hook of a bound attempt propagates after the stage support's discard; the host then
+    // holds its accepted algebra, clock and state.
+    for (const bool at_stage : {false, true}) {
+        SCOPED_TRACE(at_stage);
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        ToySetup setup;
+        setup.catch_thrown = true;
+        if (at_stage) {
+            setup.base.on_candidate_stage = [](const ts::CandidateStageObservation&) {
+                throw std::runtime_error("hook");
+            };
+        } else {
+            setup.base.on_step_start = [](const ts::TimeHistory&) { throw std::runtime_error("hook"); };
+        }
+        const auto run = runToy(ts::test::schemeOptions(ts::SchemeKind::BackwardEuler), provider, 1, setup);
+        EXPECT_EQ(run.thrown, "hook");
+        const Calls expected = at_stage
+            ? Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+                    "support epoch=1 stage attempt=0 correction=0", "start dt=0.1", "stage attempt=0", "discarded",
+                    "discard"}
+            : Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+                    "support epoch=1 stage attempt=0 correction=0", "start dt=0.1", "discard"};
+        EXPECT_EQ(log, expected);
+        EXPECT_EQ(run.final_factory, run.initial_factory);
+        EXPECT_EQ(run.clock_after, run.clock_before);
+        EXPECT_EQ(run.u, (std::vector<double>{1., 1., 1., 1.}));
+    }
+}
+
+TEST(StepParticipants, ABoundAttemptIsSolvedOnTheIntervalItsSupportWasBuiltFor)
+{
+    // On a decimal clock the end e = fl(t + dt_r) of a non-terminal attempt is not t + dt_r: the request level
+    // carries the request step dt_r, and the attempt is solved on [t, e] with the terminal rule of that interval,
+    // here dt_s = fl(e - t) (below dt_r with no absorption fraction; above it with one).
+    struct Case {
+        double t0;
+        double fraction;
+        double end;
+        double dt_s;
+    };
+    for (const auto& c : {Case{0.7, 0.0, 0.7999999999999999, 0.09999999999999998},
+                          Case{0.2, 1.e-2, 0.30000000000000004, 0.10000000000000003}}) {
+        SCOPED_TRACE(c.t0);
+        ASSERT_EQ(ts::test::bits(c.t0 + 0.1), ts::test::bits(c.end));
+        ASSERT_EQ(ts::test::bits(c.end - c.t0), ts::test::bits(c.dt_s));
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        auto options = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+        options.last_step_absorb_fraction = c.fraction;
+        const auto run = runToy(options, provider, 2, {.t0 = c.t0, .max_steps = 1});
+        ASSERT_GE(log.size(), 3u);
+        EXPECT_EQ(Calls(log.begin(), log.begin() + 3),
+                  (Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+                         "support epoch=1 stage attempt=0 correction=0",
+                         "start dt=" + svmp::FE::LogRecord::shortestReal(c.dt_s)}));
+        EXPECT_EQ(run.step, 1);
+        EXPECT_EQ(ts::test::bits(run.time), ts::test::bits(c.end));
+        ASSERT_FALSE(run.dt_history.empty());
+        EXPECT_EQ(ts::test::bits(run.dt_history.front()), ts::test::bits(c.dt_s));
+    }
+}
+
+TEST(StepParticipants, AProviderAloneIsRefusedAtItsFirstAttemptUnderAnIntegratorThatIssuesNoLevel)
+{
+    // A provider that observes no candidate stage, with no other observer: under an integrator whose issued row
+    // observes its attempts the run solves; under any other the run passes its start and is refused by the
+    // request level of its first attempt, before any support request, install or notice.  (VSVO-BDF without a
+    // controller is refused before, by the time loop's option checks.)
+    for (const auto scheme : ts::test::kSchemeKinds) {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        provider->observe_stages = false;
+        const auto options = ts::test::schemeOptions(scheme, 0.5);
+        if (ts::test::issuedRow(scheme).capabilities.observation_available) {
+            const auto run = runToy(options, provider, 1);
+            EXPECT_TRUE(run.report.success) << run.report.message;
+            ASSERT_FALSE(log.empty());
+            EXPECT_EQ(log.front(), "request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1");
+            continue;
+        }
+        const auto run = runToy(options, provider, 1, {.catch_thrown = true});
+        const char* refusal = scheme == ts::SchemeKind::VSVO_BDF
+            ? "TimeLoop: VSVO_BDF requires a step_controller"
+            : "nextAttemptTimeLevel: the scheme issues no time level for its attempts";
+        EXPECT_NE(run.thrown.find(refusal), std::string::npos) << run.thrown;
+        EXPECT_TRUE(log.empty());
+        EXPECT_EQ(run.final_factory, run.initial_factory);
+        EXPECT_EQ(run.clock_after, run.clock_before);
     }
 }
