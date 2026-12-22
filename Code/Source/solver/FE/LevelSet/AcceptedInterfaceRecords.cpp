@@ -192,17 +192,19 @@ void setEffectiveValue(RecordValues& values, const std::string& name, const para
     }
 }
 
-/// "declared.<switch name>" per switch bit and "declared.<key>" per coefficient.
-void enterDeclaredGroupValues(RecordValues& values, const FunctionalGroupDeclaration& declaration,
+/// "declared.<switch name>" per bit of @p switches and "declared.<key>" per
+/// coefficient of @p coefficients (its effective value), as @p catalogue names
+/// them.
+void enterDeclaredGroupValues(RecordValues& values, std::uint32_t switches,
+                              std::span<const std::optional<params::Value>> coefficients,
                               const RecordCatalogue& catalogue)
 {
     for (std::size_t bit = 0; bit < catalogue.switch_names.size(); ++bit) {
-        values.set("declared." + catalogue.switch_names[bit], ((declaration.switches >> bit) & 1u) != 0u);
+        values.set("declared." + catalogue.switch_names[bit], ((switches >> bit) & 1u) != 0u);
     }
     const auto& specs = catalogue.coefficient_specs;
     for (std::size_t i = 0; i < specs.size(); ++i) {
-        const std::optional<params::Value> value =
-            i < declaration.coefficients.size() ? declaration.coefficients[i] : std::nullopt;
+        const std::optional<params::Value> value = i < coefficients.size() ? coefficients[i] : std::nullopt;
         setEffectiveValue(values, "declared." + specs[i].key, specs[i], value);
     }
 }
@@ -394,7 +396,7 @@ RecordValues stageCheckValues(const AcceptedInterfaceStage& stage, const Functio
     const auto& stage_catalogue = stageCatalogueOf(declaration);
     RecordValues values;
     systems::setRowValues(values, stage_catalogue, stage.values);
-    enterDeclaredGroupValues(values, declaration, catalogueOf(declaration));
+    enterDeclaredGroupValues(values, declaration.switches, declaration.coefficients, catalogueOf(declaration));
     enterBoundaryRows(values, stage.boundaries, declaration, stage_catalogue, catalogueOf(declaration), true,
                       [](RecordValues&, int) {});
     return values;
@@ -503,9 +505,98 @@ void refuseIf(bool refused, const std::string& text)
     }
 }
 
-bool namedOwner(std::string_view owner) noexcept
+/// A text that holds a character other than white space.
+bool namedText(std::string_view text) noexcept
 {
-    return owner.find_first_not_of(" \t\r\n") != std::string_view::npos;
+    return text.find_first_not_of(" \t\r\n") != std::string_view::npos;
+}
+
+// ---- The shared parts of the declared interface groups' words and installs ----
+
+/// The words of an interface identity: its marker (sign-extended), level-set
+/// field, level-set field name, domain id and isovalue (-0 as +0).
+void appendInterfaceIdentityWords(CanonicalWords& words, const LevelSetGeometryDeclaration& interface)
+{
+    appendCanonicalSignExtended(words, interface.interface_marker);
+    appendCanonicalZeroExtended(words, interface.level_set_field);
+    appendCanonicalString(words, interface.level_set_field_name);
+    appendCanonicalString(words, interface.domain_id);
+    appendRealWord(words, interface.isovalue);
+}
+
+/// The words of field slots, in order: each slot's name, field, required
+/// data, side, shape, scope and unknown-vector flag.
+void appendFieldSlotWords(CanonicalWords& words, std::span<const FieldSlot> fields)
+{
+    appendCanonicalSequence(words, fields, [](CanonicalWords& out, const FieldSlot& slot) {
+        appendCanonicalString(out, slot.name);
+        appendCanonicalZeroExtended(out, slot.requirement.field);
+        appendCanonicalZeroExtended(out, slot.requirement.required);
+        appendCanonicalZeroExtended(out, slot.requirement.interface_side);
+        appendCanonicalZeroExtended(out, slot.shape);
+        appendCanonicalZeroExtended(out, slot.scope);
+        appendCanonicalBool(out, slot.in_unknown_vector);
+    });
+}
+
+/// Whether a registered field has a declared shape and scope: it has a space
+/// and the scope; a vector field at least @p dimension components and value
+/// dimension; a scalar field one of each (@p dimension unread); any other
+/// shape does not hold.
+bool fieldShapeHolds(const systems::FieldRecord& field, systems::FieldShapeKind shape, systems::FieldScope scope,
+                     int dimension)
+{
+    if (field.scope != scope || field.space == nullptr) {
+        return false;
+    }
+    const int value_dimension = field.space->value_dimension();
+    if (shape == systems::FieldShapeKind::VectorField) {
+        return field.components >= dimension && value_dimension >= dimension;
+    }
+    if (shape == systems::FieldShapeKind::ScalarField) {
+        return field.components == 1 && value_dimension == 1;
+    }
+    return false;
+}
+
+/// Whether a declared slot's registered field fits the slot: a spatial
+/// dimension in [1, 3], the slot's shape and scope (fieldShapeHolds), and the
+/// unknown vector when the slot says so.
+bool fieldSlotHolds(const systems::FESystem& system, const FieldSlot& slot, int dimension)
+{
+    return dimension >= 1 && dimension <= 3 &&
+           fieldShapeHolds(system.fieldRecord(slot.requirement.field), slot.shape, slot.scope, dimension) &&
+           (!slot.in_unknown_vector || system.fieldParticipatesInUnknownVector(slot.requirement.field));
+}
+
+/// The installed declaration of interface marker @p marker, or nullptr.
+template <class Declaration>
+const Declaration* declarationForMarker(std::span<const Declaration> declarations, int marker) noexcept
+{
+    const auto found = std::find_if(declarations.begin(), declarations.end(), [&](const Declaration& existing) {
+        return existing.interface.interface_marker == marker;
+    });
+    return found == declarations.end() ? nullptr : &*found;
+}
+
+/// Keeps @p declarations and their gathered check-step flags @p flags (one
+/// entry per declaration) ordered by interface marker, a stable sort.
+template <class Declaration, class Flags>
+void sortByInterfaceMarker(std::vector<Declaration>& declarations, std::vector<Flags>& flags)
+{
+    std::vector<std::size_t> order(declarations.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return declarations[a].interface.interface_marker < declarations[b].interface.interface_marker;
+    });
+    std::vector<Declaration> sorted_declarations;
+    std::vector<Flags> sorted_flags;
+    for (const auto i : order) {
+        sorted_declarations.push_back(std::move(declarations[i]));
+        sorted_flags.push_back(std::move(flags[i]));
+    }
+    declarations = std::move(sorted_declarations);
+    flags = std::move(sorted_flags);
 }
 
 /// The stamp, revisions and installed declaration of @p record as appended at
@@ -541,22 +632,9 @@ const AcceptedInterfaceStage* ownStage(const FunctionalGroupRecord& record) noex
 CanonicalWords functionalGroupDeclarationWords(const FunctionalGroupDeclaration& declaration)
 {
     CanonicalWords words;
-    const auto& interface = declaration.interface;
-    appendCanonicalSignExtended(words, interface.interface_marker);
-    appendCanonicalZeroExtended(words, interface.level_set_field);
-    appendCanonicalString(words, interface.level_set_field_name);
-    appendCanonicalString(words, interface.domain_id);
-    appendRealWord(words, interface.isovalue);
+    appendInterfaceIdentityWords(words, declaration.interface);
     appendCanonicalZeroExtended(words, declaration.active_side);
-    appendCanonicalSequence(words, declaration.fields, [](CanonicalWords& out, const FieldSlot& slot) {
-        appendCanonicalString(out, slot.name);
-        appendCanonicalZeroExtended(out, slot.requirement.field);
-        appendCanonicalZeroExtended(out, slot.requirement.required);
-        appendCanonicalZeroExtended(out, slot.requirement.interface_side);
-        appendCanonicalZeroExtended(out, slot.shape);
-        appendCanonicalZeroExtended(out, slot.scope);
-        appendCanonicalBool(out, slot.in_unknown_vector);
-    });
+    appendFieldSlotWords(words, declaration.fields);
     appendCanonicalWord(words, declaration.switches);
     appendCoefficientWords(words, declaration.coefficients);
     appendCanonicalSequence(words, declaration.boundaries,
@@ -606,7 +684,7 @@ RecordValues functionalGroupDeclarationValues(const FunctionalGroupDeclaration& 
     enterDeclarationIdentity(values, declaration, catalogue);
     values.set("geometry_domain_id", declaration.interface.domain_id)
         .set("isovalue", declaration.interface.isovalue);
-    enterDeclaredGroupValues(values, declaration, catalogue);
+    enterDeclaredGroupValues(values, declaration.switches, declaration.coefficients, catalogue);
     for (const auto& boundary : declaration.boundaries) {
         enterDeclaredBoundaryValues(values.addRow("boundaries"), {}, boundary.marker, &boundary, catalogue);
     }
@@ -639,7 +717,7 @@ RecordValues functionalGroupRecordValues(const FunctionalGroupRecord& record,
         .set("snapshot_revision", revision.snapshot_revision_key)
         .set("cut_topology_revision", record.cut_topology_revision)
         .set("geometry_pruning_occurred", record.geometry_pruning_occurred);
-    enterDeclaredGroupValues(values, declaration, catalogue);
+    enterDeclaredGroupValues(values, declaration.switches, declaration.coefficients, catalogue);
     systems::setRowValues(values, catalogue, record.values);
     enterBoundaryRows(values, record.boundaries, declaration, catalogue, catalogue, false,
                       [](RecordValues&, int) {});
@@ -762,7 +840,7 @@ void FunctionalGroupHistory::declareResidualWork(systems::ResidualWorkDeclaratio
     refuseIf(system_->isSetup(), texts.after_setup);
     refuseIf(std::find(channel_names.begin(), channel_names.end(), declaration.channel) == channel_names.end(),
              texts.channel_invalid);
-    refuseIf(!namedOwner(declaration.source.owner), texts.owner_empty);
+    refuseIf(!namedText(declaration.source.owner), texts.owner_empty);
     const bool produced = declaration.source.applicability == systems::EnergyChannelApplicability::Produced;
     const bool inapplicable = declaration.source.applicability == systems::EnergyChannelApplicability::NotApplicable;
     refuseIf(!produced && !inapplicable, texts.applicability_invalid);
@@ -781,7 +859,7 @@ void FunctionalGroupHistory::declareExternalWorkCoverage(systems::ExternalWorkCo
 {
     refuseIf(system_->isSetup(), texts.after_setup);
     refuseIf(store_->external_work.has_value(), texts.duplicate);
-    refuseIf(!namedOwner(coverage.owner), texts.owner_empty);
+    refuseIf(!namedText(coverage.owner), texts.owner_empty);
     // No channel has a producer: each is Unspecified or NotApplicable.
     const bool valid = std::all_of(coverage.channels.begin(), coverage.channels.end(), [](const auto& channel) {
         return channel.second == systems::EnergyChannelApplicability::Unspecified ||
@@ -808,9 +886,8 @@ void FunctionalGroupHistory::declare(FunctionalGroupDeclaration declaration, con
     const auto& interface = declaration.interface;
     refuseIf(interface.interface_marker < 0, texts.interface_marker);
     refuseIf(!system_->hasField(interface.level_set_field), texts.level_set_field_unknown);
-    const auto& level_set = system_->fieldRecord(interface.level_set_field);
-    refuseIf(level_set.scope != systems::FieldScope::VolumeCell || level_set.space == nullptr ||
-                 level_set.components != 1 || level_set.space->value_dimension() != 1,
+    refuseIf(!fieldShapeHolds(system_->fieldRecord(interface.level_set_field), systems::FieldShapeKind::ScalarField,
+                              systems::FieldScope::VolumeCell, 0),
              texts.level_set_field_shape);
     refuseIf(interface.domain_id.empty(), texts.domain_id_empty);
     refuseIf(declaration.owner.empty(), texts.owner_empty);
@@ -941,27 +1018,12 @@ void FunctionalGroupHistory::declare(FunctionalGroupDeclaration declaration, con
         }
         const auto* slot = namedSlot(declaration, need.slot);
         refuseIf(slot == nullptr || !system_->hasField(slot->requirement.field), texts.slot_unregistered);
-        const auto& field = system_->fieldRecord(slot->requirement.field);
-        bool shape_holds = false;
-        if (field.space != nullptr) {
-            const int value_dimension = field.space->value_dimension();
-            if (slot->shape == systems::FieldShapeKind::VectorField) {
-                shape_holds = field.components >= dimension && value_dimension >= dimension;
-            } else if (slot->shape == systems::FieldShapeKind::ScalarField) {
-                shape_holds = field.components == 1 && value_dimension == 1;
-            }
-        }
-        refuseIf(dimension < 1 || dimension > 3 || field.scope != slot->scope || !shape_holds ||
-                     (slot->in_unknown_vector && !system_->fieldParticipatesInUnknownVector(slot->requirement.field)),
-                 texts.slot_shape);
+        refuseIf(!fieldSlotHolds(*system_, *slot, dimension), texts.slot_shape);
     }
 
     // One declaration per interface marker; one holder of the single-owner switches.
     const auto declared = groups.declarations();
-    const auto conflict = std::find_if(declared.begin(), declared.end(), [&](const auto& existing) {
-        return existing.interface.interface_marker == interface.interface_marker;
-    });
-    if (conflict != declared.end()) {
+    if (const auto* conflict = declarationForMarker(declared, interface.interface_marker)) {
         refuse(RecordValues::instanceText(
             RecordValues::instanceText(texts.interface_owned, std::to_string(interface.interface_marker)),
             conflict->owner));
@@ -990,22 +1052,8 @@ void FunctionalGroupHistory::declare(FunctionalGroupDeclaration declaration, con
     groups.declare(std::move(declaration));
     store_->check_step_flags.push_back(std::move(step_flags));
     auto& stored = store_->groups.declarations;
-    std::vector<std::size_t> order(stored.size());
-    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        return stored[a].interface.interface_marker < stored[b].interface.interface_marker;
-    });
-    std::vector<FunctionalGroupDeclaration> sorted_declarations;
-    std::vector<std::array<std::vector<std::vector<systems::ChannelDeclaration>>, 2>> sorted_flags;
-    for (const auto i : order) {
-        sorted_declarations.push_back(std::move(stored[i]));
-        sorted_flags.push_back(std::move(store_->check_step_flags[i]));
-    }
-    stored = std::move(sorted_declarations);
-    store_->check_step_flags = std::move(sorted_flags);
-    const auto installed = std::find_if(stored.begin(), stored.end(), [&](const auto& candidate) {
-        return candidate.interface.interface_marker == marker;
-    });
+    sortByInterfaceMarker(stored, store_->check_step_flags);
+    const auto* installed = declarationForMarker(std::span<const FunctionalGroupDeclaration>(stored), marker);
     logRecord(renderRecord(texts.declaration_layout, functionalGroupDeclarationValues(*installed)));
 }
 
@@ -2468,7 +2516,7 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
             systems::setRowValues(table, catalogue, record.boundaries[i].values, {}, instances.back());
         }
         table.setNames("boundary_rows", instances);
-        enterDeclaredGroupValues(table, declaration, catalogue);
+        enterDeclaredGroupValues(table, declaration.switches, declaration.coefficients, catalogue);
         const auto write = [&](const std::string& name, Real value) {
             if (const auto* current = table.find(name); current != nullptr && present(*current)) {
                 table.set(name, value);
