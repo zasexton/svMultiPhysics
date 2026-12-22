@@ -358,6 +358,8 @@ EndpointSupportDecision IStepParticipant::onEndpointSupport(
 
 void IStepParticipant::onStepCompleted(const TimeHistory& /*history*/, const StepResume& /*resume*/) {}
 
+void IStepParticipant::onSupportInstalled(const SupportInstallation& /*installation*/) {}
+
 void StepParticipantList::add(std::shared_ptr<IStepParticipant> participant,
                               StepParticipantOrder order)
 {
@@ -408,6 +410,18 @@ TimeLoopCallbacks StepParticipantList::callbacks(TimeLoopCallbacks base) const
                 for (const auto& p : before) p->onStepStart(history);
                 if (hook) hook(history);
                 for (const auto& p : after) p->onStepStart(history);
+            };
+        }
+    }
+    {
+        auto before = declaring(before_, StepHook::SupportInstalled);
+        auto after = declaring(after_, StepHook::SupportInstalled);
+        if (present(base.on_support_installed, before, after)) {
+            out.on_support_installed = [before, after, hook = base.on_support_installed](
+                                           const SupportInstallation& installation) {
+                for (const auto& p : before) p->onSupportInstalled(installation);
+                if (hook) hook(installation);
+                for (const auto& p : after) p->onSupportInstalled(installation);
             };
         }
     }

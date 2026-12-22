@@ -3046,6 +3046,20 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
     const bool adaptive = static_cast<bool>(options_.step_controller);
     const int max_retries = adaptive ? std::max(0, options_.step_controller->maxRetries()) : 0;
+    // The installations of supports in this run (SupportInstallation::epoch): never restored.
+    std::uint64_t support_epoch = 0;
+    const auto noticeInstallation = [&](AttemptSupportRole role,
+                                        const systems::OperatorStageMeasurementMetadata& level,
+                                        int correction) {
+        ++support_epoch;
+        if (callbacks.on_support_installed) {
+            callbacks.on_support_installed(SupportInstallation{.epoch = support_epoch,
+                                                               .role = role,
+                                                               .step = level.prospective_accepted_step,
+                                                               .attempt = level.prospective_attempt,
+                                                               .correction = correction});
+        }
+    };
     double dt_next = options_.dt;
     auto& attempt_rate_state_snapshot = layout.attempt_rate_state_snapshot;
     auto& attempt_solution_snapshot = layout.attempt_solution_snapshot;
@@ -3311,6 +3325,11 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
             history.setAttemptInterval(dt, solve_time);
             history.resetCurrentToPrevious();
+            if (binding) {
+                // The bound stage support is complete: notice it before any
+                // hook of the attempt runs on it.
+                noticeInstallation(AttemptSupportRole::Stage, request_level, corrections);
+            }
             const int solve_ordinal = opened_attempts++;
             if (callbacks.on_step_start) {
                 callbacks.on_step_start(history);
@@ -5217,6 +5236,9 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                         throw;
                                     }
                                     endpoint_support.emplace(std::move(endpoint));
+                                    presented([&] {
+                                        noticeInstallation(AttemptSupportRole::Endpoint, request_level, corrections);
+                                    });
                                     if (plan->confirm) {
                                         if (auto unconfirmed = plan->confirm()) {
                                             gate_refusal.emplace(RefusalSource::Endpoint, std::move(*unconfirmed));

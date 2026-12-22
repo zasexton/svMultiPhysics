@@ -30,7 +30,9 @@
  * - At most one participant, or the base, provides the three attempt-support
  *   hooks (on_attempt_support, on_stage_correction, on_endpoint_support), and
  *   it provides all three; the list refuses a second provider and a partial
- *   one with std::invalid_argument.
+ *   one with std::invalid_argument.  Any number of participants, and the
+ *   base, may observe the support installations (on_support_installed),
+ *   with or without providing; an observer is not a provider.
  * - Exceptions propagate unchanged; the hooks after the throwing one do not
  *   run.
  *
@@ -84,6 +86,7 @@ enum class StepHook : std::uint32_t {
     StageCorrection = 1u << 12,    ///< on_stage_correction
     EndpointSupport = 1u << 13,    ///< on_endpoint_support
     Completed = 1u << 14,          ///< on_step_completed
+    SupportInstalled = 1u << 15,   ///< on_support_installed
 };
 
 [[nodiscard]] constexpr StepHook operator|(StepHook left, StepHook right) noexcept
@@ -145,6 +148,7 @@ public:
     virtual EndpointSupportDecision onEndpointSupport(TimeHistory& pending,
                                                       const systems::OperatorStageMeasurementMetadata& level);
     virtual void onStepCompleted(const TimeHistory& history, const StepResume& resume);
+    virtual void onSupportInstalled(const SupportInstallation& installation);
 };
 
 /**

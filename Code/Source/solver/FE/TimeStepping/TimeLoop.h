@@ -293,6 +293,32 @@ struct EndpointSupportPlan {
 /// The stage is the endpoint (monostate), an endpoint support plan, or a refusal.
 using EndpointSupportDecision = std::variant<std::monostate, EndpointSupportPlan, AttemptRefusal>;
 
+/// Which support of an attempt was installed.
+enum class AttemptSupportRole : std::uint8_t {
+    Stage,     ///< bound for the attempt's solve; the time loop ran its layout set-up on it
+    Endpoint   ///< presented from the endpoint transfer to the end of commit-ready; never solved on
+};
+
+/**
+ * @brief The read-only facts of one support installation, handed to
+ *        TimeLoopCallbacks::on_support_installed.
+ *
+ * `epoch` is 1 for the first support a run installs and one more for each
+ * later one, of either role.  A discard, rollback, restoration or retry never
+ * takes the count back, so two installations of one run never share an
+ * epoch.  `step` and `attempt` are the prospective accepted step and the
+ * solve ordinal of the attempt's request level (the words the time loop
+ * issues); `correction` counts the same-interval corrections before the
+ * attempt.
+ */
+struct SupportInstallation {
+    std::uint64_t epoch{0};
+    AttemptSupportRole role{AttemptSupportRole::Stage};
+    std::uint64_t step{0};
+    std::uint64_t attempt{0};
+    int correction{0};
+};
+
 struct TimeLoopCallbacks {
     /**
      * @brief Open an attempt: the history holds the attempt's interval and the accepted state as its candidate.
@@ -429,6 +455,21 @@ struct TimeLoopCallbacks {
     std::function<EndpointSupportDecision(TimeHistory& pending,
                                           const systems::OperatorStageMeasurementMetadata& level)>
         on_endpoint_support{};
+    /**
+     * @brief Observe that a support was installed for the current attempt.
+     *
+     * Called once per installation, on every rank, after the support is
+     * complete (the system's layout and the host's history and algebra are the
+     * support's) and before any other hook runs on it: the stage support
+     * before the attempt's on_step_start, an endpoint support before its
+     * confirmation and the gate hooks presented on it.  Never called in a run
+     * without a support provider, and never for a discard, rollback or
+     * restoration.  The observer may read the host and create its own
+     * resources from the host's algebra; it changes no support, history,
+     * algebra or installed layout.  It must coordinate any failure before it
+     * throws, as on_before_step_accept and on_step_commit_ready must.
+     */
+    std::function<void(const SupportInstallation&)> on_support_installed{};
     /** @} */
 };
 

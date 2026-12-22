@@ -16,8 +16,8 @@
  *
  * Each call of a hook the participant declares appends "<name>.<hook>" to a
  * shared call list, with <hook> one of start, before_solve, nonlinear_done,
- * before_accept, stage, ready, discarded, commit_ready, accepted, rejected
- * and dt.  The refusing hooks refuse on request (refuse), and the candidate
+ * before_accept, stage, ready, discarded, commit_ready, accepted, rejected,
+ * dt and support (a support installation).  The refusing hooks refuse on request (refuse), and the candidate
  * gate returns a requested rejection reason (reason).  A trace test registers
  * such participants with a StepParticipantList, often with the hook sets of
  * the participants it stands for, and compares the call list.
@@ -28,18 +28,21 @@
  * host history, and a digest of its state, on request), the time level of a
  * candidate stage (step and attempt words, start, end, dt, state time and
  * stage fraction), the rejection reason and whether a solve report came with
- * the call.  Reals are written as the shortest text that reads back to the
- * same bits (LogRecord::shortestReal).  The record keeps every hook call but
- * dt in call order, the dt updates, the decisions of a RecordingStepController
- * and the outcomes of the traced runs in separate lists, so that a golden of
- * one part does not move when another part does.
+ * the call; a support installation writes its words and, when the record
+ * names the run's host history, that history's words.  Reals are written as
+ * the shortest text that reads back to the same bits
+ * (LogRecord::shortestReal).  The record keeps every hook call but dt and
+ * support in call order, the dt updates, the support installations, the
+ * decisions of a RecordingStepController and the outcomes of the traced runs
+ * in separate lists, so that a golden of one part does not move when another
+ * part does.
  *
  * RecordingStepController records every decision it is asked for, with the
  * attempt and the rejection reason, and returns the decision of an optional
  * per-call script when the script gives one, else the decision of a delegate
  * controller.  withRecorder composes a recorder into a set of callbacks,
  * stepRunOutcome writes the outcome of a run as one line, and expectStepTrace
- * compares a record with its three goldens, each through the line-golden
+ * compares a record with its four goldens, each through the line-golden
  * comparison of CapturedLogLines.h (expectSameLines).
  */
 
@@ -65,20 +68,23 @@
 
 namespace svmp::FE::test {
 
-/// Every TimeLoop hook.
+/// Every TimeLoop hook a recorder records through composition: every hook but the three attempt-support hooks,
+/// which only a support provider declares (at most one per composition), and the completed hook, which withRecorder
+/// calls itself.
 inline constexpr timestepping::StepHook kAllStepHooks =
     timestepping::StepHook::StepStart | timestepping::StepHook::BeforePhysicsSolve |
     timestepping::StepHook::NonlinearDone | timestepping::StepHook::BeforeStepAccept |
     timestepping::StepHook::CandidateStage | timestepping::StepHook::CandidateReady |
     timestepping::StepHook::CandidateDiscarded | timestepping::StepHook::CommitReady |
     timestepping::StepHook::Accepted | timestepping::StepHook::Rejected |
-    timestepping::StepHook::DtUpdated;
+    timestepping::StepHook::DtUpdated | timestepping::StepHook::SupportInstalled;
 
 /// The detail lines of a trace (see the file comment); the caller appends the
 /// outcome lines of the traced runs.
 struct StepTraceRecord {
-    std::vector<std::string> hooks{};      ///< every hook call but dt, in call order
+    std::vector<std::string> hooks{};      ///< every hook call but dt and support, in call order
     std::vector<std::string> dt_updates{}; ///< every dt call, in call order
+    std::vector<std::string> supports{};   ///< every support installation, in call order
     std::vector<std::string> controller{}; ///< every controller decision, in call order
     std::vector<std::string> outcomes{};   ///< reportOutcome or thrownOutcome of each run
     /// When set, each history line also says whether the hook received this
@@ -146,6 +152,18 @@ public:
     {
         record("rejected", history, " reason=" + timestepping::stepRejectReasonName(why) + reportWords(report));
     }
+    void onSupportInstalled(const timestepping::SupportInstallation& installation) override
+    {
+        calls_.push_back(name_ + ".support");
+        if (!detail) return;
+        std::string line = name_ + ".support epoch=" + std::to_string(installation.epoch) +
+                           " role=" + (installation.role == timestepping::AttemptSupportRole::Stage ? "stage" : "endpoint") +
+                           " step=" + std::to_string(installation.step) +
+                           " attempt=" + std::to_string(installation.attempt) +
+                           " correction=" + std::to_string(installation.correction);
+        if (detail->host) line += historyWords(*detail->host);
+        detail->supports.push_back(line);
+    }
     void onDtUpdated(double old_dt, double new_dt, int step_index, int attempt_index) override
     {
         calls_.push_back(name_ + ".dt");
@@ -188,7 +206,13 @@ private:
     {
         calls_.push_back(name_ + "." + hook);
         if (!detail) return;
-        std::string line = name_ + "." + hook + " size=" + std::to_string(history.u().size()) +
+        detail->hooks.push_back(name_ + "." + hook + historyWords(history) + words);
+    }
+
+    /// " size=... step=..." with the host flag and the state digest on request (see the file comment).
+    [[nodiscard]] std::string historyWords(const timestepping::TimeHistory& history) const
+    {
+        std::string line = " size=" + std::to_string(history.u().size()) +
                            " time=" + LogRecord::shortestReal(history.time()) +
                            " dt=" + LogRecord::shortestReal(history.dt()) +
                            " end=" + LogRecord::shortestReal(history.attemptEndTime()) +
@@ -202,7 +226,7 @@ private:
             std::snprintf(hex.data(), hex.size(), "%016llx", static_cast<unsigned long long>(digest.value()));
             line += std::string(" state=") + hex.data();
         }
-        detail->hooks.push_back(line + words);
+        return line;
     }
 
     std::string name_;
@@ -347,12 +371,14 @@ template <class Run>
     }
 }
 
-/// The three goldens of a trace: the hook lines followed by the controller
-/// lines, the dt updates, and the outcome lines of its runs.
+/// The goldens of a trace: the hook lines followed by the controller lines,
+/// the dt updates, the outcome lines of its runs and the support
+/// installations (empty for a run without a support provider).
 struct StepTraceGolden {
     std::vector<std::string> hooks{};
     std::vector<std::string> dt_updates{};
     std::vector<std::string> outcomes{};
+    std::vector<std::string> supports{};
 };
 
 /// The goldens named @p name in @p goldens, or empty goldens for a name
@@ -365,7 +391,7 @@ struct StepTraceGolden {
     return found == goldens.end() ? none : found->second;
 }
 
-/// Expects @p record to equal the three goldens of @p golden.
+/// Expects @p record to equal the four goldens of @p golden.
 inline void expectStepTrace(const StepTraceRecord& record, const StepTraceGolden& golden, const std::string& name)
 {
     auto hooks = record.hooks;
@@ -373,6 +399,7 @@ inline void expectStepTrace(const StepTraceRecord& record, const StepTraceGolden
     expectSameLines(hooks, golden.hooks, name + ": hook golden");
     expectSameLines(record.dt_updates, golden.dt_updates, name + ": dt-update golden");
     expectSameLines(record.outcomes, golden.outcomes, name + ": outcome golden");
+    expectSameLines(record.supports, golden.supports, name + ": support golden");
 }
 
 } // namespace svmp::FE::test

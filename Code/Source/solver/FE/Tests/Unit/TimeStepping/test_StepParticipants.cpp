@@ -1106,7 +1106,7 @@ public:
     {
         return ts::StepHook::AttemptSupport | ts::StepHook::StageCorrection | ts::StepHook::EndpointSupport |
                ts::StepHook::StepStart | ts::StepHook::CandidateStage | ts::StepHook::Rejected |
-               ts::StepHook::CandidateDiscarded | ts::StepHook::Accepted;
+               ts::StepHook::CandidateDiscarded | ts::StepHook::Accepted | ts::StepHook::SupportInstalled;
     }
 
     ts::AttemptSupportDecision onAttemptSupport(const ts::AttemptSupportRequest& request) override
@@ -1149,7 +1149,12 @@ public:
                                       .discard = [this] { log_.push_back("endpoint.discard"); },
                                       .adopt = [this] { log_.push_back("endpoint.adopt"); }};
         };
-        if (refuse_confirm) plan.confirm = [this] { return refuse_confirm; };
+        if (refuse_confirm || log_confirm) {
+            plan.confirm = [this] {
+                if (log_confirm) log_.push_back("confirm");
+                return refuse_confirm;
+            };
+        }
         return plan;
     }
     void onStepStart(const ts::TimeHistory& h) override { log_.push_back("start dt=" + svmp::FE::LogRecord::shortestReal(h.dt())); }
@@ -1163,13 +1168,49 @@ public:
     {
         log_.push_back("rejected " + ts::stepRejectReasonName(why) + " dt=" + svmp::FE::LogRecord::shortestReal(h.dt()));
     }
+    void onSupportInstalled(const ts::SupportInstallation& s) override
+    {
+        log_.push_back(std::string("support epoch=") + std::to_string(s.epoch) +
+                       (s.role == ts::AttemptSupportRole::Stage ? " stage" : " endpoint") +
+                       " attempt=" + std::to_string(s.attempt) + " correction=" + std::to_string(s.correction));
+    }
+
     std::function<std::optional<ts::AttemptRefusal>(const ts::AttemptSupportRequest&)> refuse_request{};
     std::function<std::optional<ts::AttemptRefusal>()> correct{};
     std::optional<ts::AttemptRefusal> refuse_endpoint{};
     std::optional<ts::AttemptRefusal> refuse_confirm{};
+    /// An endpoint plan's confirmation logs "confirm" (and refuses with refuse_confirm, if set).
+    bool log_confirm{false};
 
 private:
     Calls& log_;
+};
+
+/// Observes support installations and throws at the first one of @p role.
+class ThrowingSupportObserver final : public ts::IStepParticipant {
+public:
+    explicit ThrowingSupportObserver(ts::AttemptSupportRole role) : role_(role) {}
+
+    [[nodiscard]] ts::StepHook hooks() const noexcept override { return ts::StepHook::SupportInstalled; }
+    void onSupportInstalled(const ts::SupportInstallation& installation) override
+    {
+        if (installation.role == role_) throw std::runtime_error("support notice");
+    }
+
+private:
+    ts::AttemptSupportRole role_;
+};
+
+/// What a toy run composes beside its provider, and how it runs.
+struct ToySetup {
+    /// The base of the composition.
+    ts::TimeLoopCallbacks base{};
+    /// Participants registered after the provider, each at its order.
+    std::vector<std::pair<std::shared_ptr<ts::IStepParticipant>, ts::StepParticipantOrder>> participants{};
+    /// The run on the caller's algebra (TimeLoop::run's first overload) instead of the host's owners.
+    bool caller_algebra{false};
+    /// Keep the text of an exception the run throws (ToyRun::thrown) instead of propagating it.
+    bool catch_thrown{false};
 };
 
 struct ToyRun {
@@ -1180,10 +1221,24 @@ struct ToyRun {
     int step{};
     const svmp::FE::backends::BackendFactory* initial_factory{nullptr};
     const svmp::FE::backends::BackendFactory* final_factory{nullptr};
+    /// The host history's clock words (clockWords) before and after the run.
+    std::vector<std::uint64_t> clock_before{};
+    std::vector<std::uint64_t> clock_after{};
+    /// The text of the exception the run threw ("none" when it returned), with ToySetup::catch_thrown.
+    std::string thrown{};
 };
 
-/// Two fixed steps of 0.1 from u = 1 under @p options, with @p provider (or none) in the run's composition.
-ToyRun runToy(ts::TimeLoopOptions options, std::shared_ptr<ToyProvider> provider, int steps = 2)
+/// The clock words of @p history: its time, step, attempt step and end, and previous step.
+std::vector<std::uint64_t> clockWords(const ts::TimeHistory& history)
+{
+    return {ts::test::bits(history.time()), static_cast<std::uint64_t>(history.stepIndex()),
+            ts::test::bits(history.dt()), ts::test::bits(history.attemptEndTime()), ts::test::bits(history.dtPrev())};
+}
+
+/// Two fixed steps of 0.1 from u = 1 under @p options, with @p provider (or none) in the run's composition,
+/// composed and run as @p setup says.
+ToyRun runToy(ts::TimeLoopOptions options, std::shared_ptr<ToyProvider> provider, int steps = 2,
+              ToySetup setup = {})
 {
     ToySystem toy;
     auto algebra = toyAlgebra();
@@ -1201,9 +1256,23 @@ ToyRun runToy(ts::TimeLoopOptions options, std::shared_ptr<ToyProvider> provider
     svmp::FE::systems::TransientSystem transient(toy.sys, std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
     ts::StepParticipantList list;
     if (provider) list.add(provider);
+    for (const auto& [participant, order] : setup.participants) list.add(participant, order);
+    const auto callbacks = list.callbacks(setup.base);
     ToyRun run;
     run.initial_factory = algebra.factory.get();
-    run.report = ts::TimeLoop(options).run(transient, algebra.factory, algebra.linear, history, list.callbacks());
+    run.clock_before = clockWords(history);
+    const auto solve = [&] {
+        const ts::TimeLoop loop(options);
+        run.report = setup.caller_algebra
+            ? loop.run(transient, *algebra.factory, *algebra.linear, history, callbacks)
+            : loop.run(transient, algebra.factory, algebra.linear, history, callbacks);
+    };
+    if (setup.catch_thrown) {
+        run.thrown = ts::test::thrownText(solve);
+    } else {
+        solve();
+    }
+    run.clock_after = clockWords(history);
     run.u = ts::test::getVectorByDof(history.u());
     run.dt_history.assign(history.dtHistory().begin(), history.dtHistory().end());
     run.time = history.time();
@@ -1216,10 +1285,14 @@ ToyRun runToy(ts::TimeLoopOptions options, std::shared_ptr<ToyProvider> provider
 
 TEST(StepParticipants, AtMostOneParticipantProvidesTheAttemptSupportHooks)
 {
+    Calls calls;
     ts::StepParticipantList one;
     one.add(std::make_shared<SupportProvider>());
+    one.add(std::make_shared<RecordingParticipant>("observer", ts::StepHook::SupportInstalled, calls),
+            ts::StepParticipantOrder::AfterBase);
     const auto composed = one.callbacks();
     EXPECT_TRUE(composed.on_attempt_support && composed.on_stage_correction && composed.on_endpoint_support);
+    ASSERT_TRUE(composed.on_support_installed);
 
     ts::StepParticipantList two;
     two.add(std::make_shared<SupportProvider>());
@@ -1241,6 +1314,38 @@ TEST(StepParticipants, AtMostOneParticipantProvidesTheAttemptSupportHooks)
     ts::StepParticipantList partial;
     partial.add(std::make_shared<PartialProvider>());
     EXPECT_THROW((void)partial.callbacks(), std::invalid_argument);
+}
+
+TEST(StepParticipants, SupportObserversComposeAroundTheBaseInRegistrationOrder)
+{
+    Calls calls;
+    ts::StepParticipantList list;
+    list.add(std::make_shared<RecordingParticipant>("a", ts::StepHook::SupportInstalled, calls));
+    list.add(std::make_shared<RecordingParticipant>("c", ts::StepHook::SupportInstalled, calls),
+             ts::StepParticipantOrder::AfterBase);
+    list.add(std::make_shared<RecordingParticipant>("b", ts::StepHook::SupportInstalled, calls));
+    ts::TimeLoopCallbacks base;
+    base.on_support_installed = [&](const ts::SupportInstallation&) { calls.push_back("base.support"); };
+    list.callbacks(base).on_support_installed(ts::SupportInstallation{});
+    EXPECT_EQ(calls, (Calls{"a.support", "b.support", "base.support", "c.support"}));
+
+    // The hook exists only when the base or a participant declares it.
+    ts::StepParticipantList none;
+    none.add(std::make_shared<RecordingParticipant>("x", ts::StepHook::StepStart, calls));
+    EXPECT_FALSE(none.callbacks().on_support_installed);
+
+    // A throwing observer stops the later ones.
+    class Throwing final : public ts::IStepParticipant {
+    public:
+        [[nodiscard]] ts::StepHook hooks() const noexcept override { return ts::StepHook::SupportInstalled; }
+        void onSupportInstalled(const ts::SupportInstallation&) override { throw std::runtime_error("observer"); }
+    };
+    calls.clear();
+    ts::StepParticipantList throwing;
+    throwing.add(std::make_shared<Throwing>());
+    throwing.add(std::make_shared<RecordingParticipant>("after", ts::StepHook::SupportInstalled, calls));
+    EXPECT_THROW(throwing.callbacks().on_support_installed(ts::SupportInstallation{}), std::runtime_error);
+    EXPECT_TRUE(calls.empty());
 }
 
 TEST(StepParticipants, TheRunWithoutTheHostOwnersRefusesTheSupportHooks)
@@ -1280,9 +1385,10 @@ TEST(StepParticipants, AToyProviderSolvesWhatARunWithoutOneSolvesUnderEveryObser
         EXPECT_NE(bound.final_factory, bound.initial_factory);  // the host adopted an accepted support's algebra
         const bool interior = scheme == ts::SchemeKind::GeneralizedAlpha;
         const Calls step1 = interior
-            ? Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
-                    "start dt=0.1", "stage attempt=0", "correction", "endpoint", "endpoint.transfer", "endpoint.adopt", "accepted"}
-            : Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+            ? Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1", "support epoch=1 stage attempt=0 correction=0",
+                    "start dt=0.1", "stage attempt=0", "correction", "endpoint", "endpoint.transfer",
+                    "support epoch=2 endpoint attempt=0 correction=0", "endpoint.adopt", "accepted"}
+            : Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1", "support epoch=1 stage attempt=0 correction=0",
                     "start dt=0.1", "stage attempt=0", "correction", "endpoint", "adopt", "accepted"};
         ASSERT_GE(log.size(), step1.size());
         EXPECT_EQ(Calls(log.begin(), log.begin() + static_cast<std::ptrdiff_t>(step1.size())), step1);
@@ -1304,9 +1410,11 @@ TEST(StepParticipants, AToyProviderCorrectsProposesAndRefusesWithTheirObserverSe
         };
         const auto run = runToy(options, provider, 1);
         ASSERT_TRUE(run.report.success) << run.report.message;
-        EXPECT_EQ(log, (Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1", "start dt=0.1", "stage attempt=0",
+        EXPECT_EQ(log, (Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+                              "support epoch=1 stage attempt=0 correction=0", "start dt=0.1", "stage attempt=0",
                               "correction", "discarded", "rejected ErrorTooLarge dt=0.1", "discard",
-                              "request step=1 attempt=1 correction=1 proposed=0 controlled=0 dt=0.1", "start dt=0.1", "stage attempt=1",
+                              "request step=1 attempt=1 correction=1 proposed=0 controlled=0 dt=0.1",
+                              "support epoch=2 stage attempt=1 correction=1", "start dt=0.1", "stage attempt=1",
                               "correction", "endpoint", "adopt", "accepted"}));
     }
     // A refusal before the support exists (an unresolved interval): nothing is observed, and the run ends.
@@ -1341,7 +1449,8 @@ TEST(StepParticipants, AToyProviderCorrectsProposesAndRefusesWithTheirObserverSe
         EXPECT_EQ(run.time, 0.05);
         EXPECT_EQ(log, (Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
                               "start dt=0.1", "rejected CutTopologyChanged dt=0.1",
-                              "request step=1 attempt=1 correction=0 proposed=1 controlled=0 dt=0.05", "start dt=0.05", "stage attempt=1",
+                              "request step=1 attempt=1 correction=0 proposed=1 controlled=0 dt=0.05",
+                              "support epoch=1 stage attempt=1 correction=0", "start dt=0.05", "stage attempt=1",
                               "correction", "endpoint", "adopt", "accepted"}));
     }
     // A Reject without a controller throws its message after the observation.
@@ -1377,11 +1486,98 @@ TEST(StepParticipants, AToyProviderObservesEndpointRefusalsOnTheAcceptedHost)
         EXPECT_FALSE(run.report.success);
         EXPECT_EQ(run.report.message, "endpoint conflict");
         const Calls tail = from_confirm
-            ? Calls{"endpoint", "endpoint.transfer", "discarded",
+            ? Calls{"endpoint", "endpoint.transfer", "support epoch=2 endpoint attempt=0 correction=0", "discarded",
                     "endpoint.discard", "discard", "rejected CutTopologyChanged dt=0.1"}
             : Calls{"endpoint", "discarded", "discard", "rejected CutTopologyChanged dt=0.1"};
         ASSERT_GE(log.size(), tail.size());
         EXPECT_EQ(Calls(log.end() - static_cast<std::ptrdiff_t>(tail.size()), log.end()), tail);
         EXPECT_EQ(run.final_factory, run.initial_factory);
+    }
+}
+
+TEST(StepParticipants, RunsWithoutAProviderNotifyNoSupportObserver)
+{
+    // Observers composed in a run without a provider, through both runs, are called for their other hooks
+    // and never for a support installation.
+    for (const bool caller_algebra : {false, true}) {
+        SCOPED_TRACE(caller_algebra);
+        Calls calls;
+        ToySetup setup;
+        setup.caller_algebra = caller_algebra;
+        for (const auto order : {ts::StepParticipantOrder::BeforeBase, ts::StepParticipantOrder::AfterBase}) {
+            setup.participants.emplace_back(
+                std::make_shared<RecordingParticipant>(order == ts::StepParticipantOrder::BeforeBase ? "before" : "after",
+                                                       ts::StepHook::SupportInstalled | ts::StepHook::StepStart,
+                                                       calls),
+                order);
+        }
+        setup.base.on_support_installed = [&](const ts::SupportInstallation&) { calls.push_back("base.support"); };
+        const auto run = runToy(ts::test::schemeOptions(ts::SchemeKind::BackwardEuler), nullptr, 1, setup);
+        ASSERT_TRUE(run.report.success) << run.report.message;
+        EXPECT_EQ(calls, (Calls{"before.start", "after.start"}));
+    }
+}
+
+TEST(StepParticipants, SupportObserversBesideTheProviderSeeEachSupportBeforeItsHooks)
+{
+    // A BeforeBase and an AfterBase observer beside the provider: each Stage notice comes before its attempt's
+    // on_step_start and on_candidate_stage, and each Endpoint notice before the endpoint's confirmation and the
+    // ready hooks presented on it.  Every observer sees the same notice.
+    for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::GeneralizedAlpha}) {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        provider->log_confirm = true;
+        ToySetup setup;
+        constexpr auto observed = ts::StepHook::SupportInstalled | ts::StepHook::StepStart |
+                                  ts::StepHook::CandidateStage | ts::StepHook::CandidateReady;
+        setup.participants = {{std::make_shared<RecordingParticipant>("before", observed, log),
+                               ts::StepParticipantOrder::BeforeBase},
+                              {std::make_shared<RecordingParticipant>("after", observed, log),
+                               ts::StepParticipantOrder::AfterBase}};
+        const auto run = runToy(ts::test::schemeOptions(scheme, 0.5), provider, 1, setup);
+        ASSERT_TRUE(run.report.success) << run.report.message;
+        const Calls stage{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+                          "support epoch=1 stage attempt=0 correction=0", "before.support", "after.support",
+                          "start dt=0.1", "before.start", "after.start",
+                          "stage attempt=0", "before.stage", "after.stage", "correction", "endpoint"};
+        Calls expected = stage;
+        if (scheme == ts::SchemeKind::GeneralizedAlpha) {
+            expected.insert(expected.end(), {"endpoint.transfer", "support epoch=2 endpoint attempt=0 correction=0",
+                                             "before.support", "after.support", "confirm", "before.ready",
+                                             "after.ready", "endpoint.adopt", "accepted"});
+        } else {
+            expected.insert(expected.end(), {"before.ready", "after.ready", "adopt", "accepted"});
+        }
+        EXPECT_EQ(log, expected);
+    }
+}
+
+TEST(StepParticipants, AThrowingSupportNoticeEndsTheRunAfterTheSupportDiscards)
+{
+    // A throwing Stage notice leaves the attempt by the exception path: the stage support is discarded, no
+    // rejection is observed, and the host holds its accepted support.  A throwing Endpoint notice takes the
+    // gate's failure path: the candidate discard presented on the endpoint support, its discard, then the stage
+    // support's.
+    for (const auto role : {ts::AttemptSupportRole::Stage, ts::AttemptSupportRole::Endpoint}) {
+        SCOPED_TRACE(static_cast<int>(role));
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        ToySetup setup;
+        setup.participants = {{std::make_shared<ThrowingSupportObserver>(role), ts::StepParticipantOrder::AfterBase}};
+        setup.catch_thrown = true;
+        const auto run = runToy(ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5), provider, 1, setup);
+        EXPECT_EQ(run.thrown, "support notice");
+        const Calls expected = role == ts::AttemptSupportRole::Stage
+            ? Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+                    "support epoch=1 stage attempt=0 correction=0", "discard"}
+            : Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+                    "support epoch=1 stage attempt=0 correction=0", "start dt=0.1", "stage attempt=0", "correction",
+                    "endpoint", "endpoint.transfer", "support epoch=2 endpoint attempt=0 correction=0", "discarded",
+                    "endpoint.discard", "discard"};
+        EXPECT_EQ(log, expected);
+        EXPECT_EQ(run.final_factory, run.initial_factory);
+        EXPECT_EQ(run.clock_after, run.clock_before);
+        EXPECT_EQ(run.u, (std::vector<double>{1., 1., 1., 1.}));
     }
 }
