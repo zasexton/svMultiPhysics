@@ -186,14 +186,14 @@ struct ChannelTolerance {
 /**
  * @brief How a channel is evaluated, or what a check row requires.
  *
- * The energy ledger evaluates a derived (non-stored) channel by one of its
- * rules.  With dt the attempt's duration, E_c(x) the staged stored energy c
- * at endpoint x and P the named input:
- * - Supplied: the caller stages the value;
- * - StoredTransport: (sum_c E_c(physical endpoint) - sum_c E_c(before))
- *   - dt * P, over the stored channels listed in operands, in their order;
- * - DomainTransport: P - E_c(before) for the one stored channel in operands;
- * - StepWork: dt * P.
+ * The energy ledger stages a Supplied channel as the caller gives it, and
+ * evaluates a derived (non-stored) channel that names an @p input by a
+ * LinearCombination over the attempt's staged values: "dt" (the attempt's
+ * duration), "stored.<c>.before", "stored.<c>.physical_endpoint" and
+ * "stored.<c>.after" (the staged stored energy c at each state) and the
+ * input under its name; the value is sumInOrder(terms, signs).  A rate input
+ * P enters a step work as the term {dt, P}: the duration times the step-mean
+ * rate.
  *
  * deriveChannels and firstChannelCheckFailure evaluate the vocabulary rules
  * over the named values of one table, each term as ChannelTerm states:
@@ -245,9 +245,6 @@ struct ChannelTolerance {
 struct ChannelIdentity {
     enum class Rule : std::uint8_t {
         Supplied,
-        StoredTransport,
-        DomainTransport,
-        StepWork,
         LinearCombination,
         MomentBound,
         DifferenceIdentity,
@@ -636,11 +633,13 @@ void appendCatalogueRowWords(CanonicalWords& words,
  * @brief The declared channels of one energy balance.
  *
  * @p subject names the balance in messages.  Names
- * are unique within a kind; only non-stored channels declare identities, and
- * an identity names declared stored channels and one input.  A channel that
- * sets a member the ledger does not evaluate (components, positive, finite,
- * presence, or an identity's terms, signs, tolerance, components or failure)
- * is refused, as is a vocabulary rule.  A readout is the candidate builder's
+ * are unique within a kind; only non-stored channels declare identities, each
+ * a LinearCombination with one input whose terms read only "dt", its input
+ * and the staged values of declared stored channels (ChannelIdentity).  A
+ * channel that sets a member the ledger does not evaluate (components,
+ * positive, finite, presence, or an identity's operands, tolerance,
+ * components, failure, selection or separate run) is refused, as is any
+ * other rule.  A readout is the candidate builder's
  * (EnergyBalanceCandidateBuilder): of a supplied channel it reads the value,
  * of a channel the ledger evaluates by an identity it reads that identity's
  * input.  An input binds by name equality: the readout of an identity

@@ -55,6 +55,44 @@ bool sameBits(double left, double right)
     return std::bit_cast<std::uint64_t>(left) == std::bit_cast<std::uint64_t>(right);
 }
 
+/// A term of the ledger's identities: the product of the staged values named.
+systems::ChannelTerm termOfValues(std::vector<std::string> names)
+{
+    systems::ChannelTerm term;
+    for (auto& name : names) {
+        term.factors.push_back({.name = std::move(name)});
+    }
+    return term;
+}
+
+/// The three identities of the ledger's catalogues below, as rows: the step work of an input (dt P), the transport
+/// of stored channels (their physical-endpoint values, less their values before, less dt P) and the domain
+/// transport of one (P less its value before).
+ChannelIdentity stepWork(std::string input)
+{
+    return {.rule = Rule::LinearCombination, .input = input, .terms = {termOfValues({"dt", input})}};
+}
+ChannelIdentity storedTransport(const std::vector<std::string>& stored, std::string input)
+{
+    ChannelIdentity row{.rule = Rule::LinearCombination, .input = input};
+    for (const auto* state : {".physical_endpoint", ".before"}) {
+        for (const auto& name : stored) {
+            row.terms.push_back(termOfValues({"stored." + name + state}));
+            row.signs.push_back(std::string_view(state) == ".before" ? -1 : 1);
+        }
+    }
+    row.terms.push_back(termOfValues({"dt", input}));
+    row.signs.push_back(-1);
+    return row;
+}
+ChannelIdentity domainTransport(const std::string& stored, std::string input)
+{
+    return {.rule = Rule::LinearCombination,
+            .input = input,
+            .terms = {termOfValues({input}), termOfValues({"stored." + stored + ".before"})},
+            .signs = {1, -1}};
+}
+
 /// Two stored energies, one rate, two external works (one an identity), three
 /// numerical works (two identities).
 EnergyBalanceCatalogue catalogue()
@@ -64,17 +102,9 @@ EnergyBalanceCatalogue catalogue()
         {{
             {{.name = "kinetic", .nonnegative = true}, {.name = "potential"}},
             {{.name = "viscous"}},
-            {{.name = "body"},
-             {.name = "pressure",
-              .identity = {.rule = Rule::StepWork, .operands = {}, .input = "pressure_power"}}},
-            {{.name = "transport",
-              .identity = {.rule = Rule::StoredTransport,
-                           .operands = {"kinetic", "potential"},
-                           .input = "transport_power"}},
-             {.name = "domain",
-              .identity = {.rule = Rule::DomainTransport,
-                           .operands = {"kinetic"},
-                           .input = "kinetic_on_endpoint_domain"}},
+            {{.name = "body"}, {.name = "pressure", .identity = stepWork("pressure_power")}},
+            {{.name = "transport", .identity = storedTransport({"kinetic", "potential"}, "transport_power")},
+             {.name = "domain", .identity = domainTransport("kinetic", "kinetic_on_endpoint_domain")},
              {.name = "stabilization"}},
         }});
 }
@@ -155,7 +185,7 @@ TEST(EnergyBalanceLedger, EvaluatesDeclaredIdentitiesAndSumsEachKindInDeclaratio
     const auto& record = ledger.acceptedAttempts().front();
 
     const double dt = 0.25;
-    // StepWork, StoredTransport and DomainTransport, as the formulas read.
+    // The step work, the stored transport and the domain transport, as the formulas read.
     EXPECT_TRUE(sameBits(record.values.external_work[1], dt * 0.3));
     EXPECT_TRUE(sameBits(record.values.numerical_work[0],
                          (((after[0] + after[1]) - before[0]) - before[1]) - dt * 1.7));
@@ -317,35 +347,60 @@ TEST(EnergyBalanceLedger, CatalogueRejectsDuplicateNamesAndIncompleteIdentities)
     EXPECT_THROW(EnergyBalanceCatalogue("e", Channels{{{{.name = "a"}, {.name = "a"}}, {}, {}, {}}}),
                  std::invalid_argument);
     EXPECT_THROW(EnergyBalanceCatalogue("", Channels{}), std::invalid_argument);
-    EXPECT_THROW(
-        EnergyBalanceCatalogue(
-            "e",
-            Channels{{{{.name = "a",
-                        .identity = {.rule = Rule::StepWork, .operands = {}, .input = "p"}}},
-                      {},
-                      {},
-                      {}}}),
-        std::invalid_argument);
-    EXPECT_THROW(
-        EnergyBalanceCatalogue(
-            "e",
-            Channels{{{{.name = "a"}},
-                      {},
-                      {},
-                      {{.name = "t",
-                        .identity = {.rule = Rule::StoredTransport, .operands = {"b"}, .input = "p"}}}}}),
-        std::invalid_argument);
-    EXPECT_THROW(
-        EnergyBalanceCatalogue(
-            "e",
-            Channels{{{{.name = "a"}, {.name = "b"}},
-                      {},
-                      {},
-                      {{.name = "t",
-                        .identity = {.rule = Rule::DomainTransport,
-                                     .operands = {"a", "b"},
-                                     .input = "p"}}}}}),
-        std::invalid_argument);
+    // A stored identity, an identity reading an undeclared stored channel, another identity's input or a value the
+    // ledger does not stage, one without an input or without terms, with operands, with an input named as a staged
+    // value, and with a sign count other than its term count.
+    const auto declare = [](Channels channels) {
+        try {
+            (void)EnergyBalanceCatalogue("e", std::move(channels));
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("accepted");
+    };
+    EXPECT_EQ(declare(Channels{{{{.name = "a", .identity = stepWork("p")}}, {}, {}, {}}}),
+              "E channel 'stored.a' declares an incomplete identity.");
+    EXPECT_EQ(declare(Channels{{{{.name = "a"}}, {}, {}, {{.name = "t", .identity = storedTransport({"b"}, "p")}}}}),
+              "E channel 'numerical.t' reads 'stored.b.physical_endpoint', which is neither its input nor a value "
+              "the ledger stages.");
+    EXPECT_EQ(declare(Channels{{{{.name = "a"}},
+                                {},
+                                {},
+                                {{.name = "t", .identity = stepWork("p")},
+                                 {.name = "u",
+                                  .identity = {.rule = Rule::LinearCombination,
+                                               .input = "q",
+                                               .terms = {termOfValues({"dt", "p"})}}}}}}),
+              "E channel 'numerical.u' reads 'p', which is neither its input nor a value the ledger stages.");
+    EXPECT_EQ(declare(Channels{{{{.name = "a"}},
+                                {},
+                                {},
+                                {{.name = "t",
+                                  .identity = {.rule = Rule::LinearCombination,
+                                               .input = "p",
+                                               .terms = {termOfValues({"stored.a.later"})}}}}}}),
+              "E channel 'numerical.t' reads 'stored.a.later', which is neither its input nor a value the ledger "
+              "stages.");
+    auto without_input = stepWork("p");
+    without_input.input.clear();
+    auto without_terms = stepWork("p");
+    without_terms.terms.clear();
+    auto with_operands = domainTransport("a", "p");
+    with_operands.operands = {"a"};
+    auto staged_input = stepWork("p");
+    staged_input.input = "stored.a.before";
+    auto dt_input = stepWork("p");
+    dt_input.input = "dt";
+    for (const auto& identity : {without_input, without_terms, with_operands, staged_input, dt_input}) {
+        EXPECT_EQ(declare(Channels{{{{.name = "a"}}, {}, {}, {{.name = "t", .identity = identity}}}}),
+                  "E channel 'numerical.t' declares an incomplete identity.");
+    }
+    auto sign_count = domainTransport("a", "p");
+    sign_count.signs = {1};
+    EXPECT_EQ(declare(Channels{{{{.name = "a"}}, {}, {}, {{.name = "t", .identity = sign_count}}}}),
+              "Channel 'numerical.t' declares a sign count other than its term count.");
+    EXPECT_EQ(declare(Channels{{{{.name = "a"}}, {}, {}, {{.name = "t", .identity = domainTransport("a", "p")}}}}),
+              "accepted");
     const auto declared = catalogue();
     EXPECT_EQ(declared.count(EnergyChannelKind::NumericalWork), 3u);
     EXPECT_EQ(declared.position(EnergyChannelKind::NumericalWork, "stabilization"), 2u);
@@ -1696,7 +1751,7 @@ TEST(ChannelModel, DeclarationDefectsThrowInvalidArgument)
          {.rule = Rule::DifferenceIdentity, .operands = {"o", "m", "s"}, .tolerance = {.kind = Tolerance::Exact}}},
         {"presence with agree", {.rule = Rule::PresentIff, .operands = {"o", "c"}, .tolerance = agree}},
         {"supplied", {}},
-        {"ledger rule", {.rule = Rule::StepWork, .input = "p"}},
+        {"ledger identity", {.rule = Rule::LinearCombination, .input = "p", .terms = one}},
         {"sign count", {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = two, .signs = {1}, .tolerance = agree}},
         {"sign value", {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = one, .signs = {2}, .tolerance = agree}},
         {"combination without operand", {.rule = Rule::LinearCombination, .terms = one, .tolerance = agree}},
@@ -1734,7 +1789,7 @@ TEST(ChannelModel, DeclarationDefectsThrowInvalidArgument)
          {.name = "x", .identity = {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = one, .tolerance = agree}}},
         {"moment bound as a derive", {.name = "x", .identity = {.rule = Rule::MomentBound, .terms = two, .tolerance = bound}}},
         {"presence as a derive", {.name = "x", .identity = {.rule = Rule::PresentIff, .operands = {"o", "c"}}}},
-        {"ledger rule", {.name = "x", .identity = {.rule = Rule::StepWork, .input = "p"}}},
+        {"ledger identity", {.name = "x", .identity = {.rule = Rule::LinearCombination, .input = "p", .terms = one}}},
         {"supplied with an operand", {.name = "x", .identity = {.operands = {"o"}}}},
         {"derive with an operand",
          {.name = "x", .identity = {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = one}}},
@@ -1910,18 +1965,12 @@ EnergyBalanceCatalogue readCatalogue()
              {.name = "reserve"}},
             {{.name = "viscous", .readout = endpoint("rate")}},
             {{.name = "body", .readout = work("body")},
-             {.name = "pressure",
-              .identity = {.rule = Rule::StepWork, .input = "pressure_power"},
-              .readout = endpoint("pressure_power")}},
+             {.name = "pressure", .identity = stepWork("pressure_power"), .readout = endpoint("pressure_power")}},
             {{.name = "transport",
-              .identity = {.rule = Rule::StoredTransport,
-                           .operands = {"kinetic", "potential"},
-                           .input = "transport_power"},
+              .identity = storedTransport({"kinetic", "potential"}, "transport_power"),
               .readout = endpoint("transport_power")},
              {.name = "domain",
-              .identity = {.rule = Rule::DomainTransport,
-                           .operands = {"kinetic"},
-                           .input = "kinetic_on_endpoint_domain"},
+              .identity = domainTransport("kinetic", "kinetic_on_endpoint_domain"),
               .readout = work("kinetic_on_endpoint_domain")},
              {.name = "stabilization"}},
         }});
@@ -2040,9 +2089,10 @@ TEST(EnergyBalanceCatalogue, AnIdentityReadsItsInputFromTheChannelOfItsName)
     EXPECT_EQ(declare(without_readout), "accepted");
 
     auto later_defect = external;
-    later_defect[3][1].identity.operands = {"absent"};
+    later_defect[3][1].identity.terms.back() = termOfValues({"stored.absent.before"});
     EXPECT_EQ(declare(later_defect),
-              "Test energy channel 'numerical.domain' names the undeclared stored channel 'absent'.")
+              "Test energy channel 'numerical.domain' reads 'stored.absent.before', which is neither its input nor a "
+              "value the ledger stages.")
         << "the catalogue's other checks come first";
 }
 

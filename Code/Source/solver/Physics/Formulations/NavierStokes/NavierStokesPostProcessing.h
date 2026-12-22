@@ -2541,13 +2541,18 @@ struct MaintenanceLedgerEndpointChannel {
 }
 
 /// The channels in summation and log order (5 stored, 3 rates, 4 external and 17 numerical works), each read from a
-/// record above by its readout or supplied by the candidate.  The identities read their inputs: the exterior-pressure
+/// record above by its readout or supplied by the candidate.  The identities are signed sums over the ledger's staged
+/// values and their inputs, a rate P entering as {dt, P} (the duration times the step-mean rate): the exterior-pressure
 /// work dt P, the kinetic domain transport (kinetic energy before on the endpoint domain less the kinetic energy
-/// before), the gravitational and surface/wall couplings (stored-energy change less dt times the endpoint power).
+/// before), the gravitational and surface/wall couplings (the physical-endpoint energies less those before, less
+/// dt times the endpoint power).
 [[nodiscard]] inline std::array<std::vector<FE::systems::ChannelDeclaration>, 4> freeSurfaceEnergyChannels()
 {
     using Rule = FE::systems::ChannelIdentity::Rule;
     using Readout = FE::systems::ChannelReadout;
+    const auto term = [](std::vector<FE::systems::ChannelFactor> factors) {
+        return FE::systems::ChannelTerm{.factors = std::move(factors)};
+    };
     const auto& endpoint = freeSurfaceEnergyEndpointRecord().subject;
     const auto& kinetic_work = freeSurfaceKineticWorkRecord().subject;
     const auto& residual_work = freeSurfaceResidualWorkRecord().subject;
@@ -2562,25 +2567,37 @@ struct MaintenanceLedgerEndpointChannel {
          {.name = "navier_slip", .readout = Readout{.record = endpoint, .channel = "navier_slip_dissipation_rate"}},
          {.name = "line_friction",
           .readout = Readout{.record = endpoint, .channel = "line_friction_dissipation_rate"}}},
-        {{.name = "pressure", .identity = {.rule = Rule::StepWork, .input = "external_pressure_power"},
+        {{.name = "pressure",
+          .identity = {.rule = Rule::LinearCombination, .input = "external_pressure_power",
+                       .terms = {term({{"dt"}, {"external_pressure_power"}})}},
           .readout = Readout{.record = endpoint, .channel = "external_pressure_power"}},
          {.name = "body_force", .readout = Readout{.record = residual_work, .channel = "nonconservative_body_force"}},
          {.name = "imposed_traction"}, {.name = "open_boundary_flux"}},
         {{.name = "time_discretization",
           .readout = Readout{.record = kinetic_work, .channel = "time_discretization_loss", .negate = true}},
          {.name = "kinetic_domain_transport",
-          .identity = {.rule = Rule::DomainTransport, .operands = {"kinetic"},
-                       .input = "kinetic_energy_before_on_endpoint_domain"},
+          .identity = {.rule = Rule::LinearCombination, .input = "kinetic_energy_before_on_endpoint_domain",
+                       .terms = {term({{"kinetic_energy_before_on_endpoint_domain"}}),
+                                 term({{"stored.kinetic.before"}})},
+                       .signs = {1, -1}},
           .readout = Readout{.record = kinetic_work, .channel = "kinetic_energy_before_on_endpoint_domain"}},
          {.name = "gravitational_transport_coupling",
-          .identity = {.rule = Rule::StoredTransport, .operands = {"gravitational"},
-                       .input = "gravitational_potential_power"},
+          .identity = {.rule = Rule::LinearCombination, .input = "gravitational_potential_power",
+                       .terms = {term({{"stored.gravitational.physical_endpoint"}}),
+                                 term({{"stored.gravitational.before"}}),
+                                 term({{"dt"}, {"gravitational_potential_power"}})},
+                       .signs = {1, -1, -1}},
           .readout = Readout{.record = endpoint, .channel = "gravitational_potential_power"}},
          {.name = "convection", .readout = Readout{.record = residual_work, .channel = "convection"}},
          {.name = "pressure_continuity", .readout = Readout{.record = residual_work, .channel = "pressure_continuity"}},
          {.name = "surface_transport_coupling",
-          .identity = {.rule = Rule::StoredTransport, .operands = {"liquid_gas_surface", "solid_liquid_wall"},
-                       .input = "surface_wall_potential_power"},
+          .identity = {.rule = Rule::LinearCombination, .input = "surface_wall_potential_power",
+                       .terms = {term({{"stored.liquid_gas_surface.physical_endpoint"}}),
+                                 term({{"stored.solid_liquid_wall.physical_endpoint"}}),
+                                 term({{"stored.liquid_gas_surface.before"}}),
+                                 term({{"stored.solid_liquid_wall.before"}}),
+                                 term({{"dt"}, {"surface_wall_potential_power"}})},
+                       .signs = {1, 1, -1, -1, -1}},
           .readout = Readout{.record = endpoint, .channel = "surface_wall_potential_power"}},
          {.name = "weak_boundary", .readout = Readout{.record = residual_work, .channel = "weak_boundary"}},
          {.name = "vms_pspg", .readout = Readout{.record = residual_work, .channel = "vms_pspg"}},

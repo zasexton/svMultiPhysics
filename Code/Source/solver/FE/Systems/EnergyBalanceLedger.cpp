@@ -525,9 +525,6 @@ void requireCheckRow(const ChannelIdentity& row)
             operands_valid = operand_count >= 2u;
             break;
         case IdentityRule::Supplied:
-        case IdentityRule::StoredTransport:
-        case IdentityRule::DomainTransport:
-        case IdentityRule::StepWork:
             declarationDefect(label, "declares a rule that is not a check");
     }
     if (!operands_valid) {
@@ -946,9 +943,6 @@ bool rowHolds(const ChannelIdentity& row, const ReadScope& scope)
             return observed_present == any_on;
         }
         case IdentityRule::Supplied:
-        case IdentityRule::StoredTransport:
-        case IdentityRule::DomainTransport:
-        case IdentityRule::StepWork:
             break;
     }
     throw std::logic_error("A channel check row reached the checker with a rule that is not a check.");
@@ -1697,15 +1691,17 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
                 }
             }
             const auto& identity = channel.identity;
+            using Rule = ChannelIdentity::Rule;
+            const bool combination = identity.rule == Rule::LinearCombination;
             if (channel.components != 1u || channel.positive || !channel.finite ||
-                channel.presence != ChannelPresence::Always || !identity.terms.empty() ||
-                !identity.signs.empty() || identity.tolerance != ChannelTolerance{} ||
-                identity.components != 0u || !identity.failure.empty() || !identity.when.empty() ||
-                !identity.when_not.empty() || identity.separate_run) {
+                channel.presence != ChannelPresence::Always ||
+                (!combination && (!identity.terms.empty() || !identity.signs.empty())) ||
+                identity.tolerance != ChannelTolerance{} || identity.components != 0u ||
+                !identity.failure.empty() || !identity.when.empty() || !identity.when_not.empty() ||
+                identity.separate_run) {
                 throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
                                             "' declares a member the ledger does not evaluate.");
             }
-            using Rule = ChannelIdentity::Rule;
             if (identity.rule == Rule::Supplied) {
                 if (!identity.operands.empty() || !identity.input.empty()) {
                     throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
@@ -1713,27 +1709,42 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
                 }
                 continue;
             }
-            const bool stored_count_valid =
-                (identity.rule == Rule::StoredTransport && !identity.operands.empty()) ||
-                (identity.rule == Rule::DomainTransport && identity.operands.size() == 1u) ||
-                (identity.rule == Rule::StepWork && identity.operands.empty());
-            if (kind == EnergyChannelKind::Stored || identity.input.empty() ||
-                !stored_count_valid) {
+            if (kind == EnergyChannelKind::Stored || !combination || identity.input.empty() ||
+                identity.input == "dt" || identity.input.starts_with("stored.") ||
+                !identity.operands.empty() || identity.terms.empty()) {
                 throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
                                             "' declares an incomplete identity.");
             }
+            // The signs, the reads and the leading factors, as every derive takes them.
+            auto shape = identity;
+            shape.input.clear();
+            requireVocabularyShape(shape, qualified, false);
         }
     }
-    // Identities name declared stored channels (checked once all are known).
+    // An identity reads "dt", its input and the staged values of declared
+    // stored channels (checked once all are known).
     const auto& stored = channels[energyChannelKindIndex(EnergyChannelKind::Stored)];
+    const auto staged = [&stored](const std::string& name) {
+        for (const auto* state : {".before", ".physical_endpoint", ".after"}) {
+            if (name.ends_with(state)) {
+                const auto channel = name.substr(0, name.size() - std::string_view(state).size());
+                return channel.starts_with("stored.") && declarationNamed(stored, channel.substr(7)) != nullptr;
+            }
+        }
+        return false;
+    };
     for (const auto kind : kEnergyChannelKinds) {
         for (const auto& channel : channels[energyChannelKindIndex(kind)]) {
-            for (const auto& name : channel.identity.operands) {
-                if (declarationNamed(stored, name) == nullptr) {
-                    throw std::invalid_argument(
-                        sentence(balance) + " channel '" +
-                        std::string(energyChannelKindPrefix(kind)) + "." + channel.name +
-                        "' names the undeclared stored channel '" + name + "'.");
+            for (const auto& term : channel.identity.terms) {
+                for (const auto* reads : {&term.factors, &term.divisors}) {
+                    for (const auto& read : *reads) {
+                        if (read.name != "dt" && read.name != channel.identity.input && !staged(read.name)) {
+                            throw std::invalid_argument(
+                                sentence(balance) + " channel '" + std::string(energyChannelKindPrefix(kind)) +
+                                "." + channel.name + "' reads '" + read.name +
+                                "', which is neither its input nor a value the ledger stages.");
+                        }
+                    }
                 }
             }
         }
@@ -2188,8 +2199,17 @@ void EnergyBalanceLedger::stageBalance(EnergyBalanceValues values,
         }
     }
 
-    // Declared identities, from the validated stored energies and the inputs.
-    const double dt = active_attempt_->dt;
+    // Declared identities, from the validated stored energies and the inputs:
+    // the attempt's duration and the staged stored values by name, each
+    // identity's input under its own.
+    RecordValues staged;
+    staged.set("dt", active_attempt_->dt);
+    for (std::size_t i = 0; i < stored_count; ++i) {
+        const auto stored = catalogue_.qualifiedName(EnergyChannelKind::Stored, i);
+        staged.set(stored + ".before", values.stored_before[i])
+            .set(stored + ".physical_endpoint", values.stored_physical_endpoint[i])
+            .set(stored + ".after", values.stored_after[i]);
+    }
     for (const auto kind : kEnergyChannelKinds) {
         if (kind == EnergyChannelKind::Stored) {
             continue;
@@ -2213,51 +2233,11 @@ void EnergyBalanceLedger::stageBalance(EnergyBalanceValues values,
                 throw std::invalid_argument(sentence(subject) + " channel '" + qualified +
                                             "' requires the input '" + identity.input + "'.");
             }
-            // Each rule is one signed sum of its terms in order: StoredTransport
-            // adds the physical-endpoint values of its stored channels, then
-            // subtracts their values before and dt * P; DomainTransport is P
-            // less the one stored value before; StepWork is dt * P.
-            std::vector<double> terms;
-            std::vector<int> signs;
-            const auto add = [&terms, &signs](double term, int sign) {
-                terms.push_back(term);
-                signs.push_back(sign);
-            };
-            const auto stored_position = [this](const std::string& name) {
-                return catalogue_.position(EnergyChannelKind::Stored, name);
-            };
-            switch (identity.rule) {
-                case Rule::StoredTransport:
-                    for (const auto& name : identity.operands) {
-                        add(values.stored_physical_endpoint[stored_position(name)], 1);
-                    }
-                    for (const auto& name : identity.operands) {
-                        add(values.stored_before[stored_position(name)], -1);
-                    }
-                    add(dt * input->value, -1);
-                    break;
-                case Rule::DomainTransport:
-                    add(input->value, 1);
-                    add(values.stored_before[stored_position(identity.operands.front())], -1);
-                    break;
-                case Rule::StepWork:
-                    add(dt * input->value, 1);
-                    break;
-                case Rule::Supplied:
-                case Rule::LinearCombination:
-                case Rule::MomentBound:
-                case Rule::DifferenceIdentity:
-                case Rule::PresentIff:
-                case Rule::RangePerMeasure:
-                case Rule::UnitVectorPerMeasure:
-                case Rule::SignCensusLabel:
-                case Rule::BoundedDifference:
-                case Rule::PresentIffPositive:
-                case Rule::SumOverInstances:
-                case Rule::IntegerSum:
-                    continue;
-            }
-            slots[i] = sumInOrder(terms, signs);
+            // One signed sum of the terms in order; every value it reads is
+            // staged and present.
+            staged.set(identity.input, input->value);
+            const auto terms = evaluateTerms(identity.terms, ReadScope{.values = &staged});
+            slots[i] = sumInOrder(terms.value(), identity.signs);
         }
     }
 
