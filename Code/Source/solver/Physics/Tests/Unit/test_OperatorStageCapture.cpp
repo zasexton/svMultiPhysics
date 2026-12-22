@@ -777,13 +777,14 @@ Level withMovedParameter(Level level, std::size_t index, Real delta)
 
 } // namespace
 
-// The capture of an operator stage accepts exactly a complete, temporal-order-one
-// stage of an integrator that requires exact capture, at alpha_f = 1 too.  Every
-// other observation is refused with one text (an endpoint level, temporal order
-// 2, step 0, attempt -1, no state or rate vector, no stage stamp, a time that is
-// not finite, a step of zero length, an exact-capture level without parameters),
-// and a stage whose end, stage or rate time or parameters disagree with another
-// is refused with a second text; both are std::invalid_argument.
+// The capture of an operator stage of a run whose row requires exact capture
+// accepts exactly a complete stage of the run's row, at alpha_f = 1 too.  Every
+// other observation is refused with one text (another row's endpoint level, a
+// level of temporal order 2 with the row the integrator answers for that order,
+// step 0, attempt -1, no state or rate vector, no stage stamp, a time that is
+// not finite, a step of zero length, an exact-capture level without
+// parameters), and a stage whose end, stage or rate time or parameters disagree
+// with another is refused with a second text; both are std::invalid_argument.
 TEST(OperatorStageCapture, CaptureRefusesAnIncompleteOrInconsistentStageWithItsText)
 {
     const auto factory = ts::test::createTestFactory();
@@ -819,7 +820,10 @@ TEST(OperatorStageCapture, CaptureRefusesAnIncompleteOrInconsistentStageWithItsT
     incomplete.emplace_back("backward-Euler level",
                             observe(ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt)));
     incomplete.emplace_back("DG0 level", observe(ts::test::issuedEndpointLevel(ts::SchemeKind::DG0, attempt)));
-    incomplete.emplace_back("temporal order 2", generalized_alpha([](Level& level) { level.temporal_order = 2; }));
+    incomplete.emplace_back("temporal order 2", generalized_alpha([](Level& level) {
+                                level.temporal_order = 2;
+                                level.capabilities = ts::test::issuedRow(ts::SchemeKind::GeneralizedAlpha, 2).capabilities;
+                            }));
     incomplete.emplace_back("step 0",
                             generalized_alpha([](Level& level) { level.prospective_accepted_step = 0u; }));
     {

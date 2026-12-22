@@ -2533,8 +2533,6 @@ inline constexpr FE::timestepping::AttemptStageTexts contactAttemptStageTexts{
     .stale_capture = "Dynamic-contact generalized-alpha stage provenance is stale for the current candidate step.",
     .missing_capture = "Dynamic-contact generalized-alpha stage construction is missing its authentic "
                        "candidate-stage provenance.",
-    .unsupported_order = "[svMultiPhysics::Application] Dynamic-contact generalized-alpha provenance currently "
-                         "requires a temporal-order-one FE system.",
     .stale_provenance = "Dynamic-contact generalized-alpha candidate-stage base-mesh or contact-wall provenance is "
                         "stale for the live FE mesh.",
     .level_unavailable = "[svMultiPhysics::Application] Contact-stage temporal coordinates remained unavailable after "

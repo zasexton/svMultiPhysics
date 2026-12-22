@@ -390,11 +390,13 @@ inline void addFirstOrderOperator(systems::FESystem& system, FieldId field,
 }
 
 /// @p context of a run that declares a captured stage, with the row and record
-/// name of an integrator that captures every stage exactly
-/// (issuedRow(GeneralizedAlpha) at temporal order one).
-[[nodiscard]] inline AttemptStageContext exactCaptureContext(AttemptStageContext context)
+/// name of the integrator of @p scheme at temporal order one (issuedRow); by
+/// default an integrator that captures every stage exactly
+/// (GeneralizedAlpha).
+[[nodiscard]] inline AttemptStageContext declaredStageContext(AttemptStageContext context,
+                                                              SchemeKind scheme = SchemeKind::GeneralizedAlpha)
 {
-    const auto row = issuedRow(SchemeKind::GeneralizedAlpha);
+    const auto row = issuedRow(scheme);
     context.declared = true;
     context.stage_capabilities = row.capabilities;
     context.stage_record_name = row.record_name;
@@ -404,7 +406,8 @@ inline void addFirstOrderOperator(systems::FESystem& system, FieldId field,
 /// The mesh, FE system and participant of an attempt-stage test: one
 /// tetrahedron whose revisions are those of a stage stamp, one scalar field
 /// (4 DOFs) of a system of temporal order one (addFirstOrderOperator), and an
-/// armed AttemptStageParticipant of that field (exactCaptureContext) with the
+/// AttemptStageParticipant of that field (declaredStageContext with @p scheme,
+/// armed for every integrator whose row observes its attempts) with the
 /// caller's texts, the identity factor 512 and a boundary fingerprint of 1.
 struct AttemptStageRun {
     std::shared_ptr<RevisionTrackingSingleTetraMeshAccess> mesh{};
@@ -415,7 +418,8 @@ struct AttemptStageRun {
 
 [[nodiscard]] inline AttemptStageRun attemptStageRun(const AttemptStageTexts& texts,
                                                      const systems::FieldSliceTexts& slice_texts,
-                                                     const CandidateStageMeshRevision& stamp = {})
+                                                     const CandidateStageMeshRevision& stamp = {},
+                                                     SchemeKind scheme = SchemeKind::GeneralizedAlpha)
 {
     AttemptStageRun run;
     run.mesh = std::make_shared<RevisionTrackingSingleTetraMeshAccess>(std::array<std::uint64_t, 8>{
@@ -427,7 +431,7 @@ struct AttemptStageRun {
     run.field = run.system->addField(systems::FieldSpec{.name = "s", .space = space, .components = 1});
     addFirstOrderOperator(*run.system, run.field, space);
     run.system->setup();
-    run.participant = std::make_shared<AttemptStageParticipant>(exactCaptureContext(AttemptStageContext{
+    run.participant = std::make_shared<AttemptStageParticipant>(declaredStageContext(AttemptStageContext{
         .system = run.system.get(),
         .comm = {},
         .state_size = run.system->dofHandler().getNumDofs(),
@@ -436,7 +440,7 @@ struct AttemptStageRun {
         .identity_factor = 512.0,
         .texts = texts,
         .slice_texts = slice_texts,
-    }));
+    }, scheme));
     return run;
 }
 

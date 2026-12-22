@@ -240,7 +240,7 @@ FunctionalGroupTexts groupTexts()
                                                          .invalid_incidence = "invalid incidence"},
                           .identity_factor = 512.0},
     };
-    texts.stage_capture.texts.unsupported_order = "unsupported order";
+    texts.stage_capture.texts.missing_capture = "missing capture";
     texts.stage_capture.slice_texts.state_layout = "state layout";
     texts.declaration_layout = RecordLayout{
         .owner = "TestOwner",
@@ -1091,7 +1091,7 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
     EXPECT_EQ(context.captured_fields, (std::vector<FieldId>{r.s.phi, r.s.w}));
     EXPECT_EQ(context.boundary_fingerprint(*r.s.mesh), interfaceStageBoundaryFingerprint(*r.s.mesh, r.history.declarations(), data));
     EXPECT_EQ(context.identity_factor, 512.0);
-    EXPECT_EQ(context.texts.unsupported_order, "unsupported order");
+    EXPECT_EQ(context.texts.missing_capture, "missing capture");
     EXPECT_EQ(context.slice_texts.state_layout, std::string_view("state layout"));
     EXPECT_EQ(context.stage_record_name, "row");
     EXPECT_EQ(context.state_size, 3);

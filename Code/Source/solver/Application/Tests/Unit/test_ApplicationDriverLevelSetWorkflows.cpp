@@ -15732,12 +15732,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
 
 // The contact-stage candidate of a stage with integrator parameters is built
 // from the captured operator stage of the same level, and the stage of a level
-// without parameters from none.  A missing or unexpected capture is refused
-// with one text; a capture whose parameters, stage time or stage fraction
-// differ from the stage's, or whose stamp names another geometry, with a
-// second; both before any geometry is refreshed.  A consistent capture passes
-// both checks and reaches the capture's wall provenance, which this interface
-// declares no wall for.
+// without parameters from the captured stage of its own level when one is
+// held.  A missing capture of a stage with parameters is refused with one
+// text; a capture whose parameters, stage time or stage fraction differ from
+// the stage's (another level's capture for an endpoint stage among them), or
+// whose stamp names another geometry, with a second; both before any geometry
+// is refreshed.  A consistent capture of either level passes both checks and
+// reaches the capture's wall provenance, which this interface declares no
+// wall for.
 TEST(ApplicationDriverLevelSetWorkflows,
      ContactStageCandidateRequiresTheCaptureOfItsOwnLevel)
 {
@@ -15791,7 +15793,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
 
   const auto consistent = capture_of(level);
   EXPECT_EQ(build(level, nullptr), presence) << "no capture";
-  EXPECT_EQ(build(endpoint, &consistent), presence) << "unexpected capture";
+  EXPECT_EQ(build(endpoint, &consistent), stale)
+      << "an endpoint stage with another level's capture";
   {
     auto moved = level;
     moved.integrator_parameters.at(2).second += 0.125;
@@ -15817,19 +15820,33 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_EQ(build(level, &consistent),
             "invalid_argument: Dynamic-contact wall provenance requires at "
             "least one wall marker.");
+  const auto endpoint_capture = capture_of(endpoint);
+  EXPECT_EQ(build(endpoint, &endpoint_capture),
+            "invalid_argument: Dynamic-contact wall provenance requires at "
+            "least one wall marker.")
+      << "an endpoint stage with the capture of its own level";
+  {
+    auto moved = endpoint;
+    moved.state_time -= 1.0e-3;
+    const auto capture = capture_of(moved);
+    EXPECT_EQ(build(endpoint, &capture), stale)
+        << "an endpoint stage with a capture of another stage time";
+  }
 #endif
 }
 
-// The contact-stage participant hooks the candidate stage only when a dynamic
-// contact law is declared and the run's integrator requires exact capture of
-// its stages (generalized-alpha) on a system of temporal order one.  Every
-// other integrator, or a run without a dynamic contact law, takes no hook.
-// On a system of another temporal order the integrator's row certifies
-// nothing, so no integrator takes the hook and none is refused; a row that
-// requires exact capture on such a system, which no integrator issues, is
-// refused at construction with its text.
+// The contact-stage participant hooks the candidate stage when a dynamic
+// contact law is declared and the row the run's integrator answers for a
+// system of temporal order one hands every converged attempt to the
+// candidate-stage hook (observation_available, the rule the participant
+// applies; FE's StepParticipants tests pin which integrators' rows do).
+// Every other integrator, or a run without a dynamic contact law, takes no
+// hook.  On a system of another temporal order the integrator's row
+// certifies nothing, so no integrator takes the hook and none is refused;
+// the participant reads the row only, so a row that observes every attempt
+// on such a system, which no integrator issues, arms it.
 TEST(ApplicationDriverLevelSetWorkflows,
-     ContactStageParticipantHooksTheCandidateStageOnlyForExactCapture)
+     ContactStageParticipantHooksTheCandidateStageOfEveryObservingIntegrator)
 {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
   GTEST_SKIP() << "Requires FE built with Mesh integration.";
@@ -15839,19 +15856,23 @@ TEST(ApplicationDriverLevelSetWorkflows,
   energy_golden::CompleteEnergyGoldenRun run;
   ASSERT_EQ(run.sim.fe_system->temporalOrder(), 1);
   const auto n = run.sim.fe_system->dofHandler().getNumDofs();
+  std::size_t observing = 0u;
   for (const auto scheme : ts::test::kSchemeKinds) {
     const auto name = ts::test::issuedRow(scheme).record_name;
     SCOPED_TRACE(std::string(name));
-    const bool exact = scheme == ts::SchemeKind::GeneralizedAlpha;
+    const bool observed =
+        ts::test::issuedRow(scheme).capabilities.observation_available;
+    observing += observed ? 1u : 0u;
     const svmp::FE::timestepping::AttemptStageParticipant armed(contactStageContext(run.context(scheme, name), true,
                                             {}, n));
-    EXPECT_EQ(armed.hooks(), exact ? ts::StepHook::CandidateStage
-                                   : ts::StepHook::None);
-    EXPECT_EQ(armed.armed(), exact);
+    EXPECT_EQ(armed.hooks(), observed ? ts::StepHook::CandidateStage
+                                      : ts::StepHook::None);
+    EXPECT_EQ(armed.armed(), observed);
     const svmp::FE::timestepping::AttemptStageParticipant without_contact(contactStageContext(
         run.context(scheme, name), false, {}, n));
     EXPECT_EQ(without_contact.hooks(), ts::StepHook::None);
   }
+  EXPECT_GT(observing, 0u) << "no integrator's row observes its attempts";
 
   struct StationaryRun : RecorderGoldenFixture, energy_golden::ParticipantRun {
     StationaryRun() { start(sim); }
@@ -15860,19 +15881,15 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(stationary.sim.fe_system->temporalOrder(), 0);
   const auto stationary_n =
       stationary.sim.fe_system->dofHandler().getNumDofs();
-  const std::string refused =
-      "[svMultiPhysics::Application] Dynamic-contact generalized-alpha "
-      "provenance currently requires a temporal-order-one FE system.";
-  try {
+  {
     auto order_one_row = stationary.context(ts::SchemeKind::GeneralizedAlpha,
                                             "GeneralizedAlphaFirstOrder");
     order_one_row.transient_scheme.stage_capabilities =
         ts::test::issuedRow(ts::SchemeKind::GeneralizedAlpha, 1).capabilities;
     const svmp::FE::timestepping::AttemptStageParticipant contact(contactStageContext(order_one_row, true, {},
                                               stationary_n));
-    ADD_FAILURE() << "exact capture on a stationary system was accepted";
-  } catch (const std::runtime_error& error) {
-    EXPECT_EQ(error.what(), refused);
+    EXPECT_EQ(contact.hooks(), ts::StepHook::CandidateStage)
+        << "the hand-built order-one row arms it";
   }
   for (const auto scheme : ts::test::kSchemeKinds) {
     const auto name = ts::test::issuedRow(scheme).record_name;
@@ -15899,8 +15916,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
 // geometry, an endpoint level, vectors of another size and a stage before
 // any attempt began, and keeps nothing.  Resolution gives the captured stage
 // for its attempt and refuses it for another; it refuses a missing capture.
-// A backward-Euler run resolves the attempt's endpoint and refuses a captured
-// stage; a DG0 run has neither.
+// A run whose row observes its attempts at their end resolves the attempt's
+// endpoint while nothing is captured, refuses another integrator's captured
+// stage, and captures the endpoint level it issued for its attempt (refusing
+// the stage of an exact-capture row) and resolves its contact stage to that
+// capture; a run whose row observes without certifying a stage has neither.
 TEST(ApplicationDriverLevelSetWorkflows,
      ContactStageParticipantCapturesAndResolvesTheIssuedStageOfTheAttempt)
 {
@@ -16064,8 +16084,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
   }
 
   auto backward_euler = participant(ts::SchemeKind::BackwardEuler);
-  EXPECT_EQ(backward_euler->hooks(), ts::StepHook::None);
-  EXPECT_EQ(resolve(*backward_euler, 0), "endpoint");
+  EXPECT_EQ(backward_euler->hooks(), ts::StepHook::CandidateStage);
+  EXPECT_EQ(resolve(*backward_euler, 0), "endpoint") << "nothing captured";
   // A backward-Euler level resolved with the captured stage still pending
   // (the run's own integrator decides only which row it passes).
   const auto backward_euler_row =
@@ -16079,6 +16099,30 @@ TEST(ApplicationDriverLevelSetWorkflows,
               "Endpoint contact-stage construction received generalized-alpha "
               "provenance.");
   }
+  // The endpoint row's own capture: the endpoint level that row issued for the
+  // attempt, at the converged state, with the wall fingerprint and the
+  // level-set and velocity slices; its contact stage is that level.
+  backward_euler->beginAttempt(h);
+  EXPECT_EQ(capture(*backward_euler, ready), "invalid_argument: " + incomplete)
+      << "the stage of an exact-capture row";
+  const auto endpoint_ready =
+      energy_golden::backwardEulerObservation(*run.sim.fe_system, h, 1, 0);
+  ASSERT_EQ(capture(*backward_euler, endpoint_ready), "captured");
+  ASSERT_TRUE(backward_euler->pendingCapture().has_value());
+  const auto& endpoint_captured = *backward_euler->pendingCapture();
+  EXPECT_EQ(endpoint_captured.time_level, endpoint_ready.time_level);
+  EXPECT_EQ(endpoint_captured.stamp, stamp);
+  EXPECT_NE(endpoint_captured.boundary_fingerprint, 0u);
+  EXPECT_EQ(endpoint_captured.slices.full_state_size, n);
+  EXPECT_EQ(endpoint_captured.slices.slices.size(), 2u);
+  const auto endpoint_stage = backward_euler->agreedAttemptTimeLevel(
+      h, 0, "contact_stage_participant_test");
+  EXPECT_EQ(endpoint_stage, endpoint_ready.time_level);
+  EXPECT_EQ(ts::test::realWords(endpoint_stage),
+            ts::test::realWords(endpoint_ready.time_level));
+  EXPECT_EQ(resolve(*backward_euler, 1), stale) << "another attempt";
+  backward_euler->clearPendingCapture();
+
   auto dg0 = participant(ts::SchemeKind::DG0);
   EXPECT_EQ(resolve(*dg0, 0), missing);
 #endif

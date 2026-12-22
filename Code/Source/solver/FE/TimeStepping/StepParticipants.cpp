@@ -74,7 +74,7 @@ std::vector<AttemptStageState> attemptStageStatesAtLevel(const systems::Operator
     own.level = level;
     own.state.assign(end.size(), Real{0.0});
     operatorStageStateAtStage(level, start, end, own.state);
-    if (!level.integrator_parameters.empty() != capture.has_value()) {
+    if (!level.integrator_parameters.empty() && !capture.has_value()) {
         throw std::runtime_error(std::string(texts.capture_presence));
     }
     if (capture.has_value()) {
@@ -107,12 +107,8 @@ void requireAttemptStageCaptureConsensus(const std::optional<AttemptStageSnapsho
 
 AttemptStageParticipant::AttemptStageParticipant(AttemptStageContext context)
     : context_(std::move(context)),
-      armed_(context_.declared && context_.stage_capabilities.exact_capture_required &&
-             context_.system->temporalOrder() == 1)
+      armed_(context_.declared && context_.stage_capabilities.observation_available)
 {
-    if (context_.declared && context_.stage_capabilities.exact_capture_required && !armed_) {
-        throw std::runtime_error(std::string(context_.texts.unsupported_order));
-    }
 }
 
 StepHook AttemptStageParticipant::hooks() const noexcept
@@ -129,16 +125,15 @@ void AttemptStageParticipant::onCandidateStage(const CandidateStageObservation& 
         if (pending_.has_value()) {
             throw std::logic_error(std::string(texts.not_one_shot));
         }
-        // The issued level: of an integrator that requires exact capture, at
-        // temporal order one, ready (step, attempt, two distinct vectors of
-        // the state size, stage stamp), with finite times and a positive
-        // step; then its times and integrator parameters agree with each
-        // other.
+        // The issued level: one the run's integrator issued, in the shape its
+        // row certifies, with a ready observation (step, attempt, two distinct
+        // vectors of the state size, stage stamp), finite times and a
+        // positive step; then its times and integrator parameters agree with
+        // each other.
         const auto& level = observation.time_level;
         const auto identities = systems::operatorStageTimeIdentities(level, context_.identity_factor);
-        if (!level.capabilities.exact_capture_required || level.temporal_order != 1 ||
-            !candidateStageObservationReady(observation, context_.state_size) || !identities.shape ||
-            !identities.finite_times || !identities.positive_step) {
+        if (!candidateStageIssuedLevelReady(observation, context_.state_size, context_.stage_capabilities) ||
+            !identities.shape || !identities.finite_times || !identities.positive_step) {
             throw std::invalid_argument(std::string(texts.incomplete_level));
         }
         if (!timeLevelParametersAgree(level, level.dt).all() || !identities.end_time || !identities.state_time ||

@@ -234,7 +234,7 @@ template <class LiveFingerprint>
 /// The texts of AttemptStageParticipant: data of the caller.
 struct AttemptStageTexts {
     std::string_view not_one_shot;        ///< std::logic_error: a capture of the attempt is pending
-    std::string_view incomplete_level;    ///< std::invalid_argument: not a complete exact-capture level
+    std::string_view incomplete_level;    ///< std::invalid_argument: not a complete level of the run's row
     std::string_view inconsistent_level;  ///< std::invalid_argument: its times or parameters disagree
     std::string_view stale_stamp;         ///< std::invalid_argument: its stamp is not the live mesh's
     std::string_view other_attempt;       ///< std::invalid_argument: it is not the current attempt's
@@ -242,12 +242,9 @@ struct AttemptStageTexts {
     std::string_view unavailable;         ///< std::logic_error: no capture after the agreed checks
     std::string_view storage_phase;       ///< phase of storing the capture
     std::string_view survived_attempt;    ///< std::logic_error: a capture outlived its attempt
-    std::string_view unexpected_capture;  ///< std::logic_error: attemptTimeLevel, a capture for an endpoint stage
+    std::string_view unexpected_capture;  ///< std::logic_error: attemptTimeLevel, another row's capture, endpoint stage
     std::string_view stale_capture;       ///< std::logic_error: attemptTimeLevel, a capture of another attempt
     std::string_view missing_capture;     ///< std::logic_error: attemptTimeLevel, no capture where one is required
-    /// std::runtime_error: a declared stage that requires exact capture, on a
-    /// system of another temporal order (the constructor).
-    std::string_view unsupported_order;
     /// std::logic_error: agreedAttemptTimeLevel, the pending capture no
     /// longer belongs to the live mesh.
     std::string_view stale_provenance;
@@ -261,7 +258,7 @@ struct AttemptStageTexts {
     /// differ in size.
     std::string_view state_sizes;
     /// std::runtime_error: attemptStageStatesAtLevel, a level with integrator
-    /// parameters without a capture, or one without them with a capture.
+    /// parameters without a capture.
     std::string_view capture_presence;
     /// std::runtime_error: attemptStageStatesAtLevel, the capture is not the
     /// level's or no longer belongs to the live mesh.
@@ -318,15 +315,17 @@ struct AttemptStageState {
  * and @p end of one size (state_sizes, std::runtime_error); one point, the
  * level's own stage, whose state is operatorStageStateAtStage(@p level,
  * @p start, @p end); a level with integrator parameters comes with a capture
- * and a level without them comes without one (capture_presence,
- * std::runtime_error).  With a capture: its level's parameters equal the
+ * (capture_presence, std::runtime_error), and a level without them may come
+ * with one or without.  With a capture: its level's parameters equal the
  * level's, its state time and stage fraction agree with the level's
  * (systems::finiteValuesAgree with context.identity_factor), and it still
  * belongs to the system's mesh (attemptStageProvenanceMatches with
  * context.boundary_fingerprint) (stale_level_capture, std::runtime_error);
  * then its slices replace the values of the captured fields in the point's
  * state (systems::overlayFieldSlices with context.captured_fields and
- * context.slice_texts).
+ * context.slice_texts), so that the point holds the captured fields as the
+ * converged operator sampled them, whatever was done to the end state after
+ * the solve.
  *
  * The capture is an argument, not the participant's, so that a caller may
  * pass any capture it holds.
@@ -352,19 +351,22 @@ void requireAttemptStageCaptureConsensus(const std::optional<AttemptStageSnapsho
 
 /**
  * @brief Takes the snapshot of the operator stage of every solve attempt of
- *        an integrator that requires its stages to be captured exactly, once
- *        per attempt.
+ *        an integrator that hands its converged attempts to the
+ *        candidate-stage hook, once per attempt.
  *
- * The participant is armed when the run declares a captured stage, the run's
- * capability row requires exact capture and the system is of temporal order
- * one; a declared stage whose row requires exact capture on a system of
- * another temporal order is refused at construction
- * (texts.unsupported_order).
+ * The participant is armed when the run declares a captured stage and the
+ * run's capability row hands every converged attempt to the candidate-stage
+ * hook (observation_available).  The row is answered for the system's
+ * temporal order (operatorStageCapabilities), so the participant reads the
+ * row only, and it trusts the row for the order: the capture does not compare
+ * the order of a level that carries the run's row with the system's (no
+ * integrator issues a level whose order disagrees with its row).
  *
  * At the candidate stage of an armed run it checks, rank-locally, that no
- * capture is pending, that the issued level requires exact capture, is of
- * temporal order one, comes with a ready observation
- * (candidateStageObservationReady) and has consistent times and parameters
+ * capture is pending, that the issued level is one the run's integrator
+ * issued, in the shape its row certifies, with a ready observation
+ * (candidateStageIssuedLevelReady with the context's row), and that it has
+ * finite times, a positive step and consistent times and parameters
  * (operatorStageTimeIdentities with the context's factor,
  * timeLevelParametersAgree), that its stamp's base words match the live mesh,
  * and that it belongs to the current attempt; it takes the boundary
@@ -377,9 +379,7 @@ void requireAttemptStageCaptureConsensus(const std::optional<AttemptStageSnapsho
  */
 class AttemptStageParticipant : public IStepParticipant {
 public:
-    /// Computes the arming; throws std::runtime_error(texts.unsupported_order)
-    /// for a declared exact-capture stage of a system of another temporal
-    /// order.
+    /// Computes the arming.
     explicit AttemptStageParticipant(AttemptStageContext context);
 
     /// CandidateStage when the run is armed.
