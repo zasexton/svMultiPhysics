@@ -99,6 +99,19 @@ struct PlanarMaterialSlotTexts {
     std::string_view restore_allocate_label; ///< the caller allocates the receiving slots
 };
 
+/// The texts of the region's step (level_set::PlanarMaterialStepParticipant) that the region supplies.
+struct PlanarMaterialStepTexts {
+    std::string_view preparation_label;   ///< label of the rank agreement of an interval's preparation
+    std::string_view invalid_step;        ///< std::invalid_argument: the host, bounds, interval or level admit no step
+    std::string_view policy_label;        ///< label of the rank agreement of the step's policy words
+    std::string_view policy_disagreement; ///< std::invalid_argument: the ranks' policy words differ
+    std::string_view unresolved_clock;    ///< an interval its clock does not resolve; followed by "<start> to <end>"
+    std::string_view prediction_label;    ///< label of the trajectory prediction from the accepted transport field
+    std::string_view missing_algebra;     ///< std::invalid_argument: the host made no algebra for a support
+    std::string_view unshared_trace;      ///< an endpoint contact without a shared positive trace; its bounds follow
+    std::string_view unmapped_correction; ///< a trajectory correction without a complete admissible map
+};
+
 /// The owner's texts of a material region's services, supplied as data (as
 /// level_set::LevelSetRecordLabels are). Each must outlive the region.
 struct PlanarMaterialRegionTexts {
@@ -109,6 +122,7 @@ struct PlanarMaterialRegionTexts {
     std::string_view stage_agreement;  ///< label of the rank agreement of the field maps and the bound context
     std::string_view field_family;     ///< std::invalid_argument of planarMaterialFieldCellMap for these fields
     PlanarMaterialSlotTexts slots{};   ///< the slot snapshot of the region's history and its row identities
+    PlanarMaterialStepTexts step{};    ///< the region's step
 };
 
 /// One restricted field of a material region and its number of scalar components.

@@ -31,9 +31,13 @@
 #include "Systems/SystemState.h"
 #include "TimeStepping/TimeHistory.h"
 #include "Core/EnvironmentNames.h"
+#include "Core/WordDigest.h"
+#include "Systems/PlanarMaterialP1VertexTrace.h"
+#include "TimeStepping/StepIntegration.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -5335,6 +5339,701 @@ CutGeometry cutGeometry(svmp::FE::systems::FESystem& system,
         *policy.implicit_cut_max_subdivision_depth;
   }
   return CutGeometry(std::move(geometry), std::move(state));
+}
+
+// ---------------------------------------------------------------------------
+// The step of a carried material region (planar family)
+// ---------------------------------------------------------------------------
+
+svmp::FE::systems::PlanarMaterialHistorySlots
+planarMaterialHistorySlots(const svmp::FE::timestepping::TimeHistory& history)
+{
+  svmp::FE::systems::PlanarMaterialHistorySlots slots{
+      .rates = history.hasUDotState(),
+      .clock = {.step_index = history.stepIndex(),
+                .time = history.time(),
+                .dt = history.dt(),
+                .dt_prev = history.dtPrev(),
+                .dt_history = {history.dtHistory().begin(), history.dtHistory().end()}}};
+  history.forEachSlot([&](svmp::FE::timestepping::TimeHistorySlot,
+                          const svmp::FE::backends::GenericVector& vector) {
+    slots.vectors.push_back(&vector);
+  });
+  return slots;
+}
+
+svmp::FE::timestepping::TimeHistory restorePlanarMaterialHistory(
+    const svmp::FE::systems::PlanarMaterialSlotSnapshot& snapshot,
+    const svmp::FE::dofs::PlanarMaterialP1Layout& source_layout,
+    const svmp::FE::dofs::PlanarMaterialP1Layout& target_layout,
+    const interfaces::PlanarMaterialCut& arriving,
+    const svmp::FE::systems::FESystem& receiving_system,
+    const svmp::FE::backends::BackendFactory& receiving_factory,
+    int quadrature_order,
+    const svmp::FE::systems::PlanarMaterialSourceWeight& weight)
+{
+  namespace ts = svmp::FE::timestepping;
+  ts::TimeHistory receiving;
+  svmp::FE::systems::restorePlanarMaterialSlots(
+      snapshot, source_layout, target_layout, arriving, receiving_system, receiving_factory,
+      [&](const svmp::FE::systems::PlanarMaterialHistoryClock& clock, bool rates) {
+        receiving = ts::TimeHistory::allocate(receiving_factory, receiving_system.dofHandler().getNumDofs(),
+                                              static_cast<int>(clock.dt_history.size()), rates);
+        receiving.setTime(clock.time);
+        receiving.setStepIndex(clock.step_index);
+        receiving.setDt(clock.dt);
+        receiving.setDtHistory(clock.dt_history);
+        receiving.setPrevDt(clock.dt_prev);
+        std::vector<svmp::FE::backends::GenericVector*> slots;
+        receiving.forEachSlot([&](ts::TimeHistorySlot, svmp::FE::backends::GenericVector& vector) {
+          slots.push_back(&vector);
+        });
+        return slots;
+      },
+      quadrature_order, weight);
+  return receiving;
+}
+
+/// A contact a proposed interval localizes, with the text of the conflict that proposed it.
+struct PlanarMaterialStepParticipant::Step {
+  std::uint64_t step{0};
+  bool controlled{false};
+  bool measure_components{false};
+  int localizations{0};
+  struct Localized {
+    interfaces::PlanarMaterialContact event{};
+    std::string description{};
+  };
+  std::optional<Localized> localized{};
+};
+
+struct PlanarMaterialStepParticipant::Interval {
+  const svmp::FE::systems::PlanarMaterialRegion* region{nullptr};
+  svmp::FE::Real start_time{};
+  svmp::FE::Real dt{};
+  svmp::FE::Real end_time{};
+  svmp::FE::systems::OperatorStageMeasurementMetadata level{};
+  svmp::FE::timestepping::StagePath path{};
+  std::shared_ptr<const interfaces::PlanarMaterialCut> source{};
+  std::optional<svmp::FE::dofs::PlanarMaterialP1Layout> source_layout{};
+  std::optional<std::vector<svmp::FE::GlobalIndex>> components{};
+  std::optional<svmp::FE::systems::PlanarMaterialSlotSnapshot> saved{};
+  std::size_t transport{};
+  svmp::FE::systems::PlanarMaterialSourceWeight weight{};
+  std::vector<interfaces::PlanarMaterialTriangle> images{};
+  std::vector<interfaces::PlanarTriangleCoordinates> initial_rates{};
+  std::vector<interfaces::PlanarTriangleCoordinates> trial_rates{};
+  // Refined sources keep their exact time maps: a later solve must not rebuild a thin child from rounded vertex
+  // values.
+  std::optional<std::vector<interfaces::PlanarMaterialTriangle>> refined_trial{};
+  std::optional<interfaces::PlanarMaterialContact> endpoint_contact{};
+  interfaces::PlanarMaterialContact retained_contact{};
+  svmp::FE::Real defect{0};
+  svmp::FE::Real vertex_correction{0};
+};
+
+struct PlanarMaterialStepParticipant::Attempt {
+  int solve{1};
+  std::unique_ptr<LevelSetGeometryTransaction> transaction{};
+  std::vector<interfaces::PlanarMaterialTriangle> trial{};
+  std::shared_ptr<const interfaces::PlanarMaterialCut> arriving{};
+  svmp::FE::systems::PlanarMaterialStage stage{};
+  bool endpoint_install_started{false};
+  std::shared_ptr<const interfaces::PlanarMaterialCut> endpoint_cut{};
+  std::shared_ptr<const svmp::FE::dofs::PlanarMaterialP1Layout> endpoint_layout{};
+  std::vector<interfaces::PlanarMaterialTriangle> endpoint_motion{};
+  std::vector<svmp::FE::Real> measured_stage_values{};
+  std::vector<svmp::FE::Real> refinement_field{};
+  svmp::FE::systems::PlanarMaterialP1Correction refined_update{};
+  bool fit_facets{false};
+  std::vector<svmp::FE::systems::PlanarMaterialFieldBalance> balances{};
+};
+
+struct PlanarMaterialStepParticipant::Impl {
+  using Self = PlanarMaterialStepParticipant;
+
+  /// A conflict of the material at a trial image or a contact: its text and the contact it saw.
+  struct Conflict : std::runtime_error {
+    using std::runtime_error::runtime_error;
+    std::optional<interfaces::PlanarMaterialContact> contact{};
+  };
+
+  static svmp::FE::systems::FESystem& system(Self& self) { return *self.service_->host().fe_system; }
+
+  static svmp::FE::systems::CollectiveCommunicator comm(Self& self)
+  {
+    return svmp::FE::systems::activeCollectiveCommunicator(system(self));
+  }
+
+  /// The algebra the host creates for the installed layout.
+  static svmp::FE::timestepping::AttemptAlgebra makeAlgebra(Self& self)
+  {
+    svmp::FE::timestepping::AttemptAlgebra algebra;
+    svmp::FE::systems::runCollectivePreparation(comm(self), "prepare native solver for regional field layout", [&] {
+      algebra = self.host_.make_algebra();
+      if (!algebra.factory || !algebra.linear) {
+        throw std::invalid_argument(std::string(self.interval_->region->texts.step.missing_algebra));
+      }
+    });
+    return algebra;
+  }
+
+  /// Installs the frozen map @p cut, refreshed from @p previous, with its material layout.
+  static svmp::FE::systems::PlanarMaterialStage install(Self& self, const interfaces::PlanarMaterialCut& cut,
+                                                        svmp::FE::Real elapsed,
+                                                        const svmp::FE::timestepping::TimeHistory& previous)
+  {
+    auto& fe = system(self);
+    svmp::FE::systems::runCollectivePreparation(comm(self), "refresh material geometry",
+                                               [&] { self.host_.refresh_geometry(previous); });
+    auto stage = svmp::FE::systems::preparePlanarMaterialStage(fe, cut, elapsed, elapsed);
+    fe.setCutIntegrationContext(stage.context);
+    fe.rebindCutFieldLayout();
+    return stage;
+  }
+
+  /// Checks the incoming trajectories for a contact, then stages their images; a contact at the endpoint of the
+  /// last leg is kept for the support check.
+  static std::shared_ptr<const interfaces::PlanarMaterialCut>
+  stageImages(Self& self, const interfaces::PlanarMaterialCut& from,
+              std::span<const interfaces::PlanarMaterialTriangle> trial, svmp::FE::Real begin, svmp::FE::Real end,
+              std::span<const interfaces::PlanarMaterialSourceId> origins = {})
+  {
+    auto& iv = *self.interval_;
+    const auto c = comm(self);
+    const auto event = svmp::FE::systems::firstDistributedPlanarMaterialContact(
+        trial, iv.start_time, begin, end, c,
+        [&](auto parent, auto source_region) {
+          if (!iv.components) iv.components = iv.source_layout->componentRows();
+          return iv.components->at(static_cast<std::size_t>(iv.source_layout->ownerVolumeRows(parent, source_region)[0]));
+        },
+        origins);
+    if (event) {
+      if (event->positive_span && event->at_leg_end && end == iv.dt && event->time[0] == iv.end_time &&
+          event->time[1] == iv.end_time) {
+        iv.endpoint_contact = event;
+      } else {
+        Conflict conflict(event->description());
+        conflict.contact = event;
+        throw conflict;
+      }
+    }
+    try {
+      return self.service_->stageMaterialImages(from, trial);
+    } catch (const interfaces::PlanarMaterialImageConflict& conflict) {
+      throw Conflict(conflict.what());
+    }
+  }
+
+  /// A contact kept at the endpoint must share a positive trace on the installed support.
+  static void verifyContactSupport(Self& self, const interfaces::PlanarMaterialCut& cut,
+                                   const svmp::FE::dofs::PlanarMaterialP1Layout& layout)
+  {
+    auto& iv = *self.interval_;
+    if (!iv.endpoint_contact) return;
+    interfaces::PlanarMaterialContact failed;
+    if (svmp::FE::systems::planarMaterialContactSharesSupport(
+            *iv.endpoint_contact, cut, layout, system(self).meshAccess(), comm(self), &failed,
+            self.step_->localized ? &iv.retained_contact : nullptr)) {
+      return;
+    }
+    std::ostringstream message;
+    message << std::setprecision(std::numeric_limits<svmp::FE::Real>::max_digits10)
+            << "unresolved material contact between " << failed.sources[0].description() << " and "
+            << failed.sources[1].description() << " at time " << iv.end_time
+            << iv.region->texts.step.unshared_trace << failed.bounds[0] << ", " << failed.bounds[1] << ", "
+            << failed.bounds[2] << ", " << failed.bounds[3] << "]";
+    throw Conflict(message.str());
+  }
+
+  /// The refusal of an interval whose last solve cannot be corrected: the controller decides, a run without one
+  /// throws, or ends with the proposal's description when one is active.
+  static svmp::FE::timestepping::AttemptRefusal unresolved(Self& self, std::string message)
+  {
+    namespace ts = svmp::FE::timestepping;
+    if (!self.step_->controlled && self.step_->localized) {
+      return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Stop,
+                                .observed_as = ts::StepRejectReason::ErrorTooLarge,
+                                .message = self.step_->localized->description + ": " + message};
+    }
+    return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Reject,
+                              .observed_as = ts::StepRejectReason::ErrorTooLarge,
+                              .message = std::move(message)};
+  }
+
+  /// The refusal of a material conflict: a contact localized inside the step is proposed as the step's interval
+  /// (at most max_corrections times in a step); otherwise the controller decides, and a run without one ends.
+  static svmp::FE::timestepping::AttemptRefusal conflicted(Self& self, const Conflict& conflict)
+  {
+    namespace ts = svmp::FE::timestepping;
+    auto& iv = *self.interval_;
+    if (conflict.contact) {
+      const auto& e = *conflict.contact;
+      const svmp::FE::Real localized = e.step_elapsed[0];
+      if (e.positive_span && localized == e.step_elapsed[1] && e.time[0] == e.time[1] && localized > 0 &&
+          localized < iv.dt && e.time[0] > iv.start_time && iv.start_time + localized == e.time[0]) {
+        if (++self.step_->localizations > self.options_.max_corrections) {
+          return ts::AttemptRefusal{
+              .kind = ts::AttemptRefusalKind::Stop,
+              .observed_as = ts::StepRejectReason::CutTopologyChanged,
+              .message = std::string("could not converge the physical contact clock: ") + conflict.what()};
+        }
+        self.step_->localized = Step::Localized{e, conflict.what()};
+        return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Propose,
+                                  .observed_as = ts::StepRejectReason::CutTopologyChanged,
+                                  .message = conflict.what(),
+                                  .proposed_interval = localized};
+      }
+    }
+    return ts::AttemptRefusal{.kind = self.step_->controlled ? ts::AttemptRefusalKind::Reject
+                                                             : ts::AttemptRefusalKind::Stop,
+                              .observed_as = ts::StepRejectReason::CutTopologyChanged,
+                              .message = conflict.what()};
+  }
+
+  /// A proposed interval's endpoint must realize the contact that proposed it.
+  static std::optional<svmp::FE::timestepping::AttemptRefusal> unrealizedContact(Self& self)
+  {
+    auto& iv = *self.interval_;
+    if (!self.step_->localized) return std::nullopt;
+    const auto& required = *self.step_->localized;
+    bool same = false;
+    svmp::FE::systems::runCollectivePreparation(
+        comm(self), "match the localized material span on the corrected endpoint", [&] {
+          same = iv.endpoint_contact && iv.endpoint_contact->coversMaterialEvent(required.event) &&
+                 iv.retained_contact.intersectsEachMaterialSpan(required.event);
+        });
+    if (same) return std::nullopt;
+    auto message = "the corrected endpoint did not realize " + required.description;
+    if (iv.endpoint_contact) message += ". The corrected event was " + iv.endpoint_contact->description();
+    return conflicted(self, Conflict(message));
+  }
+
+  /// Reinstalls the stage support after a partial or presented endpoint install.
+  static void restoreStage(Self& self)
+  {
+    if (!self.attempt_ || !self.attempt_->endpoint_install_started) return;
+    auto& a = *self.attempt_;
+    auto& fe = system(self);
+    self.service_->setMaterialSource(self.interval_->region->generated_domain_id, a.arriving);
+    fe.setCutIntegrationContext(a.stage.context);
+    fe.rebindCutFieldLayout();
+    a.endpoint_install_started = false;
+  }
+
+  /// Publishes the support the host keeps: the geometry is committed and the accepted support recorded.
+  static void adopt(Self& self)
+  {
+    auto& a = *self.attempt_;
+    auto& iv = *self.interval_;
+    a.transaction->commit();
+    const bool transferred = static_cast<bool>(a.endpoint_layout);
+    self.accepted_ = AcceptedSupport{
+        .cut = transferred ? a.endpoint_cut : a.arriving,
+        .layout = transferred ? a.endpoint_layout : a.stage.layout,
+        .map_elapsed = transferred ? iv.dt - iv.path.elapsed : iv.path.elapsed,
+        .solves = a.solve,
+        .trajectory_defect = iv.defect,
+        .position_correction = iv.vertex_correction};
+  }
+
+  /// Discards the stage support: the geometry rolls back to the support installed before it.
+  static void discard(Self& self)
+  {
+    if (self.attempt_ && self.attempt_->transaction) self.attempt_->transaction->rollback();
+  }
+};
+
+PlanarMaterialStepParticipant::PlanarMaterialStepParticipant(std::shared_ptr<LevelSetGeometryService> service,
+                                                             Host host, Options options)
+    : service_(std::move(service)), host_(std::move(host)), options_(options)
+{
+  if (!service_) throw std::invalid_argument("PlanarMaterialStepParticipant: null geometry service");
+}
+
+PlanarMaterialStepParticipant::~PlanarMaterialStepParticipant() = default;
+
+std::shared_ptr<PlanarMaterialStepParticipant> PlanarMaterialStepParticipant::addTo(
+    svmp::FE::timestepping::StepParticipantList& list, std::shared_ptr<LevelSetGeometryService> service, Host host,
+    Options options)
+{
+  auto participant = std::make_shared<PlanarMaterialStepParticipant>(std::move(service), std::move(host), options);
+  list.add(participant, svmp::FE::timestepping::StepParticipantOrder::BeforeBase);
+  return participant;
+}
+
+svmp::FE::timestepping::StepHook PlanarMaterialStepParticipant::hooks() const noexcept
+{
+  using svmp::FE::timestepping::StepHook;
+  return StepHook::AttemptSupport | StepHook::StageCorrection | StepHook::EndpointSupport |
+         StepHook::CandidateStage | StepHook::CommitReady | StepHook::Completed;
+}
+
+svmp::FE::timestepping::AttemptSupportDecision
+PlanarMaterialStepParticipant::onAttemptSupport(const svmp::FE::timestepping::AttemptSupportRequest& request)
+{
+  namespace ts = svmp::FE::timestepping;
+  namespace sys = svmp::FE::systems;
+  using svmp::FE::Real;
+  auto& fe = Impl::system(*this);
+  const auto& mesh = fe.meshAccess();
+  const auto c = Impl::comm(*this);
+  const auto& committed = request.committed;
+  attempt_.reset();
+  if (!step_ || step_->step != request.level.prospective_accepted_step) {
+    step_ = std::make_unique<Step>();
+    step_->step = request.level.prospective_accepted_step;
+    step_->measure_components = sys::collectiveAnyTrue(static_cast<bool>(host_.on_component_balance), c);
+  }
+  step_->controlled = request.controlled;
+  // The step's proposal ends when the time loop no longer holds one.
+  if (!request.proposed_interval) step_->localized.reset();
+
+  if (request.correction == 0 || !interval_) {
+    // A new interval: the region's step policy, the clock check, the accepted source and its trajectory
+    // prediction from the accepted transport field.  A correction keeps them.
+    interval_.reset();
+    auto iv = std::make_unique<Interval>();
+    const auto* region = fe.findAttachment<sys::PlanarMaterialRegion>();
+    iv->region = region;
+    iv->start_time = committed.time();
+    iv->dt = request.level.dt;
+    iv->end_time = request.level.step_end_time;
+    iv->level = request.level;
+    const Real dt = iv->dt;
+    const Real tolerance = options_.displacement_tolerance;
+    sys::runCollectivePreparation(
+        c, region ? region->texts.step.preparation_label : std::string_view("prepare the carried material step"),
+        [&] {
+          if (!region) throw std::invalid_argument("the carried material step requires the system's material region");
+          if (!host_.make_algebra || !host_.refresh_geometry || options_.max_corrections <= 0 ||
+              !std::isfinite(dt) || dt <= 0 || !std::isfinite(tolerance) || tolerance < 0 ||
+              !std::isfinite(committed.time() + dt) || !(committed.time() + dt > committed.time()) ||
+              !request.level.capabilities.observation_available) {
+            throw std::invalid_argument(std::string(region->texts.step.invalid_step));
+          }
+          iv->path = ts::operatorStagePath(request.level);
+        });
+    const auto& texts = region->texts.step;
+    // The step policy words: the request level's record name and capability row, the correction bound, the
+    // request step, the stage's elapsed time, the displacement tolerance and the transfer weight.
+    WordDigest scheme_words(kWordsShortBasis);
+    scheme_words.append(std::string_view(request.level.scheme_name));
+    const auto& row = request.level.capabilities;
+    for (const bool bit : {row.observation_available, row.endpoint_stage, row.exact_capture_required,
+                           row.endpoint_work_eligible}) {
+      scheme_words.append(static_cast<std::uint64_t>(bit));
+    }
+    const std::array<std::uint64_t, 6> policy{
+        scheme_words.value(), static_cast<std::uint64_t>(options_.max_corrections), std::bit_cast<std::uint64_t>(dt),
+        std::bit_cast<std::uint64_t>(iv->path.elapsed), std::bit_cast<std::uint64_t>(tolerance),
+        std::bit_cast<std::uint64_t>(region->transfer_weight)};
+    if (!sys::collectiveCanonicalWordsAgree(policy, c, texts.policy_label)) {
+      throw std::invalid_argument(std::string(texts.policy_disagreement));
+    }
+    // An interval its clock does not resolve is refused before it opens.
+    if (iv->start_time + request.clock_tolerance >= iv->end_time ||
+        iv->end_time - iv->start_time <= request.clock_tolerance) {
+      std::ostringstream message;
+      message << std::setprecision(std::numeric_limits<Real>::max_digits10) << texts.unresolved_clock
+              << iv->start_time << " to " << iv->end_time;
+      return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Stop,
+                                .observed_as = std::nullopt,
+                                .message = step_->localized ? step_->localized->description + ": " + message.str()
+                                                            : message.str()};
+    }
+    iv->source = service_->captureMaterialSource(region->generated_domain_id);
+    iv->source_layout.emplace(svmp::FE::dofs::buildPlanarMaterialP1Layout(*iv->source, mesh, c));
+    iv->saved.emplace(sys::capturePlanarMaterialSlots(fe, planarMaterialHistorySlots(committed), *region,
+                                                      *iv->source_layout, *iv->source));
+    // The transport field's place in the region's list.
+    iv->transport = static_cast<std::size_t>(
+        std::find_if(region->fields.begin(), region->fields.end(),
+                     [&](const auto& field) { return field.field == region->transport_field; }) -
+        region->fields.begin());
+    iv->weight = [weight = region->transfer_weight](auto, auto, const auto&) { return weight; };
+    iv->images = sys::conformingPlanarMaterialSources(*iv->source, mesh, c);
+    sys::runCollectivePreparation(c, texts.prediction_label, [&] {
+      iv->initial_rates.reserve(iv->images.size());
+      for (const auto& image : iv->images) {
+        const auto& rows = iv->source_layout->volumeRows(image.source_parent_global_id, image.source_region);
+        interfaces::PlanarTriangleCoordinates values{};
+        for (std::size_t j = 0; j < 3; ++j)
+          for (svmp::FE::LocalIndex d = 0; d < 2; ++d) values[j][d] = iv->saved->value(iv->transport, rows[j], d);
+        iv->initial_rates.push_back(image.sourceP1VertexValues(values));
+      }
+    });
+    iv->trial_rates = iv->initial_rates;
+    interval_ = std::move(iv);
+  }
+
+  auto& iv = *interval_;
+  auto attempt = std::make_unique<Attempt>();
+  attempt->solve = request.correction + 1;
+  iv.endpoint_contact.reset();
+  attempt->transaction = service_->beginTransaction();
+  attempt_ = std::move(attempt);
+  auto& a = *attempt_;
+  try {
+    sys::runCollectivePreparation(c, "trace corrected material vertices", [&] {
+      if (iv.refined_trial) {
+        a.trial = std::move(*iv.refined_trial);
+        return;
+      }
+      a.trial.reserve(iv.images.size());
+      for (std::size_t i = 0; i < iv.images.size(); ++i) {
+        if (iv.path.kind == ts::StagePathKind::LinearFromStart) {
+          a.trial.push_back(
+              iv.images[i].withLinearRateInTime(iv.path.elapsed, iv.initial_rates[i], iv.trial_rates[i]));
+        } else {
+          auto displacement = iv.trial_rates[i];
+          for (auto& vertex : displacement)
+            for (Real& component : vertex) component *= iv.path.elapsed;
+          a.trial.push_back(iv.images[i].withVertexDisplacements(displacement));
+        }
+      }
+    });
+    a.arriving = Impl::stageImages(*this, *iv.source, a.trial, 0, iv.path.elapsed);
+    a.stage = Impl::install(*this, *a.arriving, iv.path.elapsed, committed);
+    Impl::verifyContactSupport(*this, *a.arriving, *a.stage.layout);
+    auto algebra = Impl::makeAlgebra(*this);
+    auto history = restorePlanarMaterialHistory(*iv.saved, *iv.source_layout, *a.stage.layout, *a.arriving, fe,
+                                                *algebra.factory, 3, iv.weight);
+    return ts::AttemptSupport{.algebra = std::move(algebra),
+                              .history = std::move(history),
+                              .discard = [this] { Impl::discard(*this); },
+                              .adopt = [this] { Impl::adopt(*this); }};
+  } catch (const Impl::Conflict& conflict) {
+    a.transaction->rollback();
+    return Impl::conflicted(*this, conflict);
+  } catch (...) {
+    a.transaction->rollback();
+    throw;
+  }
+}
+
+void PlanarMaterialStepParticipant::onCandidateStage(
+    const svmp::FE::timestepping::CandidateStageObservation& observation)
+{
+  namespace sys = svmp::FE::systems;
+  using svmp::FE::Real;
+  if (!attempt_ || !interval_) return;
+  auto& fe = Impl::system(*this);
+  const auto& mesh = fe.meshAccess();
+  const auto c = Impl::comm(*this);
+  auto& iv = *interval_;
+  auto& a = *attempt_;
+  // The hook reads the stage state only.
+  if (!svmp::FE::timestepping::candidateStageStateReady(observation, fe.dofHandler().getNumDofs())) {
+    throw std::invalid_argument("the carried material stage requires a ready stage observation");
+  }
+  const Real tolerance = options_.displacement_tolerance;
+  const auto coefficients = [&](const std::vector<Real>& field, const auto& cut_region) {
+    const auto& rows = a.stage.layout->volumeRows(mesh.getCellGlobalId(cut_region.parent_cell), cut_region.stable_id);
+    interfaces::PlanarTriangleCoordinates values{};
+    for (std::size_t j = 0; j < 3; ++j)
+      for (std::size_t d = 0; d < 2; ++d) values[j][d] = field.at(2 * static_cast<std::size_t>(rows[j]) + d);
+    return values;
+  };
+  auto field = sys::restrictedFieldComponentValues(fe, observation.state_vector, iv.region->transport_field,
+                                                   *a.stage.layout, c);
+  std::vector<Real> values;
+  if (iv.refined_trial) {
+    a.refined_update = sys::correctPlanarMaterialP1Trajectories(a.trial, *a.arriving, *a.stage.layout, mesh, field,
+                                                               iv.path.elapsed, c,
+                                                               sys::PlanarMaterialFoldDetail::SourceIds);
+  } else {
+    values = sys::samplePlanarMaterialP1Vertices(a.trial, *a.arriving, *a.stage.layout, mesh, field, 2, c);
+  }
+  Real local_defect = 0, value_change = a.refined_update.maximum_rate_change;
+  sys::runCollectivePreparation(c, "measure material kinematic defect", [&] {
+    local_defect = iv.dt * a.arriving->maximumP1TrajectoryRateMismatch(
+                               iv.path.elapsed, [&](const auto& cut_region) { return coefficients(field, cut_region); });
+    if (iv.refined_trial) return;
+    for (std::size_t i = 0; i < iv.images.size(); ++i) {
+      for (std::size_t k = 0; k < 3; ++k) {
+        auto& vertex = iv.trial_rates[i][k];
+        const Real ux = values.at((3 * i + k) * 2), uy = values.at((3 * i + k) * 2 + 1);
+        value_change = std::max(value_change, std::hypot(ux - vertex[0], uy - vertex[1]));
+        vertex = {ux, uy, 0};
+      }
+    }
+  });
+  iv.defect = sys::collectiveMaxDouble(local_defect, c);
+  value_change = sys::collectiveMaxDouble(value_change, c);
+  iv.vertex_correction = iv.path.stage_weight * value_change;
+  // Before adding a new mode, measure the ordinary corner residual in the same units as the full supremum defect.
+  using CorrectionStatus = sys::PlanarMaterialCorrectionStatus;
+  a.fit_facets = iv.defect > tolerance && iv.dt * value_change <= tolerance &&
+                 a.refined_update.status != CorrectionStatus::MissingTrace && a.solve < options_.max_corrections;
+  if (a.fit_facets ||
+      (a.refined_update.status == CorrectionStatus::Folded && std::max(iv.defect, iv.vertex_correction) > tolerance)) {
+    a.refinement_field = std::move(field);
+  } else if (step_->measure_components && iv.path.elapsed != iv.dt) {
+    a.measured_stage_values = std::move(field);
+  }
+}
+
+std::optional<svmp::FE::timestepping::AttemptRefusal>
+PlanarMaterialStepParticipant::onStageCorrection(const svmp::FE::timestepping::TimeHistory& /*history*/,
+                                                 const svmp::FE::timestepping::NewtonReport& /*report*/)
+{
+  namespace ts = svmp::FE::timestepping;
+  namespace sys = svmp::FE::systems;
+  if (!attempt_ || !interval_) return std::nullopt;
+  auto& fe = Impl::system(*this);
+  const auto c = Impl::comm(*this);
+  auto& iv = *interval_;
+  auto& a = *attempt_;
+  const auto tolerance = options_.displacement_tolerance;
+  using CorrectionStatus = sys::PlanarMaterialCorrectionStatus;
+  if (a.refined_update.status != CorrectionStatus::MissingTrace &&
+      std::max(iv.defect, iv.vertex_correction) <= tolerance) {
+    return std::nullopt;
+  }
+  // The trajectory is corrected against the solved stage: the demanded knots and the refit are functions of the
+  // trial, the arriving cut and the mesh, made before the support is discarded.
+  std::vector<std::uint64_t> demand;
+  if (a.fit_facets) {
+    std::vector<std::uint64_t> local;
+    sys::runCollectivePreparation(c, "locate unresolved receiving facets", [&] {
+      local = a.arriving->trajectoryCorrectionKnots(iv.path.elapsed, tolerance / iv.dt, [&](const auto& cut_region) {
+        const auto& rows =
+            a.stage.layout->volumeRows(fe.meshAccess().getCellGlobalId(cut_region.parent_cell), cut_region.stable_id);
+        interfaces::PlanarTriangleCoordinates values{};
+        for (std::size_t j = 0; j < 3; ++j)
+          for (std::size_t d = 0; d < 2; ++d) values[j][d] = a.refinement_field.at(2 * static_cast<std::size_t>(rows[j]) + d);
+        return values;
+      });
+    });
+    demand = sys::collectiveGatherWords(local, c, "exchange material refinement knots");
+  }
+  auto* vertex_update = iv.refined_trial && a.solve < options_.max_corrections ? &a.refined_update : nullptr;
+  using RefitStatus = sys::PlanarMaterialTrajectoryRefit::Status;
+  auto fit = sys::refitPlanarMaterialTrajectories(a.trial, *a.arriving, *a.stage.layout, fe.meshAccess(),
+                                                  a.refinement_field, iv.path.elapsed, std::move(demand),
+                                                  vertex_update, c);
+  if (fit.status == RefitStatus::Rejected) {
+    return Impl::unresolved(*this, std::string(iv.region->texts.step.unmapped_correction));
+  }
+  if (fit.status == RefitStatus::Updated) iv.refined_trial = std::move(fit.trajectories);
+  if (a.solve < options_.max_corrections) {
+    return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Correct,
+                              .observed_as = ts::StepRejectReason::ErrorTooLarge,
+                              .message = "material trajectory correction"};
+  }
+  return Impl::unresolved(*this, "material interface did not converge within " +
+                                     std::to_string(options_.max_corrections) +
+                                     " geometry iterations, displacement defect " + std::to_string(iv.defect));
+}
+
+svmp::FE::timestepping::EndpointSupportDecision PlanarMaterialStepParticipant::onEndpointSupport(
+    svmp::FE::timestepping::TimeHistory& pending, const svmp::FE::systems::OperatorStageMeasurementMetadata& /*level*/)
+{
+  namespace ts = svmp::FE::timestepping;
+  namespace sys = svmp::FE::systems;
+  if (!attempt_ || !interval_) return std::monostate{};
+  auto& fe = Impl::system(*this);
+  const auto c = Impl::comm(*this);
+  auto& iv = *interval_;
+  auto& a = *attempt_;
+  if (iv.path.elapsed == iv.dt) {
+    // The stage is the endpoint; a proposed interval's endpoint must still realize its contact.
+    if (auto refusal = Impl::unrealizedContact(*this)) return std::move(*refusal);
+    return std::monostate{};
+  }
+  auto endpoint_slots = std::make_shared<sys::PlanarMaterialSlotSnapshot>(
+      sys::capturePlanarMaterialSlots(fe, planarMaterialHistorySlots(pending), *iv.region, *a.stage.layout,
+                                      *a.arriving, sys::PlanarMaterialSourceSlot::CandidateEndpoint));
+  // The candidate still belongs to the stage support until the endpoint geometry, algebra and projection all
+  // succeed.
+  try {
+    std::vector<interfaces::PlanarMaterialTriangle> continuation;
+    std::vector<interfaces::PlanarMaterialSourceId> origins;
+    sys::runCollectivePreparation(c, "continue converged material to the endpoint", [&] {
+      continuation = a.arriving->continueTrajectory(fe.meshAccess(), iv.path.elapsed, iv.dt, &origins);
+    });
+    a.endpoint_install_started = true;
+    auto cut = Impl::stageImages(*this, *a.arriving, continuation, iv.path.elapsed, iv.dt, origins);
+    if (step_->measure_components) a.endpoint_motion = std::move(continuation);
+    auto endpoint = Impl::install(*this, *cut, iv.dt - iv.path.elapsed, pending);
+    Impl::verifyContactSupport(*this, *cut, *endpoint.layout);
+    ts::EndpointSupportPlan plan;
+    plan.discard = [this] { Impl::restoreStage(*this); };
+    plan.transfer = [this, cut, layout = endpoint.layout, endpoint_slots]() -> ts::AttemptSupport {
+      auto& endpoint_iv = *interval_;
+      auto& endpoint_a = *attempt_;
+      try {
+        auto algebra = Impl::makeAlgebra(*this);
+        auto history = restorePlanarMaterialHistory(*endpoint_slots, *endpoint_a.stage.layout, *layout, *cut,
+                                                    Impl::system(*this), *algebra.factory, 3, endpoint_iv.weight);
+        endpoint_a.endpoint_cut = cut;
+        endpoint_a.endpoint_layout = layout;
+        return ts::AttemptSupport{.algebra = std::move(algebra),
+                                  .history = std::move(history),
+                                  .discard = [this] { Impl::restoreStage(*this); },
+                                  .adopt = [this] { Impl::adopt(*this); }};
+      } catch (...) {
+        Impl::restoreStage(*this);
+        throw;
+      }
+    };
+    plan.confirm = [this]() { return Impl::unrealizedContact(*this); };
+    return plan;
+  } catch (const Impl::Conflict& conflict) {
+    Impl::restoreStage(*this);
+    return Impl::conflicted(*this, conflict);
+  } catch (...) {
+    Impl::restoreStage(*this);
+    throw;
+  }
+}
+
+void PlanarMaterialStepParticipant::onStepCommitReady(svmp::FE::timestepping::TimeHistory& history)
+{
+  namespace sys = svmp::FE::systems;
+  if (!attempt_ || !interval_ || !step_->measure_components) return;
+  auto& fe = Impl::system(*this);
+  const auto& mesh = fe.meshAccess();
+  const auto c = Impl::comm(*this);
+  auto& iv = *interval_;
+  auto& a = *attempt_;
+  // The history is the presented endpoint support when one was transferred, else the stage candidate.
+  const bool transferred = static_cast<bool>(a.endpoint_layout);
+  const auto& end_layout = transferred ? *a.endpoint_layout : *a.stage.layout;
+  const auto endpoint = sys::restrictedFieldComponentValues(fe, &history.u(), iv.region->transport_field, end_layout, c);
+  const auto& first = transferred ? a.measured_stage_values : endpoint;
+  const auto from_source = [&](auto row, auto d) { return iv.saved->value(iv.transport, row, d); };
+  const auto from_first = [&](auto row, auto d) { return first.at(2 * static_cast<std::size_t>(row) + d); };
+  const auto first_end = iv.path.elapsed == iv.dt ? iv.end_time : iv.start_time + iv.path.elapsed;
+  a.balances.clear();
+  a.balances.push_back(sys::measurePlanarMaterialFieldBalance(
+      *iv.source, *iv.source_layout, *a.arriving, *a.stage.layout, a.trial, mesh, mesh, iv.start_time, first_end,
+      iv.path.elapsed, {2, iv.region->transfer_weight, from_source, from_first}, iv.region->texts.balance, c));
+  if (transferred) {
+    const auto at_end = [&](auto row, auto d) { return endpoint.at(2 * static_cast<std::size_t>(row) + d); };
+    a.balances.push_back(sys::measurePlanarMaterialFieldBalance(
+        *a.arriving, *a.stage.layout, *a.endpoint_cut, *a.endpoint_layout, a.endpoint_motion, mesh, mesh, first_end,
+        iv.end_time, iv.dt - iv.path.elapsed, {2, iv.region->transfer_weight, from_first, at_end},
+        iv.region->texts.balance, c));
+  }
+}
+
+void PlanarMaterialStepParticipant::onStepCompleted(const svmp::FE::timestepping::TimeHistory& history,
+                                                    const svmp::FE::timestepping::StepResume& resume)
+{
+  if (!step_ || !accepted_.cut) return;
+  if (step_->measure_components) {
+    svmp::FE::systems::runCollectivePreparation(Impl::comm(*this), "publish accepted material component balance", [&] {
+      if (host_.on_component_balance) {
+        host_.on_component_balance(history.stepIndex(),
+                                   attempt_ ? std::span<const svmp::FE::systems::PlanarMaterialFieldBalance>(
+                                                  attempt_->balances)
+                                            : std::span<const svmp::FE::systems::PlanarMaterialFieldBalance>());
+      }
+    });
+  }
+  if (host_.on_accepted) host_.on_accepted(*accepted_.cut, *accepted_.layout, accepted_.map_elapsed, resume.next_dt);
 }
 
 } // namespace level_set

@@ -44,6 +44,9 @@
 #include "LevelSet/LevelSetCutTopology.h"
 #include "LevelSet/LevelSetGeometry.h"
 #include "LevelSet/LevelSetInterfaceLifecycle.h"
+#include "Systems/PlanarMaterialComponentBalance.h"
+#include "Systems/PlanarMaterialP1Field.h"
+#include "Systems/PlanarMaterialP1Projection.h"
 #include "Systems/SystemCollectives.h"
 #include "TimeStepping/GeneratedState.h"
 #include "TimeStepping/StepParticipants.h"
@@ -820,6 +823,132 @@ private:
   Part part_;
   Options options_;
   ActiveCutContextRefreshReport attempt_entry_report_{};
+};
+
+// ---------------------------------------------------------------------------
+// The step of a carried material region (planar family)
+// ---------------------------------------------------------------------------
+
+/// The slots and clock of @p history, as systems::capturePlanarMaterialSlots reads them.
+[[nodiscard]] svmp::FE::systems::PlanarMaterialHistorySlots
+planarMaterialHistorySlots(const svmp::FE::timestepping::TimeHistory& history);
+
+/// Carries a slot snapshot to the support of the arriving cut
+/// (systems::restorePlanarMaterialSlots) into a history allocated with the
+/// receiving factory, the snapshot's clock and its slots.
+[[nodiscard]] svmp::FE::timestepping::TimeHistory restorePlanarMaterialHistory(
+    const svmp::FE::systems::PlanarMaterialSlotSnapshot& snapshot,
+    const svmp::FE::dofs::PlanarMaterialP1Layout& source_layout,
+    const svmp::FE::dofs::PlanarMaterialP1Layout& target_layout,
+    const interfaces::PlanarMaterialCut& arriving,
+    const svmp::FE::systems::FESystem& receiving_system,
+    const svmp::FE::backends::BackendFactory& receiving_factory,
+    int quadrature_order,
+    const svmp::FE::systems::PlanarMaterialSourceWeight& weight = {});
+
+/**
+ * @brief The step of the system's carried material region, as the support
+ *        provider of the time loop (TimeLoopCallbacks, "Attempt supports").
+ *
+ * Each attempt moves the region's material from its accepted map along a
+ * trial trajectory of the transport field to the stage the attempt's request
+ * level places (timestepping::operatorStagePath), installs the frozen
+ * material map there with its material P1 layout, and carries the history's
+ * slots of the region's restricted fields to it, with an algebra the host
+ * creates for the layout.  After the solve it corrects the trajectory
+ * against the solved transport field at the stage (a same-interval
+ * correction, at most Options::max_corrections solves in all), continues a
+ * stage before the endpoint to an endpoint support, measures the interval
+ * balances of the restricted fields at commit-ready, and publishes the
+ * accepted support.  A trial whose material meets itself is refused before
+ * the solve, or at its endpoint: a contact localized inside the step is
+ * proposed as a shorter interval, and a corrected endpoint must realize it.
+ *
+ * The region (systems::PlanarMaterialRegion, the system's attachment)
+ * supplies the fields, the transport field, the transfer weight and the
+ * texts.  Like the rest of the planar family it is restricted to a fixed
+ * Triangle3 background with componentwise P1 fields.  Every hook is
+ * collective on the system's communicator.
+ */
+class PlanarMaterialStepParticipant final
+    : public svmp::FE::timestepping::IStepParticipant {
+public:
+  /// The host's part: the algebra of a new support, the refresh of the cut
+  /// geometry from a history, the observer of the accepted interval balances
+  /// (installed on the ranks that read them) and the observer of an accepted
+  /// support (its cut, layout, map duration and the next step).
+  struct Host {
+    std::function<svmp::FE::timestepping::AttemptAlgebra()> make_algebra{};
+    std::function<void(const svmp::FE::timestepping::TimeHistory&)> refresh_geometry{};
+    std::function<void(int step, std::span<const svmp::FE::systems::PlanarMaterialFieldBalance>)>
+        on_component_balance{};
+    std::function<void(const interfaces::PlanarMaterialCut&, const svmp::FE::dofs::PlanarMaterialP1Layout&,
+                       svmp::FE::Real map_elapsed, svmp::FE::Real next_dt)>
+        on_accepted{};
+  };
+
+  struct Options {
+    /// The solves of one interval, its same-interval corrections included.
+    int max_corrections{0};
+    /// The trajectory's displacement tolerance, in physical length.
+    svmp::FE::Real displacement_tolerance{0};
+  };
+
+  /// The accepted support of the latest accepted step and the attempt that made it.
+  struct AcceptedSupport {
+    std::shared_ptr<const interfaces::PlanarMaterialCut> cut{};
+    std::shared_ptr<const svmp::FE::dofs::PlanarMaterialP1Layout> layout{};
+    /// The duration of the map installed on the accepted endpoint.
+    svmp::FE::Real map_elapsed{};
+    /// The solves of the accepted interval.
+    int solves{};
+    /// dt times the largest mismatch of the trajectory and the transport field at the stage.
+    svmp::FE::Real trajectory_defect{};
+    /// The largest stage position correction, in physical length.
+    svmp::FE::Real position_correction{};
+  };
+
+  PlanarMaterialStepParticipant(std::shared_ptr<LevelSetGeometryService> service, Host host, Options options);
+  ~PlanarMaterialStepParticipant() override;
+
+  /// Registers a participant of @p service with @p list (BeforeBase) and returns it.
+  static std::shared_ptr<PlanarMaterialStepParticipant> addTo(
+      svmp::FE::timestepping::StepParticipantList& list,
+      std::shared_ptr<LevelSetGeometryService> service,
+      Host host,
+      Options options);
+
+  [[nodiscard]] svmp::FE::timestepping::StepHook hooks() const noexcept override;
+
+  svmp::FE::timestepping::AttemptSupportDecision onAttemptSupport(
+      const svmp::FE::timestepping::AttemptSupportRequest& request) override;
+  void onCandidateStage(const svmp::FE::timestepping::CandidateStageObservation& observation) override;
+  std::optional<svmp::FE::timestepping::AttemptRefusal> onStageCorrection(
+      const svmp::FE::timestepping::TimeHistory& history,
+      const svmp::FE::timestepping::NewtonReport& report) override;
+  svmp::FE::timestepping::EndpointSupportDecision onEndpointSupport(
+      svmp::FE::timestepping::TimeHistory& pending,
+      const svmp::FE::systems::OperatorStageMeasurementMetadata& level) override;
+  void onStepCommitReady(svmp::FE::timestepping::TimeHistory& history) override;
+  void onStepCompleted(const svmp::FE::timestepping::TimeHistory& history,
+                       const svmp::FE::timestepping::StepResume& resume) override;
+
+  /// The accepted support of the latest accepted step (empty before the first).
+  [[nodiscard]] const AcceptedSupport& accepted() const noexcept { return accepted_; }
+
+private:
+  struct Step;      // the step's contact localization and balance measurement
+  struct Interval;  // an interval's state, kept across its corrections
+  struct Attempt;   // one support of the interval
+  struct Impl;      // the hooks' shared parts
+
+  std::shared_ptr<LevelSetGeometryService> service_;
+  Host host_;
+  Options options_;
+  AcceptedSupport accepted_{};
+  std::unique_ptr<Step> step_;
+  std::unique_ptr<Interval> interval_;
+  std::unique_ptr<Attempt> attempt_;
 };
 
 // ---------------------------------------------------------------------------

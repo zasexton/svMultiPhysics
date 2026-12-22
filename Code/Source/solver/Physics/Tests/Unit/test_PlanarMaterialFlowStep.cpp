@@ -4,7 +4,6 @@
 #include <gtest/gtest.h>
 #if SVMP_FE_WITH_MESH && FE_HAS_EIGEN
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "FE/Assembly/CutIntegrationContext.h"
 #include "FE/Assembly/MeshAccess.h"
@@ -22,6 +21,7 @@
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "Mesh/Mesh.h"
 
+#include <array>
 #include <map>
 
 namespace svmp::Physics::test {
@@ -29,6 +29,23 @@ namespace {
 namespace ns = formulations::navier_stokes;
 namespace flow = ns::free_surface;
 namespace ts = FE::timestepping;
+using Carried = FE::level_set::PlanarMaterialStepParticipant;
+
+/// The time loop's run of the carried material step: the step participant of @p service, with the host's
+/// algebra and geometry refresh, the observer of accepted supports and of interval balances, composed before
+/// @p observers, on the host's owners of the history's algebra.
+ts::TimeLoopReport runCarried(FE::systems::TransientSystem& transient,
+                              std::shared_ptr<FE::level_set::LevelSetGeometryService> service, ts::TimeHistory& history,
+                              std::unique_ptr<FE::backends::BackendFactory>& factory,
+                              std::unique_ptr<FE::backends::LinearSolver>& linear, const ts::TimeLoopOptions& options,
+                              Carried::Options step, Carried::Host host, const ts::TimeLoopCallbacks& observers = {},
+                              std::shared_ptr<Carried>* participant = nullptr)
+{
+    ts::StepParticipantList steps;
+    auto carried = Carried::addTo(steps, std::move(service), std::move(host), step);
+    if (participant) *participant = carried;
+    return ts::TimeLoop(options).run(transient, factory, linear, history, steps.callbacks(observers));
+}
 
 // A strong velocity condition whose trace becomes active between the fluid
 // stage and endpoint. A time-dependent value distinguishes the two clocks.
@@ -80,15 +97,17 @@ private:
 enum class DropIntegrators { GeneralizedAlpha, Gate, BackwardEuler };
 
 /// The goldens of the traced planar runs (P1.6.1), by run: every hook call with the size, clock, host flag and
-/// state digest of the history it received, then the controller's decisions; every dt update; and the outcome
-/// of each run.  A name without an entry has empty goldens, so its test fails and prints its actual lines.
+/// state digest of the history it received, then the controller's decisions; every dt update; the outcome of
+/// each run; and every support installation with the host history's words.  A name without an entry has empty
+/// goldens, so its test fails and prints its actual lines.
 const FE::test::StepTraceGolden& traceGolden(const std::string& name);
 
-/// A run of the accelerating drop through runPlanarMaterialFlow, traced by a recording participant that
-/// declares every hook (or every hook but the candidate gate) and compared with its three goldens: the hook
-/// calls with the clock and state each hook saw, followed by the controller's decisions; the dt updates; and
-/// the run's outcome.  The run starts from the fixture's committed clock (t = .2, step 2, previous step .035)
-/// or from t = 0 at step 0 with no previous step, and ends at t0 + steps * dt, as the driver forms it.
+/// A run of the accelerating drop through the time loop with the carried step participant (runCarried), traced
+/// by a recording participant that declares every hook (or every hook but the candidate gate) and compared with
+/// its four goldens: the hook calls with the clock and state each hook saw, followed by the controller's
+/// decisions; the dt updates; the run's outcome; and the support installations.  The run starts from the
+/// fixture's committed clock (t = .2, step 2, previous step .035) or from t = 0 at step 0 with no previous step,
+/// and ends at t0 + steps * dt, as the driver forms it.
 struct DropTrace {
     const char* name{};
     bool from_zero{false};
@@ -109,6 +128,8 @@ struct DropTrace {
     bool newton_fails{false};
     /// The end one ulp above the start: the attempt's interval is unresolved.
     bool unresolved_end{false};
+    /// A base support observer records the system's layout revision words at each notice (G27 B.5).
+    bool layout_revisions{false};
 };
 
 void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, bool rebased_clock = false,
@@ -167,7 +188,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         FE::backends::SolverOptions options;
         options.method = FE::backends::SolverMethod::Direct;
         auto linear = factory->createLinearSolver(options);
-        return flow::PlanarMaterialFlowSolvers{std::move(factory), std::move(linear)};
+        return ts::AttemptAlgebra{std::move(factory), std::move(linear)};
     };
     auto initial_solvers = make_solvers();
     const auto& map = system.fieldMap();
@@ -193,6 +214,11 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
     options.scheme = ts::SchemeKind::GeneralizedAlpha;
     options.generalized_alpha_rho_inf = .5;
     options.dt = dt;
+    // One interval of the step: the first step of a run from the committed history (t = .2), which ends at
+    // .2 + dt without any terminal absorption.
+    options.t0 = input.time();
+    options.t_end = input.time() + 2 * dt;
+    options.max_steps = 1;
     options.newton.abs_tolerance = 1.e-12;
     options.newton.rel_tolerance = 1.e-11;
     options.newton.residual_op = options.newton.jacobian_op = "equations";
@@ -234,6 +260,12 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         recorder->detail = &record;
         ts::TimeLoopCallbacks gate;
         int gate_calls = 0;
+        std::vector<std::pair<ts::SupportInstallation, FE::systems::FELayoutRevisionState>> notices;
+        if (trace->layout_revisions) {
+            gate.on_support_installed = [&](const ts::SupportInstallation& installation) {
+                notices.emplace_back(installation, system.feLayoutRevisionState());
+            };
+        }
         if (trace->gate == DropTrace::Gate::RejectFirst || trace->gate == DropTrace::Gate::RejectAll) {
             gate.on_step_candidate_ready = [&](ts::TimeHistory&, const ts::NewtonReport&) {
                 const bool reject = gate_calls++ == 0 || trace->gate == DropTrace::Gate::RejectAll;
@@ -258,36 +290,97 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
             controller->detail = &record;
             traced.step_controller = std::move(controller);
         }
+        if (trace->unresolved_end) {
+            // The time loop ends this run at its start (and moves the committed clock to the end), so the step's
+            // own refusal of an interval its clock does not resolve (source A) is asked directly first, as the
+            // time loop asks it: a Stop that nothing observes, with the clock's text, before any geometry.
+            auto attempt = traced;
+            attempt.dt = attempt.t_end - attempt.t0;
+            attempt.max_steps = 1;
+            const auto level =
+                ts::nextAttemptTimeLevel(attempt, system.temporalOrder(), input, attempt.dt, attempt.t_end, 0u);
+            Carried step(service, {make_solvers, refresh}, {trace->geometry_iterations, 1.e-11});
+            const auto decision = step.onAttemptSupport(
+                {.level = level, .committed = input, .clock_tolerance = attempt.clockTolerance()});
+            const auto* refusal = std::get_if<ts::AttemptRefusal>(&decision);
+            ASSERT_NE(refusal, nullptr);
+            EXPECT_EQ(refusal->kind, ts::AttemptRefusalKind::Stop);
+            EXPECT_FALSE(refusal->observed_as.has_value());
+            EXPECT_EQ(refusal->message, "unresolved native flow clock from 0.20000000000000001 to 0.20000000000000004");
+            EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
+            EXPECT_EQ(service->captureMaterialSource("drop"), source);
+        }
         record.outcomes.push_back(FE::test::stepRunOutcome([&] {
-            return flow::runPlanarMaterialFlow(endpoint ? *endpoint : transient, *service, input,
-                initial_solvers.factory, initial_solvers.linear, traced, trace->geometry_iterations, 1.e-11,
-                make_solvers, refresh, FE::test::withRecorder(gate, recorder),
-                [](const auto&, const auto&, double, double) {},
-                [](int, std::span<const FE::systems::PlanarMaterialFieldBalance>) {});
+            return runCarried(endpoint ? *endpoint : transient, service, input, initial_solvers.factory,
+                initial_solvers.linear, traced, {trace->geometry_iterations, 1.e-11},
+                {make_solvers, refresh, [](int, std::span<const FE::systems::PlanarMaterialFieldBalance>) {},
+                 [](const auto&, const auto&, double, double) {}},
+                FE::test::withRecorder(gate, recorder));
         }));
         FE::test::expectStepTrace(record, traceGolden(trace->name), trace->name);
+        if (trace->layout_revisions) {
+            // The Stage notices of a correction and of the reinstall that follows it, in one attempt of the
+            // controller (here every attempt of a step), differ in epoch; the rollback between them restores the
+            // system's layout revision words, so they cannot tell the two supports apart (G27 B.1, B.5).
+            const auto words = [](const FE::systems::FELayoutRevisionState& r) {
+                return std::array{r.space, r.dof_layout, r.constraint_layout, r.block_layout};
+            };
+            std::vector<bool> equal_words;
+            for (std::size_t i = 1; i < notices.size(); ++i) {
+                const auto& [before, before_words] = notices[i - 1];
+                const auto& [after, after_words] = notices[i];
+                if (before.role != ts::AttemptSupportRole::Stage || after.role != ts::AttemptSupportRole::Stage ||
+                    after.step != before.step || after.correction != before.correction + 1) {
+                    continue;
+                }
+                EXPECT_EQ(after.epoch, before.epoch + 1);
+                equal_words.push_back(words(after_words) == words(before_words));
+            }
+            EXPECT_EQ(equal_words, std::vector<bool>(5, true));
+        }
         return;
     }
     if (integrators == DropIntegrators::Gate) {
-        // Only an integrator whose attempts are observed (backward Euler, DG0, generalized-alpha) prepares a
-        // material stage: every other one is refused before any geometry, and the three reach the stage's
-        // geometry refresh.
+        // Only an integrator whose issued row observes its attempts prepares a material stage: the step asked
+        // with any other integrator's level is refused before any geometry, and the observed ones reach the
+        // stage's geometry refresh.  The time loop refuses a run under such an integrator before it asks the step.
         struct ReachedStageGeometry {};
         for (const auto scheme : ts::test::kSchemeKinds) {
             SCOPED_TRACE(static_cast<int>(scheme));
-            const bool observed = scheme == ts::SchemeKind::BackwardEuler || scheme == ts::SchemeKind::DG0 ||
-                                  scheme == ts::SchemeKind::GeneralizedAlpha;
+            const bool observed = ts::test::issuedRow(scheme).capabilities.observation_available;
             auto gated = options;
             gated.scheme = scheme;
+            gated.t0 = input.time();
+            gated.t_end = input.time() + options.dt;
+            gated.max_steps = 1;
+            const auto level = observed
+                ? ts::nextAttemptTimeLevel(gated, system.temporalOrder(), input, gated.dt, gated.t_end, 0u)
+                : ts::test::issuedEndpointLevel(scheme, {.step = static_cast<std::uint64_t>(input.stepIndex() + 1),
+                                                         .attempt = 0u, .start = input.time(), .end = gated.t_end,
+                                                         .dt = gated.dt});
+            Carried step(service, {make_solvers, [](const ts::TimeHistory&) { throw ReachedStageGeometry{}; }},
+                         {4, 1.e-11});
             try {
-                (void)flow::advancePlanarMaterialFlow(transient, *service, input, gated, 4, 1.e-11, make_solvers,
-                    [](const ts::TimeHistory&) { throw ReachedStageGeometry{}; });
+                (void)step.onAttemptSupport({.level = level, .committed = input, .clock_tolerance = gated.clockTolerance()});
                 ADD_FAILURE() << "the step neither refused the integrator nor prepared a stage";
             } catch (const ReachedStageGeometry&) {
                 EXPECT_TRUE(observed);
             } catch (const std::invalid_argument& refused) {
                 EXPECT_FALSE(observed);
                 EXPECT_STREQ(refused.what(), "invalid first-order planar material fluid step");
+            }
+            EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
+            EXPECT_EQ(service->captureMaterialSource("drop"), source);
+            if (observed) continue;
+            // The time loop refuses the run before it asks the step: its refusal is not the step's
+            // std::invalid_argument.
+            try {
+                (void)runCarried(transient, service, input, initial_solvers.factory, initial_solvers.linear, gated,
+                                 {4, 1.e-11}, {make_solvers, refresh});
+                ADD_FAILURE() << "the time loop ran a step under an integrator that issues no attempt level";
+            } catch (const std::invalid_argument& refused) {
+                ADD_FAILURE() << "the step was asked: " << refused.what();
+            } catch (const std::exception&) {
             }
             EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
             EXPECT_EQ(service->captureMaterialSource("drop"), source);
@@ -301,12 +394,15 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         auto endpoint_options = options;
         endpoint_options.scheme = ts::SchemeKind::BackwardEuler;
         FE::systems::TransientSystem endpoint(system, std::make_shared<FE::systems::BackwardDifferenceIntegrator>());
-        const auto step = flow::advancePlanarMaterialFlow(endpoint, *service, input, endpoint_options, 4, 1.e-11,
-                                                          make_solvers, refresh);
+        std::shared_ptr<Carried> carried;
+        const auto report = runCarried(endpoint, service, input, initial_solvers.factory, initial_solvers.linear,
+                                       endpoint_options, {4, 1.e-11}, {make_solvers, refresh}, {}, &carried);
+        ASSERT_EQ(report.steps_taken, 1) << report.message;
+        const auto& step = carried->accepted();
         EXPECT_EQ(ts::test::bits(step.map_elapsed), ts::test::bits(dt));
-        EXPECT_LE(step.kinematic_defect, 1.e-11);
+        EXPECT_LE(step.trajectory_defect, 1.e-11);
         double area = 0., moment = 0.;
-        for (const auto& rule : step.material->domain.volumeQuadratureRules()) {
+        for (const auto& rule : step.cut->domain.volumeQuadratureRules()) {
             if (rule.side != FE::geometry::CutIntegrationSide::Negative) continue;
             for (const auto& q : FE::geometry::mapCutQuadratureRuleToPhysical(system.meshAccess(), rule).points) {
                 area += q.physical_weight;
@@ -352,14 +448,14 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
             EXPECT_EQ(stages.front().start_time, start);
             EXPECT_EQ(stages.back().end_time, end);
         };
-        const auto report = flow::runPlanarMaterialFlow(transient, *service, input, initial_solvers.factory,
-            initial_solvers.linear, options, 8, 1.e-10, make_solvers, refresh, observers, {}, balances);
+        const auto report = runCarried(transient, service, input, initial_solvers.factory, initial_solvers.linear,
+                                       options, {8, 1.e-10}, {make_solvers, refresh, balances}, observers);
         EXPECT_TRUE(report.success) << report.message;
         EXPECT_EQ(accepted, 1); EXPECT_EQ(completed, 1); EXPECT_EQ(input.time(), end);
         return;
     }
-    EXPECT_THROW((void)flow::advancePlanarMaterialFlow(transient, *service, input, options, 1, 1.e-11,
-                                                      make_solvers, refresh), std::runtime_error);
+    EXPECT_THROW((void)runCarried(transient, service, input, initial_solvers.factory, initial_solvers.linear,
+                                  options, {1, 1.e-11}, {make_solvers, refresh}), std::runtime_error);
     EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
     EXPECT_EQ(service->captureMaterialSource("drop"), source);
     EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(input.uPrev(), {}), initial);
@@ -373,8 +469,8 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
             throw std::runtime_error("endpoint layout unavailable");
         }
     };
-    EXPECT_THROW((void)flow::advancePlanarMaterialFlow(transient, *service, input, options, 4, 1.e-11,
-                                                      make_solvers, reject_endpoint), std::runtime_error);
+    EXPECT_THROW((void)runCarried(transient, service, input, initial_solvers.factory, initial_solvers.linear,
+                                  options, {4, 1.e-11}, {make_solvers, reject_endpoint}), std::runtime_error);
     EXPECT_EQ(refreshes, 3);
     EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
     EXPECT_EQ(service->captureMaterialSource("drop"), source);
@@ -480,8 +576,9 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
                 EXPECT_GT(transfer.arrival.first[0], transfer.departure.first[0]);
             }
         };
-        const auto report = flow::runPlanarMaterialFlow(transient, *service, input, initial_solvers.factory,
-            initial_solvers.linear, options, 4, 1.e-11, make_solvers, refresh, observers, publish_material, measure);
+        const auto report = runCarried(transient, service, input, initial_solvers.factory, initial_solvers.linear,
+                                       options, {4, 1.e-11}, {make_solvers, refresh, measure, publish_material},
+                                       observers);
         EXPECT_TRUE(report.success) << report.message;
         EXPECT_EQ(report.steps_taken, 2);
         EXPECT_EQ(gates, 3);
@@ -493,22 +590,27 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         EXPECT_NEAR(input.dtPrev(), dt/2, 1.e-14);
         return;
     }
-    auto step = flow::advancePlanarMaterialFlow(transient, *service, input, options, 4, 1.e-11,
-                                                     make_solvers, refresh);
+    std::shared_ptr<Carried> carried;
+    const auto report = runCarried(transient, service, input, initial_solvers.factory, initial_solvers.linear,
+                                   options, {4, 1.e-11}, {make_solvers, refresh}, {}, &carried);
+    ASSERT_EQ(report.steps_taken, 1) << report.message;
+    const auto& step = carried->accepted();
+    auto& accepted_history = input;
     // The stage lies alpha_f dt into the step (dt, then times alpha_f), so the
     // map after the endpoint transfer spans the rest of the step bit for bit.
     double stage_elapsed = dt;
     stage_elapsed *= a.alpha_f;
     EXPECT_EQ(ts::test::bits(step.map_elapsed), ts::test::bits(dt - stage_elapsed));
-    EXPECT_EQ(step.geometry_iterations, 2);
-    EXPECT_LE(step.kinematic_defect, 1.e-11);
-    EXPECT_NEAR(step.history.time(), .25, 1.e-14);
-    EXPECT_EQ(step.history.stepIndex(), 3);
-    EXPECT_NEAR(step.history.dtPrev(), dt, 1.e-14);
-    const auto field = FE::systems::capturePlanarMaterialSlots(system, flow::planarMaterialHistorySlots(step.history),
-        *system.findAttachment<FE::systems::PlanarMaterialRegion>(), *step.layout, *step.material);
-    const auto endpoint = FE::systems::captureFeOrderedVectorCollectively(step.history.uPrev(), {});
-    const auto previous = FE::systems::captureFeOrderedVectorCollectively(step.history.uPrev2(), {});
+    EXPECT_EQ(step.solves, 2);
+    EXPECT_LE(step.trajectory_defect, 1.e-11);
+    EXPECT_NEAR(accepted_history.time(), .25, 1.e-14);
+    EXPECT_EQ(accepted_history.stepIndex(), 3);
+    EXPECT_NEAR(accepted_history.dtPrev(), dt, 1.e-14);
+    const auto field = FE::systems::capturePlanarMaterialSlots(system,
+        FE::level_set::planarMaterialHistorySlots(accepted_history),
+        *system.findAttachment<FE::systems::PlanarMaterialRegion>(), *step.layout, *step.cut);
+    const auto endpoint = FE::systems::captureFeOrderedVectorCollectively(accepted_history.uPrev(), {});
+    const auto previous = FE::systems::captureFeOrderedVectorCollectively(accepted_history.uPrev2(), {});
     for (FE::GlobalIndex row = 0; row < step.layout->numRows(); ++row) {
         EXPECT_NEAR(previous[system.fieldMap().componentToGlobal(u_field, 0, row)], speed, 1.e-9);
         EXPECT_NEAR(previous[system.fieldMap().componentToGlobal(p_field, 0, row)], pressure + .2, 1.e-9);
@@ -523,7 +625,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         EXPECT_NEAR(endpoint[system.fieldMap().componentToGlobal(p_field, 0, row)], pressure + .25, 1.e-9);
     }
     double area = 0., moment = 0.;
-    for (const auto& rule : step.material->domain.volumeQuadratureRules()) {
+    for (const auto& rule : step.cut->domain.volumeQuadratureRules()) {
         if (rule.side != FE::geometry::CutIntegrationSide::Negative) continue;
         for (const auto& q : FE::geometry::mapCutQuadratureRuleToPhysical(system.meshAccess(), rule).points) {
             area += q.physical_weight;
@@ -568,7 +670,7 @@ void traceAcceleratingDrop(const DropTrace& trace)
     checkAcceleratingDrop(trace.constrain_endpoint, false, false, DropIntegrators::GeneralizedAlpha, &trace);
 }
 
-// Characterization of the planar run (P1.6.1): three goldens per run (traceGolden).  The runs cover
+// Characterization of the planar run (P1.6.1): four goldens per run (traceGolden).  The runs cover
 // generalized-alpha corrections with an endpoint transfer, backward Euler, a run without a candidate gate, a
 // gate retry at the first step with the history's dt words, decimal clocks of six and three steps from 0
 // (fixed step and under a controller), two runs stopped by their step limit, retries exhausted by nonlinear
@@ -577,7 +679,7 @@ void traceAcceleratingDrop(const DropTrace& trace)
 TEST(PlanarMaterialFlow, TraceOfCorrectedGeneralizedAlphaStepsWithAnEndpointTransfer)
 {
     traceAcceleratingDrop({.name = "ga_corrections_endpoint", .steps = 2., .geometry_iterations = 8,
-                           .constrain_endpoint = true});
+                           .constrain_endpoint = true, .layout_revisions = true});
 }
 
 TEST(PlanarMaterialFlow, TraceOfABackwardEulerStep)
@@ -785,7 +887,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
             auto factory = FE::backends::BackendFactory::create(kind, backend);
             if (comm.isParallel()) (void)factory->createMatrix(*system.distributedSparsityIfAvailable("equations"));
             auto linear = factory->createLinearSolver(options);
-            return flow::PlanarMaterialFlowSolvers{std::move(factory), std::move(linear)};
+            return ts::AttemptAlgebra{std::move(factory), std::move(linear)};
         };
         auto [factory, linear] = solvers();
         sim.backend = std::move(factory);
@@ -843,8 +945,30 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
             controller->detail = trace;
         }
         if (adaptive) {
-            EXPECT_THROW((void)flow::advancePlanarMaterialFlow(transient, *service, h, options, 4, 1.e-10,
-                solvers, [&](const auto&) { (void)geometry.refresh(); }), FE::interfaces::PlanarMaterialImageConflict);
+            // One interval of the step without a controller: its predictor (or its endpoint, when the stage is
+            // interior) meets itself, so the run ends before its first step with the step's refusal, the
+            // material conflict's text, and keeps the committed state.
+            auto one_step = options;
+            one_step.step_controller = nullptr;
+            one_step.t_end = start + dt;
+            one_step.dt = dt;
+            const auto refused = runCarried(transient, service, h, sim.backend, linear, one_step, {4, 1.e-10},
+                                            {solvers, [&](const auto&) { (void)geometry.refresh(); }});
+            EXPECT_FALSE(refused.success);
+            EXPECT_EQ(refused.steps_taken, 0);
+            EXPECT_EQ(refused.final_time, start);
+            // The unlocalized contact of the two triangles at 1/3: found on the stage's trajectory when the stage
+            // is the endpoint (a refusal before the support), else on the endpoint's (an endpoint refusal).
+            const auto contact = [](const char* first_region, const char* second_region) {
+                return std::string("unresolved material contact between source parent 0, region ") + first_region +
+                       ", simplex 0 and source parent 0, region " + second_region +
+                       ", simplex 0 at time [0.33333333333333331, 0.33333333333333337], step duration "
+                       "[0.083333333333333329, 0.083333333333333343] in swept box [0.31249999999999994, "
+                       "0.12499999999999999, 0.31250000000000006, 0.12500000000000003]";
+            };
+            EXPECT_EQ(refused.message, endpoint ? contact("4000489823355344587", "4624652887712141840")
+                                                : contact("4000488723843716376", "4624653987223770051"));
+            EXPECT_EQ(sim.backend.get(), accepted_factory);
             EXPECT_EQ(service->captureMaterialSource("drops"), source);
             EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
             EXPECT_EQ(h.time(), start);
@@ -934,8 +1058,8 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
         };
         const auto run = [&] {
             try {
-                auto report = flow::runPlanarMaterialFlow(transient, *service, h, sim.backend, linear, options, 4,
-                    mode == ConflictRun::Invalid ? -1. : 1.e-10, solvers, [&](const auto&) { (void)geometry.refresh(); },
+                auto report = runCarried(transient, service, h, sim.backend, linear, options,
+                    {4, mode == ConflictRun::Invalid ? -1. : 1.e-10}, {solvers, [&](const auto&) { (void)geometry.refresh(); }},
                     recorder ? FE::test::withRecorder(callbacks, recorder) : callbacks);
                 if (trace) trace->outcomes.push_back(FE::test::reportOutcome(report));
                 return report;
@@ -985,7 +1109,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
         if (adaptive || mode == ConflictRun::Exhausted) {
             ASSERT_EQ(controller->rejections().size(), 1u);
             const auto info = controller->rejections().front().info;
-            EXPECT_EQ(info.step_index, 3);
+            EXPECT_EQ(info.step_index, 0);  // the run's step (G27 ledger row 2)
             EXPECT_EQ(info.attempt_index, 0);
             EXPECT_EQ(info.time, start);
             EXPECT_EQ(info.t_end, start+dt/2);
@@ -1161,6 +1285,10 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             .outcomes = {
                 "report success=1 steps=1 final_time=0.25 message=",
             },
+            .supports = {
+                "drop.support epoch=1 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+            },
         }},
         {"conflict_adaptive", {
             .hooks = {
@@ -1179,11 +1307,14 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
                 "controller.accepted time=0.25 t_end=0.3125 dt=0.0625 prev=0.03125 attempt=1 converged=1 -> accept=1 retry=0 next_dt=0.09375",
             },
             .dt_updates = {
-                "drops.dt old=0.125 new=0.0625 step=3 attempt=0",
-                "drops.dt old=0.0625 new=0.09375 step=3 attempt=1",
+                "drops.dt old=0.125 new=0.0625 step=0 attempt=0",
+                "drops.dt old=0.125 new=0.09375 step=0 attempt=1",
             },
             .outcomes = {
                 "report success=1 steps=1 final_time=0.3125 message=",
+            },
+            .supports = {
+                "drops.support epoch=1 role=stage step=4 attempt=1 correction=0 size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
             },
         }},
         {"conflict_completion_error", {
@@ -1203,6 +1334,9 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             .outcomes = {
                 "throw runtime_error what=checkpoint observer failure",
             },
+            .supports = {
+                "drops.support epoch=1 role=stage step=4 attempt=0 correction=0 size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+            },
         }},
         {"conflict_direct", {
             .hooks = {
@@ -1221,6 +1355,9 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             .outcomes = {
                 "report success=1 steps=1 final_time=0.3125 message=",
             },
+            .supports = {
+                "drops.support epoch=1 role=stage step=4 attempt=0 correction=0 size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+            },
         }},
         {"conflict_direct_endpoint", {
             .hooks = {
@@ -1238,6 +1375,10 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             },
             .outcomes = {
                 "report success=1 steps=1 final_time=0.3125 message=",
+            },
+            .supports = {
+                "drops.support epoch=1 role=stage step=4 attempt=0 correction=0 size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.support epoch=2 role=endpoint step=4 attempt=0 correction=0 size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
             },
         }},
         {"conflict_endpoint", {
@@ -1262,11 +1403,16 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
                 "controller.accepted time=0.25 t_end=0.3125 dt=0.0625 prev=0.03125 attempt=1 converged=1 -> accept=1 retry=0 next_dt=0.09375",
             },
             .dt_updates = {
-                "drops.dt old=0.125 new=0.0625 step=3 attempt=0",
-                "drops.dt old=0.0625 new=0.09375 step=3 attempt=1",
+                "drops.dt old=0.125 new=0.0625 step=0 attempt=0",
+                "drops.dt old=0.125 new=0.09375 step=0 attempt=1",
             },
             .outcomes = {
                 "report success=1 steps=1 final_time=0.3125 message=",
+            },
+            .supports = {
+                "drops.support epoch=1 role=stage step=4 attempt=0 correction=0 size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.support epoch=2 role=stage step=4 attempt=1 correction=0 size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.support epoch=3 role=endpoint step=4 attempt=1 correction=0 size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
             },
         }},
         {"conflict_exhausted", {
@@ -1319,6 +1465,9 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             },
             .outcomes = {
                 "report success=1 steps=1 final_time=0.3125 message=",
+            },
+            .supports = {
+                "drops.support epoch=1 role=stage step=4 attempt=0 correction=0 size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
             },
         }},
         {"controller_refuses_acceptance", {
@@ -1375,10 +1524,22 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
                 "controller.accepted time=0.225 t_end=0.25 dt=0.024999999999999994 prev=0.024999999999999994 attempt=0 converged=1 -> accept=1 retry=0 next_dt=0.024999999999999994",
             },
             .dt_updates = {
-                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=2 attempt=0",
+                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=0 attempt=0",
+                "drop.dt old=0.05 new=0.024999999999999994 step=0 attempt=1",
             },
             .outcomes = {
                 "report success=1 steps=2 final_time=0.25 message=",
+            },
+            .supports = {
+                "drop.support epoch=1 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=3 role=endpoint step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78",
+                "drop.support epoch=4 role=stage step=3 attempt=2 correction=0 size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=5 role=stage step=3 attempt=3 correction=1 size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=6 role=endpoint step=3 attempt=3 correction=1 size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=a90aed60f5c65704",
+                "drop.support epoch=7 role=stage step=4 attempt=0 correction=0 size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=74584fa67c98025b",
+                "drop.support epoch=8 role=stage step=4 attempt=1 correction=1 size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=fecbdf21bb5ffc8d",
+                "drop.support epoch=9 role=endpoint step=4 attempt=1 correction=1 size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=3df657e77346e9bd",
             },
         }},
         {"correction_bound_controlled", {
@@ -1401,10 +1562,14 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
                 "controller.rejected time=0.2 t_end=0.25 dt=0.024999999999999994 prev=0.035 attempt=1 converged=1 reason=ErrorTooLarge -> accept=0 retry=1 next_dt=0.012499999999999997",
             },
             .dt_updates = {
-                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=2 attempt=0",
+                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=0 attempt=0",
             },
             .outcomes = {
                 "report success=0 steps=0 final_time=0.2 message=material interface did not converge within 1 geometry iterations, displacement defect 0.000167: rejected: error too large",
+            },
+            .supports = {
+                "drop.support epoch=1 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=3 attempt=1 correction=0 size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
             },
         }},
         {"correction_bound_fixed", {
@@ -1421,6 +1586,9 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             },
             .outcomes = {
                 "throw runtime_error what=material interface did not converge within 1 geometry iterations, displacement defect 0.000667",
+            },
+            .supports = {
+                "drop.support epoch=1 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
             },
         }},
         {"decimal_clock_controlled", {
@@ -1530,10 +1698,30 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             },
             .dt_updates = {
                 "drop.dt old=0.1 new=0.09999999999999998 step=3 attempt=0",
-                "drop.dt old=0.10000000000000009 new=0.1 step=5 attempt=0",
+                "drop.dt old=0.09999999999999998 new=0.1 step=5 attempt=0",
             },
             .outcomes = {
                 "report success=1 steps=6 final_time=0.6000000000000001 message=",
+            },
+            .supports = {
+                "drop.support epoch=1 role=stage step=1 attempt=0 correction=0 size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=1 attempt=1 correction=1 size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=3 role=endpoint step=1 attempt=1 correction=1 size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=5f21d1a1886bc24a",
+                "drop.support epoch=4 role=stage step=2 attempt=0 correction=0 size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad",
+                "drop.support epoch=5 role=stage step=2 attempt=1 correction=1 size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=6ee701d46e9ac65a",
+                "drop.support epoch=6 role=endpoint step=2 attempt=1 correction=1 size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=a26ada42519621de",
+                "drop.support epoch=7 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933",
+                "drop.support epoch=8 role=stage step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=eb4e40846cff6dfc",
+                "drop.support epoch=9 role=endpoint step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=50683bf1a4fa1e66",
+                "drop.support epoch=10 role=stage step=4 attempt=0 correction=0 size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=21abe8ae4510699e",
+                "drop.support epoch=11 role=stage step=4 attempt=1 correction=1 size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=48509c717e1e651e",
+                "drop.support epoch=12 role=endpoint step=4 attempt=1 correction=1 size=9 time=0.30000000000000004 dt=0.1 end=0.4 prev=0.10000000000000003 step=3 host=1 state=0c99ba3782a6aeab",
+                "drop.support epoch=13 role=stage step=5 attempt=0 correction=0 size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=1408fc17d34ec817",
+                "drop.support epoch=14 role=stage step=5 attempt=1 correction=1 size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=5076bdd6ac41e962",
+                "drop.support epoch=15 role=endpoint step=5 attempt=1 correction=1 size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=a5e3f0cf540fa837",
+                "drop.support epoch=16 role=stage step=6 attempt=0 correction=0 size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=3bec3b9c7d45a68d",
+                "drop.support epoch=17 role=stage step=6 attempt=1 correction=1 size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=bd9b2ab4c2f0d5e3",
+                "drop.support epoch=18 role=endpoint step=6 attempt=1 correction=1 size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=349f77522d630424",
             },
         }},
         {"decimal_clock_fixed", {
@@ -1640,6 +1828,26 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             .outcomes = {
                 "report success=1 steps=6 final_time=0.6000000000000001 message=",
             },
+            .supports = {
+                "drop.support epoch=1 role=stage step=1 attempt=0 correction=0 size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=1 attempt=1 correction=1 size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=3 role=endpoint step=1 attempt=1 correction=1 size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=5f21d1a1886bc24a",
+                "drop.support epoch=4 role=stage step=2 attempt=0 correction=0 size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad",
+                "drop.support epoch=5 role=stage step=2 attempt=1 correction=1 size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=6ee701d46e9ac65a",
+                "drop.support epoch=6 role=endpoint step=2 attempt=1 correction=1 size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=a26ada42519621de",
+                "drop.support epoch=7 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933",
+                "drop.support epoch=8 role=stage step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=eb4e40846cff6dfc",
+                "drop.support epoch=9 role=endpoint step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=0ade06f4c209033c",
+                "drop.support epoch=10 role=stage step=4 attempt=0 correction=0 size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=e182695d0071b957",
+                "drop.support epoch=11 role=stage step=4 attempt=1 correction=1 size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=c64ecd3cfc647996",
+                "drop.support epoch=12 role=endpoint step=4 attempt=1 correction=1 size=9 time=0.30000000000000004 dt=0.1 end=0.4 prev=0.1 step=3 host=1 state=0ce6639b94816285",
+                "drop.support epoch=13 role=stage step=5 attempt=0 correction=0 size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=bda3e94ec4eb4279",
+                "drop.support epoch=14 role=stage step=5 attempt=1 correction=1 size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=0a7ae16fd53275d3",
+                "drop.support epoch=15 role=endpoint step=5 attempt=1 correction=1 size=9 time=0.4 dt=0.1 end=0.5 prev=0.09999999999999998 step=4 host=1 state=0f2f7987a4f15b71",
+                "drop.support epoch=16 role=stage step=6 attempt=0 correction=0 size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=f8a84e8e7af5e206",
+                "drop.support epoch=17 role=stage step=6 attempt=1 correction=1 size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=67685d49f879dfe6",
+                "drop.support epoch=18 role=endpoint step=6 attempt=1 correction=1 size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=bb76037f527c9a65",
+            },
         }},
         {"decimal_clock_landing", {
             .hooks = {
@@ -1697,6 +1905,17 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             .outcomes = {
                 "report success=1 steps=3 final_time=0.30000000000000004 message=",
             },
+            .supports = {
+                "drop.support epoch=1 role=stage step=1 attempt=0 correction=0 size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=1 attempt=1 correction=1 size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=3 role=endpoint step=1 attempt=1 correction=1 size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=5f21d1a1886bc24a",
+                "drop.support epoch=4 role=stage step=2 attempt=0 correction=0 size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad",
+                "drop.support epoch=5 role=stage step=2 attempt=1 correction=1 size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=6ee701d46e9ac65a",
+                "drop.support epoch=6 role=endpoint step=2 attempt=1 correction=1 size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=a26ada42519621de",
+                "drop.support epoch=7 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933",
+                "drop.support epoch=8 role=stage step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=eb4e40846cff6dfc",
+                "drop.support epoch=9 role=endpoint step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=0ade06f4c209033c",
+            },
         }},
         {"first_step_gate_retry", {
             .hooks = {
@@ -1753,9 +1972,21 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             },
             .dt_updates = {
                 "drop.dt old=0.05 new=0.025 step=0 attempt=0",
+                "drop.dt old=0.05 new=0.025 step=0 attempt=1",
             },
             .outcomes = {
                 "report success=1 steps=2 final_time=0.05 message=",
+            },
+            .supports = {
+                "drop.support epoch=1 role=stage step=1 attempt=0 correction=0 size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=1 attempt=1 correction=1 size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=3 role=endpoint step=1 attempt=1 correction=1 size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=370e7732508c4b83",
+                "drop.support epoch=4 role=stage step=1 attempt=2 correction=0 size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=5 role=stage step=1 attempt=3 correction=1 size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=6 role=endpoint step=1 attempt=3 correction=1 size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=df431a41d4a3b5f9",
+                "drop.support epoch=7 role=stage step=2 attempt=0 correction=0 size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=d0facaa632525a82",
+                "drop.support epoch=8 role=stage step=2 attempt=1 correction=1 size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=d7134c3403f376dd",
+                "drop.support epoch=9 role=endpoint step=2 attempt=1 correction=1 size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=553335b6d91205cf",
             },
         }},
         {"ga_corrections_endpoint", {
@@ -1819,6 +2050,17 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             .outcomes = {
                 "report success=1 steps=2 final_time=0.30000000000000004 message=",
             },
+            .supports = {
+                "drop.support epoch=1 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=3 role=endpoint step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.05 end=0.25 prev=0.035 step=2 host=1 state=7b8fac2ebeae56e4",
+                "drop.support epoch=4 role=stage step=4 attempt=0 correction=0 size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=bd02c4578b45bd70",
+                "drop.support epoch=5 role=stage step=4 attempt=1 correction=1 size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=5a518ac2c5f95685",
+                "drop.support epoch=6 role=stage step=4 attempt=2 correction=2 size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=d32b424d43f7b831",
+                "drop.support epoch=7 role=stage step=4 attempt=3 correction=3 size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=fe49b898803ef450",
+                "drop.support epoch=8 role=stage step=4 attempt=4 correction=4 size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=80cb07e78edbc711",
+                "drop.support epoch=9 role=endpoint step=4 attempt=4 correction=4 size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=7286a2b1765c2b83",
+            },
         }},
         {"no_candidate_gate", {
             .hooks = {
@@ -1842,6 +2084,11 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             },
             .outcomes = {
                 "report success=1 steps=1 final_time=0.25 message=",
+            },
+            .supports = {
+                "drop.support epoch=1 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=3 role=endpoint step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78",
             },
         }},
         {"retries_gate_observer", {
@@ -1880,10 +2127,19 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
                 "controller.rejected time=0.2 t_end=0.25 dt=0.024999999999999994 prev=0.035 attempt=1 converged=1 reason=ErrorTooLarge -> accept=0 retry=1 next_dt=0.012499999999999997",
             },
             .dt_updates = {
-                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=2 attempt=0",
+                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=0 attempt=0",
+                "drop.dt old=0.024999999999999994 new=0.012499999999999997 step=0 attempt=1",
             },
             .outcomes = {
-                "report success=0 steps=0 final_time=0.2 message=TimeLoop: projected candidate rejected by the final acceptance gate (dt=0.025000, order=0): rejected: error too large",
+                "report success=0 steps=0 final_time=0.2 message=TimeLoop: step failed after retries",
+            },
+            .supports = {
+                "drop.support epoch=1 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=3 role=endpoint step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78",
+                "drop.support epoch=4 role=stage step=3 attempt=2 correction=0 size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=5 role=stage step=3 attempt=3 correction=1 size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=6 role=endpoint step=3 attempt=3 correction=1 size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=a90aed60f5c65704",
             },
         }},
         {"retries_nonlinear_failure", {
@@ -1900,10 +2156,15 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
                 "controller.rejected time=0.2 t_end=0.25 dt=0.024999999999999994 prev=0.035 attempt=1 converged=0 reason=NonlinearSolveFailed -> accept=0 retry=1 next_dt=0.012499999999999997",
             },
             .dt_updates = {
-                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=2 attempt=0",
+                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=0 attempt=0",
+                "drop.dt old=0.024999999999999994 new=0.012499999999999997 step=0 attempt=1",
             },
             .outcomes = {
-                "report success=0 steps=0 final_time=0.2 message=TimeLoop: step rejected: rejected: nonlinear solve failed",
+                "report success=0 steps=0 final_time=0.2 message=TimeLoop: step failed after retries",
+            },
+            .supports = {
+                "drop.support epoch=1 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=3 attempt=1 correction=0 size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
             },
         }},
         {"step_limit_fraction", {
@@ -1944,7 +2205,15 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             .dt_updates = {
             },
             .outcomes = {
-                "report success=0 steps=2 final_time=0.3 message=carried flow reached its step limit",
+                "report success=0 steps=2 final_time=0.3 message=TimeLoop: max_steps exceeded (steps=2 final_time=0.29999999999999999 t_end=0.315 shortfall=0.015000000000000013 tolerance=2.2204460492503131e-13)",
+            },
+            .supports = {
+                "drop.support epoch=1 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=3 role=endpoint step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.05 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78",
+                "drop.support epoch=4 role=stage step=4 attempt=0 correction=0 size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=6613242da4f308b9",
+                "drop.support epoch=5 role=stage step=4 attempt=1 correction=1 size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=3c15cb1bbb32a9e1",
+                "drop.support epoch=6 role=endpoint step=4 attempt=1 correction=1 size=9 time=0.25 dt=0.05 end=0.3 prev=0.04999999999999999 step=3 host=1 state=a9e1cf41cf1fcafc",
             },
         }},
         {"step_limit_whole_step", {
@@ -1985,7 +2254,15 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             .dt_updates = {
             },
             .outcomes = {
-                "report success=0 steps=2 final_time=0.3 message=carried flow reached its step limit",
+                "report success=0 steps=2 final_time=0.3 message=TimeLoop: max_steps exceeded (steps=2 final_time=0.29999999999999999 t_end=0.35000000000000003 shortfall=0.050000000000000044 tolerance=2.2204460492503131e-13)",
+            },
+            .supports = {
+                "drop.support epoch=1 role=stage step=3 attempt=0 correction=0 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=2 role=stage step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.support epoch=3 role=endpoint step=3 attempt=1 correction=1 size=9 time=0.2 dt=0.05 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78",
+                "drop.support epoch=4 role=stage step=4 attempt=0 correction=0 size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=6613242da4f308b9",
+                "drop.support epoch=5 role=stage step=4 attempt=1 correction=1 size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=3c15cb1bbb32a9e1",
+                "drop.support epoch=6 role=endpoint step=4 attempt=1 correction=1 size=9 time=0.25 dt=0.05 end=0.3 prev=0.04999999999999999 step=3 host=1 state=a9e1cf41cf1fcafc",
             },
         }},
         {"unresolved_interval", {
@@ -1994,7 +2271,7 @@ const FE::test::StepTraceGolden& traceGolden(const std::string& name)
             .dt_updates = {
             },
             .outcomes = {
-                "report success=0 steps=0 final_time=0.2 message=unresolved native flow clock from 0.20000000000000001 to 0.20000000000000004",
+                "report success=1 steps=0 final_time=0.20000000000000004 message=",
             },
         }},
     };

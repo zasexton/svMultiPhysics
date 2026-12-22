@@ -11,7 +11,7 @@
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
 #include "FE/Systems/PlanarMaterialP1Projection.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
+#include "FE/LevelSet/LevelSetGeometryService.h"
 
 #include <algorithm>
 #include <bit>
@@ -24,7 +24,6 @@
 namespace application::core {
 using namespace svmp;
 using namespace svmp::FE;
-namespace flow = svmp::Physics::formulations::navier_stokes::free_surface;
 using Cut = interfaces::PlanarMaterialCut;
 using Region = systems::PlanarMaterialRegion;
 
@@ -154,7 +153,7 @@ void writePlanarMaterialResults(const SimulationComponents& sim, const Cut& cut,
     const assembly::MeshAccess mesh(background);
     const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
     const auto velocity_field = region.fields.at(0).field, pressure_field = region.fields.at(1).field;
-    const auto solution = systems::capturePlanarMaterialSlots(system, flow::planarMaterialHistorySlots(*sim.time_history),
+    const auto solution = systems::capturePlanarMaterialSlots(system, level_set::planarMaterialHistorySlots(*sim.time_history),
                                                               region, layout, cut);
     const auto& velocity_name = system.fieldRecord(velocity_field).name;
     const auto& pressure_name = system.fieldRecord(pressure_field).name;

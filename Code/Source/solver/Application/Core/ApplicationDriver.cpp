@@ -30,7 +30,6 @@
 #include "FE/Dofs/EntityDofMap.h"
 #include "FE/LevelSet/LevelSetCutTopology.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
 #include "FE/Systems/PlanarMaterialP1Projection.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
@@ -7396,7 +7395,6 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       general_params.enable_adaptive_time_loop.value();
   std::optional<svmp::FE::timestepping::SimpleStepControllerOptions> adaptive_policy;
   int max_steps_multiplier = 1;
-  double resumed_step_ceiling = 0.;
   PlanarMaterialScheduleOrigin budget_origin{sim.time_history->stepIndex(), opts.t0};
   if (adaptive_time_loop_from_xml) {
     auto& controller_opts = adaptive_policy.emplace();
@@ -7692,7 +7690,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           ? svmp::FE::timestepping::utils::clampDt(restart->policy ? dt : restart->next_dt,
                 adaptive_policy->min_dt, adaptive_policy->max_dt)
           : dt;
-      if (adaptive_policy) resumed_step_ceiling = adaptive_policy->max_dt;
+      if (adaptive_policy) opts.first_step_absorption_ceiling = adaptive_policy->max_dt;
       oopCout() << "[svMultiPhysics::Application] " << (restart->policy ? "Changed" : "Legacy")
                 << " carried step policy, first proposed dt=" << opts.dt << std::endl;
     }
@@ -10245,17 +10243,24 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   kinematic_baselines = initialLevelSetKinematicBaselines(
       sim, *sim.time_history, level_set_maintenance,
       level_set_advection_velocity);
+  // A carried material region's step replaces Newton's outer fixed point (each
+  // of its supports changes the layout) and keeps its iteration bound as its
+  // bound on the solves of one interval.
+  const int carried_solves = opts.newton.external_state_fixed_point.max_iterations;
+  if (carried_flow) opts.newton.external_state_fixed_point.enabled = false;
   svmp::FE::timestepping::TimeLoop loop(opts);
   oopCout() << "[svMultiPhysics::Application] TimeLoop: entering loop.run()" << std::endl;
   auto loop_start = std::chrono::steady_clock::now();
   svmp::FE::timestepping::TimeLoopReport rep;
   try {
     if (carried_flow) {
-      const int max_geometry_iterations = opts.newton.external_state_fixed_point.max_iterations;
-      opts.newton.external_state_fixed_point.enabled = false;
-      const auto make_solvers = [&] {
+      // The carried material region's step is the time loop's support
+      // provider; the host gives it the algebra of each support, the geometry
+      // refresh, the component balance report and the checkpoint of an
+      // accepted step.  It runs before every other participant's hooks.
+      const auto make_algebra = [&] {
         auto s = createSimulationSolvers(params, *sim.fe_system, false);
-        return material_flow::PlanarMaterialFlowSolvers{std::move(s.backend), std::move(s.linear_solver)};
+        return svmp::FE::timestepping::AttemptAlgebra{std::move(s.backend), std::move(s.linear_solver)};
       };
       const auto refresh = [&](const svmp::FE::timestepping::TimeHistory& h) {
         (void)cut_geometry->refreshCached(stateViewForHistory(h), "carried_material");
@@ -10311,18 +10316,21 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         svmp::FE::systems::requireCollectivePhasePreparation(metadata_failure, material_comm, "capture carried checkpoint metadata");
         writePlanarMaterialRestart(restart_prefix, restart_options.overwrite_restart_file.value(), accepted, material_comm);
       };
-      material_flow::PlanarMaterialFlowBalanceObserver report_components;
+      std::function<void(int, std::span<const svmp::FE::systems::PlanarMaterialFieldBalance>)> report_components;
       if (requestsCarriedComponentVolume(params, sim) && material_comm.rank() == 0)
         report_components = [&](int step, auto intervals) {
           logPlanarMaterialComponentBalances(carried_flow->generated_domain_id, step, intervals);
         };
       energy.recordInitialBaseline(*sim.time_history);
-      rep = material_flow::runPlanarMaterialFlow(transient, *cut_geometry, *sim.time_history, sim.backend,
-          sim.linear_solver, opts, max_geometry_iterations, carried_flow->displacement_tolerance,
-          make_solvers, refresh, callbacks, save, report_components, resumed_step_ceiling);
-    } else {
-      rep = loop.run(transient, *sim.backend, *sim.linear_solver, *sim.time_history, callbacks);
+      svmp::FE::timestepping::StepParticipantList carried_step;
+      svmp::FE::level_set::PlanarMaterialStepParticipant::addTo(
+          carried_step, cut_geometry,
+          {.make_algebra = make_algebra, .refresh_geometry = refresh, .on_component_balance = report_components,
+           .on_accepted = save},
+          {.max_corrections = carried_solves, .displacement_tolerance = carried_flow->displacement_tolerance});
+      callbacks = carried_step.callbacks(std::move(callbacks));
     }
+    rep = loop.run(transient, sim.backend, sim.linear_solver, *sim.time_history, callbacks);
   } catch (...) {
     logAcceptedRedistancingSummary(level_set_maintenance);
     throw;

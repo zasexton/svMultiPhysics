@@ -4,7 +4,6 @@
 #include <gtest/gtest.h>
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH && defined(FE_HAS_EIGEN)
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include "FE/Assembly/CutFieldDofMaps.h"
@@ -12,6 +11,7 @@
 #include "FE/Assembly/MeshAccess.h"
 #include "FE/Backends/Interfaces/BackendKind.h"
 #include "FE/Forms/Vocabulary.h"
+#include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/LevelSet/LevelSetCutTopology.h"
 #include "FE/Spaces/GlobalSpace.h"
 #include "FE/Spaces/H1Space.h"
@@ -39,6 +39,8 @@ namespace svmp::Physics::formulations::navier_stokes::free_surface
 namespace
 {
 using namespace FE;
+using FE::level_set::planarMaterialHistorySlots;
+using FE::level_set::restorePlanarMaterialHistory;
 using Point = std::array<Real, 3>;
 namespace ts = FE::timestepping;
 using interfaces::PlanarMaterialCut;

@@ -2200,6 +2200,18 @@ inline constexpr FE::systems::PlanarMaterialSlotTexts planarMaterialSlotTexts{
     .restore_background = "receiving flow history changed an unrelated FE field",
     .restore_allocate_label = "allocate receiving flow TimeHistory"};
 
+/// The texts of the carried material's step (FE::level_set::PlanarMaterialStepParticipant).
+inline constexpr FE::systems::PlanarMaterialStepTexts planarMaterialStepTexts{
+    .preparation_label = "prepare material fluid time step",
+    .invalid_step = "invalid first-order planar material fluid step",
+    .policy_label = "material fluid step policy",
+    .policy_disagreement = "ranks selected different material fluid step policies",
+    .unresolved_clock = "unresolved native flow clock from ",
+    .prediction_label = "predict material motion from accepted velocity",
+    .missing_algebra = "material fluid step requires a receiving backend and linear solver",
+    .unshared_trace = ": no positive shared wet trace in [",
+    .unmapped_correction = "material velocity correction lacks a complete admissible map"};
+
 /// The texts of the carried material region (FE::systems::PlanarMaterialRegion).
 inline constexpr FE::systems::PlanarMaterialRegionTexts planarMaterialRegionTexts{
     .balance = planarMaterialBalanceTexts,
@@ -2208,7 +2220,8 @@ inline constexpr FE::systems::PlanarMaterialRegionTexts planarMaterialRegionText
     .layout_agreement = "material flow layout",
     .stage_agreement = "material flow stage",
     .field_family = "planar flow history requires component-wise Triangle3 P1 unknowns",
-    .slots = planarMaterialSlotTexts};
+    .slots = planarMaterialSlotTexts,
+    .step = planarMaterialStepTexts};
 
 /// The texts of the carried material's restart packet (FE::timestepping::writeTimeHistoryPacket).
 inline constexpr FE::timestepping::TimeHistoryPacketTexts planarMaterialHistoryPacketTexts{

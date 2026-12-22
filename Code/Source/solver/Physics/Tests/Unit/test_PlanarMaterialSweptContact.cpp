@@ -16,10 +16,10 @@
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/Tests/Support/RecordingStepParticipant.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
+#include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/TimeHistoryCheckpoint.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "Mesh/Mesh.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 namespace svmp::Physics::test {
@@ -61,6 +61,12 @@ struct Encounter {
     bool capped_retry{};
     /// One geometry iteration per attempt: the correction bound while a proposal is active.
     bool correction_bound{};
+    /// The step asked directly for the contact proposal's interval and then for a proposed interval its clock does
+    /// not resolve.
+    bool unresolved_proposal{};
+    /// A base support observer makes a vector from the host's factory at each notice and checks its size in the
+    /// hooks that see that support (G27 B.8).
+    bool observe_supports{};
     /// The run traced by a recording participant that declares every hook, with the controller's decisions
     /// and the run's outcome.
     F::test::StepTraceRecord* trace{};
@@ -68,7 +74,7 @@ struct Encounter {
 
 void firstContact(double dt, Encounter options = {})
 {
-    const auto [graze, reverse, right_v, unresolved, adaptive, resume, tiny_remainder, changed_branches, moving_event, transverse_acceleration, extra_contact, capped_retry, correction_bound, trace] = options;
+    const auto [graze, reverse, right_v, unresolved, adaptive, resume, tiny_remainder, changed_branches, moving_event, transverse_acceleration, extra_contact, capped_retry, correction_bound, unresolved_proposal, observe_supports, trace] = options;
     const bool four_drops = changed_branches || extra_contact;
     const F::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
     if (comm.size() != 2) GTEST_SKIP() << "two native owners";
@@ -169,7 +175,7 @@ void firstContact(double dt, Encounter options = {})
         solver.max_iter = 100;
         solver.krylov_dim = 40;
         auto linear = factory->createLinearSolver(solver);
-        return flow::PlanarMaterialFlowSolvers{std::move(factory), std::move(linear)};
+        return ts::AttemptAlgebra{std::move(factory), std::move(linear)};
     };
     const auto backend = [&]{ return make_backend(system); };
     auto sol = backend();
@@ -241,9 +247,58 @@ void firstContact(double dt, Encounter options = {})
     const auto observed = [&](const ts::TimeLoopCallbacks& callbacks) {
         return recorder ? F::test::withRecorder(callbacks, recorder) : callbacks;
     };
+    // The time loop's run of the carried material step of @p domain on @p h and the host's owners @p owners.
+    using Carried = F::level_set::PlanarMaterialStepParticipant;
+    const auto carried_run = [&](F::systems::TransientSystem& run_transient,
+                                 std::shared_ptr<F::level_set::LevelSetGeometryService> domain, ts::TimeHistory& h,
+                                 ts::AttemptAlgebra& owners, const ts::TimeLoopOptions& run_options,
+                                 Carried::Options step, Carried::Host host, const ts::TimeLoopCallbacks& callbacks) {
+        ts::StepParticipantList steps;
+        Carried::addTo(steps, std::move(domain), std::move(host), step);
+        return ts::TimeLoop(run_options).run(run_transient, owners.factory, owners.linear, h,
+                                             steps.callbacks(callbacks));
+    };
+    if (unresolved_proposal) {
+        // The step's refusal of an interval its clock does not resolve while a proposal is active (source A),
+        // asked as the time loop asks it: the first request proposes the contact clock, and a proposed interval
+        // too short for its clock tolerance is then refused with a Stop that nothing observes, whose message is
+        // the proposal's description before the clock's text.
+        const auto attempt_options = [&](double end) {
+            auto attempt = opts;
+            attempt.t0 = history.time();
+            attempt.t_end = end;
+            attempt.dt = end - attempt.t0;
+            attempt.max_steps = 1;
+            return attempt;
+        };
+        Carried step(service, {backend, [&](const auto&) { (void)geometry.refresh(); }}, {8, 1e-9});
+        const auto whole = attempt_options(opts.t_end);
+        const auto first = step.onAttemptSupport(
+            {.level = ts::nextAttemptTimeLevel(whole, system.temporalOrder(), history, whole.dt, whole.t_end, 0u),
+             .committed = history, .clock_tolerance = whole.clockTolerance()});
+        const auto* proposal = std::get_if<ts::AttemptRefusal>(&first);
+        ASSERT_NE(proposal, nullptr);
+        ASSERT_EQ(proposal->kind, ts::AttemptRefusalKind::Propose);
+        ASSERT_TRUE(proposal->proposed_interval.has_value());
+        const auto unresolvable = attempt_options(0x1p-60);
+        ASSERT_LT(unresolvable.dt, unresolvable.clockTolerance());
+        const auto second = step.onAttemptSupport(
+            {.level = ts::nextAttemptTimeLevel(unresolvable, system.temporalOrder(), history, unresolvable.dt,
+                                               unresolvable.t_end, 1u),
+             .committed = history, .clock_tolerance = unresolvable.clockTolerance(), .proposed_interval = true});
+        const auto* stop = std::get_if<ts::AttemptRefusal>(&second);
+        ASSERT_NE(stop, nullptr);
+        EXPECT_EQ(stop->kind, ts::AttemptRefusalKind::Stop);
+        EXPECT_FALSE(stop->observed_as.has_value());
+        EXPECT_EQ(stop->message,
+                  proposal->message + ": unresolved native flow clock from 0 to 8.6736173798840355e-19");
+        EXPECT_EQ(service->captureMaterialSource("swept"), accepted);
+        EXPECT_EQ(system.cutIntegrationContext(), prior_context);
+        return;
+    }
     if (correction_bound) {
-        const auto result = flow::runPlanarMaterialFlow(transient,*service,history,sol.factory,sol.linear,opts,
-            1,1e-9,backend,[&](const auto&){ (void)geometry.refresh(); },observed(cb));
+        const auto result = carried_run(transient, service, history, sol, opts, {1, 1e-9},
+            {backend, [&](const auto&){ (void)geometry.refresh(); }}, observed(cb));
         if (trace) trace->outcomes.push_back(F::test::reportOutcome(result));
         EXPECT_FALSE(result.success);
         EXPECT_EQ(history.time(),0.);
@@ -282,8 +337,8 @@ void firstContact(double dt, Encounter options = {})
             EXPECT_EQ(bands[1].size(),extra_contact ? 1u : 0u);
             if (extra_contact) EXPECT_NE(bands[0],bands[1]);
         };
-        const auto result = flow::runPlanarMaterialFlow(transient,*service,history,sol.factory,sol.linear,opts,
-            8,1e-9,backend,[&](const auto&){ (void)geometry.refresh(); },cb,observe);
+        const auto result = carried_run(transient, service, history, sol, opts, {8, 1e-9},
+            {backend, [&](const auto&){ (void)geometry.refresh(); }, {}, observe}, cb);
         EXPECT_EQ(history.time(),.25) << result.message;
         EXPECT_EQ(result.steps_taken,1);
         EXPECT_EQ(publications,1);
@@ -295,8 +350,8 @@ void firstContact(double dt, Encounter options = {})
         cb.on_step_start = [&](const auto& h) { attempts.push_back(h.dt()); };
     }
     if (changed_branches || moving_event) {
-        const auto result = flow::runPlanarMaterialFlow(transient,*service,history,sol.factory,sol.linear,opts,
-            8,1e-9,backend,[&](const auto&){ (void)geometry.refresh(); },observed(cb));
+        const auto result = carried_run(transient, service, history, sol, opts, {8, 1e-9},
+            {backend, [&](const auto&){ (void)geometry.refresh(); }}, observed(cb));
         if (trace) trace->outcomes.push_back(F::test::reportOutcome(result));
         if (changed_branches) {
             // The corrected endpoint joins the upper pair at the same clock
@@ -313,7 +368,9 @@ void firstContact(double dt, Encounter options = {})
             EXPECT_NE(result.message.find("corrected endpoint"),std::string::npos) << result.message;
         } else {
             if (capped_retry) {
-                EXPECT_EQ(announced,(std::vector<double>{.25,.25,.125}));
+                // The time loop announces each decision of the controller (OD-G27-4 (a)): its larger first
+                // retry, then its halvings; the active proposal still caps the attempts at the contact.
+                EXPECT_EQ(announced,(std::vector<double>{.5,.125,.125}));
                 EXPECT_EQ(attempts.front(),.75);
                 EXPECT_EQ(attempts.back(),.125);
                 EXPECT_EQ(std::count(attempts.begin(),attempts.end(),.5),0);
@@ -325,6 +382,36 @@ void firstContact(double dt, Encounter options = {})
             EXPECT_EQ(accepted_steps,1);
         }
         return;
+    }
+    // A layout-sized resource of a support observer (G27 B.8): a vector made from the host's factory at each
+    // notice is sized to the system's DOF count in every hook that sees that support, the stage support's
+    // candidate stage and the endpoint support's presented gate and commit-ready hooks.
+    std::unique_ptr<F::backends::GenericVector> sized;
+    std::vector<std::string> sizes;
+    if (observe_supports) {
+        const auto sizedTo = [&](const char* hook, F::GlobalIndex size) {
+            ASSERT_TRUE(sized);
+            EXPECT_EQ(sized->size(), system.dofHandler().getNumDofs()) << hook;
+            EXPECT_EQ(sized->size(), size) << hook;
+            sizes.push_back(std::string(hook) + " " + std::to_string(sized->size()));
+        };
+        cb.on_support_installed = [&, sizedTo](const ts::SupportInstallation& installation) {
+            sized = sol.factory->createVector(system.dofHandler().getNumDofs());
+            sizedTo(installation.role == ts::AttemptSupportRole::Stage ? "stage notice" : "endpoint notice",
+                    system.dofHandler().getNumDofs());
+        };
+        cb.on_candidate_stage = [sizedTo, counted = cb.on_candidate_stage](const ts::CandidateStageObservation& stage) {
+            counted(stage);
+            sizedTo("candidate stage", stage.state_vector->size());
+        };
+        cb.on_step_candidate_ready = [sizedTo](ts::TimeHistory& candidate, const ts::NewtonReport&)
+            -> std::optional<ts::StepRejectReason> {
+            sizedTo("ready", candidate.u().size());
+            return std::nullopt;
+        };
+        cb.on_step_commit_ready = [sizedTo](ts::TimeHistory& candidate) {
+            sizedTo("commit ready", candidate.u().size());
+        };
     }
     const bool joins = !graze && right_v == v1;
     const double accepted_time = joins ? .25 : dt;
@@ -378,9 +465,14 @@ void firstContact(double dt, Encounter options = {})
                                                        flow::planarMaterialHistoryPacketTexts);
         }
     };
-    const auto report = flow::runPlanarMaterialFlow(transient, *service, history, sol.factory, sol.linear,
-        opts, 8, 1e-9, backend, [&](const auto&) {(void)geometry.refresh(); }, observed(cb), record, observe);
+    const auto report = carried_run(transient, service, history, sol, opts, {8, 1e-9},
+        {backend, [&](const auto&) {(void)geometry.refresh(); }, observe, record}, observed(cb));
     if (trace) trace->outcomes.push_back(F::test::reportOutcome(report));
+    if (observe_supports) {
+        // Two layouts of different sizes: the stage support's and the endpoint support's.
+        EXPECT_EQ(sizes, (std::vector<std::string>{"stage notice 18", "candidate stage 18", "endpoint notice 9",
+                                                   "ready 9", "commit ready 9"}));
+    }
     if (unresolved) {
         EXPECT_FALSE(report.success);
         EXPECT_NE(report.message.find("contact"), std::string::npos) << report.message;
@@ -397,8 +489,11 @@ void firstContact(double dt, Encounter options = {})
         EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uDot(), comm), zero);
         return;
     }
-    EXPECT_EQ(report.success, !localized) << report.message;
-    EXPECT_EQ(history.time(), accepted_time);
+    // A run stopped by its step limit within its clock tolerance below its end ends there (OD-G27-8 (a)): a
+    // contact one ulp before the end is such a stop.
+    const bool ends = !localized || opts.t_end - accepted_time <= opts.clockTolerance();
+    EXPECT_EQ(report.success, ends) << report.message;
+    EXPECT_EQ(history.time(), localized && ends ? opts.t_end : accepted_time);
     EXPECT_EQ(history.stepIndex(), 1);
     EXPECT_EQ(accepted_steps, 1);
     EXPECT_EQ(intervals, 2);
@@ -447,19 +542,21 @@ void firstContact(double dt, Encounter options = {})
                     ts::GeneralizedAlphaFirstOrderIntegratorOptions{alpha.alpha_m, alpha.alpha_f, alpha.gamma, 0});
                 F::systems::TransientSystem next(active, time_integrator);
                 std::pair<std::vector<std::uint64_t>, std::vector<std::uint64_t>> packets;
-                const auto report = flow::runPlanarMaterialFlow(next, *domain.service(), h, solvers.factory, solvers.linear,
-                    opts, 8, 1e-9, [&]{ return make_backend(active); }, [&](const auto&) { (void)domain.refresh(); }, {},
-                    [&](const auto& cut, const auto& layout, double, double) {
-                        packets.first = F::systems::packPlanarMaterialCheckpoint(cut, access, comm);
-                        packets.second = ts::writeTimeHistoryPacket(active, h, rowIdentity(active, layout, cut),
-                                                                    flow::planarMaterialHistoryPacketTexts);
-                    });
-                if (tiny_remainder && !report.success) {
-                    EXPECT_EQ(h.time(),accepted_time);
+                const auto report = carried_run(next, domain.service(), h, solvers, opts, {8, 1e-9},
+                    {[&]{ return make_backend(active); }, [&](const auto&) { (void)domain.refresh(); }, {},
+                     [&](const auto& cut, const auto& layout, double, double) {
+                         packets.first = F::systems::packPlanarMaterialCheckpoint(cut, access, comm);
+                         packets.second = ts::writeTimeHistoryPacket(active, h, rowIdentity(active, layout, cut),
+                                                                     flow::planarMaterialHistoryPacketTexts);
+                     }}, {});
+                if (tiny_remainder) {
+                    // A run that starts within its clock tolerance below its end ends there with no step
+                    // (OD-G27-9 (a)): its clock is set to the end, and no checkpoint is written.
+                    EXPECT_TRUE(report.success) << report.message;
+                    EXPECT_EQ(h.time(),opts.t_end);
                     EXPECT_EQ(h.stepIndex(),1);
                     EXPECT_EQ(report.steps_taken,0);
-                    EXPECT_EQ(report.final_time,accepted_time);
-                    EXPECT_NE(report.message.find("unresolved native flow clock"),std::string::npos) << report.message;
+                    EXPECT_EQ(report.final_time,opts.t_end);
                     EXPECT_TRUE(packets.first.empty() && packets.second.empty());
                     return packets;
                 }
@@ -486,7 +583,9 @@ void traceContact(const std::string& name, double dt, Encounter options)
     F::test::expectStepTrace(trace, traceGolden(name), name);
 }
 
-TEST(PlanarMaterialFlowMPI, TraceOfAContactProposal) { traceContact("contact_proposal", .75, {}); }
+TEST(PlanarMaterialFlowMPI, TraceOfAContactProposal) {
+    traceContact("contact_proposal", .75, {.observe_supports = true});
+}
 TEST(PlanarMaterialFlowMPI, TraceOfACorrectedEndpointThatMissesTheRequiredEvent) {
     traceContact("contact_event_mismatch", .75, {.changed_branches = true});
 }
@@ -505,7 +604,7 @@ TEST(PlanarMaterialFlowMPI, CorrectedEndpointMayAddAnotherSimultaneousWetContact
 TEST(PlanarMaterialFlowMPI, RetryCallbackReceivesTheContactCappedStep) {
     firstContact(.75,{.adaptive=true,.moving_event=true,.capped_retry=true});
 }
-TEST(PlanarMaterialFlowMPI, LocalizedRestartCannotFinishAtThePreviousClock) {
+TEST(PlanarMaterialFlowMPI, LocalizedRestartWithinItsClockToleranceOfTheEndFinishesThere) {
     firstContact(std::nextafter(.25,1.),{.resume=true,.tiny_remainder=true});
 }
 TEST(PlanarMaterialFlowMPI, ACorrectedEndpointMustJoinTheRequestedBranches) {
@@ -515,6 +614,9 @@ TEST(PlanarMaterialFlowMPI, CorrectedMissingEventUsesConfiguredRetry) {
     firstContact(.75,{.adaptive=true,.moving_event=true});
 }
 TEST(PlanarMaterialFlowMPI, LocalizeContactBetweenStageSamples) { firstContact(.75); }
+TEST(PlanarMaterialFlowMPI, AProposedIntervalItsClockCannotResolveStopsWithTheProposalsDescription) {
+    firstContact(.75, {.unresolved_proposal = true});
+}
 TEST(PlanarMaterialFlowMPI, LocalizeSecondLegContactWithReversedOwners) { firstContact(.375, {.reverse = true}); }
 TEST(PlanarMaterialFlowMPI, ContactImmediatelyBeforeTerminalClockStillEndsAtContact) {
     firstContact(std::nextafter(.25, 1.));
@@ -550,10 +652,12 @@ const F::test::StepTraceGolden& traceGolden(const std::string& name)
                 "swept.rejected size=21 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 reason=ErrorTooLarge report=converged:0",
             },
             .dt_updates = {
-                "swept.dt old=0.75 new=0.25 step=0 attempt=0",
             },
             .outcomes = {
                 "report success=0 steps=0 final_time=0 message=shared material contact between source parent 0, region 233860667782975959, simplex 0 and source parent 1, region 7152893791524756498, simplex 0 at time [0.25, 0.25], step duration [0.25, 0.25] in swept box [0.53124999999999989, 0.40624999999999994, 0.53125000000000011, 0.46875000000000006]: material interface did not converge within 1 geometry iterations, displacement defect 0.031250",
+            },
+            .supports = {
+                "swept.support epoch=1 role=stage step=1 attempt=1 correction=0 size=21 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
             },
         }},
         {"contact_event_mismatch", {
@@ -576,10 +680,14 @@ const F::test::StepTraceGolden& traceGolden(const std::string& name)
                 "swept.rejected size=36 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 reason=CutTopologyChanged report=converged:0",
             },
             .dt_updates = {
-                "swept.dt old=0.75 new=0.25 step=0 attempt=0",
             },
             .outcomes = {
                 "report success=0 steps=0 final_time=0 message=the corrected endpoint did not realize shared material contact between source parent 0, region 18056439478112473900, simplex 0 and source parent 1, region 7152893791524756498, simplex 0 at time [0.25, 0.25], step duration [0.25, 0.25] in swept box [0.53124999999999989, 0.40624999999999994, 0.53125000000000011, 0.46875000000000006]. The corrected event was shared material contact between source parent 0, region 233859568271347748, simplex 1 and source parent 1, region 8401221019749979215, simplex 0 at time [0.25, 0.25], step duration [0.25, 0.25] in swept box [0.53124999999999989, 0.53124999999999989, 0.53125000000000011, 0.57031250000000011]",
+            },
+            .supports = {
+                "swept.support epoch=1 role=stage step=1 attempt=1 correction=0 size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.support epoch=2 role=stage step=1 attempt=2 correction=1 size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.support epoch=3 role=endpoint step=1 attempt=2 correction=1 size=30 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
             },
         }},
         {"contact_proposal", {
@@ -597,10 +705,13 @@ const F::test::StepTraceGolden& traceGolden(const std::string& name)
                 "swept.completed size=9 time=0.25 dt=0.25 end=0.5 prev=0.25 step=1 host=1 next_dt=0.75 next_order=0 resume_step=1 dt_history=0.25,0.75",
             },
             .dt_updates = {
-                "swept.dt old=0.75 new=0.25 step=0 attempt=0",
             },
             .outcomes = {
-                "report success=0 steps=1 final_time=0.25 message=carried flow reached its step limit",
+                "report success=0 steps=1 final_time=0.25 message=TimeLoop: max_steps exceeded (steps=1 final_time=0.25 t_end=0.75 shortfall=0.5 tolerance=2.2204460492503131e-13)",
+            },
+            .supports = {
+                "swept.support epoch=1 role=stage step=1 attempt=1 correction=0 size=18 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.support epoch=2 role=endpoint step=1 attempt=1 correction=0 size=9 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
             },
         }},
     };
