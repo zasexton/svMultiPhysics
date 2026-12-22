@@ -9,6 +9,7 @@
 #include "LevelSet/LevelSetGeometry.h"
 #include "LevelSet/LevelSetMaintenanceSchedule.h"
 #include "LevelSet/LevelSetPhaseGeometryReconciliation.h"
+#include "Tests/Support/SnapshotSystemFixture.h"
 
 #include <gtest/gtest.h>
 
@@ -29,21 +30,7 @@ namespace {
 namespace ls = svmp::FE::level_set;
 using svmp::FE::Real;
 
-/// A transaction that only counts refreshes.
-class CountingTransaction final : public ls::ConservativePhaseGeometryTransaction {
-public:
-    ls::ConservativePhaseGeometryRefresh refresh(std::span<const Real>) override
-    {
-        ++refreshes;
-        return {};
-    }
-    bool active() const noexcept override { return true; }
-    bool publicationStarted() const noexcept override { return false; }
-    void commit() override {}
-    void rollback() override {}
-
-    int refreshes{0};
-};
+using svmp::FE::test::CountingTransaction;
 
 TEST(LevelSetConservativePhaseWorkflow, MomentMismatchIsTargetMinusCurrent)
 {

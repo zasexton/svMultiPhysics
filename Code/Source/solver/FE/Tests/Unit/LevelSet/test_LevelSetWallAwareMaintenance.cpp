@@ -13,6 +13,7 @@
 #include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
 #include "Tests/Support/QuadCutSnapshotFixture.h"
+#include "Tests/Support/SnapshotSystemFixture.h"
 
 #include <array>
 #include <memory>
@@ -27,56 +28,9 @@ namespace {
 
 namespace quad_cut = svmp::FE::testing::quad_cut;
 
-/// One generated interface's snapshot on its one-cell mesh, installed in the
-/// cut integration context of a system on that mesh.
-struct SnapshotSystem {
-    std::shared_ptr<quad_cut::SingleQuadBoundaryMesh> mesh{};
-    std::shared_ptr<const interfaces::LevelSetGeometrySnapshot> snapshot{};
-    std::unique_ptr<systems::FESystem> system{};
-    int interface_marker{-1};
-    int boundary_marker{-1};
-
-    [[nodiscard]] std::uint64_t revision() const { return snapshot->revision().snapshot_revision_key; }
-};
-
-void install(SnapshotSystem& s)
-{
-    ASSERT_TRUE(s.snapshot);
-    s.system = std::make_unique<systems::FESystem>(s.mesh);
-    auto context = std::make_shared<assembly::CutIntegrationContext>();
-    context->addLevelSetGeometrySnapshot(s.snapshot);
-    s.system->setCutIntegrationContext(context);
-}
-
-/// The vertical cut of one quadrilateral, meeting its boundary 13 at one point.
-SnapshotSystem quadSystem()
-{
-    SnapshotSystem s;
-    s.interface_marker = 107;
-    s.boundary_marker = 13;
-    s.mesh = std::make_shared<quad_cut::SingleQuadBoundaryMesh>(s.boundary_marker);
-    s.mesh->enableRevisionTracking();
-    s.snapshot = quad_cut::verticalCutSnapshot(*s.mesh, s.interface_marker, s.boundary_marker);
-    install(s);
-    return s;
-}
-
-/// The cut y = 1/2 of the reference triangle, meeting its boundary 17 (the
-/// faces y = 0 and x = 0) at (0, 1/2).
-SnapshotSystem triangleSystem()
-{
-    SnapshotSystem s;
-    s.interface_marker = 151;
-    s.boundary_marker = 17;
-    s.mesh = std::make_shared<quad_cut::SingleQuadBoundaryMesh>(
-        s.boundary_marker, 0, 1, 0, true, ElementType::Triangle3,
-        std::vector<std::array<Real, 3>>{{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}},
-        /*expose_opposite_face=*/true);
-    s.mesh->enableRevisionTracking();
-    s.snapshot = quad_cut::triangleCutSnapshot(*s.mesh, s.interface_marker, s.boundary_marker, {{-0.5, -0.5, 0.5}});
-    install(s);
-    return s;
-}
+using quad_cut::quadSystem;
+using quad_cut::SnapshotSystem;
+using quad_cut::triangleSystem;
 
 using ConstraintTuple = std::tuple<int, int, GlobalIndex, std::uint64_t>;
 

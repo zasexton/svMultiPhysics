@@ -1,0 +1,136 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ *
+ * All Rights Reserved.
+ *
+ * See Copyright-SimVascular.txt for additional details.
+ */
+
+#ifndef SVMP_FE_TESTS_SUPPORT_SNAPSHOT_SYSTEM_FIXTURE_H
+#define SVMP_FE_TESTS_SUPPORT_SNAPSHOT_SYSTEM_FIXTURE_H
+
+/**
+ * @file SnapshotSystemFixture.h
+ * @brief A system on a one-cell mesh whose cut integration context holds one
+ *        generated interface's snapshot, and a geometry transaction that
+ *        counts its refreshes.
+ *
+ * quadSystem and triangleSystem cover a tensor-product and a simplex parent
+ * (QuadCutSnapshotFixture.h).  A test that needs fields or declarations on
+ * the system adds them, and sets the system up, in the callback it passes;
+ * the context is installed after the callback.
+ */
+
+#include "Assembly/CutIntegrationContext.h"
+#include "LevelSet/LevelSetConservativePhaseWorkflow.h"
+#include "Systems/FESystem.h"
+#include "Tests/Support/QuadCutSnapshotFixture.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace svmp::FE::test {
+
+/// A geometry transaction that counts its refreshes and keeps the candidate of
+/// each, in order; @p on_refresh, when set, runs at each refresh (installing a
+/// cut context, for example).  Always active; commit and rollback do nothing.
+class CountingTransaction final : public level_set::ConservativePhaseGeometryTransaction {
+public:
+    level_set::ConservativePhaseGeometryRefresh refresh(std::span<const Real> candidate) override
+    {
+        ++refreshes;
+        candidates.emplace_back(candidate.begin(), candidate.end());
+        if (on_refresh) {
+            on_refresh();
+        }
+        return {};
+    }
+    bool active() const noexcept override { return true; }
+    bool publicationStarted() const noexcept override { return false; }
+    void commit() override {}
+    void rollback() override {}
+
+    int refreshes{0};
+    std::vector<std::vector<Real>> candidates{};
+    std::function<void()> on_refresh{};
+};
+
+} // namespace svmp::FE::test
+
+namespace svmp::FE::testing::quad_cut {
+
+/// One generated interface's snapshot on its one-cell mesh, installed in the
+/// cut integration context of a system on that mesh.
+struct SnapshotSystem {
+    std::shared_ptr<SingleQuadBoundaryMesh> mesh{};
+    std::shared_ptr<const interfaces::LevelSetGeometrySnapshot> snapshot{};
+    std::unique_ptr<FE::systems::FESystem> system{};
+    int interface_marker{-1};
+    int boundary_marker{-1};
+
+    [[nodiscard]] std::uint64_t revision() const { return snapshot->revision().snapshot_revision_key; }
+
+    /// Installs a new cut integration context that holds the snapshot.
+    void installContext() const
+    {
+        auto context = std::make_shared<FE::assembly::CutIntegrationContext>();
+        context->addLevelSetGeometrySnapshot(snapshot);
+        system->setCutIntegrationContext(context);
+    }
+};
+
+/// What a test adds to a snapshot system before its context is installed:
+/// fields and declarations, then the setup.
+using SnapshotSystemPreparation = std::function<void(FE::systems::FESystem&)>;
+
+/// Builds the system of @p s on its mesh, runs @p prepare on it when given,
+/// then installs the context.
+inline void install(SnapshotSystem& s, const SnapshotSystemPreparation& prepare = {})
+{
+    ASSERT_TRUE(s.snapshot);
+    s.system = std::make_unique<FE::systems::FESystem>(s.mesh);
+    if (prepare) {
+        prepare(*s.system);
+    }
+    s.installContext();
+}
+
+/// The vertical cut of one quadrilateral, meeting its boundary 13 at one point.
+inline SnapshotSystem quadSystem(const SnapshotSystemPreparation& prepare = {})
+{
+    SnapshotSystem s;
+    s.interface_marker = 107;
+    s.boundary_marker = 13;
+    s.mesh = std::make_shared<SingleQuadBoundaryMesh>(s.boundary_marker);
+    s.mesh->enableRevisionTracking();
+    s.snapshot = verticalCutSnapshot(*s.mesh, s.interface_marker, s.boundary_marker);
+    install(s, prepare);
+    return s;
+}
+
+/// The cut y = 1/2 of the reference triangle, meeting its boundary 17 (the
+/// faces y = 0 and x = 0) at (0, 1/2).
+inline SnapshotSystem triangleSystem(const SnapshotSystemPreparation& prepare = {})
+{
+    SnapshotSystem s;
+    s.interface_marker = 151;
+    s.boundary_marker = 17;
+    s.mesh = std::make_shared<SingleQuadBoundaryMesh>(
+        s.boundary_marker, 0, 1, 0, true, FE::ElementType::Triangle3,
+        std::vector<std::array<FE::Real, 3>>{{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}},
+        /*expose_opposite_face=*/true);
+    s.mesh->enableRevisionTracking();
+    s.snapshot = triangleCutSnapshot(*s.mesh, s.interface_marker, s.boundary_marker, {{-0.5, -0.5, 0.5}});
+    install(s, prepare);
+    return s;
+}
+
+} // namespace svmp::FE::testing::quad_cut
+
+#endif // SVMP_FE_TESTS_SUPPORT_SNAPSHOT_SYSTEM_FIXTURE_H
