@@ -2638,6 +2638,7 @@ if(FE_BUILD_TESTS)
             Tests/Unit/LevelSet/test_LevelSetTransport.cpp
             Tests/Unit/LevelSet/test_LevelSetVolume.cpp
             Tests/Unit/LevelSet/test_LevelSetVolumeConstrainedMinimizer.cpp
+            Tests/Unit/LevelSet/test_LevelSetWallAwareMaintenance.cpp
             Tests/Unit/LevelSet/test_main.cpp
         )
         if(FE_WITH_MESH)
