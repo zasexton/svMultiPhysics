@@ -11,9 +11,11 @@
 /**
  * @file SummationRounding.h
  * @brief Rounding bound for comparing two floating-point sums of the same terms,
- *        a relative comparison of two finite reals (finiteValuesAgree), a
- *        relative check of a difference identity (differenceIdentityHolds), and
- *        a relative check of a moment bound (momentBoundHolds).
+ *        a relative check of a residual against the magnitudes of its
+ *        operands (finiteResidualWithin) with its two forms, a relative
+ *        comparison of two finite reals (finiteValuesAgree) and a relative
+ *        check of a difference identity (differenceIdentityHolds), and a
+ *        relative check of a moment bound (momentBoundHolds).
  *
  * An integral can be summed in two
  * ways, for example the active volume summed per retained rule and summed over
@@ -50,7 +52,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <span>
 
 namespace svmp {
 namespace FE {
@@ -146,26 +150,61 @@ inline constexpr Real kSummationUnitRoundoff =
 }
 
 /**
+ * True when every operand is finite and @p residual is at most @p factor
+ * machine epsilons of the largest operand magnitude, taken as at least one:
+ *
+ *     |residual| <= factor * epsilon * max(1, |operand|...).
+ *
+ * The caller computes the residual from the operands it lists; a residual
+ * that overflows never holds.  This is the one body of the relative checks
+ * below and of the declared identities whose tolerance scales with the terms
+ * of an expansion (ChannelTolerance::Scale): a residual of an expansion that
+ * cancels terms of the size of its operands carries round-off of that size,
+ * not of the residual's.  Each caller states the factor of the identity it
+ * checks; there is no default.
+ */
+[[nodiscard]] inline bool finiteResidualWithin(
+    Real residual,
+    std::span<const Real> operands,
+    Real factor) noexcept
+{
+    Real scale{1.0};
+    for (const Real operand : operands) {
+        if (!std::isfinite(operand)) {
+            return false;
+        }
+        scale = std::max(scale, std::abs(operand));
+    }
+    return std::abs(residual) <=
+           factor * std::numeric_limits<Real>::epsilon() * scale;
+}
+
+/// finiteResidualWithin with the operands as a list.
+[[nodiscard]] inline bool finiteResidualWithin(
+    Real residual,
+    std::initializer_list<Real> operands,
+    Real factor) noexcept
+{
+    return finiteResidualWithin(
+        residual, std::span<const Real>(operands.begin(), operands.size()), factor);
+}
+
+/**
  * True when two reals are both finite and differ by at most @p factor
  * machine epsilons of the larger magnitude, taken as at least one:
  *
  *     |lhs - rhs| <= factor * epsilon * max(1, |lhs|, |rhs|).
  *
- * A non-finite operand never agrees, and the comparison is symmetric.  Each
- * caller states the factor of the identity it checks; there is no default.
+ * A non-finite operand never agrees, and the comparison is symmetric
+ * (finiteResidualWithin of lhs - rhs over {lhs, rhs}).  Each caller states the
+ * factor of the identity it checks; there is no default.
  */
 [[nodiscard]] inline bool finiteValuesAgree(
     Real lhs,
     Real rhs,
     Real factor) noexcept
 {
-    if (!std::isfinite(lhs) || !std::isfinite(rhs)) {
-        return false;
-    }
-    const Real scale =
-        std::max({Real{1.0}, std::abs(lhs), std::abs(rhs)});
-    return std::abs(lhs - rhs) <=
-           factor * std::numeric_limits<Real>::epsilon() * scale;
+    return finiteResidualWithin(lhs - rhs, {lhs, rhs}, factor);
 }
 
 /**
@@ -178,7 +217,8 @@ inline constexpr Real kSummationUnitRoundoff =
  *
  * A non-finite operand never holds, and neither does a difference that
  * overflows.  The identity is not symmetric in the minuend and the
- * subtrahend.  Each caller states the factor of the identity it checks; there
+ * subtrahend (finiteResidualWithin of the difference over the three
+ * operands).  Each caller states the factor of the identity it checks; there
  * is no default.
  */
 [[nodiscard]] inline bool differenceIdentityHolds(
@@ -187,16 +227,8 @@ inline constexpr Real kSummationUnitRoundoff =
     Real subtrahend,
     Real factor) noexcept
 {
-    if (!std::isfinite(observed) || !std::isfinite(minuend) ||
-        !std::isfinite(subtrahend)) {
-        return false;
-    }
-    const Real scale = std::max({Real{1.0},
-                                 std::abs(observed),
-                                 std::abs(minuend),
-                                 std::abs(subtrahend)});
-    return std::abs(observed - (minuend - subtrahend)) <=
-           factor * std::numeric_limits<Real>::epsilon() * scale;
+    return finiteResidualWithin(observed - (minuend - subtrahend),
+                                {observed, minuend, subtrahend}, factor);
 }
 
 /**

@@ -13,6 +13,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -324,6 +325,67 @@ TEST(SummationRounding, FiniteValuesAgreeOnlyWithinTheStatedFactor)
         EXPECT_EQ(finiteValuesAgree(row.rhs, row.lhs, 64.0), row.at_64);
         EXPECT_EQ(finiteValuesAgree(row.rhs, row.lhs, 256.0), row.at_256);
         EXPECT_EQ(finiteValuesAgree(row.rhs, row.lhs, 512.0), row.at_512);
+    }
+}
+
+// The one body of the relative checks: |residual| <= f eps max(1, |operand|...)
+// with every operand finite.  The two forms are calls of it with their own
+// residual and operand lists, so each decides as its earlier inline body did:
+// that body is written out here and compared on a sweep that includes the
+// boundaries and non-finite operands.
+TEST(SummationRounding, FiniteResidualWithinIsTheBodyOfBothRelativeChecks)
+{
+    using svmp::FE::systems::differenceIdentityHolds;
+    using svmp::FE::systems::finiteResidualWithin;
+    using svmp::FE::systems::finiteValuesAgree;
+    constexpr Real eps = std::numeric_limits<Real>::epsilon();
+    constexpr Real inf = std::numeric_limits<Real>::infinity();
+    const Real nan = std::numeric_limits<Real>::quiet_NaN();
+    // Accepting and refusing at the boundary of a scale set by a term, not by the residual.
+    const Real tolerance = 2048.0 * eps * 4.0e6;
+    EXPECT_TRUE(finiteResidualWithin(tolerance, {1.0, -4.0e6, 3.0}, 2048.0));
+    EXPECT_FALSE(finiteResidualWithin(std::nextafter(tolerance, inf), {1.0, -4.0e6, 3.0}, 2048.0));
+    EXPECT_FALSE(finiteResidualWithin(1.0e-300, std::span<const Real>{}, 0.0)) << "no operand: the scale is one";
+    EXPECT_TRUE(finiteResidualWithin(0.0, std::span<const Real>{}, 0.0));
+    EXPECT_TRUE(finiteResidualWithin(2.0 * eps, std::span<const Real>{}, 2.0));
+    EXPECT_FALSE(finiteResidualWithin(0.0, {1.0, inf}, 2048.0));
+    EXPECT_FALSE(finiteResidualWithin(0.0, {nan}, 2048.0));
+    EXPECT_FALSE(finiteResidualWithin(inf, {1.0}, 2048.0)) << "an overflowed residual";
+    EXPECT_FALSE(finiteResidualWithin(nan, {1.0}, 2048.0));
+    // The earlier bodies, written out.
+    const auto agree_inline = [](Real lhs, Real rhs, Real factor) {
+        if (!std::isfinite(lhs) || !std::isfinite(rhs)) {
+            return false;
+        }
+        const Real scale = std::max({Real{1.0}, std::abs(lhs), std::abs(rhs)});
+        return std::abs(lhs - rhs) <= factor * std::numeric_limits<Real>::epsilon() * scale;
+    };
+    const auto difference_inline = [](Real observed, Real minuend, Real subtrahend, Real factor) {
+        if (!std::isfinite(observed) || !std::isfinite(minuend) || !std::isfinite(subtrahend)) {
+            return false;
+        }
+        const Real scale = std::max({Real{1.0}, std::abs(observed), std::abs(minuend), std::abs(subtrahend)});
+        return std::abs(observed - (minuend - subtrahend)) <= factor * std::numeric_limits<Real>::epsilon() * scale;
+    };
+    std::vector<Real> values{0.0,  -0.0, 1.0,     -1.0,     1.0 + 64.0 * eps, 1.0 + 65.0 * eps,
+                             1.0e300, -1.0e300, 1.0e-20, 1024.0, inf,              -inf,
+                             nan,  std::numeric_limits<Real>::max(), std::numeric_limits<Real>::denorm_min()};
+    std::mt19937_64 generator(4321);
+    std::uniform_real_distribution<Real> spread(-2.0, 2.0);
+    for (int i = 0; i < 12; ++i) {
+        values.push_back(spread(generator));
+        values.push_back(values.back() * (1.0 + 60.0 * eps));
+    }
+    for (const Real factor : {64.0, 512.0, 2048.0}) {
+        for (const Real a : values) {
+            for (const Real b : values) {
+                EXPECT_EQ(finiteValuesAgree(a, b, factor), agree_inline(a, b, factor)) << a << " " << b;
+                for (const Real c : {0.0, 1.0, -1.0e300, inf, values[16]}) {
+                    EXPECT_EQ(differenceIdentityHolds(a, b, c, factor), difference_inline(a, b, c, factor))
+                        << a << " " << b << " " << c;
+                }
+            }
+        }
     }
 }
 

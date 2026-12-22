@@ -349,6 +349,7 @@ namespace {
 using IdentityRule = ChannelIdentity::Rule;
 using FactorRead = ChannelFactor::Read;
 using ToleranceKind = ChannelTolerance::Kind;
+using ToleranceScale = ChannelTolerance::Scale;
 
 [[noreturn]] void declarationDefect(const std::string& label, const std::string& what)
 {
@@ -375,7 +376,8 @@ std::string rowLabel(const ChannelIdentity& row)
 
 bool deriveIdentity(const ChannelIdentity& identity) noexcept
 {
-    return (identity.rule == IdentityRule::LinearCombination || identity.rule == IdentityRule::SumOverInstances) &&
+    return (identity.rule == IdentityRule::LinearCombination || identity.rule == IdentityRule::SumOverInstances ||
+            identity.rule == IdentityRule::RootOfMaximum) &&
            identity.tolerance.kind == ToleranceKind::None;
 }
 
@@ -407,6 +409,9 @@ void requireVocabularyShape(const ChannelIdentity& identity,
                 if (read.read == FactorRead::Component && !per_component) {
                     declarationDefect(label, "reads a component in a row without components");
                 }
+                if ((read.read == FactorRead::Dot) == read.paired.empty()) {
+                    declarationDefect(label, "pairs a read other than a dot product, or a dot product with nothing");
+                }
             }
         }
         if (term.leading_factors.has_value() && *term.leading_factors > term.factors.size()) {
@@ -422,6 +427,12 @@ void requireVocabularyShape(const ChannelIdentity& identity,
     }
     if (identity.tolerance.term_counts.size() != (kind == ToleranceKind::Summation ? 2u : 0u)) {
         declarationDefect(label, "declares term counts its comparison does not take");
+    }
+    // Only an Agree comparison of a combination with its observed value scales
+    // with its terms.
+    if (identity.tolerance.scale != ToleranceScale::Rule &&
+        (identity.rule != IdentityRule::LinearCombination || kind != ToleranceKind::Agree)) {
+        declarationDefect(label, "scales a tolerance with terms its comparison does not compare");
     }
 }
 
@@ -525,6 +536,7 @@ void requireCheckRow(const ChannelIdentity& row)
             operands_valid = operand_count >= 2u;
             break;
         case IdentityRule::Supplied:
+        case IdentityRule::RootOfMaximum:
             declarationDefect(label, "declares a rule that is not a check");
     }
     if (!operands_valid) {
@@ -563,14 +575,20 @@ void requireChannelDeclaration(const ChannelDeclaration& channel)
     if (!deriveIdentity(identity)) {
         declarationDefect(channel.name, "declares an identity other than a derive");
     }
-    if (!identity.operands.empty() || identity.terms.empty() || identity.components != 0u ||
+    // A combination with components derives each component of its channel.
+    const bool per_component = identity.rule == IdentityRule::LinearCombination && identity.components != 0u;
+    if (!identity.operands.empty() || identity.terms.empty() ||
+        (identity.components != 0u && (!per_component || identity.components != channel.components)) ||
         !identity.failure.empty() || identity.separate_run) {
         declarationDefect(channel.name, "declares a derive other than terms of scalar reads");
+    }
+    if (identity.rule == IdentityRule::RootOfMaximum && (identity.terms.size() != 1u || !identity.signs.empty())) {
+        declarationDefect(channel.name, "declares a root of a maximum other than of one unsigned term");
     }
     if ((identity.rule == IdentityRule::SumOverInstances) == identity.input.empty()) {
         declarationDefect(channel.name, "declares a sum over instances without its list, or a list without one");
     }
-    requireVocabularyShape(identity, channel.name, false);
+    requireVocabularyShape(identity, channel.name, per_component);
 }
 
 /// Where a rule reads: the table, the instance name that "{}" takes, and the
@@ -592,10 +610,41 @@ const RecordValue& lookup(const std::string& pattern, const ReadScope& scope, st
     return *value;
 }
 
-/// The real a read takes from the value named @p pattern; std::nullopt for
-/// the absent value.
-std::optional<Real> readReal(const std::string& pattern, FactorRead read, const ReadScope& scope)
+/// The real array named @p pattern; nullptr for the absent value.
+const std::vector<Real>* readArray(const std::string& pattern, const ReadScope& scope)
 {
+    std::string name;
+    const RecordValue& value = lookup(pattern, scope, name);
+    if (std::holds_alternative<std::monostate>(value)) {
+        return nullptr;
+    }
+    const auto* array = std::get_if<std::vector<Real>>(&value);
+    if (array == nullptr) {
+        valueDefect(name, "is read in a dot product and holds no real array");
+    }
+    return array;
+}
+
+/// The real a read takes from the value named @p pattern; std::nullopt for
+/// the absent value.  @p paired names a dot product's second array.
+std::optional<Real> readReal(const std::string& pattern, FactorRead read, const ReadScope& scope,
+                             const std::string& paired = {})
+{
+    if (read == FactorRead::Dot) {
+        const auto* x = readArray(pattern, scope);
+        const auto* y = readArray(paired, scope);
+        if (x == nullptr || y == nullptr) {
+            return std::nullopt;
+        }
+        if (x->size() != y->size()) {
+            valueDefect(pattern, "is paired in a dot product with an array of another length");
+        }
+        Real sum{0.0};
+        for (std::size_t k = 0; k < x->size(); ++k) {
+            sum = sum + (*x)[k] * (*y)[k];
+        }
+        return sum;
+    }
     std::string name;
     const RecordValue& value = lookup(pattern, scope, name);
     if (std::holds_alternative<std::monostate>(value)) {
@@ -633,14 +682,14 @@ std::optional<Real> evaluateTerm(const ChannelTerm& term, const ReadScope& scope
     const std::size_t leading = term.leading_factors.value_or(term.factors.size());
     const auto multiply = [&](std::size_t begin, std::size_t end) {
         for (std::size_t i = begin; i < end; ++i) {
-            const auto x = readReal(term.factors[i].name, term.factors[i].read, scope);
+            const auto x = readReal(term.factors[i].name, term.factors[i].read, scope, term.factors[i].paired);
             absent = absent || !x.has_value();
             value = x.has_value() ? value * *x : value;
         }
     };
     multiply(0u, leading);
     for (const auto& divisor : term.divisors) {
-        const auto x = readReal(divisor.name, divisor.read, scope);
+        const auto x = readReal(divisor.name, divisor.read, scope, divisor.paired);
         absent = absent || !x.has_value();
         value = x.has_value() ? value / *x : value;
     }
@@ -846,7 +895,17 @@ bool rowHolds(const ChannelIdentity& row, const ReadScope& scope)
             if (!terms.has_value()) {
                 return false;
             }
-            return comparisonHolds(row, *observed, sumInOrder(*terms, row.signs), scope);
+            const Real result = sumInOrder(*terms, row.signs);
+            if (row.tolerance.scale == ToleranceScale::Rule) {
+                return comparisonHolds(row, *observed, result, scope);
+            }
+            // The residual against the expansion, scaled by its operands.
+            std::vector<Real> operands{*observed};
+            if (row.tolerance.scale == ToleranceScale::ObservedResultAndTerms) {
+                operands.push_back(result);
+            }
+            operands.insert(operands.end(), terms->begin(), terms->end());
+            return finiteResidualWithin(*observed - result, operands, factor);
         }
         case IdentityRule::SumOverInstances: {
             const auto observed = readReal(row.operands.front(), FactorRead::Value, scope);
@@ -949,6 +1008,7 @@ bool rowHolds(const ChannelIdentity& row, const ReadScope& scope)
             return observed_present == any_on;
         }
         case IdentityRule::Supplied:
+        case IdentityRule::RootOfMaximum:
             break;
     }
     throw std::logic_error("A channel check row reached the checker with a rule that is not a check.");
@@ -972,7 +1032,11 @@ void deriveChannels(std::span<const ChannelDeclaration> channels,
                                                               : "is derived, and the table already holds it");
         }
         if (!rowActive(channel.identity, scope)) {
-            values.set(name, Real{0.0});
+            if (channel.identity.components == 0u) {
+                values.set(name, Real{0.0});
+            } else {
+                values.set(name, std::vector<Real>(channel.identity.components, Real{0.0}));
+            }
             return;
         }
         if (channel.identity.rule == IdentityRule::SumOverInstances) {
@@ -984,12 +1048,39 @@ void deriveChannels(std::span<const ChannelDeclaration> channels,
             }
             return;
         }
-        const auto terms = evaluateTerms(channel.identity.terms, scope);
-        if (terms.has_value()) {
-            values.set(name, sumInOrder(*terms, channel.identity.signs));
-        } else {
-            values.setAbsent(name);
+        if (channel.identity.rule == IdentityRule::RootOfMaximum) {
+            const auto term = evaluateTerm(channel.identity.terms.front(), scope);
+            if (term.has_value()) {
+                values.set(name, std::sqrt(std::max(Real{0.0}, *term)));
+            } else {
+                values.setAbsent(name);
+            }
+            return;
         }
+        const std::size_t components = channel.identity.components;
+        if (components == 0u) {
+            const auto terms = evaluateTerms(channel.identity.terms, scope);
+            if (terms.has_value()) {
+                values.set(name, sumInOrder(*terms, channel.identity.signs));
+            } else {
+                values.setAbsent(name);
+            }
+            return;
+        }
+        // Each component k of the channel from the terms at component k.
+        std::vector<Real> result(components);
+        ReadScope component_scope = scope;
+        component_scope.components = components;
+        for (std::size_t k = 0; k < components; ++k) {
+            component_scope.component = k;
+            const auto terms = evaluateTerms(channel.identity.terms, component_scope);
+            if (!terms.has_value()) {
+                values.setAbsent(name);
+                return;
+            }
+            result[k] = sumInOrder(*terms, channel.identity.signs);
+        }
+        values.set(name, std::move(result));
     };
     for (const auto& channel : channels) {
         if (!deriveIdentity(channel.identity)) {
@@ -1531,7 +1622,15 @@ std::vector<std::vector<ChannelDeclaration>> gatherCheckStepFlags(const RecordCa
                 throw std::invalid_argument(sentence(catalogue.subject) + " check step flags the undeclared channel '" +
                                             name + "'.");
             }
-            flags.push_back(*channel);
+            if (!step.finite_only) {
+                flags.push_back(*channel);
+                continue;
+            }
+            // The finite flag alone: an absent value holds.
+            flags.push_back(ChannelDeclaration{.name = channel->name,
+                                               .components = channel->components,
+                                               .finite = channel->finite,
+                                               .presence = ChannelPresence::Optional});
         }
     }
     requireStepRows(catalogue);

@@ -154,11 +154,15 @@ enum class ChannelPresence : std::uint8_t { Always, Optional, SingleOwner };
  * Value reads a real; Component reads component k of a real array, k being
  * the component the row is evaluated for; SquaredNorm reads a real array as
  * s = +0.0, then s = s + x_k * x_k for each component in ascending order;
- * Norm is the square root of that sum; Cosine is std::cos of a real.
+ * Norm is the square root of that sum; Cosine is std::cos of a real; Dot
+ * reads two real arrays of one length, this one and the one named
+ * @p paired, as s = +0.0, then s = s + x_k * y_k for each component in
+ * ascending order.  Only Dot names a paired value.
  */
 struct ChannelFactor {
     std::string name{};
-    enum class Read : std::uint8_t { Value, Component, SquaredNorm, Norm, Cosine } read{Read::Value};
+    enum class Read : std::uint8_t { Value, Component, SquaredNorm, Norm, Cosine, Dot } read{Read::Value};
+    std::string paired{};
 
     bool operator==(const ChannelFactor&) const = default;
 };
@@ -193,11 +197,21 @@ struct ChannelTerm {
  * sum's counts.  The bound rules (RangePerMeasure, UnitVectorPerMeasure,
  * BoundedDifference) take Agree's factor f as the tolerance
  * t = (f * epsilon) * max(1, scale).
+ *
+ * @p scale selects the operands whose magnitudes scale an Agree comparison of
+ * a LinearCombination check row's observed value o with its result r = sum of
+ * its signed terms t_i: Rule compares o and r (finiteValuesAgree);
+ * ObservedAndTerms and ObservedResultAndTerms hold when
+ * finiteResidualWithin(o - r, operands, f) does, the operands being o and
+ * each term t_i in order (each term's value before its sign), and r after o
+ * for ObservedResultAndTerms.  The two are for a residual compared with its
+ * expansion, whose round-off scales with the cancelling terms.
  */
 struct ChannelTolerance {
     enum class Kind : std::uint8_t { None, Exact, Agree, MomentBound, DifferenceIdentity, Summation } kind{Kind::None};
     Real factor{0.0};
     std::vector<std::string> term_counts{};
+    enum class Scale : std::uint8_t { Rule, ObservedAndTerms, ObservedResultAndTerms } scale{Scale::Rule};
 
     bool operator==(const ChannelTolerance&) const = default;
 };
@@ -251,17 +265,23 @@ struct ChannelTolerance {
  *   integers (a boolean is 0 or 1); holds when the observed value is absent,
  *   otherwise when every addend is present and the observed value equals
  *   their sum (zero without addends).
+ * - RootOfMaximum: a derive of one term x, std::sqrt(std::max(+0.0, x)).
  * A check row with components n > 0 is evaluated for k = 0..n-1; its
- * operands and Component factors read component k.  Any other absent value
- * fails a check row, and makes a derived value absent.
+ * operands and Component factors read component k.  A LinearCombination
+ * derive with components n > 0 is evaluated the same way for k = 0..n-1 and
+ * derives the real array of its n results (its channel declares n
+ * components).  Any other absent value fails a check row, and makes a
+ * derived value absent.
  *
  * A row is selected by @p when and @p when_not: it is active when the value
  * named by @p when is on and the value named by @p when_not is not (an empty
  * name places no condition), a value being on when it is present and is the
  * boolean true or a number above zero.  An inactive check row holds; an
- * inactive derive is exactly +0.0, its terms not evaluated.
+ * inactive derive is exactly +0.0 (each component of a derive with
+ * components), its terms not evaluated.
  *
- * A derive is a LinearCombination or a SumOverInstances with tolerance None.
+ * A derive is a LinearCombination, a SumOverInstances or a RootOfMaximum with
+ * tolerance None.
  * A derive that @p replaces overwrites the table's value of its own name (a
  * value entered before it, which the checks read); any other derive may not
  * name a value the table holds.
@@ -279,7 +299,8 @@ struct ChannelIdentity {
         BoundedDifference,
         PresentIffPositive,
         SumOverInstances,
-        IntegerSum
+        IntegerSum,
+        RootOfMaximum
     };
 
     Rule rule{Rule::Supplied};
@@ -434,13 +455,17 @@ struct FieldSlotNeed {
  * order), the next @p rows rows of RecordCatalogue::checks and @p failure,
  * for each name of the table's name list @p instances (empty: the table's
  * own values).  A step whose rows all carry their own text may leave
- * @p failure empty.
+ * @p failure empty.  A @p finite_only step checks only the finite flag of the
+ * channels it flags: a present value's components are finite, and an absent
+ * value holds (gatherCheckStepFlags gathers each such channel with that flag
+ * alone).
  */
 struct CheckStep {
     std::vector<std::string> flags{};
     std::size_t rows{0};
     std::string instances{};
     std::string failure{};
+    bool finite_only{false};
 
     bool operator==(const CheckStep&) const = default;
 };
@@ -607,7 +632,9 @@ template <class Entry>
 /**
  * @brief The declarations each step of @p catalogue.check_steps flags, in
  *        step order: each vector holds the channels named in the step's
- *        flags, in that order.
+ *        flags, in that order (for a finite_only step, each with only its
+ *        finite flag and its component count: not nonnegative, not positive,
+ *        presence Optional).
  *
  * Throws std::invalid_argument, before any record is read, for a catalogue
  * defect: no steps; a flag name the catalogue does not declare; steps whose
@@ -739,9 +766,9 @@ private:
 
 /**
  * @brief Enters in @p values, in declared order, the value of each channel of
- *        @p channels whose identity is a derive (a LinearCombination or a
- *        SumOverInstances with tolerance None), under the channel's name:
- *        the absent value when any value it reads is absent.
+ *        @p channels whose identity is a derive (a LinearCombination, a
+ *        SumOverInstances or a RootOfMaximum with tolerance None), under the
+ *        channel's name: the absent value when any value it reads is absent.
  *
  * A channel whose name holds "{}" is derived once per name of @p instances,
  * in order, "{}" in every name it reads or writes taking the instance; any

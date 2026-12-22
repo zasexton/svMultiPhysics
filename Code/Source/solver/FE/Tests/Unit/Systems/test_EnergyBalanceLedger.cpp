@@ -2751,6 +2751,235 @@ TEST(ChannelVocabulary, NewRulesRefuseShapesTheyDoNotTake)
 }
 
 // ---------------------------------------------------------------------------
+// The vocabulary of a reduced group's derivations and checks: the root of a
+// maximum, a dot product of two arrays, a derive per component and a
+// tolerance scaled by an expansion's terms (firstChannelCheckFailure,
+// deriveChannels)
+// ---------------------------------------------------------------------------
+
+std::uint64_t bitsOf(double value)
+{
+    return std::bit_cast<std::uint64_t>(value);
+}
+
+ChannelFactor dotOf(std::string name, std::string paired)
+{
+    return ChannelFactor{.name = std::move(name), .read = Read::Dot, .paired = std::move(paired)};
+}
+
+// sqrt(max(+0.0, x)) of one term, in that order: a negative or NaN term gives +0.0.
+TEST(ChannelVocabulary, RootOfMaximumDerivesTheRootOfItsTermOrZero)
+{
+    const ChannelDeclaration root{.name = "r", .identity = {.rule = Rule::RootOfMaximum, .terms = {termOf({valueOf("m")})}}};
+    const auto rooted = [&](double m) {
+        RecordValues values;
+        values.set("m", m);
+        return derive(root, values);
+    };
+    const double m = 0.3 * 0.3 + 1.0e-17;
+    ASSERT_TRUE(rooted(m).has_value());
+    EXPECT_EQ(bitsOf(*rooted(m)), bitsOf(std::sqrt(std::max(0.0, m))));
+    EXPECT_EQ(rooted(6.25), std::optional<Real>(2.5));
+    for (const double below : {-1.0e-300, -0.0, kNaN}) {
+        const auto value = rooted(below);
+        ASSERT_TRUE(value.has_value());
+        EXPECT_EQ(bitsOf(*value), bitsOf(0.0)) << below;
+    }
+    EXPECT_EQ(bitsOf(*rooted(kInf)), bitsOf(kInf));
+    RecordValues absent;
+    absent.setAbsent("m");
+    EXPECT_EQ(derive(root, absent), std::nullopt);
+    // One unsigned term, as a derive only.
+    auto two_terms = root;
+    two_terms.identity.terms.push_back(termOf({valueOf("m")}));
+    auto signed_term = root;
+    signed_term.identity.signs = {-1};
+    RecordValues values;
+    values.set("m", 1.0);
+    for (const auto& defect : {two_terms, signed_term}) {
+        EXPECT_THROW(systems::deriveChannels(std::span(&defect, 1u), values), std::invalid_argument);
+    }
+    const ChannelIdentity as_check{.rule = Rule::RootOfMaximum, .operands = {"m"}, .terms = {termOf({valueOf("m")})}};
+    EXPECT_THROW((void)systems::firstChannelCheckFailure({}, std::vector<ChannelIdentity>{as_check}, values, kCallText),
+                 std::invalid_argument);
+}
+
+// s = +0.0, then s + x_k y_k in ascending k: the bits of the loop written out.
+TEST(ChannelVocabulary, ADotReadSumsTheProductsFromZeroInComponentOrder)
+{
+    const std::vector<Real> x{0.1, -0.7, 1.0e-3};
+    const std::vector<Real> y{3.0, 0.25, -11.0};
+    double expected = 0.0;
+    for (std::size_t k = 0; k < 3; ++k) {
+        expected = expected + x[k] * y[k];
+    }
+    RecordValues values;
+    values.set("x", x).set("y", y).set("negative", std::vector<Real>{-0.0, -0.0}).set("zero",
+                                                                                         std::vector<Real>{0.0, 0.0});
+    const auto dot = derive(derived("d", {termOf({dotOf("x", "y")})}), values);
+    ASSERT_TRUE(dot.has_value());
+    EXPECT_EQ(bitsOf(*dot), bitsOf(expected));
+    // From +0.0: a sum of negative zeros is +0.0.
+    const auto signed_zero = derive(derived("z", {termOf({dotOf("negative", "zero")})}), values);
+    ASSERT_TRUE(signed_zero.has_value());
+    EXPECT_EQ(bitsOf(*signed_zero), bitsOf(0.0));
+    // In a term, (scale * (x . y)) * f as every factor.
+    values.set("f", 3.0);
+    const auto scaled = derive(derived("s", {termOf({dotOf("x", "y"), valueOf("f")}, {}, -2.0)}), values);
+    EXPECT_EQ(bitsOf(*scaled), bitsOf((-2.0 * expected) * 3.0));
+    // A check row that reads a dot product holds and fails as written.
+    const ChannelIdentity row{.rule = Rule::LinearCombination, .operands = {"o"}, .terms = {termOf({dotOf("x", "y")})},
+                              .tolerance = {.kind = Tolerance::Exact}};
+    values.set("o", expected);
+    EXPECT_TRUE(rowHolds(row, values));
+    values.set("o", std::nextafter(expected, 1.0));
+    EXPECT_FALSE(rowHolds(row, values));
+    // An absent array makes the term absent.
+    values.setAbsent("y");
+    EXPECT_EQ(derive(derived("a", {termOf({dotOf("x", "y")})}), values), std::nullopt);
+    // Arrays of two lengths, or a value that is no array, are producer defects; a
+    // dot without its pair, or a pair on another read, a declaration defect.
+    values.set("y", std::vector<Real>{1.0, 2.0}).set("scalar", 1.0);
+    EXPECT_THROW((void)derive(derived("l", {termOf({dotOf("x", "y")})}), values), std::logic_error);
+    EXPECT_THROW((void)derive(derived("n", {termOf({dotOf("x", "scalar")})}), values), std::logic_error);
+    const ChannelFactor unpaired{.name = "x", .read = Read::Dot};
+    const ChannelFactor stray{.name = "x", .read = Read::SquaredNorm, .paired = "y"};
+    for (const auto& factor : {unpaired, stray}) {
+        EXPECT_THROW((void)derive(derived("e", {termOf({factor})}), values), std::invalid_argument);
+    }
+}
+
+// A combination with components derives a real array, component k from the
+// terms read at k; selected off it is +0.0 in every component; any absent
+// read makes the whole array absent.  Its channel declares the same count.
+TEST(ChannelVocabulary, ADeriveWithComponentsDerivesEachComponent)
+{
+    ChannelDeclaration product{.name = "m",
+                               .identity = {.rule = Rule::LinearCombination,
+                                            .terms = {termOf({valueOf("c"), componentOf("v")})},
+                                            .components = 3u},
+                               .components = 3u};
+    RecordValues values;
+    values.set("c", 0.1).set("v", std::vector<Real>{1.0, -3.0, 0.7});
+    systems::deriveChannels(std::span(&product, 1u), values);
+    const auto* derived_value = std::get_if<std::vector<Real>>(values.find("m"));
+    ASSERT_NE(derived_value, nullptr);
+    ASSERT_EQ(derived_value->size(), 3u);
+    for (std::size_t k = 0; k < 3; ++k) {
+        EXPECT_EQ(bitsOf((*derived_value)[k]), bitsOf((1.0 * 0.1) * std::vector<Real>{1.0, -3.0, 0.7}[k])) << k;
+    }
+    // Two signed terms per component, as a scalar combination.
+    ChannelDeclaration difference{.name = "d",
+                                  .identity = {.rule = Rule::LinearCombination,
+                                               .terms = {termOf({componentOf("v")}), termOf({componentOf("w")})},
+                                               .signs = {1, -1},
+                                               .components = 3u},
+                                  .components = 3u};
+    values.set("w", std::vector<Real>{0.5, 0.5, 0.5});
+    systems::deriveChannels(std::span(&difference, 1u), values);
+    EXPECT_EQ(*std::get_if<std::vector<Real>>(values.find("d")), (std::vector<Real>{0.5, -3.5, 0.7 - 0.5}));
+    // Selected off: +0.0 in every component.
+    auto off = product;
+    off.name = "off";
+    off.identity.when = "never";
+    values.set("never", false);
+    systems::deriveChannels(std::span(&off, 1u), values);
+    const auto* zeros = std::get_if<std::vector<Real>>(values.find("off"));
+    ASSERT_NE(zeros, nullptr);
+    ASSERT_EQ(zeros->size(), 3u);
+    for (const Real zero : *zeros) {
+        EXPECT_EQ(bitsOf(zero), bitsOf(0.0));
+    }
+    // An absent read: the array is absent.
+    auto partial = product;
+    partial.name = "p";
+    values.setAbsent("c");
+    systems::deriveChannels(std::span(&partial, 1u), values);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(*values.find("p")));
+    // A channel of another component count, or a sum over instances or a root
+    // with components, is a declaration defect.
+    auto mismatched = product;
+    mismatched.name = "x";
+    mismatched.components = 2u;
+    auto rooted = ChannelDeclaration{.name = "y",
+                                     .identity = {.rule = Rule::RootOfMaximum,
+                                                  .terms = {termOf({componentOf("v")})},
+                                                  .components = 3u},
+                                     .components = 3u};
+    values.set("c", 0.1);
+    for (const auto& defect : {mismatched, rooted}) {
+        EXPECT_THROW(systems::deriveChannels(std::span(&defect, 1u), values), std::invalid_argument);
+    }
+}
+
+// An expansion compared with its observed value: Rule scales with
+// {observed, result} (finiteValuesAgree); ObservedAndTerms with the observed
+// value and each term; ObservedResultAndTerms with the result as well, the
+// operand lists of the inline checks they replace.  Every operand must be
+// finite.
+TEST(ChannelVocabulary, AnExpansionScalesItsToleranceWithItsTerms)
+{
+    // o = a - b + c with large cancelling terms and a tiny result.
+    const double a = 1.0e6;
+    const double b = 2.0e6;
+    const double c = 1.0e6 + 4.0;
+    const double result = (a - b) + c;
+    const auto row = [](ChannelTolerance::Scale scale) {
+        return ChannelIdentity{.rule = Rule::LinearCombination,
+                               .operands = {"o"},
+                               .terms = {termOf({valueOf("a")}), termOf({valueOf("b")}), termOf({valueOf("c")})},
+                               .signs = {1, -1, 1},
+                               .tolerance = {.kind = Tolerance::Agree, .factor = 2048.0, .scale = scale}};
+    };
+    const auto holds = [&](ChannelTolerance::Scale scale, double observed) {
+        RecordValues values;
+        values.set("o", observed).set("a", a).set("b", b).set("c", c);
+        return rowHolds(row(scale), values);
+    };
+    using Scale = ChannelTolerance::Scale;
+    // The inline expansion tolerance: 2048 eps max(1, |o|, |a|, |b|, |c|).
+    const double terms_tolerance = 2048.0 * kEps * std::max({1.0, std::abs(a), std::abs(b), std::abs(c)});
+    const double inside = result + 0.5 * terms_tolerance;
+    const double outside = result + 2.0 * terms_tolerance;
+    EXPECT_TRUE(holds(Scale::ObservedAndTerms, inside));
+    EXPECT_FALSE(holds(Scale::ObservedAndTerms, outside));
+    EXPECT_FALSE(holds(Scale::Rule, inside)) << "scaled by {observed, result} alone";
+    EXPECT_TRUE(svmp::FE::systems::finiteResidualWithin(inside - result, {inside, a, b, c}, 2048.0));
+    EXPECT_FALSE(svmp::FE::systems::finiteResidualWithin(outside - result, {outside, a, b, c}, 2048.0));
+    // With the result among the operands: a result larger than every term widens it.
+    const auto widened = [&](double observed, double big) {
+        RecordValues values;
+        values.set("o", observed).set("a", big).set("b", 0.0).set("c", big);
+        return rowHolds(row(Scale::ObservedResultAndTerms), values) ==
+               svmp::FE::systems::finiteResidualWithin(observed - ((big - 0.0) + big),
+                                                         {observed, (big - 0.0) + big, big, 0.0, big}, 2048.0);
+    };
+    EXPECT_TRUE(widened(2.0e6 + 1.0, 1.0e6));
+    EXPECT_TRUE(widened(2.0e6, 1.0e6));
+    // A non-finite operand fails the expansion forms; an absent observed value holds.
+    RecordValues overflowed;
+    overflowed.set("o", 0.0).set("a", kInf).set("b", kInf).set("c", 0.0);
+    EXPECT_FALSE(rowHolds(row(Scale::ObservedAndTerms), overflowed));
+    RecordValues absent;
+    absent.setAbsent("o").set("a", a).set("b", b).set("c", c);
+    EXPECT_TRUE(rowHolds(row(Scale::ObservedAndTerms), absent));
+    // Only an Agree combination scales with its terms.
+    auto exact = row(Scale::ObservedAndTerms);
+    exact.tolerance.kind = Tolerance::Exact;
+    exact.tolerance.factor = 0.0;
+    RecordValues values;
+    values.set("o", result).set("a", a).set("b", b).set("c", c);
+    EXPECT_THROW((void)systems::firstChannelCheckFailure({}, std::vector<ChannelIdentity>{exact}, values, kCallText),
+                 std::invalid_argument);
+    const ChannelIdentity bound{.rule = Rule::MomentBound,
+                                .terms = {termOf({valueOf("a")}), termOf({valueOf("b")})},
+                                .tolerance = {.kind = Tolerance::MomentBound, .factor = 2048.0,
+                                              .scale = Scale::ObservedAndTerms}};
+    EXPECT_THROW((void)systems::firstChannelCheckFailure({}, std::vector<ChannelIdentity>{bound}, values, kCallText),
+                 std::invalid_argument);
+}
+
+// ---------------------------------------------------------------------------
 // The record catalogue: coefficient admissibility, the one positional/named
 // row conversion, replay equality and the ordered checks
 // ---------------------------------------------------------------------------
@@ -2981,6 +3210,49 @@ TEST(RecordCatalogueChecks, StepsRunInOrderAndTheirOrderDecidesTheFirstFailure)
               "x is not finite");
     values.set("x", 1.0);
     EXPECT_EQ(text(values), "holds");
+}
+
+// A finite-only step checks the finiteness of the channels it flags and
+// nothing else, before a later step checks their other flags under its own
+// text: the order of two texts over one set of values.
+TEST(RecordCatalogueChecks, AFiniteOnlyStepChecksOnlyFinitenessAndAPresentValue)
+{
+    const RecordCatalogue catalogue{
+        .subject = "test record",
+        .channels = {{.name = "n", .nonnegative = true, .components = 2u},
+                     {.name = "p", .positive = true},
+                     {.name = "o", .presence = ChannelPresence::Optional}},
+        .check_steps = {CheckStep{.flags = {"n", "p", "o"}, .failure = "not finite", .finite_only = true},
+                        CheckStep{.flags = {"n", "p", "o"}, .failure = "signs"}},
+    };
+    const auto step_flags = systems::gatherCheckStepFlags(catalogue);
+    ASSERT_EQ(step_flags.size(), 2u);
+    for (const auto& flag : step_flags[0]) {
+        EXPECT_FALSE(flag.nonnegative) << flag.name;
+        EXPECT_FALSE(flag.positive) << flag.name;
+        EXPECT_TRUE(flag.finite) << flag.name;
+        EXPECT_EQ(flag.presence, ChannelPresence::Optional) << flag.name;
+    }
+    EXPECT_EQ(step_flags[0][0].components, 2u);
+    EXPECT_EQ(step_flags[1][0], catalogue.channels[0]) << "a full step gathers the declaration as it is";
+    const auto text = [&](const RecordValues& table) {
+        const auto failure = systems::firstCatalogueCheckFailure(catalogue, step_flags, table);
+        return failure.has_value() ? std::string(*failure) : std::string("holds");
+    };
+    RecordValues values;
+    values.set("n", std::vector<Real>{1.0, 2.0}).set("p", 1.0).setAbsent("o");
+    EXPECT_EQ(text(values), "holds");
+    // A negative n and a zero p pass the finite-only step and fail the next.
+    values.set("n", std::vector<Real>{-1.0, 2.0}).set("p", 0.0);
+    EXPECT_EQ(text(values), "signs");
+    // A non-finite value fails the finite-only step first, whatever its sign.
+    values.set("o", kInf);
+    EXPECT_EQ(text(values), "not finite");
+    values.set("o", 1.0).set("n", std::vector<Real>{-1.0, kNaN});
+    EXPECT_EQ(text(values), "not finite");
+    // An absent Always value holds the finite-only step and fails the full one.
+    values.set("n", std::vector<Real>{1.0, 2.0}).set("p", 1.0).setAbsent("p");
+    EXPECT_EQ(text(values), "signs");
 }
 
 TEST(RecordCatalogueChecks, CatalogueAndCallDefectsAreRefusedBeforeAnyStep)
