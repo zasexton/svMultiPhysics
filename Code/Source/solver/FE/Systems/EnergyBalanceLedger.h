@@ -257,6 +257,11 @@ struct ChannelTolerance {
  * name places no condition), a value being on when it is present and is the
  * boolean true or a number above zero.  An inactive check row holds; an
  * inactive derive is exactly +0.0, its terms not evaluated.
+ *
+ * A derive is a LinearCombination or a SumOverInstances with tolerance None.
+ * A derive that @p replaces overwrites the table's value of its own name (a
+ * value entered before it, which the checks read); any other derive may not
+ * name a value the table holds.
  */
 struct ChannelIdentity {
     enum class Rule : std::uint8_t {
@@ -293,6 +298,8 @@ struct ChannelIdentity {
     /// A check row with components n > 0 that runs alone: all its components
     /// before the next row.
     bool separate_run{false};
+    /// A derive that overwrites the table's value of its name.
+    bool replaces{false};
 
     bool operator==(const ChannelIdentity&) const = default;
 };
@@ -718,17 +725,18 @@ private:
 
 /**
  * @brief Enters in @p values, in declared order, the value of each channel of
- *        @p channels whose identity is a LinearCombination with tolerance
- *        None, under the channel's name: the absent value when any value it
- *        reads is absent.
+ *        @p channels whose identity is a derive (a LinearCombination or a
+ *        SumOverInstances with tolerance None), under the channel's name:
+ *        the absent value when any value it reads is absent.
  *
  * A channel whose name holds "{}" is derived once per name of @p instances,
  * in order, "{}" in every name it reads or writes taking the instance; any
  * other channel once, its names unchanged (every channel, without
  * instances).  A derive may read a channel derived before it.  Throws
- * std::invalid_argument for a declaration defect or for a derived name the
- * table already holds, and std::logic_error for a value the table does not
- * hold or holds in a form its read does not take.
+ * std::invalid_argument for a declaration defect, for a derived name the
+ * table already holds unless the derive replaces it, and for a derive that
+ * replaces a name the table does not hold; std::logic_error for a value the
+ * table does not hold or holds in a form its read does not take.
  */
 void deriveChannels(std::span<const ChannelDeclaration> channels,
                     RecordValues& values,

@@ -14,12 +14,14 @@
 #include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
 #include "Tests/Support/CapturedLogLines.h"
+#include "Tests/Support/QuadCutSnapshotFixture.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "TimeStepping/StepIntegration.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -324,14 +326,14 @@ std::string refusal(const std::function<void()>& act)
 std::string declared(GroupSystem& s, FunctionalGroupDeclaration d)
 {
     return refusal([&] {
-        testing::internal::CaptureStdout();
+        ::testing::internal::CaptureStdout();
         try {
             functionalGroupHistory(*s.system).declare(std::move(d), groupTexts());
         } catch (...) {
-            (void)testing::internal::GetCapturedStdout();
+            (void)::testing::internal::GetCapturedStdout();
             throw;
         }
-        (void)testing::internal::GetCapturedStdout();
+        (void)::testing::internal::GetCapturedStdout();
     });
 }
 
@@ -356,17 +358,17 @@ TEST(AcceptedInterfaceRecords, DeclareChecksEachRuleInOrderWithItsText)
              d.switches |= kNeedsChoice;
          }},
         {"active side", [](GroupSystem&, auto& d) { d.active_side = Side::Interface; }},
-        {"gain", [](GroupSystem&, auto& d) { d.coefficients[0] = params::Value{-1.0}; }},
+        {"gain", [](GroupSystem&, auto& d) { d.coefficients[0].emplace(-1.0); }},
         {"gain", [](GroupSystem&, auto& d) { d.coefficients[0] = std::nullopt; }},
-        {"scale", [](GroupSystem&, auto& d) { d.coefficients[1] = params::Value{0.0}; }},
+        {"scale", [](GroupSystem&, auto& d) { d.coefficients[1].emplace(0.0); }},
         {"scale", [](GroupSystem&, auto& d) { d.switches = 0u; }},  // present without its switch
         {"switch dependency", [](GroupSystem&, auto& d) { d.switches = kOther; d.coefficients[1] = std::nullopt; }},
         {"boundary", [](GroupSystem&, auto& d) { d.boundaries[1].marker = -5; }},
-        {"boundary", [](GroupSystem&, auto& d) { d.boundaries[0].coefficients[0] = params::Value{3.0}; }},
+        {"boundary", [](GroupSystem&, auto& d) { d.boundaries[0].coefficients[0].emplace(3.0); }},
         {"boundary duplicate", [](GroupSystem&, auto& d) { d.boundaries[1].marker = 9; }},
         {"boundary tags", [](GroupSystem&, auto& d) { d.boundaries[0].tags = kConstrained; }},
         {"boundary tags", [](GroupSystem&, auto& d) { d.boundaries[0].coefficients[1] = std::nullopt; }},
-        {"boundary tags", [](GroupSystem&, auto& d) { d.boundaries[1].coefficients[1] = params::Value{0.0}; }},
+        {"boundary tags", [](GroupSystem&, auto& d) { d.boundaries[1].coefficients[1].emplace(0.0); }},
         {"slot unregistered", [](GroupSystem&, auto& d) { d.fields.clear(); }},
         {"slot unregistered", [](GroupSystem&, auto& d) { d.fields[0].requirement.field = 77; }},
         {"slot shape", [](GroupSystem& s, auto& d) { d.fields[0].requirement.field = s.phi; }},
@@ -414,9 +416,9 @@ TEST(AcceptedInterfaceRecords, DeclarationsAreSortedUniqueAndOneHoldsTheSingleOw
 TEST(AcceptedInterfaceRecords, TheDeclarationRecordPrintsTheDeclaredValues)
 {
     GroupSystem s;
-    testing::internal::CaptureStdout();
+    ::testing::internal::CaptureStdout();
     functionalGroupHistory(*s.system).declare(declaration(s), groupTexts());
-    const auto lines = FE::test::capturedLogLines(testing::internal::GetCapturedStdout());
+    const auto lines = FE::test::capturedLogLines(::testing::internal::GetCapturedStdout());
     const auto values = functionalGroupDeclarationValues(functionalGroupHistory(*s.system).declarations()[0]);
     const auto expected = renderRecord(groupTexts().declaration_layout, values).lines();
     ASSERT_EQ(expected.size(), 2u);
@@ -527,26 +529,26 @@ struct RecordedSystem {
 
     explicit RecordedSystem(bool with_plain_group = false)
     {
-        testing::internal::CaptureStdout();
+        ::testing::internal::CaptureStdout();
         history.declare(declaration(s), groupTexts());
         if (with_plain_group) {
             history.declare(plainDeclaration(s, 12), groupTexts());
         }
-        (void)testing::internal::GetCapturedStdout();
+        (void)::testing::internal::GetCapturedStdout();
         s.setup();
     }
 
     std::string recorded(const FunctionalGroupEndpoint& endpoint, std::vector<FunctionalGroupRecord> records)
     {
         return refusal([&] {
-            testing::internal::CaptureStdout();
+            ::testing::internal::CaptureStdout();
             try {
                 history.record(endpoint, records);
             } catch (...) {
-                (void)testing::internal::GetCapturedStdout();
+                (void)::testing::internal::GetCapturedStdout();
                 throw;
             }
-            (void)testing::internal::GetCapturedStdout();
+            (void)::testing::internal::GetCapturedStdout();
         });
     }
 };
@@ -554,9 +556,9 @@ struct RecordedSystem {
 TEST(AcceptedInterfaceRecords, ARecordIsCheckedAppendedAndPrinted)
 {
     RecordedSystem r;
-    testing::internal::CaptureStdout();
+    ::testing::internal::CaptureStdout();
     r.history.record(endpointAt(1u, 0.1, 0.1), std::vector<FunctionalGroupRecord>{recordAt(r.s, 0.1, 0.2, 0.3)});
-    const auto lines = FE::test::capturedLogLines(testing::internal::GetCapturedStdout());
+    const auto lines = FE::test::capturedLogLines(::testing::internal::GetCapturedStdout());
     ASSERT_EQ(r.history.history().size(), 1u);
     const auto& kept = r.history.history().front();
     EXPECT_EQ(kept.stamp.step, 1u);
@@ -662,9 +664,9 @@ TEST(AcceptedInterfaceRecords, RecordRefusesASystemThatIsNotSetUp)
 {
     GroupSystem s;
     auto history = functionalGroupHistory(*s.system);
-    testing::internal::CaptureStdout();
+    ::testing::internal::CaptureStdout();
     history.declare(declaration(s), groupTexts());
-    (void)testing::internal::GetCapturedStdout();
+    (void)::testing::internal::GetCapturedStdout();
     const auto recorded = [&](const FunctionalGroupEndpoint& endpoint) {
         return refusal([&] {
             history.record(endpoint, std::vector<FunctionalGroupRecord>{recordAt(s, 0.1, 0.2, 0.3)});
@@ -845,9 +847,9 @@ TEST(AcceptedInterfaceRecords, TheFirstGroupCarriesNoSecantAndNoRecordsWithoutDe
     GroupSystem plain_system;
     auto plain = declaration(plain_system);
     plain.boundaries = {GroupBoundaryDeclaration{.marker = 5, .coefficients = {params::Value{2.0}, std::nullopt}}};
-    testing::internal::CaptureStdout();
+    ::testing::internal::CaptureStdout();
     functionalGroupHistory(*plain_system.system).declare(plain, groupTexts());
-    (void)testing::internal::GetCapturedStdout();
+    (void)::testing::internal::GetCapturedStdout();
     plain_system.setup();
     auto unstaged = recordAt(plain_system, 0.1, 0.2, 0.3);
     unstaged.boundaries.pop_back();
@@ -906,20 +908,20 @@ TEST(AcceptedInterfaceRecords, APerBoundaryDeriveRunsOncePerRowAndNotWithoutRows
             record.values[2] = real(1.0);
         }
         record.declaration = group;
-        testing::internal::CaptureStdout();
+        ::testing::internal::CaptureStdout();
         functionalGroupHistory(*s.system).declare(group, groupTexts());
-        (void)testing::internal::GetCapturedStdout();
+        (void)::testing::internal::GetCapturedStdout();
         s.setup();
         const auto outcome = refusal([&] {
-            testing::internal::CaptureStdout();
+            ::testing::internal::CaptureStdout();
             try {
                 functionalGroupHistory(*s.system)
                     .record(endpointAt(1u, 0.1, 0.1), std::vector<FunctionalGroupRecord>{record});
             } catch (...) {
-                (void)testing::internal::GetCapturedStdout();
+                (void)::testing::internal::GetCapturedStdout();
                 throw;
             }
-            (void)testing::internal::GetCapturedStdout();
+            (void)::testing::internal::GetCapturedStdout();
         });
         return outcome;
     };
@@ -1117,6 +1119,389 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
     const auto undeclared = stageCaptureContext(*plain.system, serial, false, row, "row", {}, 3);
     EXPECT_TRUE(undeclared.captured_fields.empty());
     EXPECT_FALSE(undeclared.declared);
+}
+
+// ---------------------------------------------------------------------------
+// The evaluation of stage blocks
+// ---------------------------------------------------------------------------
+
+namespace quad_cut = svmp::FE::testing::quad_cut;
+
+/// A stage catalogue for the sampling tests: two table totals and the instance
+/// channels of the samples, means and census of one boundary.
+std::shared_ptr<const RecordCatalogue> samplingCatalogue()
+{
+    RecordCatalogue catalogue{
+        .subject = "test sampled stage",
+        .channels = {{.name = "stage_measure", .nonnegative = true},
+                     {.name = "stage_law_total"},
+                     {.name = "{}points"},
+                     {.name = "{}above"},
+                     {.name = "{}below"},
+                     {.name = "{}rest"},
+                     {.name = "{}measure", .nonnegative = true},
+                     {.name = "{}exterior_points"},
+                     {.name = "{}exterior_measure", .nonnegative = true},
+                     {.name = "{}speed_integral"},
+                     {.name = "{}mean_speed", .presence = ChannelPresence::Optional},
+                     {.name = "{}position_integral", .components = 3u},
+                     {.name = "{}mean_position", .components = 3u},
+                     {.name = "{}law_integral"},
+                     {.name = "{}exterior_law_integral"},
+                     {.name = "{}label"}},
+        .instance_group = "sampled_rows",
+    };
+    return std::make_shared<const RecordCatalogue>(std::move(catalogue));
+}
+
+/// The test's point law: the group's gain times the conormal component at a
+/// boundary-subset point, the boundary's angle times the squared tangential
+/// part at an exterior-boundary point.
+void gainLaw(const interfaces::SnapshotPointFrame& frame, const interfaces::SnapshotLawInputs& inputs,
+             std::span<Real> outputs)
+{
+    if (frame.kind == interfaces::SnapshotFrameKind::ExteriorBoundary) {
+        outputs[0] = inputs.coefficients[1] * frame.exterior_boundary->tangential_squared;
+        return;
+    }
+    outputs[0] = inputs.coefficients[0] * frame.boundary_subset->conormal_component;
+}
+
+/// The stage data of the sampling tests: the speed, position and law moments,
+/// both frames, the census of the speed; the coefficient verdict, the measure
+/// and law flags, the point count identity and the presence of the measure;
+/// the law integral replaced by rate * speed on a constrained boundary
+/// (exactly +0.0 otherwise); the summed measure and law totals.
+std::shared_ptr<const InterfaceStageData> samplingData()
+{
+    using Q = interfaces::SnapshotFrameQuantity;
+    using K = interfaces::SampleMomentKind;
+    constexpr auto subset = interfaces::SnapshotFrameKind::BoundarySubset;
+    constexpr auto exterior = interfaces::SnapshotFrameKind::ExteriorBoundary;
+    InterfaceStageData data{
+        .field_slot = "w",
+        .law_group_coefficients = {0u},
+        .law_output_count = 1u,
+        .moments = {{{subset, interfaces::frameQuantity(Q::ConormalComponent), K::Integral}, "{}speed_integral",
+                     "{}mean_speed"},
+                    {{subset, interfaces::frameQuantity(Q::Point), K::Integral}, "{}position_integral",
+                     "{}mean_position"},
+                    {{subset, interfaces::lawOutput(0), K::Integral}, "{}law_integral", ""},
+                    {{exterior, interfaces::lawOutput(0), K::Integral}, "{}exterior_law_integral", ""}},
+        .frames = {{{"{}points", "{}measure"}, {"{}exterior_points", "{}exterior_measure"}}},
+        .census_quantity = interfaces::frameQuantity(Q::ConormalComponent),
+        .census_frame = subset,
+        .census_above = "{}above",
+        .census_below = "{}below",
+        .census_remainder = "{}rest",
+        .census_label = "{}label",
+        .coefficients_admissible = "{}admissible",
+        .boundary_flags = {{.name = "{}admissible", .positive = true},
+                           {.name = "{}measure", .nonnegative = true},
+                           {.name = "{}law_integral"}},
+        .boundary_checks = {ChannelIdentity{.rule = Rule::IntegerSum,
+                                            .operands = {"{}points", "{}above", "{}below", "{}rest"}},
+                            ChannelIdentity{.rule = Rule::PresentIffPositive,
+                                            .operands = {"{}points"},
+                                            .terms = {ChannelTerm{.factors = {valueOf("{}measure")}}}}},
+        .boundary_derives = {ChannelDeclaration{
+            .name = "{}law_integral",
+            .identity = {.rule = Rule::LinearCombination,
+                         .terms = {ChannelTerm{.factors = {valueOf("{}declared.rate"), valueOf("{}speed_integral")}}},
+                         .when = "{}declared.constrained",
+                         .replaces = true}}},
+        .totals = {ChannelDeclaration{.name = "stage_measure",
+                                      .identity = {.rule = Rule::SumOverInstances,
+                                                   .input = "boundary_rows",
+                                                   .terms = {ChannelTerm{.factors = {valueOf("{}measure")}}}}},
+                   ChannelDeclaration{.name = "stage_law_total",
+                                      .identity = {.rule = Rule::SumOverInstances,
+                                                   .input = "boundary_rows",
+                                                   .terms = {ChannelTerm{.factors = {valueOf("{}law_integral")}}}}}},
+        .total_flags = {{.name = "stage_measure"}, {.name = "stage_law_total"}},
+        .identity_factor = 512.0,
+    };
+    data.texts.group_coefficients = "group coefficients";
+    data.texts.boundary_coefficients = "boundary coefficients";
+    data.texts.samples.missing_field = "missing field";
+    data.texts.invalid_values = "invalid values";
+    data.texts.nonfinite_totals = "nonfinite totals";
+    data.texts.preparation_phase = "preparation";
+    data.texts.groups_differ = "groups differ";
+    data.texts.provenance_incomplete = "provenance incomplete";
+    data.texts.clocks_differ = "clocks differ";
+    data.texts.state_sizes_differ = "state sizes differ";
+    data.texts.context_missing = "context missing";
+    return std::make_shared<const InterfaceStageData>(std::move(data));
+}
+
+/// A group of interface @p interface_marker on its boundaries @p boundary (constrained, rate 0.25) and
+/// @p other (evaluated, no rate), ascending: gain 2, the test's point law.
+FunctionalGroupDeclaration samplingDeclaration(int interface_marker, int boundary, int other)
+{
+    return FunctionalGroupDeclaration{
+        .interface = {.domain_id = "region", .interface_marker = interface_marker},
+        .active_side = Side::Negative,
+        .fields = {FieldSlot{.name = "w"}},
+        .coefficients = {params::Value{2.0}, std::nullopt},
+        .boundaries = {GroupBoundaryDeclaration{.marker = boundary,
+                                                .tags = kEvaluated | kConstrained,
+                                                .coefficients = {params::Value{1.0}, params::Value{0.25}},
+                                                .point_law = &gainLaw},
+                       GroupBoundaryDeclaration{.marker = other,
+                                                .tags = kEvaluated,
+                                                .coefficients = {params::Value{2.0}, std::nullopt},
+                                                .point_law = &gainLaw}},
+        .catalogue = groupCatalogue(),
+        .stage_catalogue = samplingCatalogue(),
+        .stage_evaluation = samplingData(),
+    };
+}
+
+/// A constant field (0.25, 0.125, 0), with a component along each test boundary.
+interfaces::SnapshotVectorEvaluator constantField()
+{
+    interfaces::SnapshotVectorEvaluator field;
+    field.value = [](GlobalIndex, const std::array<Real, 3>&, const geometry::CutQuadratureProvenance&) {
+        return std::array<Real, 3>{{0.25, 0.125, 0.0}};
+    };
+    return field;
+}
+
+/// Runs @p check on the vertical cut of one quadrilateral and the cut y = 1/2 of the reference triangle, each
+/// meeting its boundary @p boundary.
+template <class Check>
+void forQuadAndSimplexSnapshots(int interface_marker, int boundary, const Check& check)
+{
+    {
+        SCOPED_TRACE("Quad4");
+        const quad_cut::SingleQuadBoundaryMesh mesh(boundary);
+        check(*quad_cut::verticalCutSnapshot(mesh, interface_marker, boundary));
+    }
+    {
+        SCOPED_TRACE("Triangle3");
+        const quad_cut::SingleQuadBoundaryMesh mesh(
+            boundary, 0, 1, 0, true, ElementType::Triangle3,
+            std::vector<std::array<Real, 3>>{{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}},
+            /*expose_opposite_face=*/true);
+        check(*quad_cut::triangleCutSnapshot(mesh, interface_marker, boundary, {{-0.5, -0.5, 0.5}}));
+    }
+}
+
+template <class T>
+const T& held(const std::vector<RecordValue>& row, std::size_t position)
+{
+    return std::get<T>(row.at(position));
+}
+
+std::uint64_t bitsOf(Real x)
+{
+    return std::bit_cast<std::uint64_t>(x);
+}
+
+// The local step of the stage evaluation on a quadrilateral and on a
+// triangle: the stage boundaries' samples (interfaces::sampleSnapshot with
+// the declared moments, census and point law, the law reading the group's
+// gain, then the boundary's coefficients) become the rows' sums, counts and
+// measures bit for bit; the means and labels are the finalised samples', an
+// Always mean zero where the frame has no measure; the law integral is
+// replaced by rate * speed on the constrained boundary and by exactly +0.0
+// on the other; the totals are the rows' sums from +0.0 in row order.
+TEST(AcceptedInterfaceRecords, AStageBlockIsSampledAndFinalisedByItsStageData)
+{
+    constexpr int interface_marker = 131;
+    constexpr int boundary = 13;
+    constexpr int other = 17;
+    forQuadAndSimplexSnapshots(interface_marker, boundary, [&](const interfaces::LevelSetGeometrySnapshot& snapshot) {
+        const auto declaration = samplingDeclaration(interface_marker, boundary, other);
+        const auto field = constantField();
+        const auto stage = sampleInterfaceStage(snapshot, declaration, field);
+
+        // The same samples, through the sampler directly.
+        interfaces::SnapshotSampleSpec spec;
+        spec.active_side = Side::Negative;
+        spec.markers = {{.marker = boundary, .tags = kEvaluated | kConstrained, .coefficients = {2.0, 1.0, 0.25}},
+                        {.marker = other, .tags = kEvaluated, .coefficients = {2.0, 2.0, 0.0}}};
+        spec.field = &field;
+        for (const auto& moment : declaration.stage_evaluation->moments) {
+            spec.moments.push_back(moment.moment);
+        }
+        spec.census_quantity = declaration.stage_evaluation->census_quantity;
+        spec.law = &gainLaw;
+        spec.law_output_count = 1u;
+        const auto samples = interfaces::sampleSnapshot(snapshot, spec);
+        const auto summary = interfaces::finalizeSnapshotSamples(samples);
+
+        ASSERT_EQ(stage.boundaries.size(), 2u);
+        enum : std::size_t {
+            points = 0, above, below, rest, measure, exterior_points, exterior_measure, speed_integral, mean_speed,
+            position_integral, mean_position, law_integral, exterior_law_integral, label
+        };
+        for (std::size_t i = 0; i < 2u; ++i) {
+            SCOPED_TRACE(i);
+            const auto& row = stage.boundaries[i].values;
+            const auto& sampled = samples.markers[i];
+            EXPECT_EQ(stage.boundaries[i].marker, sampled.marker);
+            EXPECT_EQ(held<std::uint64_t>(row, points), sampled.point_counts[0]);
+            EXPECT_EQ(held<std::uint64_t>(row, above), sampled.census_above);
+            EXPECT_EQ(held<std::uint64_t>(row, below), sampled.census_below);
+            EXPECT_EQ(held<std::uint64_t>(row, rest),
+                      sampled.point_counts[0] - sampled.census_above - sampled.census_below);
+            EXPECT_EQ(bitsOf(held<Real>(row, measure)), bitsOf(sampled.measures[0]));
+            EXPECT_EQ(held<std::uint64_t>(row, exterior_points), sampled.point_counts[1]);
+            EXPECT_EQ(bitsOf(held<Real>(row, exterior_measure)), bitsOf(sampled.measures[1]));
+            EXPECT_EQ(bitsOf(held<Real>(row, speed_integral)), bitsOf(sampled.sums[0]));
+            EXPECT_EQ(held<std::vector<Real>>(row, position_integral),
+                      (std::vector<Real>{sampled.sums[1], sampled.sums[2], sampled.sums[3]}));
+            EXPECT_EQ(bitsOf(held<Real>(row, exterior_law_integral)), bitsOf(sampled.sums[5]));
+            EXPECT_EQ(held<std::uint64_t>(row, label), static_cast<std::uint64_t>(summary.markers[i].census));
+            const auto& means = summary.markers[i].means;
+            if (means[0].has_value()) {
+                EXPECT_EQ(bitsOf(held<Real>(row, mean_speed)), bitsOf(*means[0]));
+            } else {
+                EXPECT_TRUE(std::holds_alternative<std::monostate>(row.at(mean_speed)));
+            }
+            EXPECT_EQ(held<std::vector<Real>>(row, mean_position),
+                      (std::vector<Real>{means[1].value_or(0.0), means[2].value_or(0.0), means[3].value_or(0.0)}));
+        }
+        // The boundary meets the interface, moving, with measure; the other boundary has no sample.
+        EXPECT_GT(held<Real>(stage.boundaries[0].values, measure), 0.0);
+        EXPECT_NE(held<Real>(stage.boundaries[0].values, speed_integral), 0.0);
+        EXPECT_NE(held<std::uint64_t>(stage.boundaries[0].values, label),
+                  static_cast<std::uint64_t>(interfaces::SignCensus::Absent));
+        EXPECT_EQ(held<std::uint64_t>(stage.boundaries[1].values, points), 0u);
+        EXPECT_EQ(held<std::uint64_t>(stage.boundaries[1].values, label),
+                  static_cast<std::uint64_t>(interfaces::SignCensus::Absent));
+        // The law integral: rate * speed (1 * 0.25 * speed) on the constrained boundary, +0.0 on the other.
+        const auto& constrained = stage.boundaries[0].values;
+        EXPECT_EQ(bitsOf(held<Real>(constrained, law_integral)),
+                  bitsOf((1.0 * 0.25) * held<Real>(constrained, speed_integral)));
+        EXPECT_NE(bitsOf(held<Real>(constrained, law_integral)), bitsOf(samples.markers[0].sums[4]))
+            << "the sampled law integral, 2 * speed, is replaced";
+        EXPECT_EQ(bitsOf(held<Real>(stage.boundaries[1].values, law_integral)), bitsOf(0.0));
+        // The totals.
+        EXPECT_EQ(bitsOf(held<Real>(stage.values, 0)),
+                  bitsOf((0.0 + held<Real>(constrained, measure)) + held<Real>(stage.boundaries[1].values, measure)));
+        EXPECT_EQ(bitsOf(held<Real>(stage.values, 1)), bitsOf((0.0 + held<Real>(constrained, law_integral)) + 0.0));
+
+        // Finalising the finalised block again keeps it: the derive replaces its own value.
+        auto again = stage;
+        finalizeInterfaceStage(again, declaration);
+        EXPECT_EQ(again.values, stage.values);
+        EXPECT_EQ(again.boundaries[0].values, stage.boundaries[0].values);
+        EXPECT_EQ(again.boundaries[1].values, stage.boundaries[1].values);
+    });
+}
+
+// The local step refuses, each with its text and std::invalid_argument: the
+// law's group coefficient, then a stage boundary's coefficients, not
+// admissible; the sampler's own refusals.  The finalisation refuses a failing
+// flag or row without its own text with the invalid-values text, and a
+// non-finite total with its own.  A group without stage data, or whose stage
+// boundaries do not share one point law, is a defect.
+TEST(AcceptedInterfaceRecords, AStageBlockRefusesInadmissibleCoefficientsAndValues)
+{
+    constexpr int interface_marker = 131;
+    constexpr int boundary = 13;
+    constexpr int other = 17;
+    const quad_cut::SingleQuadBoundaryMesh mesh(boundary);
+    const auto snapshot = quad_cut::verticalCutSnapshot(mesh, interface_marker, boundary);
+    ASSERT_TRUE(snapshot);
+    const auto field = constantField();
+    const auto text = [&](const FunctionalGroupDeclaration& declaration,
+                          const interfaces::SnapshotVectorEvaluator& evaluator) -> std::string {
+        try {
+            (void)sampleInterfaceStage(*snapshot, declaration, evaluator);
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+        return "accepted";
+    };
+    const auto valid = samplingDeclaration(interface_marker, boundary, other);
+    EXPECT_EQ(text(valid, field), "accepted");
+    auto negative_gain = valid;
+    negative_gain.coefficients[0] = params::Value{-1.0};
+    negative_gain.boundaries[0].coefficients[1] = std::nullopt;
+    EXPECT_EQ(text(negative_gain, field), "group coefficients") << "the group's coefficient first";
+    auto missing_rate = valid;
+    missing_rate.boundaries[0].coefficients[1] = std::nullopt;
+    EXPECT_EQ(text(missing_rate, field), "boundary coefficients");
+    auto unconstrained_rate = valid;
+    unconstrained_rate.boundaries[1].coefficients[1] = params::Value{0.5};
+    EXPECT_EQ(text(unconstrained_rate, field), "boundary coefficients");
+    EXPECT_EQ(text(valid, interfaces::SnapshotVectorEvaluator{}), "missing field");
+    auto two_laws = valid;
+    two_laws.boundaries[1].point_law = nullptr;
+    EXPECT_THROW((void)sampleInterfaceStage(*snapshot, two_laws, field), std::invalid_argument);
+    auto without_data = valid;
+    without_data.stage_evaluation = nullptr;
+    EXPECT_THROW((void)sampleInterfaceStage(*snapshot, without_data, field), std::invalid_argument);
+
+    const auto stage = sampleInterfaceStage(*snapshot, valid, field);
+    const auto finalised = [&](AcceptedInterfaceStage block) -> std::string {
+        try {
+            finalizeInterfaceStage(block, valid);
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+        return "accepted";
+    };
+    EXPECT_EQ(finalised(stage), "accepted");
+    auto negative_measure = stage;
+    negative_measure.boundaries[0].values[4] = RecordValue{Real{-1.0}};
+    EXPECT_EQ(finalised(negative_measure), "invalid values");
+    auto counts_off = stage;
+    counts_off.boundaries[0].values[3] = RecordValue{std::uint64_t{7u}};
+    EXPECT_EQ(finalised(counts_off), "invalid values");
+    auto undeclared = stage;
+    undeclared.boundaries[1].marker = 23;
+    EXPECT_EQ(finalised(undeclared), "invalid values") << "a row without its declared boundary is not admissible";
+    auto huge = stage;
+    for (auto& row : huge.boundaries) {
+        row.values[0] = RecordValue{std::uint64_t{1u}};
+        row.values[1] = RecordValue{std::uint64_t{1u}};
+        row.values[2] = RecordValue{std::uint64_t{0u}};
+        row.values[3] = RecordValue{std::uint64_t{0u}};
+        row.values[4] = RecordValue{std::numeric_limits<Real>::max()};
+    }
+    EXPECT_EQ(finalised(huge), "nonfinite totals");
+}
+
+// The collective stage evaluation at one rank: no group with a stage boundary
+// gives empty lists; a level without a complete provenance and a system
+// without a cut integration context are refused with their texts, on every
+// rank (std::runtime_error).
+TEST(AcceptedInterfaceRecords, TheStageEvaluationAgreesItsInputsBeforeAnyGeometry)
+{
+    GroupSystem s;
+    s.setup();
+    const auto with_stage = samplingDeclaration(41, 13, 17);
+    auto without_stage = with_stage;
+    for (auto& b : without_stage.boundaries) {
+        b.tags = 0u;
+    }
+    const std::vector<Real> state(static_cast<std::size_t>(s.system->dofHandler().getNumDofs()), 0.0);
+    const auto run = [&](std::span<const FunctionalGroupDeclaration> declarations,
+                         const systems::OperatorStageMeasurementMetadata& level, std::uint64_t previous)
+        -> std::string {
+        const std::vector<timestepping::AttemptStageState> points{{.level = level, .state = state}};
+        try {
+            const auto lists =
+                evaluateAcceptedInterfaceStages(*s.system, declarations, points, nullptr, 0.05, previous, 5u);
+            return "lists " + std::to_string(lists.size());
+        } catch (const std::runtime_error& error) {
+            return error.what();
+        }
+    };
+    const auto endpoint = timestepping::endpointTimeLevel(Real{0.1});
+    const std::array<FunctionalGroupDeclaration, 1> unstaged{without_stage};
+    EXPECT_EQ(run(unstaged, endpoint, 3u), "lists 1");
+    const std::array<FunctionalGroupDeclaration, 1> staged{with_stage};
+    EXPECT_EQ(run(staged, endpoint, 0u), "provenance incomplete");
+    auto no_fraction = endpoint;
+    no_fraction.stage_fraction = 0.0;
+    EXPECT_EQ(run(staged, no_fraction, 3u), "provenance incomplete");
+    EXPECT_EQ(run(staged, endpoint, 3u), "context missing");
 }
 
 TEST(AcceptedInterfaceRecords, WorkDeclarationsKeepOneOwnerEach)

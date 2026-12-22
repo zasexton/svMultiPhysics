@@ -375,7 +375,7 @@ std::string rowLabel(const ChannelIdentity& row)
 
 bool deriveIdentity(const ChannelIdentity& identity) noexcept
 {
-    return identity.rule == IdentityRule::LinearCombination &&
+    return (identity.rule == IdentityRule::LinearCombination || identity.rule == IdentityRule::SumOverInstances) &&
            identity.tolerance.kind == ToleranceKind::None;
 }
 
@@ -543,6 +543,9 @@ void requireCheckRow(const ChannelIdentity& row)
     if (row.separate_run && row.components == 0u) {
         declarationDefect(label, "runs alone without components");
     }
+    if (row.replaces) {
+        declarationDefect(label, "replaces a value as a check row");
+    }
     requireVocabularyShape(row, label, row.components > 0u);
 }
 
@@ -563,6 +566,9 @@ void requireChannelDeclaration(const ChannelDeclaration& channel)
     if (!identity.operands.empty() || identity.terms.empty() || identity.components != 0u ||
         !identity.failure.empty() || identity.separate_run) {
         declarationDefect(channel.name, "declares a derive other than terms of scalar reads");
+    }
+    if ((identity.rule == IdentityRule::SumOverInstances) == identity.input.empty()) {
+        declarationDefect(channel.name, "declares a sum over instances without its list, or a list without one");
     }
     requireVocabularyShape(identity, channel.name, false);
 }
@@ -961,11 +967,21 @@ void deriveChannels(std::span<const ChannelDeclaration> channels,
         const ReadScope scope{.values = &values, .instance = instance};
         const std::string name = instance.has_value() ? RecordValues::instanceText(channel.name, *instance)
                                                       : channel.name;
-        if (values.find(name) != nullptr) {
-            declarationDefect(name, "is derived, and the table already holds it");
+        if ((values.find(name) != nullptr) != channel.identity.replaces) {
+            declarationDefect(name, channel.identity.replaces ? "replaces a value the table does not hold"
+                                                              : "is derived, and the table already holds it");
         }
         if (!rowActive(channel.identity, scope)) {
             values.set(name, Real{0.0});
+            return;
+        }
+        if (channel.identity.rule == IdentityRule::SumOverInstances) {
+            const auto sum = sumOverInstances(channel.identity, scope);
+            if (sum.has_value()) {
+                values.set(name, *sum);
+            } else {
+                values.setAbsent(name);
+            }
             return;
         }
         const auto terms = evaluateTerms(channel.identity.terms, scope);
@@ -1718,7 +1734,7 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
                 (!combination && (!identity.terms.empty() || !identity.signs.empty())) ||
                 identity.tolerance != ChannelTolerance{} || identity.components != 0u ||
                 !identity.failure.empty() || !identity.when.empty() || !identity.when_not.empty() ||
-                identity.separate_run) {
+                identity.separate_run || identity.replaces) {
                 throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
                                             "' declares a member the ledger does not evaluate.");
             }

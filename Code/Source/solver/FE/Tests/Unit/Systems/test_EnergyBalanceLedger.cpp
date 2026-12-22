@@ -2613,6 +2613,80 @@ TEST(ChannelVocabulary, DerivesRunOncePerInstanceOrOnce)
     EXPECT_THROW(systems::deriveChannels(derives, values, instances), std::invalid_argument);
 }
 
+// A derive that replaces overwrites the value of its name, which the checks
+// read before it; any other derive refuses a name the table holds, and one
+// that replaces refuses a name the table does not hold.  A selected-off
+// derive that replaces writes exactly +0.0.
+TEST(ChannelVocabulary, ADeriveThatReplacesOverwritesTheValueOfItsName)
+{
+    auto replacing = derived("{}y", {termOf({valueOf("{}x")}, {valueOf("scale")})});
+    replacing.identity.replaces = true;
+    replacing.identity.when = "{}on";
+    RecordValues values;
+    values.set("scale", 4.0).set("a.x", 3.0).set("a.y", 99.0).set("a.on", true);
+    values.set("b.x", 5.0).set("b.y", -1.0).set("b.on", false);
+    const std::vector<std::string_view> instances{"a.", "b."};
+    systems::deriveChannels(std::span(&replacing, 1u), values, instances);
+    EXPECT_EQ(values.real("a.y"), std::optional<Real>(0.75));
+    const auto off = values.real("b.y");
+    ASSERT_TRUE(off.has_value());
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(*off), std::bit_cast<std::uint64_t>(Real{0.0})) << "exactly +0.0";
+    // Replacing again is replacing the derived values.
+    systems::deriveChannels(std::span(&replacing, 1u), values, instances);
+    EXPECT_EQ(values.real("a.y"), std::optional<Real>(0.75));
+    RecordValues missing;
+    missing.set("scale", 4.0).set("a.x", 3.0).set("a.on", true).set("b.x", 5.0).set("b.y", 1.0).set("b.on", true);
+    EXPECT_THROW(systems::deriveChannels(std::span(&replacing, 1u), missing, instances), std::invalid_argument)
+        << "nothing to replace";
+    // A check row does not replace, and neither does an energy channel.
+    ChannelIdentity row{.rule = Rule::LinearCombination, .operands = {"a.y"}, .terms = {termOf({valueOf("a.x")})},
+                        .tolerance = {.kind = Tolerance::Exact}};
+    row.replaces = true;
+    EXPECT_THROW((void)systems::firstChannelCheckFailure({}, std::vector<ChannelIdentity>{row}, values, kCallText),
+                 std::invalid_argument);
+    using Channels = std::array<std::vector<ChannelDeclaration>, 4>;
+    EXPECT_THROW((void)EnergyBalanceCatalogue("test energy",
+                                              Channels{{{{.name = "kinetic"}},
+                                                        {},
+                                                        {},
+                                                        {{.name = "n", .identity = ChannelIdentity{.replaces = true}}}}}),
+                 std::invalid_argument);
+}
+
+// A sum over instances derives its table channel: +0.0, then each instance's
+// terms in list order (as its check row expects); an absent term makes it
+// absent, and no instance gives +0.0.  It needs its name list, and a
+// combination names none.
+TEST(ChannelVocabulary, ASumOverInstancesDerivesItsTableChannel)
+{
+    ChannelDeclaration sum{.name = "total",
+                           .identity = {.rule = Rule::SumOverInstances,
+                                        .input = "rows",
+                                        .terms = {termOf({valueOf("{}x")})}}};
+    RecordValues values;
+    values.set("a.x", 0.1).set("b.x", 0.2).set("c.x", -0.0);
+    values.setNames("rows", {"a.", "b.", "c."});
+    systems::deriveChannels(std::span(&sum, 1u), values);
+    EXPECT_EQ(values.real("total"), std::optional<Real>(((0.0 + 0.1) + 0.2) + -0.0));
+    RecordValues empty_list;
+    empty_list.setNames("rows", {});
+    systems::deriveChannels(std::span(&sum, 1u), empty_list);
+    const auto zero = empty_list.real("total");
+    ASSERT_TRUE(zero.has_value());
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(*zero), std::bit_cast<std::uint64_t>(Real{0.0}));
+    RecordValues absent;
+    absent.set("a.x", 1.0).setAbsent("b.x");
+    absent.setNames("rows", {"a.", "b."});
+    systems::deriveChannels(std::span(&sum, 1u), absent);
+    EXPECT_EQ(absent.real("total"), std::nullopt);
+    auto without_list = sum;
+    without_list.identity.input.clear();
+    EXPECT_THROW(systems::deriveChannels(std::span(&without_list, 1u), values), std::invalid_argument);
+    auto combination_with_list = derived("other", {termOf({valueOf("a.x")})});
+    combination_with_list.identity.input = "rows";
+    EXPECT_THROW(systems::deriveChannels(std::span(&combination_with_list, 1u), values), std::invalid_argument);
+}
+
 TEST(ChannelVocabulary, NewRulesRefuseShapesTheyDoNotTake)
 {
     const ChannelTolerance agree{.kind = Tolerance::Agree, .factor = 1024.0};
