@@ -1345,6 +1345,104 @@ void readChannels(const RecordCatalogue& reader,
     }
 }
 
+namespace {
+
+bool entryPresent(const std::optional<Real>& entry) noexcept
+{
+    return entry.has_value();
+}
+
+bool entryPresent(const RecordValue& entry) noexcept
+{
+    return !std::holds_alternative<std::monostate>(entry);
+}
+
+void appendEntryWords(CanonicalWords& words, const ChannelDeclaration& /*channel*/, const std::optional<Real>& entry)
+{
+    appendCanonicalReal(words, *entry);
+}
+
+/// A record value's words: its kind, then its contents; a real array holds
+/// the channel's components and every other value one.
+void appendEntryWords(CanonicalWords& words, const ChannelDeclaration& channel, const RecordValue& entry)
+{
+    const auto* array = std::get_if<std::vector<Real>>(&entry);
+    const std::size_t components = array != nullptr ? array->size() : 1u;
+    if (components != channel.components) {
+        valueDefect(channel.name, "holds " + std::to_string(components) + " components where its channel declares " +
+                                      std::to_string(channel.components));
+    }
+    appendCanonicalWord(words, static_cast<std::uint64_t>(entry.index()));
+    std::visit(
+        [&words](const auto& held) {
+            using T = std::decay_t<decltype(held)>;
+            if constexpr (std::is_same_v<T, Real>) {
+                appendCanonicalReal(words, held);
+            } else if constexpr (std::is_same_v<T, std::int64_t>) {
+                appendCanonicalSignExtended(words, held);
+            } else if constexpr (std::is_same_v<T, std::uint64_t>) {
+                appendCanonicalWord(words, held);
+            } else if constexpr (std::is_same_v<T, bool>) {
+                appendCanonicalBool(words, held);
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                appendCanonicalString(words, held);
+            } else if constexpr (std::is_same_v<T, std::vector<Real>>) {
+                appendCanonicalSequence(words, held, [](CanonicalWords& out, Real x) { appendCanonicalReal(out, x); });
+            } else if constexpr (std::is_same_v<T, std::vector<std::pair<std::string, Real>>>) {
+                appendCanonicalSequence(words, held, [](CanonicalWords& out, const std::pair<std::string, Real>& x) {
+                    appendCanonicalString(out, x.first);
+                    appendCanonicalReal(out, x.second);
+                });
+            }
+        },
+        entry);
+}
+
+/// The zero an absent entry of a Fixed row writes.
+std::optional<Real> fixedZero(const ChannelDeclaration& /*channel*/, const std::optional<Real>& /*entry*/)
+{
+    return Real{0.0};
+}
+
+RecordValue fixedZero(const ChannelDeclaration& channel, const RecordValue& /*entry*/)
+{
+    return channel.components == 1u ? RecordValue(Real{0.0}) : RecordValue(std::vector<Real>(channel.components, 0.0));
+}
+
+/// The one body of both appendCatalogueRowWords entries: per channel of the
+/// row, an Always entry's words; for any other channel a presence word, then
+/// the entry's words when present, or the words of a zero (Fixed).
+template <class Entry>
+void appendRowWordsOf(CanonicalWords& words,
+                      const RecordCatalogue& catalogue,
+                      std::span<const ChannelDeclaration* const> channels,
+                      std::span<const Entry> row)
+{
+    if (row.size() != channels.size()) {
+        rowSizeDefect(catalogue.subject, row.size(), channels.size());
+    }
+    for (std::size_t j = 0; j < row.size(); ++j) {
+        const auto& channel = *channels[j];
+        const Entry& entry = row[j];
+        const bool present = entryPresent(entry);
+        if (channel.presence == ChannelPresence::Always) {
+            if (!present) {
+                valueDefect(channel.name, "is absent, and its channel is always present");
+            }
+            appendEntryWords(words, channel, entry);
+            continue;
+        }
+        appendCanonicalBool(words, present);
+        if (present) {
+            appendEntryWords(words, channel, entry);
+        } else if (catalogue.optional_words == OptionalWordForm::Fixed) {
+            appendEntryWords(words, channel, fixedZero(channel, entry));
+        }
+    }
+}
+
+} // namespace
+
 void appendCatalogueRowWords(CanonicalWords& words,
                              const RecordCatalogue& catalogue,
                              std::span<const std::optional<Real>> row)
@@ -1352,27 +1450,15 @@ void appendCatalogueRowWords(CanonicalWords& words,
     if (row.size() != catalogue.channels.size()) {
         rowSizeDefect(catalogue.subject, row.size(), catalogue.channels.size());
     }
+    std::vector<const ChannelDeclaration*> channels;
+    channels.reserve(catalogue.channels.size());
     for (const auto& channel : catalogue.channels) {
         if (channel.components != 1u) {
             declarationDefect(channel.name, "is written as one word and declares more than one component");
         }
+        channels.push_back(&channel);
     }
-    for (std::size_t j = 0; j < row.size(); ++j) {
-        const auto& channel = catalogue.channels[j];
-        const std::optional<Real>& entry = row[j];
-        if (channel.presence == ChannelPresence::Always) {
-            if (!entry.has_value()) {
-                valueDefect(channel.name, "is absent, and its channel is always present");
-            }
-            appendCanonicalReal(words, *entry);
-        } else if (catalogue.optional_words == OptionalWordForm::Fixed) {
-            appendCanonicalFixedOptional(words, entry, 0.0);
-        } else {
-            (void)appendCanonicalOptional(words, entry, [](CanonicalWords& out, Real value) {
-                appendCanonicalReal(out, value);
-            });
-        }
-    }
+    appendRowWordsOf(words, catalogue, std::span<const ChannelDeclaration* const>(channels), row);
 }
 
 // ---------------------------------------------------------------------------
@@ -1409,25 +1495,25 @@ std::string rowEntryName(const ChannelDeclaration& channel, std::string_view pre
     return name;
 }
 
-const params::Spec* specKeyed(std::span<const params::Spec> specs, std::string_view key) noexcept
+} // namespace
+
+std::optional<std::size_t> coefficientSpecIndex(std::span<const params::Spec> specs, std::string_view key) noexcept
 {
-    for (const auto& spec : specs) {
-        if (spec.key == key) {
-            return &spec;
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        if (specs[i].key == key) {
+            return i;
         }
     }
-    return nullptr;
+    return std::nullopt;
 }
-
-} // namespace
 
 std::optional<params::Spec> effectiveSpec(std::span<const params::Spec> specs,
                                           std::span<const ConditionalSpec> conditions,
                                           std::string_view key,
                                           std::uint32_t word)
 {
-    const params::Spec* base = specKeyed(specs, key);
-    if (base == nullptr) {
+    const auto base = coefficientSpecIndex(specs, key);
+    if (!base.has_value()) {
         throw std::invalid_argument("The record catalogue declares no coefficient '" + std::string(key) + "'.");
     }
     for (const auto& condition : conditions) {
@@ -1435,7 +1521,7 @@ std::optional<params::Spec> effectiveSpec(std::span<const params::Spec> specs,
             return condition.spec;
         }
     }
-    return *base;
+    return specs[*base];
 }
 
 std::optional<std::size_t> firstInadmissibleCoefficient(std::span<const params::Spec> specs,
@@ -1588,6 +1674,15 @@ bool catalogueRowsEqualForReplay(const RecordCatalogue& catalogue,
     return true;
 }
 
+void appendCatalogueRowWords(CanonicalWords& words,
+                             const RecordCatalogue& catalogue,
+                             std::span<const RecordValue> row,
+                             bool instance_row)
+{
+    const auto channels = rowChannels(catalogue, instance_row);
+    appendRowWordsOf(words, catalogue, std::span<const ChannelDeclaration* const>(channels), row);
+}
+
 namespace {
 
 /// The number of check rows the steps of @p catalogue read, refused when it
@@ -1639,7 +1734,8 @@ std::vector<std::vector<ChannelDeclaration>> gatherCheckStepFlags(const RecordCa
 
 std::optional<std::string_view> firstCatalogueCheckFailure(const RecordCatalogue& catalogue,
                                                            std::span<const std::vector<ChannelDeclaration>> step_flags,
-                                                           const RecordValues& values)
+                                                           const RecordValues& values,
+                                                           std::optional<std::size_t> step_count)
 {
     const auto& steps = catalogue.check_steps;
     if (step_flags.size() != steps.size()) {
@@ -1647,13 +1743,18 @@ std::optional<std::string_view> firstCatalogueCheckFailure(const RecordCatalogue
                                     std::to_string(step_flags.size()) + " steps of " + std::to_string(steps.size()) +
                                     ".");
     }
+    const std::size_t run = step_count.value_or(steps.size());
+    if (run > steps.size()) {
+        throw std::invalid_argument(sentence(catalogue.subject) + " checks are run for " + std::to_string(run) +
+                                    " steps of " + std::to_string(steps.size()) + ".");
+    }
     for (std::size_t s = 0; s < steps.size(); ++s) {
         if (step_flags[s].size() != steps[s].flags.size()) {
             throw std::invalid_argument(sentence(catalogue.subject) + " check step " + std::to_string(s) +
                                         " was gathered with " + std::to_string(step_flags[s].size()) + " flags of " +
                                         std::to_string(steps[s].flags.size()) + ".");
         }
-        if (!steps[s].instances.empty() && values.findNames(steps[s].instances) == nullptr) {
+        if (s < run && !steps[s].instances.empty() && values.findNames(steps[s].instances) == nullptr) {
             throw std::invalid_argument(sentence(catalogue.subject) + " check step " + std::to_string(s) +
                                         " reads the name list '" + steps[s].instances +
                                         "', which the table does not hold.");
@@ -1662,7 +1763,7 @@ std::optional<std::string_view> firstCatalogueCheckFailure(const RecordCatalogue
     requireStepRows(catalogue);
     const std::span<const ChannelIdentity> checks(catalogue.checks);
     std::size_t offset = 0;
-    for (std::size_t s = 0; s < steps.size(); ++s) {
+    for (std::size_t s = 0; s < run; ++s) {
         const auto& step = steps[s];
         const auto rows = checks.subspan(offset, step.rows);
         offset += step.rows;

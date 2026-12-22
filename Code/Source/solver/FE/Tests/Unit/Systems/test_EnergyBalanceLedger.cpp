@@ -3028,6 +3028,21 @@ TEST(RecordCatalogueAdmission, TheFirstMatchingConditionDecidesTheSpec)
     EXPECT_THROW((void)systems::effectiveSpec(specs, conditions, "unknown", 0u), std::invalid_argument);
 }
 
+// The one lookup of a coefficient's spec by its key: its position, the first
+// of a repeated key, none for an undeclared one.
+TEST(RecordCatalogueAdmission, ACoefficientSpecIsFoundByItsKey)
+{
+    auto specs = boundarySpecs();
+    ASSERT_EQ(specs.size(), 2u);
+    EXPECT_EQ(systems::coefficientSpecIndex(specs, "angle"), std::optional<std::size_t>(0u));
+    EXPECT_EQ(systems::coefficientSpecIndex(specs, "rate"), std::optional<std::size_t>(1u));
+    EXPECT_FALSE(systems::coefficientSpecIndex(specs, "unknown").has_value());
+    EXPECT_FALSE(systems::coefficientSpecIndex({}, "angle").has_value());
+    specs.push_back(params::Spec{.key = "angle", .type = params::ValueType::Int});
+    EXPECT_EQ(systems::coefficientSpecIndex(specs, "angle"), std::optional<std::size_t>(0u));
+    EXPECT_EQ(systems::effectiveSpec(specs, {}, "angle", 0u), specs[0]);
+}
+
 TEST(RecordCatalogueAdmission, TheFirstInadmissibleSlotIsReportedInSpecOrder)
 {
     const auto specs = boundarySpecs();
@@ -3289,6 +3304,44 @@ TEST(RecordCatalogueChecks, CatalogueAndCallDefectsAreRefusedBeforeAnyStep)
     EXPECT_EQ(*systems::firstCatalogueCheckFailure(catalogue, step_flags, values), "x is not finite");
 }
 
+// The leading steps of a catalogue run alone: a later step's failure is not
+// reached, a leading step's is; no count is every step; a count beyond the
+// steps is a defect; only the name lists of the steps that run are needed.
+TEST(RecordCatalogueChecks, TheLeadingStepsRunAloneOnATableOfTheirValues)
+{
+    const auto catalogue = steppedCatalogue();
+    const auto step_flags = systems::gatherCheckStepFlags(catalogue);
+    const auto text = [&](const RecordValues& table, std::optional<std::size_t> steps) {
+        const auto failure = systems::firstCatalogueCheckFailure(catalogue, step_flags, table, steps);
+        return failure.has_value() ? std::string(*failure) : std::string("holds");
+    };
+    // Step 0 holds and step 1 fails.
+    RecordValues values;
+    values.set("x", 1.0).set("z", 1.0).set("a.y", kNaN);
+    values.setNames("rows", {"a."});
+    EXPECT_EQ(text(values, 1u), "holds") << "accepting: the leading step alone";
+    EXPECT_EQ(text(values, 0u), "holds") << "no step runs";
+    EXPECT_EQ(text(values, 2u), "a y is not finite");
+    EXPECT_EQ(text(values, std::nullopt), "a y is not finite") << "no count: every step";
+    // A leading step that fails.
+    values.set("z", 2.0);
+    EXPECT_EQ(text(values, 1u), "z is not x") << "rejecting: the leading step's own row";
+    // A table of the leading step's values alone: no name list.
+    RecordValues leading;
+    leading.set("x", 1.0).set("z", 1.0);
+    EXPECT_EQ(text(leading, 1u), "holds");
+    leading.set("x", kInf);
+    EXPECT_EQ(text(leading, 1u), "x is not finite");
+    EXPECT_THROW((void)text(leading, 2u), std::invalid_argument) << "a step that runs reads a list the table lacks";
+    // A count beyond the catalogue's steps.
+    try {
+        (void)text(values, 3u);
+        ADD_FAILURE() << "three steps of two run";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_STREQ(error.what(), "Test record checks are run for 3 steps of 2.");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The summing and owner reductions of a readout, the words of a catalogue row
 // and the row of reals of the positional-named conversion
@@ -3544,6 +3597,105 @@ TEST(RecordCatalogueRows, RowWordsAreTheHandWrittenFixedAndVariableSequences)
     auto vector_channel = wordsCatalogue(OptionalWordForm::Fixed);
     vector_channel.channels[2].components = 3u;
     EXPECT_THROW(systems::appendCatalogueRowWords(words, vector_channel, row), std::invalid_argument);
+}
+
+// A row of record values: each value's kind, then its contents; a real array
+// of its channel's components; the presence words of a row of reals, an
+// absent Fixed value written as a zero of its channel's components.
+TEST(RecordCatalogueRows, RecordValueRowWordsAreEachKindThenItsContents)
+{
+    using svmp::FE::CanonicalWords;
+    using svmp::FE::OptionalWordForm;
+    namespace fe = svmp::FE;
+    constexpr std::uint64_t kUnsigned = 3u;   // RecordValue's index of std::uint64_t
+    constexpr std::uint64_t kReal = 4u;       // of Real
+    constexpr std::uint64_t kArray = 6u;      // of std::vector<Real>
+    ASSERT_EQ(RecordValue(std::uint64_t{1}).index(), kUnsigned);
+    ASSERT_EQ(RecordValue(Real{1.0}).index(), kReal);
+    ASSERT_EQ(RecordValue(std::vector<Real>{}).index(), kArray);
+    // The table row and the instance row of rowCatalogue.
+    const auto catalogue = rowCatalogue();
+    const std::vector<RecordValue> table{RecordValue(0.25), RecordValue(std::uint64_t{1000000}),
+                                         RecordValue(std::uint64_t{10040642133661320134u})};
+    const std::vector<RecordValue> instance{RecordValue(-0.0), RecordValue(std::vector<Real>{1.0, -2.0, 3.0})};
+    CanonicalWords expected{77u};
+    fe::appendCanonicalWord(expected, kReal);
+    fe::appendCanonicalReal(expected, 0.25);
+    fe::appendCanonicalWord(expected, kUnsigned);
+    fe::appendCanonicalWord(expected, 1000000u);
+    fe::appendCanonicalWord(expected, kUnsigned);
+    fe::appendCanonicalWord(expected, 10040642133661320134u);
+    fe::appendCanonicalWord(expected, kReal);
+    fe::appendCanonicalReal(expected, -0.0);
+    fe::appendCanonicalWord(expected, kArray);
+    fe::appendCanonicalWord(expected, 3u);
+    for (const Real x : {1.0, -2.0, 3.0}) {
+        fe::appendCanonicalReal(expected, x);
+    }
+    CanonicalWords words{77u};
+    systems::appendCatalogueRowWords(words, catalogue, table);
+    systems::appendCatalogueRowWords(words, catalogue, instance, true);
+    EXPECT_EQ(words, expected);
+
+    // Optional array channels: a presence word, then the value (Variable) or
+    // the value or zeros (Fixed).
+    RecordCatalogue optional{
+        .subject = "optional record",
+        .channels = {{.name = "v", .components = 2u, .presence = ChannelPresence::Optional},
+                     {.name = "s", .presence = ChannelPresence::SingleOwner}},
+    };
+    const std::vector<RecordValue> absent{RecordValue{}, RecordValue{}};
+    const std::vector<RecordValue> present{RecordValue(std::vector<Real>{0.5, 1.5}), RecordValue(-1.0)};
+    CanonicalWords variable;
+    systems::appendCatalogueRowWords(variable, optional, absent);
+    systems::appendCatalogueRowWords(variable, optional, present);
+    CanonicalWords variable_expected;
+    fe::appendCanonicalBool(variable_expected, false);
+    fe::appendCanonicalBool(variable_expected, false);
+    fe::appendCanonicalBool(variable_expected, true);
+    fe::appendCanonicalWord(variable_expected, kArray);
+    fe::appendCanonicalWord(variable_expected, 2u);
+    fe::appendCanonicalReal(variable_expected, 0.5);
+    fe::appendCanonicalReal(variable_expected, 1.5);
+    fe::appendCanonicalBool(variable_expected, true);
+    fe::appendCanonicalWord(variable_expected, kReal);
+    fe::appendCanonicalReal(variable_expected, -1.0);
+    EXPECT_EQ(variable, variable_expected);
+    optional.optional_words = OptionalWordForm::Fixed;
+    CanonicalWords fixed;
+    systems::appendCatalogueRowWords(fixed, optional, absent);
+    CanonicalWords fixed_expected;
+    fe::appendCanonicalBool(fixed_expected, false);
+    fe::appendCanonicalWord(fixed_expected, kArray);
+    fe::appendCanonicalWord(fixed_expected, 2u);
+    fe::appendCanonicalReal(fixed_expected, 0.0);
+    fe::appendCanonicalReal(fixed_expected, 0.0);
+    fe::appendCanonicalBool(fixed_expected, false);
+    fe::appendCanonicalWord(fixed_expected, kReal);
+    fe::appendCanonicalReal(fixed_expected, 0.0);
+    EXPECT_EQ(fixed, fixed_expected);
+
+    // Producer defects: an array of another length, a real in an array
+    // channel, an absent Always value, a row of another size.
+    const auto refusal = [&](const std::vector<RecordValue>& row, bool instance_row) {
+        try {
+            CanonicalWords out;
+            systems::appendCatalogueRowWords(out, catalogue, row, instance_row);
+        } catch (const std::logic_error& error) {
+            return std::string(error.what());
+        }
+        return std::string("written");
+    };
+    EXPECT_EQ(refusal({RecordValue(1.0), RecordValue(std::vector<Real>{1.0, 2.0})}, true),
+              "The channel value '{}mean' holds 2 components where its channel declares 3.");
+    EXPECT_EQ(refusal({RecordValue(1.0), RecordValue(1.0)}, true),
+              "The channel value '{}mean' holds 1 components where its channel declares 3.");
+    EXPECT_EQ(refusal({RecordValue(std::vector<Real>{1.0, 2.0}), RecordValue(std::vector<Real>{1.0, 2.0, 3.0})},
+                      true),
+              "The channel value '{}area' holds 2 components where its channel declares 1.");
+    EXPECT_EQ(refusal({RecordValue(0.25), RecordValue{}, RecordValue(std::uint64_t{1})}, false),
+              "The channel value 'count' is absent, and its channel is always present.");
+    EXPECT_EQ(refusal(table, true), "A row of test record holds 3 entries for 2 channels.");
 }
 
 TEST(RecordCatalogueRows, ARowOfRealsRoundTripsByNameAndRefusesOtherTypes)

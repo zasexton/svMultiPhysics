@@ -530,10 +530,16 @@ struct RecordCatalogue {
     bool operator==(const RecordCatalogue&) const = default;
 };
 
+/// The position in @p specs of the spec of coefficient @p key, the first of
+/// that key; std::nullopt when @p specs holds none.
+[[nodiscard]] std::optional<std::size_t> coefficientSpecIndex(std::span<const params::Spec> specs,
+                                                              std::string_view key) noexcept;
+
 /**
  * @brief The effective spec of coefficient @p key for the word @p word:
  *        the first condition of the key that @p word meets, else the base
- *        spec; std::nullopt when the value must be absent.
+ *        spec (coefficientSpecIndex); std::nullopt when the value must be
+ *        absent.
  *
  * Throws std::invalid_argument for a key @p specs does not hold (a catalogue
  * defect).
@@ -649,17 +655,21 @@ template <class Entry>
  * The steps run in order, step s being one firstChannelCheckFailure call
  * over @p step_flags[s], the step's next rows of checks and its failure, for
  * each name of its name list (none: the table's own values; a list without
- * names: the step checks nothing).
+ * names: the step checks nothing).  With @p step_count only the leading
+ * @p step_count steps run (a table that holds the values of those steps
+ * only, for example); std::nullopt runs every step.
  * @p step_flags is gatherCheckStepFlags(@p catalogue).  Throws
  * std::invalid_argument before any step runs for step flags of another shape
- * (a step count, or a step's flag count, that is not the catalogue's) and
- * for a name list the table does not hold.  The returned text views a
+ * (a step count, or a step's flag count, that is not the catalogue's), for a
+ * @p step_count beyond the catalogue's steps and for a name list of a step
+ * that runs which the table does not hold.  The returned text views a
  * string of @p catalogue (a step's failure or a row's own text).
  */
 [[nodiscard]] std::optional<std::string_view> firstCatalogueCheckFailure(
     const RecordCatalogue& catalogue,
     std::span<const std::vector<ChannelDeclaration>> step_flags,
-    const RecordValues& values);
+    const RecordValues& values,
+    std::optional<std::size_t> step_count = std::nullopt);
 
 /**
  * @brief Writes into @p reader_row (one entry per channel of @p reader) the
@@ -707,6 +717,27 @@ void readChannels(const RecordCatalogue& reader,
 void appendCatalogueRowWords(CanonicalWords& words,
                              const RecordCatalogue& catalogue,
                              std::span<const std::optional<Real>> row);
+
+/**
+ * @brief The same for a positional row of record values of @p catalogue: a
+ *        table row, or an instance row with @p instance_row (catalogueRowSize
+ *        entries, in declared order).
+ *
+ * The presence words are those of a row of reals, by the channel's presence
+ * and @p catalogue.optional_words; an absent value of a Fixed row writes a
+ * zero of its channel's components (+0.0, or a real array of zeros).  A value
+ * writes its kind (its index in RecordValue), then its contents: a real, an
+ * integer, a boolean or a text as itself, a real array as its length and its
+ * reals, a list of named reals as its length and each name and real.  A real
+ * array holds as many components as its channel declares, every other value
+ * one.  Throws std::logic_error when @p row does not hold catalogueRowSize
+ * entries, an Always entry is absent or a value holds another number of
+ * components than its channel declares.
+ */
+void appendCatalogueRowWords(CanonicalWords& words,
+                             const RecordCatalogue& catalogue,
+                             std::span<const RecordValue> row,
+                             bool instance_row = false);
 
 /**
  * @brief The declared channels of one energy balance.
