@@ -404,7 +404,7 @@ evaluateAcceptedFreeSurfaceContactStages(
   return stages;
 }
 
-std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
+std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
 captureAcceptedContactStageWallConstraints(
     const svmp::FE::systems::FESystem& system,
     std::span<const svmp::FE::level_set::FunctionalGroupDeclaration>
@@ -412,7 +412,7 @@ captureAcceptedContactStageWallConstraints(
     std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
         accepted_contact_stages)
 {
-  std::vector<svmp::FE::level_set::LevelSetWallContactConstraint> captured;
+  std::vector<svmp::FE::level_set::LevelSetContactCellConstraint> captured;
   const auto comm = svmp::FE::systems::activeCollectiveCommunicator(system);
   const auto* context = system.cutIntegrationContext();
   if (collectiveMinDouble(context != nullptr ? 1.0 : 0.0, comm) != 1.0) {
@@ -495,7 +495,7 @@ captureAcceptedContactStageWallConstraints(
     bool local_parent_ids_valid = true;
     bool local_rules_valid = true;
     std::string local_rule_diagnostic;
-    std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
+    std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
         declaration_constraints;
     forEachOwnedRetainedRule(snapshot, [&](const LevelSetGeometryRuleRecord& record) {
       if (record.role != LevelSetGeometryRuleRole::Contact ||
@@ -512,7 +512,7 @@ captureAcceptedContactStageWallConstraints(
         return;
       }
       try {
-        declaration_constraints.push_back(svmp::FE::level_set::makeAcceptedSnapshotWallConstraint(
+        declaration_constraints.push_back(svmp::FE::level_set::makeAcceptedSnapshotContactConstraint(
             record,
             declaration.interface.interface_marker,
             stage.geometry_revision.snapshot_revision_key));
@@ -532,7 +532,7 @@ captureAcceptedContactStageWallConstraints(
                ? std::string{"."}
                : std::string{": "} + local_rule_diagnostic));
     }
-    declaration_constraints = svmp::FE::level_set::canonicalizeAcceptedWallConstraints(
+    declaration_constraints = svmp::FE::level_set::canonicalizeAcceptedContactConstraints(
         std::move(declaration_constraints),
         comm,
         "Accepted contact-stage constraint capture");

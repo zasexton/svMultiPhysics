@@ -15,7 +15,7 @@
 #include "LevelSet/Maintenance/LevelSetWallAwareMaintenance.h"
 #include "LevelSet/LevelSetOptions.h"
 #include "LevelSet/LevelSetPhaseGeometryReconciliation.h"
-#include "LevelSet/LevelSetWallContactConstraint.h"
+#include "LevelSet/LevelSetContactCellConstraint.h"
 #include "LevelSet/LevelSetRestart.h"
 #include "LevelSet/LevelSetTransport.h"
 #include "LevelSet/LevelSetVolume.h"

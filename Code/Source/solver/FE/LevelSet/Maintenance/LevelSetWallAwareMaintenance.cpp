@@ -75,8 +75,8 @@ std::uint64_t wallAwareInputSignature(
 
 } // namespace
 
-svmp::FE::level_set::LevelSetWallContactConstraint
-makeAcceptedSnapshotWallConstraint(
+svmp::FE::level_set::LevelSetContactCellConstraint
+makeAcceptedSnapshotContactConstraint(
     const svmp::FE::interfaces::LevelSetGeometryRuleRecord& record,
     int interface_marker,
     std::uint64_t snapshot_revision)
@@ -101,7 +101,7 @@ makeAcceptedSnapshotWallConstraint(
         std::to_string(record.physical_boundary_marker) +
         ": the retained rule has incomplete or stale provenance.");
   }
-  return svmp::FE::level_set::LevelSetWallContactConstraint{
+  return svmp::FE::level_set::LevelSetContactCellConstraint{
       .interface_marker = interface_marker,
       .boundary_marker = record.physical_boundary_marker,
       .parent_cell_global_id = parent,
@@ -109,9 +109,9 @@ makeAcceptedSnapshotWallConstraint(
   };
 }
 
-std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
-canonicalizeAcceptedWallConstraints(
-    std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
+std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
+canonicalizeAcceptedContactConstraints(
+    std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
         constraints,
     const svmp::FE::systems::CollectiveCommunicator& comm,
     std::string_view source)
@@ -127,7 +127,7 @@ canonicalizeAcceptedWallConstraints(
                     right.geometry_revision);
   };
   std::sort(constraints.begin(), constraints.end(), order);
-  std::vector<svmp::FE::level_set::LevelSetWallContactConstraint> unique;
+  std::vector<svmp::FE::level_set::LevelSetContactCellConstraint> unique;
   unique.reserve(constraints.size());
   bool local_conflict = false;
   for (const auto& constraint : constraints) {
@@ -152,11 +152,11 @@ canonicalizeAcceptedWallConstraints(
   return unique;
 }
 
-std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
+std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
 resolveLevelSetWallContactConstraints(
     const svmp::FE::systems::FESystem& system,
     const LevelSetWallAwareMaintenanceInput& input,
-    std::span<const svmp::FE::level_set::LevelSetWallContactConstraint>
+    std::span<const svmp::FE::level_set::LevelSetContactCellConstraint>
         accepted_stage_constraints)
 {
   const auto comm = systems::activeCollectiveCommunicator(system);
@@ -166,7 +166,7 @@ resolveLevelSetWallContactConstraints(
     throw std::runtime_error(
         "[svMultiPhysics::Application] Wall-aware level-set maintenance input differs across the FE communicator.");
   }
-  std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
+  std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
       local_constraints;
   if (input.interfaces.empty()) {
     return local_constraints;
@@ -201,7 +201,7 @@ resolveLevelSetWallContactConstraints(
 
     if (has_accepted_stage_wall) {
       std::map<int, std::size_t> local_rule_count_by_wall;
-      std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
+      std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
           declaration_constraints;
       bool local_constraints_valid = true;
       for (const auto& constraint : accepted_stage_constraints) {
@@ -234,7 +234,7 @@ resolveLevelSetWallContactConstraints(
         throw std::runtime_error(
             "[svMultiPhysics::Application] Wall-aware level-set maintenance rejected a captured contact constraint that does not match its accepted stage.");
       }
-      declaration_constraints = canonicalizeAcceptedWallConstraints(
+      declaration_constraints = canonicalizeAcceptedContactConstraints(
           std::move(declaration_constraints),
           comm,
           "Accepted contact-stage wall-aware maintenance");
@@ -311,8 +311,8 @@ resolveLevelSetWallContactConstraints(
         continue;
       }
       const int boundary_marker = wall.boundary_marker;
-      std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
-          wall_constraints;
+      std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
+          snapshot_constraints;
       bool local_parent_ids_valid = true;
       bool local_rules_valid = true;
       std::string local_rule_diagnostic;
@@ -333,7 +333,7 @@ resolveLevelSetWallContactConstraints(
           return;
         }
         try {
-          wall_constraints.push_back(makeAcceptedSnapshotWallConstraint(
+          snapshot_constraints.push_back(makeAcceptedSnapshotContactConstraint(
               record,
               field_interface.interface_marker,
               snapshot_revision));
@@ -353,17 +353,17 @@ resolveLevelSetWallContactConstraints(
                  ? std::string{"."}
                  : std::string{": "} + local_rule_diagnostic));
       }
-      wall_constraints = canonicalizeAcceptedWallConstraints(
-          std::move(wall_constraints),
+      snapshot_constraints = canonicalizeAcceptedContactConstraints(
+          std::move(snapshot_constraints),
           comm,
           "Prescribed wall-aware level-set maintenance");
       local_constraints.insert(
           local_constraints.end(),
-          wall_constraints.begin(),
-          wall_constraints.end());
+          snapshot_constraints.begin(),
+          snapshot_constraints.end());
     }
   }
-  return canonicalizeAcceptedWallConstraints(
+  return canonicalizeAcceptedContactConstraints(
       std::move(local_constraints),
       comm,
       "Wall-aware level-set maintenance");

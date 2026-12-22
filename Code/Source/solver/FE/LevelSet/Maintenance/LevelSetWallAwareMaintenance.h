@@ -24,7 +24,7 @@
  */
 
 #include "Core/Types.h"
-#include "LevelSet/LevelSetWallContactConstraint.h"
+#include "LevelSet/LevelSetContactCellConstraint.h"
 
 #include <cstdint>
 #include <span>
@@ -103,11 +103,11 @@ struct LevelSetWallAwareMaintenanceInput {
  * (@p system supplies only the cut integration context, the mesh access and
  * the communicator).
  */
-[[nodiscard]] std::vector<LevelSetWallContactConstraint>
+[[nodiscard]] std::vector<LevelSetContactCellConstraint>
 resolveLevelSetWallContactConstraints(
     const systems::FESystem& system,
     const LevelSetWallAwareMaintenanceInput& input,
-    std::span<const LevelSetWallContactConstraint> accepted_stage_constraints);
+    std::span<const LevelSetContactCellConstraint> accepted_stage_constraints);
 
 /**
  * @brief The wall-contact constraint of a retained contact rule of the
@@ -118,7 +118,7 @@ resolveLevelSetWallContactConstraints(
  * retained contact rule, has no parent cell, or carries another snapshot
  * revision.  Rank-local.
  */
-[[nodiscard]] LevelSetWallContactConstraint makeAcceptedSnapshotWallConstraint(
+[[nodiscard]] LevelSetContactCellConstraint makeAcceptedSnapshotContactConstraint(
     const interfaces::LevelSetGeometryRuleRecord& record,
     int interface_marker,
     std::uint64_t snapshot_revision);
@@ -132,9 +132,9 @@ resolveLevelSetWallContactConstraints(
  * Distinct marked walls on that cell retain their individual identities.
  * Collective over @p comm.
  */
-[[nodiscard]] std::vector<LevelSetWallContactConstraint>
-canonicalizeAcceptedWallConstraints(
-    std::vector<LevelSetWallContactConstraint> constraints,
+[[nodiscard]] std::vector<LevelSetContactCellConstraint>
+canonicalizeAcceptedContactConstraints(
+    std::vector<LevelSetContactCellConstraint> constraints,
     const systems::CollectiveCommunicator& comm,
     std::string_view source);
 

@@ -898,7 +898,7 @@ std::vector<std::uint8_t> conservativePhaseContactProtectedNodes(
     const svmp::FE::systems::FESystem& system,
     const ConservativePhaseRequest& request,
     const svmp::FE::level_set::LevelSetP1PhaseTransportGraph& graph,
-    std::span<const svmp::FE::level_set::LevelSetWallContactConstraint>
+    std::span<const svmp::FE::level_set::LevelSetContactCellConstraint>
         constraints)
 {
   const auto comm = systems::activeCollectiveCommunicator(system);

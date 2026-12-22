@@ -28,7 +28,7 @@
  */
 
 #include "FE/Core/Types.h"
-#include "FE/LevelSet/LevelSetWallContactConstraint.h"
+#include "FE/LevelSet/LevelSetContactCellConstraint.h"
 #include "FE/Forms/FormExpr.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
@@ -91,7 +91,7 @@ evaluateAcceptedFreeSurfaceContactStages(
  * Moved from the Navier-Stokes FreeSurfaceContactStages with body and
  * messages unchanged.
  */
-[[nodiscard]] std::vector<FE::level_set::LevelSetWallContactConstraint>
+[[nodiscard]] std::vector<FE::level_set::LevelSetContactCellConstraint>
 captureAcceptedContactStageWallConstraints(
     const FE::systems::FESystem& system,
     std::span<const FE::level_set::FunctionalGroupDeclaration>

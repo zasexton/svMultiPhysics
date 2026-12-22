@@ -61,7 +61,7 @@
 #include "FE/LevelSet/LevelSetVelocityExtensionConstraint.h"
 #include "FE/LevelSet/Extension/LevelSetVelocityExtensionRefresh.h"
 #include "FE/LevelSet/LevelSetVolume.h"
-#include "FE/LevelSet/LevelSetWallContactConstraint.h"
+#include "FE/LevelSet/LevelSetContactCellConstraint.h"
 #include "FE/Geometry/MappingFactory.h"
 #include "FE/Geometry/CutQuadratureMapping.h"
 #include "FE/Interfaces/GeneratedActiveBoundaryDomain.h"
@@ -2703,8 +2703,8 @@ void requireCollectivePhasePreparation(
 // and the step participant (FE/LevelSet/LevelSetContactStageParticipant.h).
 using svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactWallBoundaryFingerprint;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateAcceptedFreeSurfaceContactStages;
-using svmp::FE::level_set::makeAcceptedSnapshotWallConstraint;
-using svmp::FE::level_set::canonicalizeAcceptedWallConstraints;
+using svmp::FE::level_set::makeAcceptedSnapshotContactConstraint;
+using svmp::FE::level_set::canonicalizeAcceptedContactConstraints;
 using svmp::Physics::formulations::navier_stokes::free_surface::captureAcceptedContactStageWallConstraints;
 
 std::shared_ptr<svmp::FE::geometry::GeometryMapping>
@@ -3123,7 +3123,7 @@ svmp::FE::level_set::LevelSetMaintenanceHost levelSetMaintenanceHost(
 // provenance of the accepted dynamic contact stage they were taken from, if
 // any.
 struct LevelSetWallAwareMaintenanceContext {
-  std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
+  std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
       local_constraints{};
   svmp::FE::systems::AcceptedStageProvenance stage{};
 };
@@ -3136,7 +3136,7 @@ resolveLevelSetWallAwareMaintenanceContext(
     svmp::FE::Real endpoint_time,
     std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
         accepted_contact_stages,
-    std::span<const svmp::FE::level_set::LevelSetWallContactConstraint>
+    std::span<const svmp::FE::level_set::LevelSetContactCellConstraint>
         accepted_contact_stage_constraints)
 {
   namespace post = svmp::Physics::formulations::navier_stokes::post;
@@ -3466,7 +3466,7 @@ bool applyLevelSetMaintenance(
     // its call sites.
     std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
         /*accepted_contact_stages*/ = {},
-    std::span<const svmp::FE::level_set::LevelSetWallContactConstraint>
+    std::span<const svmp::FE::level_set::LevelSetContactCellConstraint>
         /*accepted_contact_stage_constraints*/ = {},
     std::span<const svmp::FE::Real> /*accepted_contact_stage_solution*/ = {},
     const LevelSetMaintenanceCandidateValidator& validate_candidate = {},
@@ -4225,7 +4225,7 @@ using svmp::FE::level_set::ConservativePhaseCandidateResult;
 using svmp::FE::level_set::ConservativePhaseCandidateStageSnapshot;
 struct ConservativePhaseContactStageCandidate {
   std::vector<svmp::FE::level_set::AcceptedInterfaceStage> stages{};
-  std::vector<svmp::FE::level_set::LevelSetWallContactConstraint> constraints{};
+  std::vector<svmp::FE::level_set::LevelSetContactCellConstraint> constraints{};
   std::vector<svmp::FE::Real> stage_solution{};
 };
 using svmp::FE::level_set::ConservativePhaseFixedGraphBinding;
@@ -4648,7 +4648,7 @@ std::vector<std::uint8_t> conservativePhaseContactProtectedNodes(
     const svmp::FE::systems::FESystem& system,
     const LevelSetMaintenanceRequest& request,
     const svmp::FE::level_set::LevelSetP1PhaseTransportGraph& graph,
-    std::span<const svmp::FE::level_set::LevelSetWallContactConstraint>
+    std::span<const svmp::FE::level_set::LevelSetContactCellConstraint>
         constraints)
 {
   ConservativePhaseRequestViews views(

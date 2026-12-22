@@ -10645,21 +10645,21 @@ TEST(ApplicationDriverLevelSetWorkflows,
   record.physical_rule.physical_measure = 1.0;
 
   const auto constraint =
-      makeAcceptedSnapshotWallConstraint(record, interface_marker, revision);
+      makeAcceptedSnapshotContactConstraint(record, interface_marker, revision);
   EXPECT_EQ(constraint.interface_marker, interface_marker);
   EXPECT_EQ(constraint.boundary_marker, wall_marker);
   EXPECT_EQ(constraint.parent_cell_global_id, parent);
   EXPECT_EQ(constraint.geometry_revision, revision);
 
   const std::vector duplicates{constraint, constraint};
-  const auto canonical = canonicalizeAcceptedWallConstraints(
+  const auto canonical = canonicalizeAcceptedContactConstraints(
       duplicates,
       feCollectiveCommunicator(svmp::MeshComm::world()),
       "Application wall-constraint test");
   ASSERT_EQ(canonical.size(), 1u);
   auto second_wall = constraint;
   second_wall.boundary_marker += 1;
-  const auto two_walls = canonicalizeAcceptedWallConstraints(
+  const auto two_walls = canonicalizeAcceptedContactConstraints(
       std::vector{second_wall, constraint, second_wall},
       feCollectiveCommunicator(svmp::MeshComm::world()),
       "Application two-wall contact test");
@@ -10669,7 +10669,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   auto conflict = constraint;
   conflict.geometry_revision += 1;
   EXPECT_THROW(
-      (void)canonicalizeAcceptedWallConstraints(
+      (void)canonicalizeAcceptedContactConstraints(
           std::vector{constraint, conflict},
           feCollectiveCommunicator(svmp::MeshComm::world()),
           "Application wall-constraint conflict test"),
@@ -10678,18 +10678,18 @@ TEST(ApplicationDriverLevelSetWorkflows,
   auto stale = record;
   stale.physical_rule.level_set_snapshot_revision_key = revision + 1u;
   EXPECT_THROW(
-      (void)makeAcceptedSnapshotWallConstraint(
+      (void)makeAcceptedSnapshotContactConstraint(
           stale, interface_marker, revision),
       std::runtime_error);
   auto without_parent = record;
   without_parent.reference_rule.provenance.parent_entity_global_id =
       svmp::FE::INVALID_GLOBAL_INDEX;
   EXPECT_THROW(
-      (void)makeAcceptedSnapshotWallConstraint(
+      (void)makeAcceptedSnapshotContactConstraint(
           without_parent, interface_marker, revision),
       std::runtime_error);
   EXPECT_THROW(
-      (void)makeAcceptedSnapshotWallConstraint(
+      (void)makeAcceptedSnapshotContactConstraint(
           record, interface_marker, /*snapshot_revision=*/0u),
       std::runtime_error);
 }
@@ -19405,9 +19405,9 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
       ? mesh_access.getCellGlobalId(0)
       : svmp::FE::GlobalIndex{0};
   const std::array<
-      svmp::FE::level_set::LevelSetWallContactConstraint, 1>
+      svmp::FE::level_set::LevelSetContactCellConstraint, 1>
       constraints{{
-          svmp::FE::level_set::LevelSetWallContactConstraint{
+          svmp::FE::level_set::LevelSetContactCellConstraint{
               .interface_marker = 911,
               .boundary_marker = 41,
               .parent_cell_global_id = parent_global_id,

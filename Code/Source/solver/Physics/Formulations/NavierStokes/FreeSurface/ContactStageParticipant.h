@@ -24,7 +24,7 @@
  */
 
 #include "FE/Core/Types.h"
-#include "FE/LevelSet/LevelSetWallContactConstraint.h"
+#include "FE/LevelSet/LevelSetContactCellConstraint.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/Systems/AcceptedStageRecords.h"
 #include "FE/Systems/OperatorStageMetadata.h"
@@ -101,7 +101,7 @@ public:
   bool has_dynamic_contact_stage{false};
   std::vector<svmp::FE::level_set::AcceptedInterfaceStage>
       pending_contact_stages;
-  std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
+  std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
       pending_contact_stage_constraints;
   std::vector<svmp::FE::Real> pending_contact_stage_solution;
   std::uint64_t

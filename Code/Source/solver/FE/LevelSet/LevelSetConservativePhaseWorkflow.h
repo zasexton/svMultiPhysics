@@ -44,7 +44,7 @@
 #include "LevelSet/LevelSetMaintenanceSubstage.h"
 #include "LevelSet/LevelSetOptions.h"
 #include "LevelSet/LevelSetPhaseGeometryReconciliation.h"
-#include "LevelSet/LevelSetWallContactConstraint.h"
+#include "LevelSet/LevelSetContactCellConstraint.h"
 #include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
 
@@ -183,7 +183,7 @@ struct ConservativePhaseWorkflowHost {
     /// Wall-contact constraints of @p level_set_field at @p endpoint_time,
     /// resolved against the accepted contact stages (S9: wall-aware
     /// maintenance context; the contact data are a Physics input).
-    std::function<std::vector<LevelSetWallContactConstraint>(
+    std::function<std::vector<LevelSetContactCellConstraint>(
         timestepping::TimeHistory& history, FieldId level_set_field, Real endpoint_time)>
         wall_contact_constraints{};
 
@@ -435,7 +435,7 @@ void initializeConservativePhaseStates(
     const systems::FESystem& system,
     const ConservativePhaseRequest& request,
     const LevelSetP1PhaseTransportGraph& graph,
-    std::span<const LevelSetWallContactConstraint> constraints);
+    std::span<const LevelSetContactCellConstraint> constraints);
 
 /// True when @p velocity has the same size and bits on every rank.
 [[nodiscard]] bool collectiveConservativePhaseVelocityBitsAgree(

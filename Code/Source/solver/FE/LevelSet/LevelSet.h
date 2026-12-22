@@ -29,4 +29,4 @@
 #include "LevelSet/LevelSetSignDefinitePatchBounds.h"
 #include "LevelSet/LevelSetTransport.h"
 #include "LevelSet/LevelSetVolume.h"
-#include "LevelSet/LevelSetWallContactConstraint.h"
+#include "LevelSet/LevelSetContactCellConstraint.h"

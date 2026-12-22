@@ -28,7 +28,7 @@ Use specific headers when compile time or dependency clarity matters:
 | `FE/LevelSet/LevelSetVolume.h` | cut-cell volume measurement |
 | `FE/LevelSet/LevelSetGeometry.h` | immutable geometry identities, cut-side domains, owned boundary resolver |
 | `FE/LevelSet/LevelSetSideSupport.h` | vertex support, admissibility, side-restricted vertex initialization |
-| `FE/LevelSet/LevelSetWallContactConstraint.h` | identity of an accepted wall-contact cell |
+| `FE/LevelSet/LevelSetContactCellConstraint.h` | identity of an accepted contact cell |
 | `FE/LevelSet/Maintenance/LevelSetMaintenanceConfiguration.h` | configuration, run state and declaration bindings of a maintained level-set field |
 | `FE/LevelSet/Maintenance/LevelSetMaintenancePipeline.h` | accepted-step maintenance pipeline |
 | `FE/LevelSet/Maintenance/LevelSetWallAwareMaintenance.h` | accepted wall-contact cells of a maintained field from the host's plain wall input |

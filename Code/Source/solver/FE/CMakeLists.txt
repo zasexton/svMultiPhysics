@@ -1014,7 +1014,7 @@ set(FE_LEVELSET_HEADERS
     LevelSet/LevelSetSignDefinitePatchBounds.h
     LevelSet/LevelSetInterfacePreservingRedistancing.h
     LevelSet/LevelSetInterfacePreservingRedistancing3D.h
-    LevelSet/LevelSetWallContactConstraint.h
+    LevelSet/LevelSetContactCellConstraint.h
     LevelSet/LevelSetDiagnostics.h
     LevelSet/LevelSetGeometry.h
     LevelSet/AcceptedInterfaceRecords.h

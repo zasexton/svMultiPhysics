@@ -395,7 +395,7 @@ parameter-free operations (`FE/Docs/LevelSet.md`):
 
 The conservative-phase geometry reconciliation leaves the parent cells of
 every retained contact rule on a `PrescribedAngle` or `DynamicRenE` wall
-unchanged (`FE/LevelSet/LevelSetWallContactConstraint.h`): the accepted contact
+unchanged (`FE/LevelSet/LevelSetContactCellConstraint.h`): the accepted contact
 point and interface normal in those cells, and so the contact angle, stay as
 accepted. `PrescribedAngle` walls take their contact rules from the accepted
 endpoint geometry snapshot, `DynamicRenE` walls from the accepted dynamic
