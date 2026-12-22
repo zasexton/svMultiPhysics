@@ -27,6 +27,10 @@
  *   BeforeBase participants in reverse registration order.
  * - A hook that can refuse (on_before_physics_solve, on_before_step_accept,
  *   on_step_candidate_ready) stops at the first refusal and returns it.
+ * - At most one participant, or the base, provides the three attempt-support
+ *   hooks (on_attempt_support, on_stage_correction, on_endpoint_support), and
+ *   it provides all three; the list refuses a second provider and a partial
+ *   one with std::invalid_argument.
  * - Exceptions propagate unchanged; the hooks after the throwing one do not
  *   run.
  *
@@ -76,6 +80,10 @@ enum class StepHook : std::uint32_t {
     Accepted = 1u << 8,            ///< on_step_accepted
     Rejected = 1u << 9,            ///< on_step_rejected
     DtUpdated = 1u << 10,          ///< on_dt_updated
+    AttemptSupport = 1u << 11,     ///< on_attempt_support (a support provider declares the next two as well)
+    StageCorrection = 1u << 12,    ///< on_stage_correction
+    EndpointSupport = 1u << 13,    ///< on_endpoint_support
+    Completed = 1u << 14,          ///< on_step_completed
 };
 
 [[nodiscard]] constexpr StepHook operator|(StepHook left, StepHook right) noexcept
@@ -127,6 +135,16 @@ public:
                                 StepRejectReason reason,
                                 const NewtonReport& report);
     virtual void onDtUpdated(double old_dt, double new_dt, int step_index, int attempt_index);
+    /// The support of the attempt @p request describes, or a refusal (TimeLoopCallbacks, "Attempt supports"); the
+    /// default refuses with std::logic_error, since a participant that declares the hook provides it.
+    virtual AttemptSupportDecision onAttemptSupport(const AttemptSupportRequest& request);
+    /// Return a refusal to correct the converged stage on the same interval.
+    virtual std::optional<AttemptRefusal> onStageCorrection(const TimeHistory& history, const NewtonReport& report);
+    /// The endpoint support of the converged stage @p pending holds; the default answers that the stage is the
+    /// endpoint.
+    virtual EndpointSupportDecision onEndpointSupport(TimeHistory& pending,
+                                                      const systems::OperatorStageMeasurementMetadata& level);
+    virtual void onStepCompleted(const TimeHistory& history, const StepResume& resume);
 };
 
 /**

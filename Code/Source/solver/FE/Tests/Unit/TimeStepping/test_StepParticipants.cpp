@@ -8,19 +8,28 @@
 #include <gtest/gtest.h>
 
 #include "Backends/Interfaces/BackendFactory.h"
+#include "Backends/Interfaces/LinearSolver.h"
+#include "Core/LogRecord.h"
+#include "Forms/FormCompiler.h"
+#include "Forms/FormKernels.h"
+#include "Forms/Forms.h"
 #include "Backends/Interfaces/GenericVector.h"
 #include "Spaces/H1Space.h"
 #include "Systems/FESystem.h"
 #include "Systems/FESystemHandle.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/SystemCollectives.h"
+#include "Systems/TimeIntegrator.h"
+#include "Systems/TransientSystem.h"
 #include "TimeStepping/NewtonSolver.h"
 #include "TimeStepping/StepContext.h"
 #include "TimeStepping/StepController.h"
 #include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
+#include "TimeStepping/TimeLoop.h"
 #include "Tests/Support/QuadCutSnapshotFixture.h"
 #include "Tests/Support/RecordingStepParticipant.h"
+#include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
 #include <cmath>
@@ -1020,4 +1029,359 @@ TEST(StepParticipants, AttemptStageCaptureIsAgreedAndConsumedBeforeTheCommit)
     const ts::AttemptStageParticipant idle(idle_context);
     EXPECT_FALSE(idle.armed());
     EXPECT_NO_THROW(idle.requireCaptureConsumed());
+}
+
+// ---------------------------------------------------------------------------
+// Attempt supports: the provider rule, the observer and a toy provider
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A participant that provides the three attempt-support hooks and records nothing.
+class SupportProvider final : public ts::IStepParticipant {
+public:
+    [[nodiscard]] ts::StepHook hooks() const noexcept override
+    {
+        return ts::StepHook::AttemptSupport | ts::StepHook::StageCorrection | ts::StepHook::EndpointSupport;
+    }
+};
+
+/// The toy system: du/dt + u = 0 in every row of P1 on the single tetrahedron (four scalar ODEs).
+struct ToySystem {
+    std::shared_ptr<svmp::FE::forms::test::SingleTetraMeshAccess> mesh{
+        std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>()};
+    svmp::FE::systems::FESystem sys{mesh};
+
+    ToySystem()
+    {
+        auto space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Tetra4, 1);
+        const auto field = sys.addField(svmp::FE::systems::FieldSpec{.name = "u", .space = space, .components = 1});
+        sys.addOperator("op");
+        const auto u = svmp::FE::forms::FormExpr::trialFunction(*space, "u");
+        const auto v = svmp::FE::forms::FormExpr::testFunction(*space, "v");
+        svmp::FE::forms::FormCompiler compiler;
+        sys.addCellKernel("op", field, field,
+                          std::make_shared<svmp::FE::forms::NonlinearFormKernel>(
+                              compiler.compileResidual((svmp::FE::forms::dt(u) * v + u * v).dx()),
+                              svmp::FE::forms::ADMode::Forward));
+        svmp::FE::systems::SetupInputs inputs;
+        inputs.topology_override = ts::test::singleTetraTopology();
+        sys.setup({}, inputs);
+    }
+};
+
+/// A history of @p from's depth, rates and clock on @p factory, holding @p from's slots.
+ts::TimeHistory copyHistory(const ts::TimeHistory& from, const svmp::FE::backends::BackendFactory& factory)
+{
+    auto to = ts::TimeHistory::allocate(factory, from.u().size(), from.historyDepth(), from.hasUDotState());
+    std::vector<const svmp::FE::backends::GenericVector*> source;
+    from.forEachSlot([&](ts::TimeHistorySlot, const svmp::FE::backends::GenericVector& slot) { source.push_back(&slot); });
+    std::size_t i = 0;
+    to.forEachSlot([&](ts::TimeHistorySlot, svmp::FE::backends::GenericVector& slot) { slot.copyFrom(*source.at(i++)); });
+    to.setTime(from.time());
+    to.setStepIndex(from.stepIndex());
+    to.setDt(from.dt());
+    to.setDtHistory(from.dtHistory());
+    to.setPrevDt(from.dtPrev());
+    to.setAttemptInterval(from.dt(), from.attemptEndTime());
+    return to;
+}
+
+ts::AttemptAlgebra toyAlgebra()
+{
+    ts::AttemptAlgebra algebra;
+    algebra.factory = ts::test::createTestFactory();
+    algebra.linear = algebra.factory->createLinearSolver(ts::test::directSolve());
+    return algebra;
+}
+
+/// A toy support provider: every support is a copy of the committed history (or of the converged stage, for an
+/// endpoint) on a new algebra of the same layout, so a run with it solves what a run without it solves.  The
+/// scripts refuse attempts on request; every call is logged.
+class ToyProvider final : public ts::IStepParticipant {
+public:
+    explicit ToyProvider(Calls& log) : log_(log) {}
+
+    [[nodiscard]] ts::StepHook hooks() const noexcept override
+    {
+        return ts::StepHook::AttemptSupport | ts::StepHook::StageCorrection | ts::StepHook::EndpointSupport |
+               ts::StepHook::StepStart | ts::StepHook::CandidateStage | ts::StepHook::Rejected |
+               ts::StepHook::CandidateDiscarded | ts::StepHook::Accepted;
+    }
+
+    ts::AttemptSupportDecision onAttemptSupport(const ts::AttemptSupportRequest& request) override
+    {
+        log_.push_back("request step=" + std::to_string(request.level.prospective_accepted_step) +
+                       " attempt=" + std::to_string(request.level.prospective_attempt) +
+                       " correction=" + std::to_string(request.correction) +
+                       " proposed=" + std::to_string(request.proposed_interval) +
+                       " controlled=" + std::to_string(request.controlled) +
+                       " dt=" + svmp::FE::LogRecord::shortestReal(request.level.dt));
+        if (refuse_request) {
+            if (auto refusal = refuse_request(request)) return *refusal;
+        }
+        auto algebra = toyAlgebra();
+        auto history = copyHistory(request.committed, *algebra.factory);
+        return ts::AttemptSupport{.algebra = std::move(algebra),
+                                  .history = std::move(history),
+                                  .discard = [this] { log_.push_back("discard"); },
+                                  .adopt = [this] { log_.push_back("adopt"); }};
+    }
+    std::optional<ts::AttemptRefusal> onStageCorrection(const ts::TimeHistory&, const ts::NewtonReport&) override
+    {
+        log_.push_back("correction");
+        return correct ? correct() : std::nullopt;
+    }
+    ts::EndpointSupportDecision onEndpointSupport(ts::TimeHistory& pending,
+                                                  const svmp::FE::systems::OperatorStageMeasurementMetadata& level) override
+    {
+        log_.push_back("endpoint");
+        if (refuse_endpoint) return *refuse_endpoint;
+        if (level.stage_fraction == 1.0) return std::monostate{};
+        ts::EndpointSupportPlan plan;
+        plan.discard = [this] { log_.push_back("endpoint.undo"); };
+        plan.transfer = [this, &pending] {
+            log_.push_back("endpoint.transfer");
+            auto algebra = toyAlgebra();
+            auto history = copyHistory(pending, *algebra.factory);
+            return ts::AttemptSupport{.algebra = std::move(algebra),
+                                      .history = std::move(history),
+                                      .discard = [this] { log_.push_back("endpoint.discard"); },
+                                      .adopt = [this] { log_.push_back("endpoint.adopt"); }};
+        };
+        if (refuse_confirm) plan.confirm = [this] { return refuse_confirm; };
+        return plan;
+    }
+    void onStepStart(const ts::TimeHistory& h) override { log_.push_back("start dt=" + svmp::FE::LogRecord::shortestReal(h.dt())); }
+    void onCandidateStage(const ts::CandidateStageObservation& o) override
+    {
+        log_.push_back("stage attempt=" + std::to_string(o.time_level.prospective_attempt));
+    }
+    void onStepCandidateDiscarded(ts::TimeHistory&) override { log_.push_back("discarded"); }
+    void onStepAccepted(ts::TimeHistory&) override { log_.push_back("accepted"); }
+    void onStepRejected(const ts::TimeHistory& h, ts::StepRejectReason why, const ts::NewtonReport&) override
+    {
+        log_.push_back("rejected " + ts::stepRejectReasonName(why) + " dt=" + svmp::FE::LogRecord::shortestReal(h.dt()));
+    }
+    std::function<std::optional<ts::AttemptRefusal>(const ts::AttemptSupportRequest&)> refuse_request{};
+    std::function<std::optional<ts::AttemptRefusal>()> correct{};
+    std::optional<ts::AttemptRefusal> refuse_endpoint{};
+    std::optional<ts::AttemptRefusal> refuse_confirm{};
+
+private:
+    Calls& log_;
+};
+
+struct ToyRun {
+    ts::TimeLoopReport report{};
+    std::vector<double> u{};
+    std::vector<double> dt_history{};
+    double time{};
+    int step{};
+    const svmp::FE::backends::BackendFactory* initial_factory{nullptr};
+    const svmp::FE::backends::BackendFactory* final_factory{nullptr};
+};
+
+/// Two fixed steps of 0.1 from u = 1 under @p options, with @p provider (or none) in the run's composition.
+ToyRun runToy(ts::TimeLoopOptions options, std::shared_ptr<ToyProvider> provider, int steps = 2)
+{
+    ToySystem toy;
+    auto algebra = toyAlgebra();
+    auto history = ts::TimeHistory::allocate(*algebra.factory, toy.sys.dofHandler().getNumDofs(), 2);
+    for (int k = 1; k <= history.historyDepth(); ++k) ts::test::setVectorByDof(history.uPrevK(k), {1., 1., 1., 1.});
+    history.resetCurrentToPrevious();
+    history.setPrevDt(0.1);
+    options.dt = 0.1;
+    options.t_end = options.t0 + steps * options.dt;
+    options.max_steps = steps;
+    options.newton.residual_op = options.newton.jacobian_op = "op";
+    options.newton.abs_tolerance = 1e-14;
+    options.newton.rel_tolerance = 0.0;
+    options.newton.max_iterations = 8;
+    svmp::FE::systems::TransientSystem transient(toy.sys, std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
+    ts::StepParticipantList list;
+    if (provider) list.add(provider);
+    ToyRun run;
+    run.initial_factory = algebra.factory.get();
+    run.report = ts::TimeLoop(options).run(transient, algebra.factory, algebra.linear, history, list.callbacks());
+    run.u = ts::test::getVectorByDof(history.u());
+    run.dt_history.assign(history.dtHistory().begin(), history.dtHistory().end());
+    run.time = history.time();
+    run.step = history.stepIndex();
+    run.final_factory = algebra.factory.get();
+    return run;
+}
+
+} // namespace
+
+TEST(StepParticipants, AtMostOneParticipantProvidesTheAttemptSupportHooks)
+{
+    ts::StepParticipantList one;
+    one.add(std::make_shared<SupportProvider>());
+    const auto composed = one.callbacks();
+    EXPECT_TRUE(composed.on_attempt_support && composed.on_stage_correction && composed.on_endpoint_support);
+
+    ts::StepParticipantList two;
+    two.add(std::make_shared<SupportProvider>());
+    two.add(std::make_shared<SupportProvider>(), ts::StepParticipantOrder::AfterBase);
+    EXPECT_THROW((void)two.callbacks(), std::invalid_argument);
+
+    ts::StepParticipantList base_and_one;
+    base_and_one.add(std::make_shared<SupportProvider>());
+    ts::TimeLoopCallbacks base;
+    base.on_attempt_support = [](const ts::AttemptSupportRequest&) -> ts::AttemptSupportDecision {
+        return ts::AttemptRefusal{};
+    };
+    EXPECT_THROW((void)base_and_one.callbacks(base), std::invalid_argument);
+
+    class PartialProvider final : public ts::IStepParticipant {
+    public:
+        [[nodiscard]] ts::StepHook hooks() const noexcept override { return ts::StepHook::AttemptSupport; }
+    };
+    ts::StepParticipantList partial;
+    partial.add(std::make_shared<PartialProvider>());
+    EXPECT_THROW((void)partial.callbacks(), std::invalid_argument);
+}
+
+TEST(StepParticipants, TheRunWithoutTheHostOwnersRefusesTheSupportHooks)
+{
+    ToySystem toy;
+    auto algebra = toyAlgebra();
+    auto history = ts::TimeHistory::allocate(*algebra.factory, toy.sys.dofHandler().getNumDofs(), 2);
+    svmp::FE::systems::TransientSystem transient(toy.sys, std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
+    ts::TimeLoopOptions options;
+    options.dt = options.t_end = 0.1;
+    ts::StepParticipantList list;
+    list.add(std::make_shared<SupportProvider>());
+    EXPECT_THROW((void)ts::TimeLoop(options).run(transient, *algebra.factory, *algebra.linear, history, list.callbacks()),
+                 std::exception);
+}
+
+TEST(StepParticipants, AToyProviderSolvesWhatARunWithoutOneSolvesUnderEveryObservingIntegrator)
+{
+    for (const auto scheme : ts::test::kSchemeKinds) {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        auto options = ts::test::schemeOptions(scheme, 0.5);
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        if (!ts::test::issuedRow(scheme).capabilities.observation_available) {
+            // A provider that observes its stages is refused before any support request.
+            EXPECT_ANY_THROW((void)runToy(options, provider));
+            EXPECT_TRUE(log.empty());
+            continue;
+        }
+        const auto plain = runToy(options, nullptr);
+        const auto bound = runToy(options, provider);
+        ASSERT_TRUE(plain.report.success) << plain.report.message;
+        ASSERT_TRUE(bound.report.success) << bound.report.message;
+        EXPECT_EQ(ts::test::bits(bound.u), ts::test::bits(plain.u));
+        EXPECT_EQ(ts::test::bits(bound.dt_history), ts::test::bits(plain.dt_history));
+        EXPECT_EQ(bound.step, 2);
+        EXPECT_NE(bound.final_factory, bound.initial_factory);  // the host adopted an accepted support's algebra
+        const bool interior = scheme == ts::SchemeKind::GeneralizedAlpha;
+        const Calls step1 = interior
+            ? Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+                    "start dt=0.1", "stage attempt=0", "correction", "endpoint", "endpoint.transfer", "endpoint.adopt", "accepted"}
+            : Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+                    "start dt=0.1", "stage attempt=0", "correction", "endpoint", "adopt", "accepted"};
+        ASSERT_GE(log.size(), step1.size());
+        EXPECT_EQ(Calls(log.begin(), log.begin() + static_cast<std::ptrdiff_t>(step1.size())), step1);
+    }
+}
+
+TEST(StepParticipants, AToyProviderCorrectsProposesAndRefusesWithTheirObserverSequences)
+{
+    const auto options = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+    // A correction retries the same interval: no controller retry, the next solve ordinal and epoch.
+    {
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        int corrections = 0;
+        provider->correct = [&]() -> std::optional<ts::AttemptRefusal> {
+            if (corrections++ > 0) return std::nullopt;
+            return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Correct,
+                                      .observed_as = ts::StepRejectReason::ErrorTooLarge};
+        };
+        const auto run = runToy(options, provider, 1);
+        ASSERT_TRUE(run.report.success) << run.report.message;
+        EXPECT_EQ(log, (Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1", "start dt=0.1", "stage attempt=0",
+                              "correction", "discarded", "rejected ErrorTooLarge dt=0.1", "discard",
+                              "request step=1 attempt=1 correction=1 proposed=0 controlled=0 dt=0.1", "start dt=0.1", "stage attempt=1",
+                              "correction", "endpoint", "adopt", "accepted"}));
+    }
+    // A refusal before the support exists (an unresolved interval): nothing is observed, and the run ends.
+    {
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        provider->refuse_request = [](const ts::AttemptSupportRequest&) -> std::optional<ts::AttemptRefusal> {
+            return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Stop, .observed_as = std::nullopt,
+                                      .message = "unresolved"};
+        };
+        const auto run = runToy(options, provider, 1);
+        EXPECT_FALSE(run.report.success);
+        EXPECT_EQ(run.report.message, "unresolved");
+        EXPECT_EQ(run.report.steps_taken, 0);
+        EXPECT_EQ(log, (Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1"}));
+        EXPECT_EQ(run.final_factory, run.initial_factory);
+    }
+    // An observed refusal before the solve proposes a shorter interval: it is opened and rejected on the host,
+    // then the step retries at the proposal without a controller.
+    {
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        provider->refuse_request = [](const ts::AttemptSupportRequest& request) -> std::optional<ts::AttemptRefusal> {
+            if (request.proposed_interval) return std::nullopt;
+            return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Propose,
+                                      .observed_as = ts::StepRejectReason::CutTopologyChanged,
+                                      .message = "conflict", .proposed_interval = 0.05};
+        };
+        const auto run = runToy(options, provider, 1);
+        EXPECT_FALSE(run.report.success);  // the step limit (one step) is reached at 0.05
+        EXPECT_EQ(run.step, 1);
+        EXPECT_EQ(run.time, 0.05);
+        EXPECT_EQ(log, (Calls{"request step=1 attempt=0 correction=0 proposed=0 controlled=0 dt=0.1",
+                              "start dt=0.1", "rejected CutTopologyChanged dt=0.1",
+                              "request step=1 attempt=1 correction=0 proposed=1 controlled=0 dt=0.05", "start dt=0.05", "stage attempt=1",
+                              "correction", "endpoint", "adopt", "accepted"}));
+    }
+    // A Reject without a controller throws its message after the observation.
+    {
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        provider->correct = []() -> std::optional<ts::AttemptRefusal> {
+            return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Reject,
+                                      .observed_as = ts::StepRejectReason::ErrorTooLarge, .message = "bound"};
+        };
+        try {
+            (void)runToy(options, provider, 1);
+            ADD_FAILURE() << "a rejected stage without a controller must throw";
+        } catch (const std::runtime_error& error) {
+            EXPECT_STREQ(error.what(), "bound");
+        }
+        EXPECT_EQ(log.back(), "discard");
+    }
+}
+
+TEST(StepParticipants, AToyProviderObservesEndpointRefusalsOnTheAcceptedHost)
+{
+    const auto options = ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
+    for (const bool from_confirm : {false, true}) {
+        SCOPED_TRACE(from_confirm);
+        Calls log;
+        auto provider = std::make_shared<ToyProvider>(log);
+        const ts::AttemptRefusal refusal{.kind = ts::AttemptRefusalKind::Stop,
+                                         .observed_as = ts::StepRejectReason::CutTopologyChanged,
+                                         .message = "endpoint conflict"};
+        (from_confirm ? provider->refuse_confirm : provider->refuse_endpoint) = refusal;
+        const auto run = runToy(options, provider, 1);
+        EXPECT_FALSE(run.report.success);
+        EXPECT_EQ(run.report.message, "endpoint conflict");
+        const Calls tail = from_confirm
+            ? Calls{"endpoint", "endpoint.transfer", "discarded",
+                    "endpoint.discard", "discard", "rejected CutTopologyChanged dt=0.1"}
+            : Calls{"endpoint", "discarded", "discard", "rejected CutTopologyChanged dt=0.1"};
+        ASSERT_GE(log.size(), tail.size());
+        EXPECT_EQ(Calls(log.end() - static_cast<std::ptrdiff_t>(tail.size()), log.end()), tail);
+        EXPECT_EQ(run.final_factory, run.initial_factory);
+    }
 }

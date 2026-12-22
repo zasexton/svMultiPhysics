@@ -158,7 +158,7 @@ public:
     /// The completed-step hook (TimeLoopCallbacks::on_step_completed), which a
     /// caller installs itself: "<name>.completed" with the history's words,
     /// the resume words and the history's dt history.
-    void onStepCompleted(const timestepping::TimeHistory& history, const timestepping::StepResume& resume)
+    void onStepCompleted(const timestepping::TimeHistory& history, const timestepping::StepResume& resume) override
     {
         std::string words = " next_dt=" + LogRecord::shortestReal(resume.next_dt) +
                             " next_order=" + std::to_string(resume.next_order) +

@@ -23,6 +23,8 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
+#include <variant>
 #include <vector>
 
 namespace svmp {
@@ -112,6 +114,10 @@ struct TimeLoopOptions {
     // step to land exactly on t_end. A value <= 0 disables this test; the
     // whole terminal rule is adjustStepToFinalInterval (below).
     double last_step_absorb_fraction{0.0};
+    // The absorption ceiling of the run's first step (adjustStepToFinalInterval's absorption_ceiling): a
+    // remainder longer than it is not absorbed by the run's first step.  0 = none.  The run rule of the first
+    // step reads it, never the solve of an attempt bound to a support.
+    double first_step_absorption_ceiling{0.0};
 
     SchemeKind scheme{SchemeKind::BackwardEuler};
     double theta{1.0};
@@ -196,6 +202,96 @@ struct StepResume {
     int next_order{0};
     int step_index{0};
 };
+
+/**
+ * @brief The algebra of one support: a backend factory and a linear solver
+ *        created for its DOF layout.
+ */
+struct AttemptAlgebra {
+    std::unique_ptr<backends::BackendFactory> factory{};
+    std::unique_ptr<backends::LinearSolver> linear{};
+};
+
+/**
+ * @brief A support built for one attempt: the system's installed DOF layout,
+ *        an algebra created for it and the history transferred to it.
+ *
+ * The system's installed layout is the support's layout when the support is
+ * handed to the time loop.  `discard` restores the support installed before
+ * this one and must not throw; `adopt` publishes the support once the host
+ * holds it.  The history is destroyed before the algebra that made its
+ * vectors.
+ */
+struct AttemptSupport {
+    AttemptAlgebra algebra{};
+    TimeHistory history{};
+    std::function<void()> discard{};
+    std::function<void()> adopt{};
+};
+
+/// What a support provider decides instead of a support.
+enum class AttemptRefusalKind : std::uint8_t {
+    Correct,  ///< retry the same interval with a corrected support (no controller retry)
+    Reject,   ///< the step controller decides; a run without one throws std::runtime_error(message)
+    Propose,  ///< retry at proposed_interval (no controller retry; caps the step's later attempts)
+    Stop      ///< end the run with a failure report carrying the message
+};
+
+/**
+ * @brief A provider's refusal of an attempt.
+ *
+ * `observed_as` is what rejection observers see; with none the attempt is
+ * refused before it opens and nothing is observed.  `message` is the text of
+ * the run's report or exception (data of the provider).  `proposed_interval`
+ * is the interval of a Propose refusal; `solved` the solve of a refused
+ * attempt, when it had one.
+ */
+struct AttemptRefusal {
+    AttemptRefusalKind kind{AttemptRefusalKind::Reject};
+    std::optional<StepRejectReason> observed_as{StepRejectReason::CutTopologyChanged};
+    std::string message{};
+    std::optional<double> proposed_interval{};
+    std::optional<NewtonReport> solved{};
+};
+
+/**
+ * @brief What the time loop hands a support provider when an attempt opens.
+ *
+ * `level` is the attempt's request level: nextAttemptTimeLevel for the
+ * attempt's request step and end, with the solve ordinal as its attempt word.
+ * `committed` is the host's accepted history.  `clock_tolerance` is the clock
+ * tolerance of the attempt as a one-step run on its interval
+ * (TimeLoopOptions::clockTolerance), `controlled` whether the run has a step
+ * controller, `proposed_interval` whether the attempt's interval is the
+ * step's active proposal, and `correction` the number of same-interval
+ * corrections before the attempt.
+ */
+struct AttemptSupportRequest {
+    const systems::OperatorStageMeasurementMetadata& level;
+    const TimeHistory& committed;
+    double clock_tolerance{0.0};
+    bool controlled{false};
+    bool proposed_interval{false};
+    int correction{0};
+};
+using AttemptSupportDecision = std::variant<AttemptSupport, AttemptRefusal>;
+
+/**
+ * @brief An endpoint support, in phases around the time loop's endpoint
+ *        constraint update.
+ *
+ * `discard` undoes a partial install until `transfer` has returned;
+ * `transfer` returns the endpoint support (its algebra and the history
+ * transferred to it); `confirm`, when set, runs once the endpoint support is
+ * presented and may refuse it.
+ */
+struct EndpointSupportPlan {
+    std::function<void()> discard{};
+    std::function<AttemptSupport()> transfer{};
+    std::function<std::optional<AttemptRefusal>()> confirm{};
+};
+/// The stage is the endpoint (monostate), an endpoint support plan, or a refusal.
+using EndpointSupportDecision = std::variant<std::monostate, EndpointSupportPlan, AttemptRefusal>;
 
 struct TimeLoopCallbacks {
     /**
@@ -303,6 +399,37 @@ struct TimeLoopCallbacks {
      * run exactly. Every rank must install it (it is usually collective).
      */
     std::function<void(const TimeHistory&, const StepResume&)> on_step_completed{};
+
+    /**
+     * @name Attempt supports
+     *
+     * A support provider installs the three hooks below, all or none, and
+     * only through the run overload that owns the host's algebra.  Before an
+     * attempt opens, the provider builds the attempt's support (DOF layout,
+     * history and algebra) or refuses the attempt.  The time loop binds the
+     * attempt to the support: it solves on the support's history and algebra,
+     * which the host holds during every hook, and restores the host's
+     * accepted support on every path that discards the attempt.  At the final
+     * candidate gate the provider may refuse the converged stage for a
+     * same-interval correction, then move it to an endpoint support.  An
+     * accepted support is adopted by the host before acceptance is published.
+     * Like on_step_candidate_ready, the gate-time hooks enable the final
+     * candidate gate.  Every rank refuses alike; the time loop agrees on each
+     * refusal before it acts.  Corrections and proposals consume no
+     * controller retry, and the time loop does not bound them: the provider
+     * bounds the corrections and proposals of a step, and refuses with Reject
+     * or Stop at its bound.
+     * @{
+     */
+    /// Build the support of the attempt @p request describes, or refuse the attempt.
+    std::function<AttemptSupportDecision(const AttemptSupportRequest&)> on_attempt_support{};
+    /// Refuse the converged stage for a same-interval correction, or accept it (no value).
+    std::function<std::optional<AttemptRefusal>(const TimeHistory&, const NewtonReport&)> on_stage_correction{};
+    /// Move the converged stage held by the history to an endpoint support, for the attempt's request level.
+    std::function<EndpointSupportDecision(TimeHistory& pending,
+                                          const systems::OperatorStageMeasurementMetadata& level)>
+        on_endpoint_support{};
+    /** @} */
 };
 
 struct TimeLoopReport {
@@ -318,13 +445,39 @@ public:
 
     [[nodiscard]] const TimeLoopOptions& options() const noexcept { return options_; }
 
+    /// Runs on the caller's history and algebra; refuses the support hooks.
     [[nodiscard]] TimeLoopReport run(systems::TransientSystem& transient,
                                      const backends::BackendFactory& factory,
                                      backends::LinearSolver& linear,
                                      TimeHistory& history,
                                      const TimeLoopCallbacks& callbacks = {}) const;
 
+    /**
+     * @brief Runs on the host's owners of the history and algebra.
+     *
+     * Without support hooks this is the run above on @p history, @p *factory
+     * and @p *linear.  With them, nothing is solved on the host's accepted
+     * support: each attempt is solved on the support the provider builds for
+     * it, which the host holds during every hook of the attempt, and an
+     * accepted support (its history and algebra) is adopted into the host's
+     * owners.
+     */
+    [[nodiscard]] TimeLoopReport run(systems::TransientSystem& transient,
+                                     std::unique_ptr<backends::BackendFactory>& factory,
+                                     std::unique_ptr<backends::LinearSolver>& linear,
+                                     TimeHistory& history,
+                                     const TimeLoopCallbacks& callbacks = {}) const;
+
 private:
+    struct HostOwners;
+    /// The one body of both runs; @p host_owners is null for the run on the caller's algebra.
+    [[nodiscard]] TimeLoopReport run(systems::TransientSystem& transient,
+                                     const backends::BackendFactory& factory,
+                                     backends::LinearSolver& linear,
+                                     TimeHistory& history,
+                                     const TimeLoopCallbacks& callbacks,
+                                     HostOwners* host_owners) const;
+
     TimeLoopOptions options_;
 };
 

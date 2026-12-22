@@ -339,6 +339,25 @@ void IStepParticipant::onDtUpdated(double /*old_dt*/,
 {
 }
 
+AttemptSupportDecision IStepParticipant::onAttemptSupport(const AttemptSupportRequest& /*request*/)
+{
+    throw std::logic_error("IStepParticipant: a participant that declares the attempt-support hook provides it");
+}
+
+std::optional<AttemptRefusal> IStepParticipant::onStageCorrection(const TimeHistory& /*history*/,
+                                                                  const NewtonReport& /*report*/)
+{
+    return std::nullopt;
+}
+
+EndpointSupportDecision IStepParticipant::onEndpointSupport(
+    TimeHistory& /*pending*/, const systems::OperatorStageMeasurementMetadata& /*level*/)
+{
+    return std::monostate{};
+}
+
+void IStepParticipant::onStepCompleted(const TimeHistory& /*history*/, const StepResume& /*resume*/) {}
+
 void StepParticipantList::add(std::shared_ptr<IStepParticipant> participant,
                               StepParticipantOrder order)
 {
@@ -518,6 +537,56 @@ TimeLoopCallbacks StepParticipantList::callbacks(TimeLoopCallbacks base) const
                 for (const auto& p : after) p->onStepRejected(history, reason, report);
                 if (hook) hook(history, reason, report);
                 for (const auto& p : before) p->onStepRejected(history, reason, report);
+            };
+        }
+    }
+    {
+        auto before = declaring(before_, StepHook::Completed);
+        auto after = declaring(after_, StepHook::Completed);
+        if (present(base.on_step_completed, before, after)) {
+            out.on_step_completed = [before, after, hook = base.on_step_completed](
+                                        const TimeHistory& history, const StepResume& resume) {
+                for (const auto& p : before) p->onStepCompleted(history, resume);
+                if (hook) hook(history, resume);
+                for (const auto& p : after) p->onStepCompleted(history, resume);
+            };
+        }
+    }
+    {
+        // The support provider: at most one participant, or the base, and it provides all three hooks.
+        constexpr auto support_hooks = static_cast<std::uint32_t>(StepHook::AttemptSupport) |
+                                       static_cast<std::uint32_t>(StepHook::StageCorrection) |
+                                       static_cast<std::uint32_t>(StepHook::EndpointSupport);
+        std::shared_ptr<IStepParticipant> provider;
+        int providers = (base.on_attempt_support || base.on_stage_correction || base.on_endpoint_support) ? 1 : 0;
+        for (const auto* list : {&before_, &after_}) {
+            for (const auto& participant : *list) {
+                const auto declared = static_cast<std::uint32_t>(participant->hooks()) & support_hooks;
+                if (declared == 0u) {
+                    continue;
+                }
+                if (declared != support_hooks) {
+                    throw std::invalid_argument(
+                        "StepParticipantList::callbacks: a support provider declares all three attempt-support hooks");
+                }
+                provider = participant;
+                ++providers;
+            }
+        }
+        if (providers > 1) {
+            throw std::invalid_argument(
+                "StepParticipantList::callbacks: at most one participant provides the attempt-support hooks");
+        }
+        if (provider) {
+            out.on_attempt_support = [provider](const AttemptSupportRequest& request) {
+                return provider->onAttemptSupport(request);
+            };
+            out.on_stage_correction = [provider](const TimeHistory& history, const NewtonReport& report) {
+                return provider->onStageCorrection(history, report);
+            };
+            out.on_endpoint_support = [provider](TimeHistory& pending,
+                                                 const systems::OperatorStageMeasurementMetadata& level) {
+                return provider->onEndpointSupport(pending, level);
             };
         }
     }

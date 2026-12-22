@@ -31,6 +31,8 @@
 #include "Core/EnvironmentNames.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdlib>
 #include <cmath>
 #include <exception>
@@ -1167,8 +1169,8 @@ struct CollocationWorkspace {
  * @brief The layout epoch of a run: the set-up and the resources of one DOF layout the run solves on
  *
  * A layout is the system's installed DOF layout with the history and the algebra (backend factory and linear
- * solver) given for it.  Constructing the epoch does, in this order, the part of a run's set-up that is sized by or
- * bound to that layout:
+ * solver) given for it.  Binding the epoch to a layout does, in this order, the part of a run's set-up that is sized
+ * by or bound to that layout:
  *  - the history's clock: time @p time, step @p dt, and @p dt as the previous step when the history holds none;
  *  - the Newton solver, its workspace allocated on the layout, the stage solver over it, and the sparsity revision
  *    the workspace was allocated for;
@@ -1180,15 +1182,35 @@ struct CollocationWorkspace {
  *
  * The buffers that attempts fill on first use (the attempt snapshots and the collocation buffers) start empty.  The
  * rest of a run's set-up (its option checks, integrators, collective agreements, refusals, clock tolerance and
- * retry budget) does not depend on the layout and is made once per run.  The epoch is not movable: the stage solver
- * refers to the Newton solver.
+ * retry budget) does not depend on the layout and is made once per run.
+ *
+ * A run binds the epoch once, at its start, to the history and algebra it is given; a run whose attempts are bound
+ * to supports binds it once per support instead.  Binding again first releases the resources of the earlier layout,
+ * and every member keeps its address, so a reference to a member stays valid across bindings.  The epoch is not
+ * movable: the stage solver refers to the Newton solver.
  */
 struct LayoutEpoch {
+    /// An epoch bound to no layout: the Newton and stage solvers exist, and nothing is allocated.
+    explicit LayoutEpoch(const TimeLoopOptions& options)
+    {
+        newton.emplace(options.newton);
+        stages.emplace(*newton);
+    }
+
     LayoutEpoch(systems::TransientSystem& transient, const backends::BackendFactory& factory,
                 backends::LinearSolver& linear, TimeHistory& history, const TimeLoopOptions& options, double time,
                 double dt, bool observes_candidate_stages)
-        : n_dofs(transient.system().dofHandler().getNumDofs())
     {
+        bind(transient, factory, linear, history, options, time, dt, observes_candidate_stages);
+    }
+
+    /// Binds the epoch to the installed layout with @p history and the algebra (@p factory, @p linear).
+    void bind(systems::TransientSystem& transient, const backends::BackendFactory& factory,
+              backends::LinearSolver& linear, TimeHistory& history, const TimeLoopOptions& options, double time,
+              double dt, bool observes_candidate_stages)
+    {
+        release();
+        n_dofs = transient.system().dofHandler().getNumDofs();
         history.setTime(time);
         history.setDt(dt);
         if (!(history.dtPrev() > 0.0)) {
@@ -1262,10 +1284,27 @@ struct LayoutEpoch {
         }
     }
 
+    /// Releases the resources of the bound layout: the workspace, the scratch and stage-observation vectors, the
+    /// attempt snapshots and the collocation buffers (vectors made by the layout's algebra).
+    void release() noexcept
+    {
+        workspace = NewtonWorkspace{};
+        workspace_sparsity_revision = 0;
+        scratch_vec0.reset();
+        scratch_vec1.reset();
+        scratch_vec2.reset();
+        generalized_alpha_rate_n.reset();
+        candidate_stage_state.reset();
+        candidate_stage_rate.reset();
+        attempt_rate_state_snapshot = TimeHistory::RateStateSnapshot{};
+        attempt_solution_snapshot.clear();
+        collocation = CollocationWorkspace{};
+    }
+
     LayoutEpoch(const LayoutEpoch&) = delete;
     LayoutEpoch& operator=(const LayoutEpoch&) = delete;
 
-    GlobalIndex n_dofs;
+    GlobalIndex n_dofs{0};
     std::optional<NewtonSolver> newton{};       // created after the clock is set
     NewtonWorkspace workspace{};
     std::optional<MultiStageSolver> stages{};   // refers to *newton
@@ -1283,6 +1322,183 @@ struct LayoutEpoch {
     std::vector<std::unique_ptr<backends::GenericVector>> attempt_solution_snapshot{};
     CollocationWorkspace collocation{};
 };
+
+/**
+ * @brief The binding of an attempt to its support (TimeLoopCallbacks, "Attempt supports")
+ *
+ * While bound, the host's history object holds the support's history and the host's owners hold its algebra; the
+ * host's accepted history and algebra wait in the support.  The run binds its layout epoch to the support after the
+ * binding is made.  release() returns the host its accepted history and algebra, releases the epoch's resources
+ * (vectors made by the support's algebra) and discards the support; the destructor does so for a binding that is
+ * still bound.  keep() leaves the support with the host instead: the bound history, and the algebra of the endpoint
+ * support when one was moved into the history, or else the bound algebra.  The algebra the run solves on follows the
+ * host's owners.
+ */
+class SupportBinding {
+public:
+    SupportBinding(TimeHistory& history, std::unique_ptr<backends::BackendFactory>& factory,
+                   std::unique_ptr<backends::LinearSolver>& linear, AttemptSupport support, LayoutEpoch& layout,
+                   const backends::BackendFactory*& bound_factory, backends::LinearSolver*& bound_linear)
+        : history_(history)
+        , factory_(factory)
+        , linear_(linear)
+        , support_(std::move(support))
+        , layout_(layout)
+        , bound_factory_(bound_factory)
+        , bound_linear_(bound_linear)
+    {
+        if (!support_.algebra.factory || !support_.algebra.linear) {
+            if (support_.discard) {
+                support_.discard();
+            }
+            FE_THROW(InvalidArgumentException, "TimeLoop: an attempt support holds no backend factory or linear solver");
+        }
+        exchange();
+        bound_ = true;
+    }
+
+    SupportBinding(const SupportBinding&) = delete;
+    SupportBinding& operator=(const SupportBinding&) = delete;
+
+    ~SupportBinding() noexcept
+    {
+        try {
+            release();
+        } catch (...) {
+        }
+    }
+
+    /// Returns the host its accepted support, releases the epoch's resources and discards the bound support.
+    void release()
+    {
+        if (!bound_) {
+            return;
+        }
+        bound_ = false;
+        exchange();
+        layout_.release();
+        if (support_.discard) {
+            support_.discard();
+        }
+    }
+
+    /// The host keeps the bound history, with the algebra of @p endpoint when it holds one, else the bound algebra.
+    void keep(std::optional<AttemptSupport>& endpoint) noexcept
+    {
+        bound_ = false;
+        layout_.release();
+        if (endpoint) {
+            factory_.swap(endpoint->algebra.factory);
+            linear_.swap(endpoint->algebra.linear);
+        }
+        follow();
+    }
+
+    /// Publishes the support the host keeps: @p endpoint when it holds one, else the bound support.
+    void adopt(std::optional<AttemptSupport>& endpoint) const
+    {
+        const auto& adopted = endpoint ? endpoint->adopt : support_.adopt;
+        if (adopted) {
+            adopted();
+        }
+    }
+
+private:
+    void exchange() noexcept
+    {
+        std::swap(history_, support_.history);
+        factory_.swap(support_.algebra.factory);
+        linear_.swap(support_.algebra.linear);
+        follow();
+    }
+
+    void follow() noexcept
+    {
+        bound_factory_ = factory_.get();
+        bound_linear_ = linear_.get();
+    }
+
+    TimeHistory& history_;
+    std::unique_ptr<backends::BackendFactory>& factory_;
+    std::unique_ptr<backends::LinearSolver>& linear_;
+    AttemptSupport support_;
+    LayoutEpoch& layout_;
+    const backends::BackendFactory*& bound_factory_;
+    backends::LinearSolver*& bound_linear_;
+    bool bound_{false};
+};
+
+/**
+ * @brief The presentation of an endpoint support during one hook: the host's history object and owners hold the
+ *        endpoint support's history and algebra, and get the bound support's back afterwards.  The algebra the run
+ *        solves on stays the bound support's.
+ */
+class EndpointPresentation {
+public:
+    EndpointPresentation(TimeHistory& history, std::unique_ptr<backends::BackendFactory>& factory,
+                         std::unique_ptr<backends::LinearSolver>& linear, AttemptSupport& endpoint) noexcept
+        : history_(history), factory_(factory), linear_(linear), endpoint_(endpoint)
+    {
+        exchange();
+    }
+
+    EndpointPresentation(const EndpointPresentation&) = delete;
+    EndpointPresentation& operator=(const EndpointPresentation&) = delete;
+
+    ~EndpointPresentation() noexcept { exchange(); }
+
+private:
+    void exchange() noexcept
+    {
+        std::swap(history_, endpoint_.history);
+        factory_.swap(endpoint_.algebra.factory);
+        linear_.swap(endpoint_.algebra.linear);
+    }
+
+    TimeHistory& history_;
+    std::unique_ptr<backends::BackendFactory>& factory_;
+    std::unique_ptr<backends::LinearSolver>& linear_;
+    AttemptSupport& endpoint_;
+};
+
+/// An attempt's clock on a history for the duration of a scope: its attempt step and end are set on construction
+/// and restored on destruction.
+class AttemptClockScope {
+public:
+    AttemptClockScope(TimeHistory& history, double dt, double end) noexcept
+        : history_(history), dt_(history.dt()), end_(history.attemptEndTime())
+    {
+        history_.setAttemptInterval(dt, end);
+    }
+
+    AttemptClockScope(const AttemptClockScope&) = delete;
+    AttemptClockScope& operator=(const AttemptClockScope&) = delete;
+
+    ~AttemptClockScope() noexcept { history_.setAttemptInterval(dt_, end_); }
+
+private:
+    TimeHistory& history_;
+    double dt_;
+    double end_;
+};
+
+/// Where a provider's refusal came from: the support request, the stage correction or the endpoint support.
+enum class RefusalSource : std::uint8_t { Request, Correction, Endpoint };
+
+/// Agrees on @p refusal (none when this rank refuses nothing) across the active FE communicator: its source,
+/// kind, observed reason and proposed interval.
+void agreeOnRefusal(const systems::FESystem& system, RefusalSource source, const AttemptRefusal* refusal)
+{
+    const std::array<std::uint64_t, 5> words{
+        static_cast<std::uint64_t>(source),
+        refusal != nullptr ? 1u : 0u,
+        refusal != nullptr ? static_cast<std::uint64_t>(refusal->kind) : 0u,
+        refusal != nullptr && refusal->observed_as ? static_cast<std::uint64_t>(*refusal->observed_as) + 1u : 0u,
+        refusal != nullptr && refusal->proposed_interval ? std::bit_cast<std::uint64_t>(*refusal->proposed_interval)
+                                                         : 0u};
+    systems::requireWordConsensus(words, systems::activeCollectiveCommunicator(system.dofHandler()),
+                                  "TimeLoop: ranks refused an attempt differently");
+}
 
 } // namespace
 
@@ -1446,11 +1662,42 @@ TimeLoop::TimeLoop(TimeLoopOptions options)
     }
 }
 
+/// The host's owners of the history's algebra, for a run whose attempts are bound to supports.
+struct TimeLoop::HostOwners {
+    std::unique_ptr<backends::BackendFactory>& factory;
+    std::unique_ptr<backends::LinearSolver>& linear;
+};
+
 TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                              const backends::BackendFactory& factory,
                              backends::LinearSolver& linear,
                              TimeHistory& history,
                              const TimeLoopCallbacks& callbacks) const
+{
+    FE_THROW_IF(callbacks.on_attempt_support || callbacks.on_stage_correction || callbacks.on_endpoint_support,
+                InvalidArgumentException,
+                "TimeLoop: the attempt-support hooks need the run on the host's owners of its algebra");
+    return run(transient, factory, linear, history, callbacks, nullptr);
+}
+
+TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
+                             std::unique_ptr<backends::BackendFactory>& factory,
+                             std::unique_ptr<backends::LinearSolver>& linear,
+                             TimeHistory& history,
+                             const TimeLoopCallbacks& callbacks) const
+{
+    FE_THROW_IF(!factory || !linear, InvalidArgumentException,
+                "TimeLoop: the host's owners hold no backend factory or linear solver");
+    HostOwners owners{factory, linear};
+    return run(transient, *factory, *linear, history, callbacks, &owners);
+}
+
+TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
+                             const backends::BackendFactory& factory,
+                             backends::LinearSolver& linear,
+                             TimeHistory& history,
+                             const TimeLoopCallbacks& callbacks,
+                             HostOwners* host_owners) const
 {
     TimeLoopReport report;
 
@@ -1483,8 +1730,22 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         transient.system(), systems::shadowFields(transient.system()).empty() ? 0 : 1) != 0;
     const bool candidate_stage_observer_enabled =
         static_cast<bool>(callbacks.on_candidate_stage);
+    // A support provider installs its three hooks together, and only through
+    // the run on the host's owners (TimeLoopCallbacks, "Attempt supports").
+    const bool support_provider = static_cast<bool>(callbacks.on_attempt_support);
+    FE_THROW_IF(support_provider != static_cast<bool>(callbacks.on_stage_correction) ||
+                    support_provider != static_cast<bool>(callbacks.on_endpoint_support),
+                InvalidArgumentException,
+                "TimeLoop: a support provider installs on_attempt_support, on_stage_correction and "
+                "on_endpoint_support together");
+    FE_THROW_IF(support_provider && host_owners == nullptr, InvalidArgumentException,
+                "TimeLoop: the attempt-support hooks need the run on the host's owners of its algebra");
+    // Every hook that judges or transforms the final candidate runs inside the
+    // final candidate gate.
     const bool candidate_acceptance_gate_enabled =
-        static_cast<bool>(callbacks.on_step_candidate_ready);
+        static_cast<bool>(callbacks.on_step_candidate_ready) ||
+        static_cast<bool>(callbacks.on_stage_correction) ||
+        static_cast<bool>(callbacks.on_endpoint_support);
     const auto [candidate_stage_observer_minimum,
                 candidate_stage_observer_maximum] =
         candidateStageBooleanMinMax(
@@ -1505,6 +1766,11 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         systems::InvalidStateException,
         "TimeLoop: final candidate acceptance-gate presence differs across "
         "the active FE communicator");
+    const auto [support_provider_minimum, support_provider_maximum] =
+        candidateStageBooleanMinMax(transient.system(), support_provider);
+    FE_THROW_IF(support_provider_minimum != support_provider_maximum,
+                systems::InvalidStateException,
+                "TimeLoop: attempt-support provider presence differs across the active FE communicator");
 
     // The one capability row and record name of every time level of this run (options_ and the system's temporal
     // order are fixed in a run).
@@ -1538,10 +1804,18 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
     const double t0 = options_.t0;
     const double t_end = options_.t_end;
 
+    // The algebra the run solves on: the one it is given, or, while an attempt is bound to a support, the
+    // support's, which the host's owners then hold.
+    const backends::BackendFactory* bound_factory = &factory;
+    backends::LinearSolver* bound_linear = &linear;
+
     // The run's layout epoch (LayoutEpoch), on the history and algebra it is given, from t0 with the nominal step.
-    // The run reads the layout's count and resources through the names below.
-    LayoutEpoch layout(transient, factory, linear, history, options_, t0, options_.dt,
-                       static_cast<bool>(callbacks.on_candidate_stage));
+    // A run with a support provider solves nothing on the host's accepted support: it binds the epoch to each
+    // attempt's support instead.  The run reads the layout's count and resources through the names below.
+    LayoutEpoch layout = support_provider
+        ? LayoutEpoch(options_)
+        : LayoutEpoch(transient, factory, linear, history, options_, t0, options_.dt,
+                      static_cast<bool>(callbacks.on_candidate_stage));
     const GlobalIndex& n_dofs = layout.n_dofs;
     NewtonSolver& newton = *layout.newton;
     NewtonWorkspace& workspace = layout.workspace;
@@ -1567,7 +1841,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                  .second) {
             return;
         }
-        newton.allocateWorkspace(transient.system(), factory, workspace);
+        newton.allocateWorkspace(transient.system(), *bound_factory, workspace);
         layout.workspace_sparsity_revision = revision;
     };
 
@@ -1607,7 +1881,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             return;
         }
 
-        history.ensureSecondOrderState(factory);
+        history.ensureSecondOrderState(*bound_factory);
 
         const auto init = utils::initializeSecondOrderStateFromDisplacementHistory(
             history,
@@ -1714,9 +1988,9 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             (void)transient_mass.assemble(req_mass, state_mass, mass_view.get(), nullptr);
 
             history.uDDot().zero();
-            const auto init_dirichlet_dofs = setLinearDirichletDofs(linear, constraints);
+            const auto init_dirichlet_dofs = setLinearDirichletDofs(*bound_linear, constraints);
             logInitializationSolveDiagnostics("u_ddot", constraints, init_dirichlet_dofs, mass, rhs);
-            const auto solve_rep = linear.solve(mass, history.uDDot(), rhs);
+            const auto solve_rep = bound_linear->solve(mass, history.uDDot(), rhs);
             if (!solve_rep.converged) {
                 if (require_u_ddot) {
                     FE_THROW(systems::InvalidStateException,
@@ -1775,7 +2049,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         add.state = prev_state;
         stage.residual_addition = add;
 
-        return stages.solveImplicitStage(transient.system(), linear, history, workspace, stage, scratch_vec0.get());
+        return stages.solveImplicitStage(transient.system(), *bound_linear, history, workspace, stage, scratch_vec0.get());
     };
 
     auto writeStructuralHistoryConstants = [](double alpha_m,
@@ -2011,9 +2285,9 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         CollocationWorkspace next{};
         next.stages = stages_needed;
         next.dt_integrator = std::make_shared<const Dt12NoHistoryIntegrator>();
-        next.stage_values = factory.createVector(static_cast<GlobalIndex>(stages_needed) * n_dofs);
-        next.stage_combination = factory.createVector(n_dofs);
-        next.dv0 = factory.createVector(n_dofs);
+        next.stage_values = bound_factory->createVector(static_cast<GlobalIndex>(stages_needed) * n_dofs);
+        next.stage_combination = bound_factory->createVector(n_dofs);
+        next.dv0 = bound_factory->createVector(n_dofs);
 
         FE_CHECK_NOT_NULL(next.stage_values.get(), "TimeLoop: collocation stage_values");
         FE_CHECK_NOT_NULL(next.stage_combination.get(), "TimeLoop: collocation stage_combination");
@@ -2038,9 +2312,9 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             }
             block_pattern.finalize();
 
-            next.jacobian = factory.createMatrix(block_pattern);
-            next.residual = factory.createVector(static_cast<GlobalIndex>(stages_needed) * n_dofs);
-            next.delta = factory.createVector(static_cast<GlobalIndex>(stages_needed) * n_dofs);
+            next.jacobian = bound_factory->createMatrix(block_pattern);
+            next.residual = bound_factory->createVector(static_cast<GlobalIndex>(stages_needed) * n_dofs);
+            next.delta = bound_factory->createVector(static_cast<GlobalIndex>(stages_needed) * n_dofs);
 
             FE_CHECK_NOT_NULL(next.jacobian.get(), "TimeLoop: collocation jacobian");
             FE_CHECK_NOT_NULL(next.residual.get(), "TimeLoop: collocation residual");
@@ -2314,7 +2588,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         /*dt1_term_weight=*/dt1_coeff,
                         /*dt2_term_weight=*/dt2_coeff);
                     systems::TransientSystem transient_stage(sys, stage_integrator);
-                    const auto nr_i = newton.solveStep(transient_stage, linear, stage_time, history, workspace, scratch_vec0.get());
+                    const auto nr_i = newton.solveStep(transient_stage, *bound_linear, stage_time, history, workspace, scratch_vec0.get());
 
                     rep.iterations += nr_i.iterations;
                     rep.linear = nr_i.linear;
@@ -2671,7 +2945,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             prev_residual_norm = rep.residual_norm;
 
             collocation.delta->zero();
-            rep.linear = linear.solve(*collocation.jacobian, *collocation.delta, *collocation.residual);
+            rep.linear = bound_linear->solve(*collocation.jacobian, *collocation.delta, *collocation.residual);
             FE_THROW_IF(!rep.linear.converged, FEException,
                         "TimeLoop: linear solve did not converge: " + rep.linear.message);
 
@@ -2795,7 +3069,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 	            vsvo_integrators[static_cast<std::size_t>(p)] = std::make_shared<const systems::BDFIntegrator>(p);
         }
 
-	        vsvo_work = factory.createVector(n_dofs);
+	        vsvo_work = bound_factory->createVector(n_dofs);
 	        FE_CHECK_NOT_NULL(vsvo_work.get(), "TimeLoop: vsvo_work");
 	        order_next = vsvo_controller->startOrder();
 	    }
@@ -2814,6 +3088,8 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         FE_THROW_IF(!(dt > 0.0) || !std::isfinite(dt), systems::InvalidStateException, "TimeLoop: invalid dt");
         int order = order_next;
 
+        // The run's first step absorbs no remainder longer than the first-step ceiling.
+        const double absorption_ceiling = step == 0 ? options_.first_step_absorption_ceiling : 0.0;
         const double remaining0 = t_end - t;
         if (options_.adjust_last_step) {
             if (remaining0 <= time_tol) {
@@ -2823,7 +3099,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 history.setTime(t_end);
                 return report;
             }
-            dt = adjustStepToFinalInterval(options_, t, dt, t_end, /*absorption_ceiling=*/0.0);
+            dt = adjustStepToFinalInterval(options_, t, dt, t_end, absorption_ceiling);
         }
 
         bool accepted = false;
@@ -2833,22 +3109,93 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         // retries (StepAttemptInfo and on_dt_updated carry it), and the solve
         // ordinal counts the attempts that on_step_start opens in the step;
         // the ordinal is the attempt word of every level the loop issues for
-        // the attempt.  Each attempt of this loop is a controller retry, so
-        // the two are equal.
+        // the attempt.  They differ only in a run with a support provider,
+        // whose corrections and proposals open attempts without a controller
+        // retry; in every other run each attempt is a controller retry.
         int opened_attempts = 0;
+        // The step's support state (a run with a support provider): the
+        // active proposal, which caps the step's later attempts until a
+        // controller retry proposes a shorter step; the interval a correction
+        // retries; and the corrections made on it.
+        std::optional<double> proposal{};
+        std::optional<std::pair<double, double>> corrected_interval{};
+        int corrections = 0;
+        // A controller's retry decision: the next attempt's step and order.
+        const auto retryAt = [&](const StepDecision& decision) {
+            dt = decision.next_dt;
+            if (decision.next_order > 0) {
+                order = decision.next_order;
+            }
+            if (proposal && dt < *proposal) {
+                proposal.reset();
+            }
+        };
+        // What a provider's refusal makes of the step once it is observed and
+        // the host holds its accepted support: a retry that consumes no
+        // controller retry (Correct, Propose), a controller retry (Reject
+        // answered with a retry), or the end of the run with `report`.
+        enum class RefusalOutcome : std::uint8_t { SameStepRetry, ControllerRetry, End };
+        const auto answerRefusal = [&](const AttemptRefusal& refusal, StepRejectReason reason,
+                                       const StepAttemptInfo& info, double request_dt, double request_end,
+                                       int attempt) {
+            switch (refusal.kind) {
+                case AttemptRefusalKind::Correct:
+                    corrected_interval.emplace(request_dt, request_end);
+                    ++corrections;
+                    return RefusalOutcome::SameStepRetry;
+                case AttemptRefusalKind::Propose:
+                    FE_THROW_IF(!refusal.proposed_interval || !(*refusal.proposed_interval > 0.0) ||
+                                    !std::isfinite(*refusal.proposed_interval),
+                                systems::InvalidStateException,
+                                "TimeLoop: a proposed attempt interval must be finite and > 0");
+                    proposal = *refusal.proposed_interval;
+                    return RefusalOutcome::SameStepRetry;
+                case AttemptRefusalKind::Reject: {
+                    if (!adaptive) {
+                        throw std::runtime_error(refusal.message);
+                    }
+                    const auto decision = options_.step_controller->onRejected(info, reason);
+                    if (!decision.retry || attempt >= max_retries) {
+                        report.success = false;
+                        report.steps_taken = step;
+                        report.final_time = t;
+                        report.message = decision.message.empty() ? refusal.message
+                                                                  : refusal.message + ": " + decision.message;
+                        return RefusalOutcome::End;
+                    }
+                    FE_THROW_IF(!(decision.next_dt > 0.0) || !std::isfinite(decision.next_dt),
+                                systems::InvalidStateException,
+                                "TimeLoop: step controller returned invalid dt");
+                    if (callbacks.on_dt_updated) {
+                        callbacks.on_dt_updated(info.dt, decision.next_dt, step, attempt);
+                    }
+                    retryAt(decision);
+                    return RefusalOutcome::ControllerRetry;
+                }
+                case AttemptRefusalKind::Stop:
+                    break;
+            }
+            report.success = false;
+            report.steps_taken = step;
+            report.final_time = t;
+            report.message = refusal.message;
+            return RefusalOutcome::End;
+        };
+        // The controller's view of an attempt refused on the host's accepted
+        // support, at the request step.
+        const auto refusedAttemptInfo = [&](double request_dt, int attempt, const NewtonReport& solved) {
+            StepAttemptInfo info;
+            info.time = t;
+            info.t_end = t_end;
+            info.dt = request_dt;
+            info.dt_prev = history.dtPrev();
+            info.step_index = step;
+            info.attempt_index = attempt;
+            info.nonlinear_converged = solved.converged;
+            info.newton = solved;
+            return info;
+        };
         for (int attempt = 0; attempt <= max_retries; ++attempt) {
-            // Candidate-rate updates are transactional until this attempt
-            // reaches the irreversible system/history acceptance boundary.
-            // Every earlier continue/return/throw path restores both values
-            // and allocation state automatically.
-            AttemptStateGuard attempt_state(
-                transient.system(),
-                history,
-                factory,
-                attempt_rate_state_snapshot,
-                attempt_solution_snapshot,
-                workspace);
-
             const double remaining = t_end - t;
             if (options_.adjust_last_step) {
                 if (remaining <= time_tol) {
@@ -2859,10 +3206,109 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     history.setTime(t_end);
                     return report;
                 }
-                dt = adjustStepToFinalInterval(options_, t, dt, t_end, /*absorption_ceiling=*/0.0);
+                if (!support_provider) {
+                    dt = adjustStepToFinalInterval(options_, t, dt, t_end, absorption_ceiling);
+                }
             }
 
-            const double solve_time = options_.adjust_last_step && dt == remaining ? t_end : t + dt;
+            double solve_time = options_.adjust_last_step && dt == remaining ? t_end : t + dt;
+
+            // A run with a support provider binds the attempt to the support
+            // built for its request (TimeLoopCallbacks, "Attempt supports").
+            // The run rules fix the request step and end: the step's active
+            // proposal, or the controller's or fixed step under the run's one
+            // terminal rule; a correction retries its attempt's request.  The
+            // attempt is then solved as a one-step run on its request
+            // interval: its solve step is the terminal rule of that interval,
+            // with the attempt's clock tolerance and no first-step ceiling.
+            std::optional<SupportBinding> binding;
+            systems::OperatorStageMeasurementMetadata request_level{};
+            double request_dt = 0.0;
+            double request_end = 0.0;
+            if (support_provider) {
+                const auto same_interval = std::exchange(corrected_interval, std::nullopt);
+                if (!same_interval) {
+                    corrections = 0;
+                }
+                if (same_interval) {
+                    request_dt = same_interval->first;
+                    request_end = same_interval->second;
+                } else if (proposal) {
+                    request_dt = *proposal;
+                    request_end = t + request_dt;
+                } else {
+                    request_dt = options_.adjust_last_step
+                        ? adjustStepToFinalInterval(options_, t, dt, t_end, absorption_ceiling)
+                        : dt;
+                    request_end = options_.adjust_last_step && request_dt == remaining ? t_end : t + request_dt;
+                }
+                auto attempt_options = options_;
+                attempt_options.t0 = t;
+                attempt_options.t_end = request_end;
+                attempt_options.dt = request_dt;
+                attempt_options.max_steps = 1;
+                request_level = nextAttemptTimeLevel(options_, transient.system().temporalOrder(), history,
+                                                     request_dt, request_end,
+                                                     static_cast<std::uint64_t>(opened_attempts));
+                auto decision = callbacks.on_attempt_support(AttemptSupportRequest{
+                    .level = request_level,
+                    .committed = history,
+                    .clock_tolerance = attempt_options.clockTolerance(),
+                    .controlled = adaptive,
+                    .proposed_interval = proposal.has_value(),
+                    .correction = corrections,
+                });
+                if (auto* refusal = std::get_if<AttemptRefusal>(&decision)) {
+                    // A refusal before the attempt opens.  An observed one
+                    // opens the attempt on the host's accepted support with the
+                    // request clock, and is rejected there.
+                    agreeOnRefusal(transient.system(), RefusalSource::Request, refusal);
+                    const NewtonReport solved = refusal->solved.value_or(NewtonReport{});
+                    if (refusal->observed_as) {
+                        const AttemptClockScope request_clock(history, request_dt, request_end);
+                        ++opened_attempts;
+                        if (callbacks.on_step_start) {
+                            callbacks.on_step_start(history);
+                        }
+                        if (callbacks.on_step_rejected) {
+                            callbacks.on_step_rejected(history, *refusal->observed_as, solved);
+                        }
+                    }
+                    const auto outcome = answerRefusal(
+                        *refusal, refusal->observed_as.value_or(StepRejectReason::CutTopologyChanged),
+                        refusedAttemptInfo(request_dt, attempt, solved), request_dt, request_end, attempt);
+                    if (outcome == RefusalOutcome::End) {
+                        return report;
+                    }
+                    if (outcome == RefusalOutcome::SameStepRetry) {
+                        --attempt;
+                    }
+                    continue;
+                }
+                binding.emplace(history, host_owners->factory, host_owners->linear,
+                                std::move(std::get<AttemptSupport>(decision)), layout, bound_factory, bound_linear);
+                layout.bind(transient, *bound_factory, *bound_linear, history, options_, t, request_dt,
+                            static_cast<bool>(callbacks.on_candidate_stage));
+                dt = adjustStepToFinalInterval(attempt_options, t, request_dt, request_end, /*absorption_ceiling=*/0.0);
+                solve_time = attempt_options.adjust_last_step && dt == request_end - t ? request_end : t + dt;
+            }
+
+            // Candidate-rate updates are transactional until this attempt
+            // reaches the irreversible system/history acceptance boundary.
+            // Every earlier continue/return/throw path restores both values
+            // and allocation state automatically.
+            AttemptStateGuard attempt_state(
+                transient.system(),
+                history,
+                *bound_factory,
+                attempt_rate_state_snapshot,
+                attempt_solution_snapshot,
+                workspace);
+            // The endpoint support of a bound attempt, presented to the hooks
+            // from its transfer until it is moved into the bound history at
+            // the end of commit-ready, or discarded with the candidate.
+            std::optional<AttemptSupport> endpoint_support{};
+
             history.setAttemptInterval(dt, solve_time);
             history.resetCurrentToPrevious();
             const int solve_ordinal = opened_attempts++;
@@ -3018,7 +3464,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             std::exception_ptr caught_exception{};
             try {
                 if (options_.scheme == SchemeKind::BackwardEuler || options_.scheme == SchemeKind::DG0) {
-                    nr = newton.solveStep(transient, linear, solve_time, history, workspace);
+                    nr = newton.solveStep(transient, *bound_linear, solve_time, history, workspace);
                     if (nr.converged) {
                         prepareCandidateStageObservation(
                             transient.integrator(),
@@ -3038,7 +3484,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         nr = solveThetaStep(/*theta=*/0.5, solve_time, dt);
                     } else {
                         systems::TransientSystem transient_step(transient.system(), bdf2);
-                        nr = newton.solveStep(transient_step, linear, solve_time, history, workspace);
+                        nr = newton.solveStep(transient_step, *bound_linear, solve_time, history, workspace);
                     }
                 } else if (options_.scheme == SchemeKind::ThetaMethod) {
                     nr = solveThetaStep(options_.theta, solve_time, dt);
@@ -3089,7 +3535,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                                        history.uPrev2().localSpan());
 
                         systems::TransientSystem transient_step(transient.system(), newmark_beta);
-                        nr = newton.solveStep(transient_step, linear, solve_time, history, workspace);
+                        nr = newton.solveStep(transient_step, *bound_linear, solve_time, history, workspace);
                     } else {
                         FE_THROW(NotImplementedException, "TimeLoop: Newmark supports temporal order <= 2");
                     }
@@ -3116,7 +3562,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     if (family == CollocationFamily::RadauIIA && degree == 0) {
                         // dG(0) is Backward Euler.
                         scheme_order = 1;
-                        nr = newton.solveStep(transient, linear, solve_time, history, workspace);
+                        nr = newton.solveStep(transient, *bound_linear, solve_time, history, workspace);
                     } else {
                         const int stages = (family == CollocationFamily::RadauIIA) ? (degree + 1) : degree;
                         const auto& method = getCollocationMethod(family, stages);
@@ -3156,7 +3602,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
 	                        // Ensure uDot storage exists and is initialized before the stage solve.
 	                        const bool had_u_dot = history.hasUDotState();
-	                        history.ensureSecondOrderState(factory);
+	                        history.ensureSecondOrderState(*bound_factory);
                         if (!had_u_dot) {
                             // Compute an optional linearized initial-rate estimate by separating compiled
                             // terms tagged with a time derivative from terms without one. For a separable
@@ -3202,7 +3648,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                 // global DOFs as for the fields.
                                 std::optional<BorderedRateInSecondSlot> bordered_rate_slot;
                                 bordered_rate_slot.emplace(sys);
-                                const auto init_dirichlet_dofs = setLinearDirichletDofs(linear, constraints);
+                                const auto init_dirichlet_dofs = setLinearDirichletDofs(*bound_linear, constraints);
 
                                 systems::SystemStateView init_state{};
                                 init_state.time = initialization_time;
@@ -3263,7 +3709,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                     ctx_dt_only.non_time_derivative_term_weight = 0.0;
                                     if (!zeroConstrainedRatesRequested() &&
                                         candidateStageBooleanMinMax(sys, sys.constraintDependencyDeclaration().value.time).second) {
-                                        addPrescribedRateResidual(sys, factory, req_r, init_state, ctx_dt_only, r_non_dt, solve_time);
+                                        addPrescribedRateResidual(sys, *bound_factory, req_r, init_state, ctx_dt_only, r_non_dt, solve_time);
                                     }
 
                                     std::unique_ptr<backends::GenericMatrix> monolithic_A;
@@ -3349,7 +3795,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                     // intentionally disables all non-dt terms and may eliminate required coupling
                                     // blocks. For this one-time initialization solve, fall back to a generic Krylov
                                     // method when the configured linear solver is block-Schur.
-                                    const auto saved_opts = linear.getOptions();
+                                    const auto saved_opts = bound_linear->getOptions();
                                     struct RestoreSolverOptionsGuard {
                                         backends::LinearSolver& linear;
                                         backends::SolverOptions opts;
@@ -3360,13 +3806,13 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                             } catch (...) {
                                             }
                                         }
-                                    } restore_linear_opts{linear, saved_opts};
+                                    } restore_linear_opts{*bound_linear, saved_opts};
 
                                     backends::SolverOptions init_opts = saved_opts;
                                     if (init_opts.method == backends::SolverMethod::BlockSchur) {
                                         init_opts.method = backends::SolverMethod::GMRES;
                                         init_opts.max_iter = std::max(init_opts.max_iter, 50);
-                                        linear.setOptions(init_opts);
+                                        bound_linear->setOptions(init_opts);
                                     }
 
                                     backends::SolverReport rep{};
@@ -3377,7 +3823,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                     try {
                                         logInitializationSolveDiagnostics(
                                             "u_dot", constraints, init_dirichlet_dofs, A, b);
-                                        rep = linear.solve(A, history.uDot(), b);
+                                        rep = bound_linear->solve(A, history.uDot(), b);
                                     } catch (const std::exception&) {
                                         rep.converged = false;
                                         rep.message = "linear_solve_exception";
@@ -3544,7 +3990,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         {
                             const StageConstraintInterpolationScope stage_constraints(
                                 sys, stage_time, t, solve_time, ga1_params->alpha_f);
-                            nr = newton.solveStep(transient_stage, linear, stage_time, history, workspace);
+                            nr = newton.solveStep(transient_stage, *bound_linear, stage_time, history, workspace);
                         }
                         if (nr.converged) {
                             prepareCandidateStageObservation(
@@ -3673,7 +4119,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         {
                             const StageConstraintInterpolationScope stage_constraints(
                                 transient.system(), stage_time, t, solve_time, ga2_params->alpha_f);
-                            nr = newton.solveStep(transient_stage, linear, stage_time, history, workspace);
+                            nr = newton.solveStep(transient_stage, *bound_linear, stage_time, history, workspace);
                         }
                         if (nr.converged) {
                             const double inv_af = 1.0 / ga2_params->alpha_f;
@@ -3764,7 +4210,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                                            history.uPrev2().localSpan());
 
                             systems::TransientSystem transient_ref(transient.system(), newmark_ref);
-                            nr_ref = newton.solveStep(transient_ref, linear, solve_time, history, workspace);
+                            nr_ref = newton.solveStep(transient_ref, *bound_linear, solve_time, history, workspace);
 	                        } else {
 	                            FE_THROW(NotImplementedException, "TimeLoop: VSVO_BDF supports temporal order <= 2");
 	                        }
@@ -3965,7 +4411,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     auto integrator = vsvo_integrators[static_cast<std::size_t>(order)];
                     FE_CHECK_NOT_NULL(integrator.get(), "TimeLoop: VSVO_BDF integrator");
                     systems::TransientSystem transient_step(transient.system(), integrator);
-                    nr = newton.solveStep(transient_step, linear, solve_time, history, workspace);
+                    nr = newton.solveStep(transient_step, *bound_linear, solve_time, history, workspace);
 
                     if (nr.converged) {
                         if (have_reference_solution) {
@@ -4059,7 +4505,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     stage1_add.state = stage1_prev_state;
                     stage1.residual_addition = stage1_add;
 
-                    nr = stages.solveImplicitStage(transient.system(), linear, history, workspace, stage1, scratch_vec0.get());
+                    nr = stages.solveImplicitStage(transient.system(), *bound_linear, history, workspace, stage1, scratch_vec0.get());
 
                     if (nr.converged) {
                         // Stage 2: BDF2 over dt2 using {u^{n+1}, u^{n+gamma}, u^n}.
@@ -4072,7 +4518,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
                         systems::TransientSystem transient_stage2(transient.system(), bdf2);
                         const double stage2_time = solve_time;
-                        nr = newton.solveStep(transient_stage2, linear, stage2_time, history, workspace);
+                        nr = newton.solveStep(transient_stage2, *bound_linear, stage2_time, history, workspace);
 
                         // Restore u^n so acceptStep shifts history correctly for the full step.
                         copyVector(history.uPrev(), *scratch_vec1);
@@ -4255,9 +4701,26 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
             using StateSyncPoint =
                 NewtonOptions::StateSynchronizationPoint;
+            // A hook on the presented endpoint support while one is
+            // presented, else on the bound history.
+            const auto presented = [&](auto&& hook) -> decltype(auto) {
+                if (!endpoint_support) {
+                    return hook();
+                }
+                const EndpointPresentation shown(history, host_owners->factory, host_owners->linear, *endpoint_support);
+                return hook();
+            };
             StepCandidateRollbackGuard candidate_rollback_guard([&] {
                 if (callbacks.on_step_candidate_discarded) {
-                    callbacks.on_step_candidate_discarded(history);
+                    presented([&] { callbacks.on_step_candidate_discarded(history); });
+                }
+                // An endpoint support presented until this discard restores
+                // the bound support's install.
+                if (endpoint_support) {
+                    if (endpoint_support->discard) {
+                        endpoint_support->discard();
+                    }
+                    endpoint_support.reset();
                 }
             });
             auto restoreAcceptedGeneratedState = [&]() {
@@ -4473,10 +4936,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     if (callbacks.on_dt_updated) {
                         callbacks.on_dt_updated(dt, new_dt, step, attempt);
                     }
-                    dt = new_dt;
-                    if (decision.next_order > 0) {
-                        order = decision.next_order;
-                    }
+                    retryAt(decision);
                     continue;
                 }
 
@@ -4705,14 +5165,79 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
                 std::optional<StepRejectReason>
                     final_candidate_rejection{};
+                // A provider's refusal at the gate, with where it came from.
+                std::optional<std::pair<RefusalSource, AttemptRefusal>> gate_refusal{};
                 if (inadmissible_endpoint) {
                     final_candidate_rejection = StepRejectReason::CutTopologyChanged;
                 } else if (candidate_acceptance_gate_enabled) {
                     candidate_rollback_guard.arm();
                     std::exception_ptr local_gate_failure;
                     try {
-                        final_candidate_rejection =
-                            callbacks.on_step_candidate_ready(history, nr);
+                        if (binding) {
+                            // The support hooks of a bound attempt: a same-
+                            // interval correction of the converged stage, then
+                            // its endpoint support, then the participants'
+                            // gate on the presented support.
+                            if (auto correction = callbacks.on_stage_correction(history, nr)) {
+                                gate_refusal.emplace(RefusalSource::Correction, std::move(*correction));
+                            } else {
+                                auto answer = callbacks.on_endpoint_support(history, request_level);
+                                if (auto* refused = std::get_if<AttemptRefusal>(&answer)) {
+                                    gate_refusal.emplace(RefusalSource::Endpoint, std::move(*refused));
+                                } else if (auto* plan = std::get_if<EndpointSupportPlan>(&answer)) {
+                                    // The endpoint constraints at the request
+                                    // interval, the transfer, the distribution
+                                    // and the interval; a failure before the
+                                    // endpoint support is presented is undone
+                                    // at once (the provider undoes a failed
+                                    // transfer itself).
+                                    try {
+                                        FE_THROW_IF(!plan->transfer, InvalidArgumentException,
+                                                    "TimeLoop: an endpoint support plan has no transfer");
+                                        transient.system().updateConstraints(request_end, request_dt);
+                                    } catch (...) {
+                                        if (plan->discard) {
+                                            plan->discard();
+                                        }
+                                        throw;
+                                    }
+                                    auto endpoint = plan->transfer();
+                                    try {
+                                        if (systems::collectiveAnyTrue(
+                                                !transient.system().constraints().empty(),
+                                                systems::activeCollectiveCommunicator(transient.system()))) {
+                                            distributeTransferredEndpoint(transient.system(), endpoint.history,
+                                                                          options_.newton.residual_op, request_level);
+                                        }
+                                        endpoint.history.setAttemptInterval(request_dt, request_end);
+                                    } catch (...) {
+                                        if (endpoint.discard) {
+                                            endpoint.discard();
+                                        }
+                                        throw;
+                                    }
+                                    endpoint_support.emplace(std::move(endpoint));
+                                    if (plan->confirm) {
+                                        if (auto unconfirmed = plan->confirm()) {
+                                            gate_refusal.emplace(RefusalSource::Endpoint, std::move(*unconfirmed));
+                                        }
+                                    }
+                                }
+                            }
+                            if (!gate_refusal && callbacks.on_step_candidate_ready) {
+                                final_candidate_rejection =
+                                    presented([&] { return callbacks.on_step_candidate_ready(history, nr); });
+                            }
+                            if (gate_refusal) {
+                                final_candidate_rejection = gate_refusal->second.observed_as.value_or(
+                                    gate_refusal->first == RefusalSource::Correction
+                                        ? StepRejectReason::ErrorTooLarge
+                                        : StepRejectReason::CutTopologyChanged);
+                            }
+                        } else {
+                            final_candidate_rejection =
+                                callbacks.on_step_candidate_ready(history, nr);
+                        }
                     } catch (...) {
                         local_gate_failure = std::current_exception();
                     }
@@ -4787,15 +5312,56 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     } else {
                         final_candidate_rejection.reset();
                     }
+                    // The ranks that reject also agree on the provider's
+                    // refusal, if any, before the loop acts on it.
+                    if (binding && final_candidate_rejection) {
+                        try {
+                            agreeOnRefusal(transient.system(),
+                                           gate_refusal ? gate_refusal->first : RefusalSource::Correction,
+                                           gate_refusal ? &gate_refusal->second : nullptr);
+                        } catch (...) {
+                            restoreAcceptedGeneratedStateAndRethrow(std::current_exception());
+                        }
+                    }
                 }
 
                 if (final_candidate_rejection.has_value()) {
                     const auto rejection_reason =
                         *final_candidate_rejection;
                     restoreAcceptedGeneratedState();
-                    if (callbacks.on_step_rejected) {
+                    // A refused endpoint support is observed on the host's
+                    // accepted support once the attempt is unbound (below), not
+                    // on the bound stage.
+                    const bool endpoint_refusal = gate_refusal && gate_refusal->first == RefusalSource::Endpoint;
+                    if (!endpoint_refusal && callbacks.on_step_rejected) {
                         callbacks.on_step_rejected(
                             history, rejection_reason, nr);
+                    }
+                    if (gate_refusal) {
+                        const auto& refusal = gate_refusal->second;
+                        // The controller sees a refused stage at its solve
+                        // step and a refused endpoint at the request step.
+                        auto info = make_step_attempt_info(/*nonlinear_converged=*/true);
+                        binding->release();
+                        if (endpoint_refusal) {
+                            const NewtonReport solved = refusal.solved.value_or(nr);
+                            {
+                                const AttemptClockScope request_clock(history, request_dt, request_end);
+                                if (callbacks.on_step_rejected) {
+                                    callbacks.on_step_rejected(history, rejection_reason, solved);
+                                }
+                            }
+                            info = refusedAttemptInfo(request_dt, attempt, solved);
+                        }
+                        const auto outcome =
+                            answerRefusal(refusal, rejection_reason, info, request_dt, request_end, attempt);
+                        if (outcome == RefusalOutcome::End) {
+                            return report;
+                        }
+                        if (outcome == RefusalOutcome::SameStepRetry) {
+                            --attempt;
+                        }
+                        continue;
                     }
                     if (!adaptive) {
                         if (inadmissible_endpoint) {
@@ -4850,10 +5416,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         callbacks.on_dt_updated(
                             dt, new_dt, step, attempt);
                     }
-                    dt = new_dt;
-                    if (decision.next_order > 0) {
-                        order = decision.next_order;
-                    }
+                    retryAt(decision);
                     continue;
                 }
 
@@ -4904,10 +5467,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                             callbacks.on_dt_updated(
                                 dt, new_dt, step, attempt);
                         }
-                        dt = new_dt;
-                        if (decision.next_order > 0) {
-                            order = decision.next_order;
-                        }
+                        retryAt(decision);
                         continue;
                     }
 
@@ -4941,7 +5501,12 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 if (candidate_rollback_guard.armed()) {
                     try {
                         if (callbacks.on_step_commit_ready) {
-                            callbacks.on_step_commit_ready(history);
+                            presented([&] { callbacks.on_step_commit_ready(history); });
+                        }
+                        // A presented endpoint support becomes the bound
+                        // candidate; its algebra is adopted with it.
+                        if (endpoint_support) {
+                            history = std::move(endpoint_support->history);
                         }
                         candidate_rollback_guard.release();
                     } catch (...) {
@@ -4986,6 +5551,16 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         constraints.distributeHomogeneous(history.uDot());
                         constraints.distributeHomogeneous(history.uDDot());
                     }
+                }
+                if (binding) {
+                    // Adoption, before acceptance is published: the accepted
+                    // state is projected on its support's master-bearing
+                    // constraints, the host keeps the support (the earlier
+                    // accepted history and algebra are destroyed with the
+                    // binding), and the support is published.
+                    utils::distributeAcceptedMasterBearingState(transient.system(), history);
+                    binding->keep(endpoint_support);
+                    binding->adopt(endpoint_support);
                 }
                 if (callbacks.on_step_accepted) {
                     callbacks.on_step_accepted(history);
@@ -5084,10 +5659,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             if (callbacks.on_dt_updated) {
                 callbacks.on_dt_updated(dt, new_dt, step, attempt);
             }
-            dt = new_dt;
-            if (decision.next_order > 0) {
-                order = decision.next_order;
-            }
+            retryAt(decision);
         }
 
         if (!accepted) {
