@@ -32,6 +32,7 @@
 #include "FE/Systems/OperatorStageMetadata.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "FE/TimeStepping/StepContext.h"
+#include "FE/TimeStepping/DiscreteEnergyLaw.h"
 #include "FE/TimeStepping/StepController.h"
 #include "FE/TimeStepping/StepParticipants.h"
 #include "FE/TimeStepping/TimeHistory.h"
@@ -108,7 +109,8 @@ public:
   /// Requires that no residual-work stage survived into a new attempt.
   void requireNoResidualWorkStageAtStepStart() const;
 
-  /// Counts the energy attempts of the step of @p h.
+  /// Counts the energy attempts of the step of @p h and holds the energy law
+  /// the run's integrator issues for the attempt @p h holds.
   void beginAttempt(const svmp::FE::timestepping::TimeHistory& h);
 
   /// Records the initial functional baseline once, before the first solve.
@@ -178,6 +180,15 @@ public:
   const std::optional<svmp::FE::systems::ExternalWorkCoverage>&
       free_surface_boundary_energy_declaration;
   bool evaluate_free_surface_residual_work{false};
+  /// The run's integrator observes its attempts at their end
+  /// (capabilitiesObserveAttemptEnd on the issued row) and issues the attempt
+  /// the history holds at construction an endpoint-difference energy law.  The
+  /// history and the source are read only when the row part holds; no
+  /// history, or a default source, issues no law.
+  bool energy_law_evaluated{false};
+  /// The energy law the run's integrator issued for the current attempt, held
+  /// from beginAttempt; absent unless energy_law_evaluated.
+  std::optional<svmp::FE::timestepping::DiscreteEnergyLaw> attempt_energy_law{};
   bool complete_free_surface_energy_connector_available{false};
   std::optional<FreeSurfaceResidualWorkStage>
       pending_free_surface_residual_work_stage;

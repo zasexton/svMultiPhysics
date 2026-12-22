@@ -15092,7 +15092,8 @@ public:
         .transient = *transient_,
         .transient_scheme = {.canonical_name = scheme_name,
                              .stage_capabilities = run_row.capabilities,
-                             .stage_record_name = run_row.record_name},
+                             .stage_record_name = run_row.record_name,
+                             .integration_source = run_row.integration_source},
         .active_comm = activeFESystemCommunicator(*sim_->fe_system),
         .current_velocity_extension_revision =
             [] { return std::optional<std::uint64_t>{}; },

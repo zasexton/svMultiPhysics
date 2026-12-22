@@ -157,6 +157,17 @@ EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& 
 {
   free_surface_declarations =
       svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
+  {
+    // The run fact: the row part first, then the history, then the source.
+    std::optional<svmp::FE::timestepping::DiscreteEnergyLaw> law;
+    const svmp::FE::timestepping::TimeHistory* const history = sim.time_history.get();
+    if (svmp::FE::timestepping::capabilitiesObserveAttemptEnd(transient_scheme.stage_capabilities) &&
+        history != nullptr) {
+      law = transient_scheme.integration_source.energyLaw(*history);
+    }
+    energy_law_evaluated =
+        law.has_value() && svmp::FE::timestepping::energyLawIsEndpointDifference(*law);
+  }
   free_surface_acceptance_coverage =
       svmp::FE::level_set::requireFunctionalGroupCoverage(
           free_surface_declarations,
@@ -534,6 +545,11 @@ void EnergyParticipant::beginAttempt(
     }
     ++free_surface_energy_attempt;
   }
+  if (energy_law_evaluated) {
+    attempt_energy_law = transient_scheme.integration_source.energyLaw(h);
+  } else {
+    attempt_energy_law.reset();
+  }
 }
 
 void EnergyParticipant::recordInitialBaseline(
@@ -553,7 +569,7 @@ void EnergyParticipant::recordInitialBaseline(
         static_cast<svmp::FE::Real>(h.time()),
         std::span<const svmp::FE::Real>(
             initial_solution.data(), initial_solution.size()),
-        transient_scheme.stage_capabilities.endpoint_work_eligible,
+        energy_law_evaluated,
         current_velocity_extension_revision());
     initial_free_surface_functional_baseline_recorded = true;
   }
@@ -918,14 +934,19 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
             h.u(), active_comm);
     std::vector<svmp::FE::Real>
         backward_euler_previous_solution;
-    if (transient_scheme.stage_capabilities.endpoint_work_eligible) {
-      if (h.historyDepth() < 2) {
+    if (attempt_energy_law.has_value() &&
+        svmp::FE::timestepping::energyLawIsEndpointDifference(*attempt_energy_law)) {
+      // The state one lag back of the law's levels (after acceptance, lag L is
+      // history slot L + 1).
+      const int previous_slot =
+          attempt_energy_law->deepestLag(svmp::FE::timestepping::EnergyLevelKind::State) + 1;
+      if (h.historyDepth() < previous_slot) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Backward-Euler free-surface kinetic work requires two accepted-history slots.");
       }
       backward_euler_previous_solution =
           captureFeOrderedVectorCollectively(
-              h.uPrev2(), active_comm);
+              h.uPrevK(previous_slot), active_comm);
     }
     const auto accepted_state_revision =
         collectiveLevelSetMaintenanceAlgebraicRevision(
