@@ -1684,8 +1684,7 @@ AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
         }
         takeStageRows(stage, table, names, stageCatalogueOf(declaration));
     }
-    std::exception_ptr local_completion_failure;
-    try {
+    systems::runCollectivePreparation(comm, texts.completion_phase, [&] {
         finalizeInterfaceStage(stage, declaration);
         static_cast<systems::AcceptedStageProvenance&>(stage) = systems::AcceptedStageProvenance{
             .stage_level = point.level,
@@ -1697,10 +1696,7 @@ AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
                                                                    point.level, point.state),
             .geometry_revision = snapshot.revision(),
         };
-    } catch (...) {
-        local_completion_failure = std::current_exception();
-    }
-    systems::requireCollectivePhasePreparation(local_completion_failure, comm, texts.completion_phase);
+    });
     evaluateStageBoundaryFunctionals(system, declaration, snapshot, point, step_length, comm, stage);
     return stage;
 }
@@ -1725,17 +1721,13 @@ void evaluateStagesAtPoint(const systems::FESystem& system, std::span<const Func
     // reaches a refusal only when the count differs.
     const InterfaceStageEvaluationTexts texts =
         first != nullptr ? stageDataOf(*first).texts : InterfaceStageEvaluationTexts{};
-    std::exception_ptr local_preparation_failure;
-    try {
+    systems::runCollectivePreparation(comm, texts.preparation_phase, [&] {
         for (std::size_t i = 0; i < declarations.size(); ++i) {
             if (hasStageBoundary(declarations[i])) {
                 stages[i].reserve(stages[i].size() + 1u);
             }
         }
-    } catch (...) {
-        local_preparation_failure = std::current_exception();
-    }
-    systems::requireCollectivePhasePreparation(local_preparation_failure, comm, texts.preparation_phase);
+    });
     systems::requireWordConsensus(std::span<const std::uint64_t>(&group_count, 1u), comm, texts.groups_differ);
     if (group_count == 0u) {
         return;
