@@ -165,6 +165,13 @@ void appendCanonicalFixedOptional(CanonicalWords& words, const std::optional<T>&
     }
 }
 
+/// How a word stream writes a value that may be absent: Variable writes the
+/// word 1 and the value's words, or the word 0 alone (appendCanonicalOptional);
+/// Fixed writes the word 1 or 0 and then the value's words or those of the
+/// stated absent value (appendCanonicalFixedOptional), so every value takes the
+/// same number of words.
+enum class OptionalWordForm : std::uint8_t { Variable, Fixed };
+
 /// The element count, then append(words, element) for each element in the
 /// range's order (a caller that needs a canonical order sorts first).
 template <class Range, class Append>

@@ -57,6 +57,7 @@
 
 #include "Core/LogRecord.h"
 #include "Core/ParameterValue.h"
+#include "Core/WordDigest.h"
 #include "Systems/OperatorStageMetadata.h"
 
 #include <array>
@@ -122,8 +123,10 @@ struct EnergyChannelSource {
 };
 
 /// Whether a channel's value may be absent: an absent value fails the flags
-/// of an Always channel and holds those of an Optional one.
-enum class ChannelPresence : std::uint8_t { Always, Optional };
+/// of an Always channel and holds those of an Optional or a SingleOwner one.
+/// A SingleOwner value is held by at most one row of a record, the row an
+/// OwnerValue readout reads.
+enum class ChannelPresence : std::uint8_t { Always, Optional, SingleOwner };
 
 /**
  * @brief One factor of a term: the value of the table named @p name ("{}"
@@ -283,17 +286,30 @@ struct ChannelIdentity {
 
 /**
  * @brief Where a channel's value is read: channel @p channel of the record
- *        whose catalogue has the subject @p record.
+ *        whose catalogue has the subject @p record, reduced over its rows.
  *
- * Single reads a record of exactly one row and copies that row's value (an
- * absent value stays absent); @p negate then turns a present value v into -v
- * (an exact sign flip: +0.0 becomes -0.0).  When the rows violate the
- * reduction, readChannels throws std::invalid_argument with @p failure (empty:
- * a text naming the reader, the channel and the record).
+ * - Single reads a record of exactly one row and copies that row's value (an
+ *   absent value stays absent).
+ * - SumOverRows reads a value every row holds: s = +0.0, then s = s + v for
+ *   each row in record order (no rows: +0.0).
+ * - OwnerValue copies the value of the one row that holds it (absent when no
+ *   row holds it).
+ * - SumIfComplete sums as SumOverRows over the rows that hold the value; the
+ *   result is absent when some row lacks it (no rows: +0.0).
+ * @p negate then turns a present value v into -v (an exact sign flip: +0.0
+ * becomes -0.0).  When the rows violate the reduction (Single: the row count;
+ * SumOverRows: a row without the value; OwnerValue: a second row with it),
+ * readChannels throws std::invalid_argument with @p failure (empty: a text
+ * naming the reader, the channel and the record).  When the accumulated sum of
+ * a summing reduction is not finite, complete or not, it throws
+ * std::overflow_error with @p non_finite.
  */
 struct ChannelReadout {
     enum class Reduction : std::uint8_t {
-        Single ///< the record has exactly one row: its value, copied
+        Single,        ///< the record has exactly one row: its value, copied
+        SumOverRows,   ///< every row has it: the sum from +0.0, rows in order
+        OwnerValue,    ///< the value of the one row that has it, copied
+        SumIfComplete  ///< the same sum; absent when a row lacks it
     };
 
     std::string record{};
@@ -301,6 +317,9 @@ struct ChannelReadout {
     Reduction reduction{Reduction::Single};
     bool negate{false};
     std::string failure{};
+    /// The summing reductions' text for a sum that is not finite; empty for
+    /// the others.
+    std::string non_finite{};
 
     bool operator==(const ChannelReadout&) const = default;
 };
@@ -414,7 +433,9 @@ struct CheckStep {
  *   "declared.<name>"; @p tag_names: bit i of a boundary's tag word as
  *   "{}declared.<name>"; @p stage_boundary_tags: a boundary whose tag word
  *   holds any of these bits is evaluated at a stage;
- * - @p instance_group: the child group whose rows print the instance rows.
+ * - @p instance_group: the child group whose rows print the instance rows;
+ * - @p optional_words: how appendCatalogueRowWords writes a channel whose
+ *   value may be absent.
  */
 struct RecordCatalogue {
     std::string subject{};
@@ -438,6 +459,7 @@ struct RecordCatalogue {
     std::uint32_t stage_boundary_tags{0};
     std::string instance_group{};
     std::vector<ChannelDeclaration> check_derives{};
+    OptionalWordForm optional_words{OptionalWordForm::Variable};
 
     bool operator==(const RecordCatalogue&) const = default;
 };
@@ -499,12 +521,22 @@ void setRowValues(RecordValues& values,
                   std::string_view prefix = {},
                   std::optional<std::string_view> instance = std::nullopt);
 
+/// The same for a row of reals: a present entry is entered as its Real, an
+/// absent one as the absent value.
+void setRowValues(RecordValues& values,
+                  const RecordCatalogue& catalogue,
+                  std::span<const std::optional<Real>> row,
+                  std::string_view prefix = {},
+                  std::optional<std::string_view> instance = std::nullopt);
+
 /**
  * @brief The positional row of @p catalogue named as setRowValues names it,
  *        read from @p values.
  *
  * Throws std::logic_error for a name the table does not hold.  Entry is
- * RecordValue (explicitly instantiated).
+ * RecordValue or std::optional<Real> (both explicitly instantiated); a row of
+ * reals reads the absent value as std::nullopt and a Real as its value, and
+ * throws std::logic_error for a value of another type.
  */
 template <class Entry>
 [[nodiscard]] std::vector<Entry> rowFromValues(const RecordCatalogue& catalogue,
@@ -564,17 +596,41 @@ template <class Entry>
  *
  * The declarations are checked first, before any row is read: it throws
  * std::invalid_argument, naming the reader, the channel and the record, when
- * no readout of @p reader names the record, or a readout names a channel the
- * record does not declare (the first of that name is read) or either channel
- * has more than one component.  Then, in reader order, a Single readout throws
- * its failure text (std::invalid_argument) unless the record has exactly one
- * row.  Last, each value is written, negated when the readout says so.
- * Throws std::logic_error when @p reader_row or a row has the wrong size.
+ * no readout of @p reader names the record, a readout names a channel the
+ * record does not declare (the first of that name is read), either channel
+ * has more than one component, the reduction does not take the source
+ * channel's presence (SumOverRows an Always channel, SumIfComplete an
+ * Optional one, OwnerValue a SingleOwner one, Single any), or a summing
+ * reduction has no non_finite text or another reduction has one.  Then, in
+ * reader order, a Single readout throws its failure text
+ * (std::invalid_argument) unless the record has exactly one row.  Then the
+ * rows, in record order, and within a row the readouts, in reader order: a
+ * SumOverRows readout throws its failure at the first row without the value
+ * and an OwnerValue readout at the second row with it.  Then each summing
+ * readout, in reader order, throws its non_finite text (std::overflow_error)
+ * when its sum is not finite, complete or not.  Last, each value is written,
+ * negated when the readout says so.  Throws std::logic_error when
+ * @p reader_row or a row has the wrong size.
  */
 void readChannels(const RecordCatalogue& reader,
                   const RecordCatalogue& source,
                   std::span<const std::vector<std::optional<Real>>> rows,
                   std::span<std::optional<Real>> reader_row);
+
+/**
+ * @brief Appends the canonical words of @p row, a positional row of
+ *        @p catalogue (one entry per channel, in declared order).
+ *
+ * An Always channel writes the word of its value (appendCanonicalReal).  An
+ * Optional or SingleOwner channel writes the word 1 or 0, then, by
+ * @p catalogue.optional_words, the value's word when present (Variable) or
+ * the word of the value or of +0.0 (Fixed).  Throws std::logic_error when
+ * @p row does not hold one entry per channel or an Always entry is absent,
+ * and std::invalid_argument for a channel of more than one component.
+ */
+void appendCatalogueRowWords(CanonicalWords& words,
+                             const RecordCatalogue& catalogue,
+                             std::span<const std::optional<Real>> row);
 
 /**
  * @brief The declared channels of one energy balance.

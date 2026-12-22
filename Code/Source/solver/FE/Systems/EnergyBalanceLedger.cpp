@@ -795,7 +795,7 @@ bool flagsHold(const ChannelDeclaration& channel, const ReadScope& scope)
     std::string name;
     const RecordValue& value = lookup(channel.name, scope, name);
     if (std::holds_alternative<std::monostate>(value)) {
-        return channel.presence == ChannelPresence::Optional;
+        return channel.presence != ChannelPresence::Always;
     }
     Real single{0.0};
     std::span<const Real> components;
@@ -1083,6 +1083,25 @@ void readChannels(const RecordCatalogue& reader,
             throw std::invalid_argument(reads() + " of '" + source.subject +
                                         "', and one of the two has more than one component.");
         }
+        const bool sums = readout.reduction == ChannelReadout::Reduction::SumOverRows ||
+                          readout.reduction == ChannelReadout::Reduction::SumIfComplete;
+        const bool presence_taken =
+            readout.reduction == ChannelReadout::Reduction::Single ||
+            (readout.reduction == ChannelReadout::Reduction::SumOverRows &&
+             named->presence == ChannelPresence::Always) ||
+            (readout.reduction == ChannelReadout::Reduction::SumIfComplete &&
+             named->presence == ChannelPresence::Optional) ||
+            (readout.reduction == ChannelReadout::Reduction::OwnerValue &&
+             named->presence == ChannelPresence::SingleOwner);
+        if (!presence_taken) {
+            throw std::invalid_argument(reads() + " of '" + source.subject +
+                                        "' by a reduction its presence does not take.");
+        }
+        if (sums == readout.non_finite.empty()) {
+            throw std::invalid_argument(reads() + " of '" + source.subject + "' " +
+                                        (sums ? "by a sum without its non-finite text."
+                                              : "with a non-finite text, which only a sum takes."));
+        }
         named_reads.push_back(Read{i, static_cast<std::size_t>(named - source.channels.data()), &channel});
     }
     if (named_reads.empty()) {
@@ -1105,6 +1124,10 @@ void readChannels(const RecordCatalogue& reader,
                                   std::to_string(rows.size()) + ".");
                 }
                 break;
+            case ChannelReadout::Reduction::SumOverRows:
+            case ChannelReadout::Reduction::OwnerValue:
+            case ChannelReadout::Reduction::SumIfComplete:
+                break;
         }
     }
     for (const auto& row : rows) {
@@ -1112,13 +1135,122 @@ void readChannels(const RecordCatalogue& reader,
             rowSizeDefect(source.subject, row.size(), source.channels.size());
         }
     }
+    // The rows in record order, and within a row the readouts in reader order.
+    struct Reduced {
+        Real sum{0.0};
+        bool complete{true};
+        std::optional<std::size_t> owner{};
+    };
+    std::vector<Reduced> reduced(named_reads.size());
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        for (std::size_t k = 0; k < named_reads.size(); ++k) {
+            const auto& read = named_reads[k];
+            const auto& readout = *read.channel->readout;
+            const std::optional<Real>& value = rows[r][read.source_position];
+            auto& state = reduced[k];
+            switch (readout.reduction) {
+                case ChannelReadout::Reduction::Single:
+                    break;
+                case ChannelReadout::Reduction::SumOverRows:
+                    if (!value.has_value()) {
+                        throw std::invalid_argument(
+                            !readout.failure.empty()
+                                ? readout.failure
+                                : sentence(reader.subject) + " channel '" + read.channel->name + "' sums '" +
+                                      readout.channel + "' over every row of '" + source.subject +
+                                      "', and row " + std::to_string(r) + " has none.");
+                    }
+                    state.sum = state.sum + *value;
+                    break;
+                case ChannelReadout::Reduction::SumIfComplete:
+                    if (!value.has_value()) {
+                        state.complete = false;
+                    } else {
+                        state.sum = state.sum + *value;
+                    }
+                    break;
+                case ChannelReadout::Reduction::OwnerValue:
+                    if (value.has_value()) {
+                        if (state.owner.has_value()) {
+                            throw std::invalid_argument(
+                                !readout.failure.empty()
+                                    ? readout.failure
+                                    : sentence(reader.subject) + " channel '" + read.channel->name + "' reads '" +
+                                          readout.channel + "' of the one row of '" + source.subject +
+                                          "' that holds it, and rows " + std::to_string(*state.owner) + " and " +
+                                          std::to_string(r) + " hold it.");
+                        }
+                        state.owner = r;
+                    }
+                    break;
+            }
+        }
+    }
+    // The accumulated sums, complete or not.
+    for (std::size_t k = 0; k < named_reads.size(); ++k) {
+        const auto& readout = *named_reads[k].channel->readout;
+        if ((readout.reduction == ChannelReadout::Reduction::SumOverRows ||
+             readout.reduction == ChannelReadout::Reduction::SumIfComplete) &&
+            !finite(reduced[k].sum)) {
+            throw std::overflow_error(readout.non_finite);
+        }
+    }
     // The results.
-    for (const auto& read : named_reads) {
-        std::optional<Real> value = rows.front()[read.source_position];
+    for (std::size_t k = 0; k < named_reads.size(); ++k) {
+        const auto& read = named_reads[k];
+        std::optional<Real> value;
+        switch (read.channel->readout->reduction) {
+            case ChannelReadout::Reduction::Single:
+                value = rows.front()[read.source_position];
+                break;
+            case ChannelReadout::Reduction::SumOverRows:
+                value = reduced[k].sum;
+                break;
+            case ChannelReadout::Reduction::SumIfComplete:
+                if (reduced[k].complete) {
+                    value = reduced[k].sum;
+                }
+                break;
+            case ChannelReadout::Reduction::OwnerValue:
+                if (reduced[k].owner.has_value()) {
+                    value = rows[*reduced[k].owner][read.source_position];
+                }
+                break;
+        }
         if (read.channel->readout->negate && value.has_value()) {
             value = -*value;
         }
         reader_row[read.reader_position] = value;
+    }
+}
+
+void appendCatalogueRowWords(CanonicalWords& words,
+                             const RecordCatalogue& catalogue,
+                             std::span<const std::optional<Real>> row)
+{
+    if (row.size() != catalogue.channels.size()) {
+        rowSizeDefect(catalogue.subject, row.size(), catalogue.channels.size());
+    }
+    for (const auto& channel : catalogue.channels) {
+        if (channel.components != 1u) {
+            declarationDefect(channel.name, "is written as one word and declares more than one component");
+        }
+    }
+    for (std::size_t j = 0; j < row.size(); ++j) {
+        const auto& channel = catalogue.channels[j];
+        const std::optional<Real>& entry = row[j];
+        if (channel.presence == ChannelPresence::Always) {
+            if (!entry.has_value()) {
+                valueDefect(channel.name, "is absent, and its channel is always present");
+            }
+            appendCanonicalReal(words, *entry);
+        } else if (catalogue.optional_words == OptionalWordForm::Fixed) {
+            appendCanonicalFixedOptional(words, entry, 0.0);
+        } else {
+            (void)appendCanonicalOptional(words, entry, [](CanonicalWords& out, Real value) {
+                appendCanonicalReal(out, value);
+            });
+        }
     }
 }
 
@@ -1225,11 +1357,17 @@ std::size_t catalogueRowSize(const RecordCatalogue& catalogue, bool instance_row
         [&](const ChannelDeclaration& channel) { return isInstanceChannel(channel) == instance_row; }));
 }
 
-void setRowValues(RecordValues& values,
-                  const RecordCatalogue& catalogue,
-                  std::span<const RecordValue> row,
-                  std::string_view prefix,
-                  std::optional<std::string_view> instance)
+namespace {
+
+/// The one body of both setRowValues entries: RecordValues::set enters a
+/// RecordValue as it is and a std::optional<Real> as its Real or the absent
+/// value.
+template <class Entry>
+void setRowValuesOf(RecordValues& values,
+                    const RecordCatalogue& catalogue,
+                    std::span<const Entry> row,
+                    std::string_view prefix,
+                    std::optional<std::string_view> instance)
 {
     const auto channels = rowChannels(catalogue, instance.has_value());
     if (row.size() != channels.size()) {
@@ -1238,6 +1376,26 @@ void setRowValues(RecordValues& values,
     for (std::size_t j = 0; j < channels.size(); ++j) {
         values.set(rowEntryName(*channels[j], prefix, instance), row[j]);
     }
+}
+
+} // namespace
+
+void setRowValues(RecordValues& values,
+                  const RecordCatalogue& catalogue,
+                  std::span<const RecordValue> row,
+                  std::string_view prefix,
+                  std::optional<std::string_view> instance)
+{
+    setRowValuesOf(values, catalogue, row, prefix, instance);
+}
+
+void setRowValues(RecordValues& values,
+                  const RecordCatalogue& catalogue,
+                  std::span<const std::optional<Real>> row,
+                  std::string_view prefix,
+                  std::optional<std::string_view> instance)
+{
+    setRowValuesOf(values, catalogue, row, prefix, instance);
 }
 
 template <class Entry>
@@ -1255,7 +1413,17 @@ std::vector<Entry> rowFromValues(const RecordCatalogue& catalogue,
         if (value == nullptr) {
             valueDefect(name, "is not in the table");
         }
-        row.push_back(*value);
+        if constexpr (std::is_same_v<Entry, RecordValue>) {
+            row.push_back(*value);
+        } else {
+            if (std::holds_alternative<std::monostate>(*value)) {
+                row.push_back(std::nullopt);
+            } else if (const auto* real = std::get_if<Real>(value)) {
+                row.push_back(*real);
+            } else {
+                valueDefect(name, "is read as a real and holds another type");
+            }
+        }
     }
     return row;
 }
@@ -1264,6 +1432,10 @@ template std::vector<RecordValue> rowFromValues<RecordValue>(const RecordCatalog
                                                              const RecordValues&,
                                                              std::string_view,
                                                              std::optional<std::string_view>);
+template std::vector<std::optional<Real>> rowFromValues<std::optional<Real>>(const RecordCatalogue&,
+                                                                             const RecordValues&,
+                                                                             std::string_view,
+                                                                             std::optional<std::string_view>);
 
 bool catalogueRowsEqualForReplay(const RecordCatalogue& catalogue,
                                  std::span<const RecordValue> a,

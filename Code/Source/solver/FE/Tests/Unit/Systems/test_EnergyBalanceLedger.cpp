@@ -2868,4 +2868,303 @@ TEST(RecordCatalogueChecks, CatalogueAndCallDefectsAreRefusedBeforeAnyStep)
     EXPECT_EQ(*systems::firstCatalogueCheckFailure(catalogue, step_flags, values), "x is not finite");
 }
 
+// ---------------------------------------------------------------------------
+// The summing and owner reductions of a readout, the words of a catalogue row
+// and the row of reals of the positional-named conversion
+// ---------------------------------------------------------------------------
+
+using Reduction = systems::ChannelReadout::Reduction;
+using systems::ChannelPresence;
+
+ChannelReadout reduces(std::string channel, Reduction reduction, std::string failure = {},
+                       std::string non_finite = {})
+{
+    return ChannelReadout{.record = "rows record",
+                          .channel = std::move(channel),
+                          .reduction = reduction,
+                          .failure = std::move(failure),
+                          .non_finite = std::move(non_finite)};
+}
+
+/// A source record of a value every row holds, two values a row may lack and
+/// two values at most one row holds.
+RecordCatalogue rowsRecord()
+{
+    return RecordCatalogue{
+        .subject = "rows record",
+        .channels = {{.name = "always"},
+                     {.name = "maybe", .presence = ChannelPresence::Optional},
+                     {.name = "also_maybe", .presence = ChannelPresence::Optional},
+                     {.name = "owned", .presence = ChannelPresence::SingleOwner},
+                     {.name = "also_owned", .presence = ChannelPresence::SingleOwner}},
+    };
+}
+
+/// sum reads always, complete reads maybe, a reads owned, b reads also_owned.
+RecordCatalogue reductionReader()
+{
+    return RecordCatalogue{
+        .subject = "reduction reader",
+        .channels = {{.name = "sum", .readout = reduces("always", Reduction::SumOverRows, "a row lacks always",
+                                                        "sum is not finite")},
+                     {.name = "complete", .readout = reduces("maybe", Reduction::SumIfComplete, {},
+                                                             "complete is not finite")},
+                     {.name = "a", .readout = reduces("owned", Reduction::OwnerValue, "a has two owners")},
+                     {.name = "b", .readout = reduces("also_owned", Reduction::OwnerValue, "b has two owners")}},
+    };
+}
+
+Row reduceRows(const RecordCatalogue& reader, std::vector<Row> rows)
+{
+    Row reader_row(reader.channels.size(), kUntouched);
+    systems::readChannels(reader, rowsRecord(), rows, reader_row);
+    return reader_row;
+}
+
+TEST(ChannelReadout, SumOverRowsAddsEveryRowFromPositiveZeroInRecordOrder)
+{
+    const auto none = reduceRows(reductionReader(), {});
+    ASSERT_TRUE(none[0].has_value());
+    EXPECT_TRUE(sameBits(*none[0], +0.0)) << "no rows: +0.0";
+    const auto one = reduceRows(reductionReader(), {Row{2.5, 1.0, {}, {}, {}}});
+    EXPECT_TRUE(sameBits(*one[0], 2.5));
+    const auto negative_zero = reduceRows(reductionReader(), {Row{-0.0, 1.0, {}, {}, {}}});
+    EXPECT_TRUE(sameBits(*negative_zero[0], +0.0)) << "a lone -0.0 row gives +0.0, as +0.0 + -0.0";
+    const auto ordered = reduceRows(reductionReader(), {Row{1e16, 1.0, {}, {}, {}}, Row{1.0, 1.0, {}, {}, {}},
+                                                        Row{-1e16, 1.0, {}, {}, {}}});
+    EXPECT_TRUE(sameBits(*ordered[0], 0.0)) << "((0 + 1e16) + 1) + -1e16 is 0, not 1: rows in record order";
+    EXPECT_EQ(refusal(reductionReader(), rowsRecord(),
+                      {Row{1.0, 1.0, {}, {}, {}}, Row{std::nullopt, 1.0, {}, {}, {}}}),
+              "a row lacks always");
+    const RecordCatalogue unnamed{
+        .subject = "reduction reader",
+        .channels = {{.name = "sum", .readout = reduces("always", Reduction::SumOverRows, {}, "sum overflows")}}};
+    EXPECT_EQ(refusal(unnamed, rowsRecord(), {Row{1.0, 1.0, {}, {}, {}}, Row{std::nullopt, 1.0, {}, {}, {}}}),
+              "Reduction reader channel 'sum' sums 'always' over every row of 'rows record', and row 1 has none.");
+}
+
+TEST(ChannelReadout, SumIfCompleteIsAbsentWhenARowLacksTheValue)
+{
+    const auto complete = reduceRows(reductionReader(), {Row{0.0, 1.5, {}, {}, {}}, Row{0.0, 0.25, {}, {}, {}}});
+    ASSERT_TRUE(complete[1].has_value());
+    EXPECT_TRUE(sameBits(*complete[1], 1.75));
+    const auto incomplete =
+        reduceRows(reductionReader(), {Row{0.0, 1.5, {}, {}, {}}, Row{0.0, std::nullopt, {}, {}, {}}});
+    EXPECT_FALSE(incomplete[1].has_value());
+    const auto empty = reduceRows(reductionReader(), {});
+    ASSERT_TRUE(empty[1].has_value());
+    EXPECT_TRUE(sameBits(*empty[1], +0.0)) << "no rows: +0.0, complete";
+}
+
+TEST(ChannelReadout, OwnerValueCopiesTheOneOwnerAndRefusesASecond)
+{
+    const auto none = reduceRows(reductionReader(), {Row{0.0, 0.0, {}, {}, {}}, Row{0.0, 0.0, {}, {}, {}}});
+    EXPECT_FALSE(none[2].has_value()) << "no owner: absent";
+    const auto one = reduceRows(reductionReader(), {Row{0.0, 0.0, {}, {}, {}}, Row{0.0, 0.0, {}, -0.0, {}}});
+    ASSERT_TRUE(one[2].has_value());
+    EXPECT_TRUE(sameBits(*one[2], -0.0)) << "the owner's value is copied bit for bit";
+    EXPECT_EQ(refusal(reductionReader(), rowsRecord(), {Row{0.0, 0.0, {}, 1.0, {}}, Row{0.0, 0.0, {}, 2.0, {}}}),
+              "a has two owners");
+    const RecordCatalogue unnamed{
+        .subject = "reduction reader",
+        .channels = {{.name = "a", .readout = reduces("owned", Reduction::OwnerValue)}}};
+    EXPECT_EQ(refusal(unnamed, rowsRecord(),
+                      {Row{0.0, 0.0, {}, 1.0, {}}, Row{0.0, 0.0, {}, {}, {}}, Row{0.0, 0.0, {}, 2.0, {}}}),
+              "Reduction reader channel 'a' reads 'owned' of the one row of 'rows record' that holds it, and rows 0 "
+              "and 2 hold it.");
+}
+
+TEST(ChannelReadout, TheEarliestRowDecidesThenTheReaderOrder)
+{
+    // a reads owned, declared before b, which reads also_owned.
+    EXPECT_EQ(refusal(reductionReader(), rowsRecord(),
+                      {Row{0.0, 0.0, {}, 1.0, 1.0}, Row{0.0, 0.0, {}, {}, 2.0}, Row{0.0, 0.0, {}, 3.0, {}}}),
+              "b has two owners")
+        << "b's duplicate is in row 1, a's in row 2";
+    EXPECT_EQ(refusal(reductionReader(), rowsRecord(),
+                      {Row{0.0, 0.0, {}, 1.0, 1.0}, Row{0.0, 0.0, {}, 2.0, {}}, Row{0.0, 0.0, {}, {}, 3.0}}),
+              "a has two owners")
+        << "a's duplicate is in row 1, b's in row 2";
+    EXPECT_EQ(refusal(reductionReader(), rowsRecord(), {Row{0.0, 0.0, {}, 1.0, 1.0}, Row{0.0, 0.0, {}, 2.0, 2.0}}),
+              "a has two owners")
+        << "both in row 1: the reader's declared order";
+}
+
+TEST(ChannelReadout, ASumThatIsNotFiniteThrowsAfterTheRowsCompleteOrNot)
+{
+    const auto overflow = [](std::vector<Row> rows) -> std::string {
+        Row reader_row(4u, kUntouched);
+        try {
+            systems::readChannels(reductionReader(), rowsRecord(), rows, reader_row);
+        } catch (const std::overflow_error& error) {
+            EXPECT_EQ(reader_row, Row(4u, kUntouched)) << "nothing is written";
+            return error.what();
+        }
+        return "read";
+    };
+    EXPECT_EQ(overflow({Row{0.0, 1e308, {}, {}, {}}, Row{0.0, std::nullopt, {}, {}, {}},
+                        Row{0.0, 1e308, {}, {}, {}}}),
+              "complete is not finite")
+        << "an incomplete sum that overflows throws; it is not absent";
+    EXPECT_EQ(overflow({Row{1e308, 0.0, {}, {}, {}}, Row{1e308, 0.0, {}, {}, {}}}), "sum is not finite");
+    EXPECT_EQ(refusal(reductionReader(), rowsRecord(), {Row{1e308, 0.0, {}, 1.0, {}}, Row{1e308, 0.0, {}, 2.0, {}}}),
+              "a has two owners")
+        << "a second owner throws in the row loop, before the sums";
+}
+
+TEST(ChannelReadout, AReductionMustTakeItsSourcePresenceAndASumItsText)
+{
+    const auto reader = [](ChannelReadout readout) {
+        return RecordCatalogue{.subject = "reduction reader", .channels = {{.name = "x", .readout = readout}}};
+    };
+    const std::vector<std::vector<Row>> row_sets{{}, {Row{0.0, 0.0, {}, {}, {}}}};
+    for (const auto& rows : row_sets) {
+        EXPECT_EQ(refusal(reader(reduces("maybe", Reduction::SumOverRows, {}, "x")), rowsRecord(), rows),
+                  "Reduction reader channel 'x' reads 'maybe' of 'rows record' by a reduction its presence does "
+                  "not take.");
+        EXPECT_EQ(refusal(reader(reduces("always", Reduction::SumIfComplete, {}, "x")), rowsRecord(), rows),
+                  "Reduction reader channel 'x' reads 'always' of 'rows record' by a reduction its presence does "
+                  "not take.");
+        EXPECT_EQ(refusal(reader(reduces("maybe", Reduction::OwnerValue)), rowsRecord(), rows),
+                  "Reduction reader channel 'x' reads 'maybe' of 'rows record' by a reduction its presence does "
+                  "not take.");
+        EXPECT_EQ(refusal(reader(reduces("always", Reduction::SumOverRows)), rowsRecord(), rows),
+                  "Reduction reader channel 'x' reads 'always' of 'rows record' by a sum without its non-finite "
+                  "text.");
+        EXPECT_EQ(refusal(reader(reduces("owned", Reduction::OwnerValue, {}, "x")), rowsRecord(), rows),
+                  "Reduction reader channel 'x' reads 'owned' of 'rows record' with a non-finite text, which only "
+                  "a sum takes.");
+        EXPECT_EQ(refusal(reader(reduces("owned", Reduction::Single, {}, "x")), rowsRecord(), rows),
+                  "Reduction reader channel 'x' reads 'owned' of 'rows record' with a non-finite text, which only "
+                  "a sum takes.");
+    }
+}
+
+TEST(ChannelModel, TheFlagsOfAnAbsentSingleOwnerValueHold)
+{
+    const std::vector<ChannelDeclaration> channels{
+        {.name = "owned", .nonnegative = true, .presence = ChannelPresence::SingleOwner},
+        {.name = "always", .nonnegative = true}};
+    RecordValues values;
+    values.setAbsent("owned").set("always", 1.0);
+    EXPECT_FALSE(systems::firstChannelCheckFailure(channels, {}, values, "flags").has_value());
+    values.set("owned", -1.0);
+    EXPECT_EQ(systems::firstChannelCheckFailure(channels, {}, values, "flags"), std::optional<std::string_view>("flags"));
+    values.set("owned", 1.0).setAbsent("always");
+    EXPECT_EQ(systems::firstChannelCheckFailure(channels, {}, values, "flags"), std::optional<std::string_view>("flags"));
+}
+
+/// Four channels that are always present and four that may be absent, as an
+/// interface row of a maintenance ledger declares them.
+RecordCatalogue wordsCatalogue(svmp::FE::OptionalWordForm form)
+{
+    return RecordCatalogue{
+        .subject = "words record",
+        .channels = {{.name = "a"},
+                     {.name = "b"},
+                     {.name = "c"},
+                     {.name = "d"},
+                     {.name = "e", .presence = ChannelPresence::SingleOwner},
+                     {.name = "f", .presence = ChannelPresence::Optional},
+                     {.name = "g", .presence = ChannelPresence::Optional},
+                     {.name = "h", .presence = ChannelPresence::SingleOwner}},
+        .optional_words = form,
+    };
+}
+
+TEST(RecordCatalogueRows, RowWordsAreTheHandWrittenFixedAndVariableSequences)
+{
+    using svmp::FE::CanonicalWords;
+    using svmp::FE::OptionalWordForm;
+    const Row row{-0.0, 1.0, std::numeric_limits<double>::max(), std::numeric_limits<double>::denorm_min(),
+                  std::nullopt, -0.0, 2.5, std::nullopt};
+    // The fixed sequence, written as the encoders of the maintenance ledger
+    // write it: each real, then for each optional a presence word and the
+    // value or zero.
+    CanonicalWords fixed;
+    for (std::size_t j = 0; j < 4u; ++j) {
+        svmp::FE::appendCanonicalReal(fixed, *row[j]);
+    }
+    for (std::size_t j = 4u; j < row.size(); ++j) {
+        svmp::FE::appendCanonicalFixedOptional(fixed, row[j], 0.0);
+    }
+    CanonicalWords words{77u};
+    systems::appendCatalogueRowWords(words, wordsCatalogue(OptionalWordForm::Fixed), row);
+    ASSERT_EQ(words.size(), fixed.size() + 1u);
+    EXPECT_EQ(words.front(), 77u) << "the words are appended";
+    EXPECT_TRUE(std::equal(fixed.begin(), fixed.end(), words.begin() + 1));
+
+    CanonicalWords variable;
+    for (std::size_t j = 0; j < 4u; ++j) {
+        svmp::FE::appendCanonicalReal(variable, *row[j]);
+    }
+    for (std::size_t j = 4u; j < row.size(); ++j) {
+        svmp::FE::appendCanonicalBool(variable, row[j].has_value());
+        if (row[j].has_value()) {
+            svmp::FE::appendCanonicalReal(variable, *row[j]);
+        }
+    }
+    CanonicalWords variable_words;
+    systems::appendCatalogueRowWords(variable_words, wordsCatalogue(OptionalWordForm::Variable), row);
+    EXPECT_EQ(variable_words, variable);
+    EXPECT_EQ(variable_words.size(), 4u + 4u + 2u);
+
+    // Producer and declaration defects.
+    EXPECT_THROW(systems::appendCatalogueRowWords(words, wordsCatalogue(OptionalWordForm::Fixed), Row(7u, 1.0)),
+                 std::logic_error);
+    auto absent_always = row;
+    absent_always[1].reset();
+    try {
+        systems::appendCatalogueRowWords(words, wordsCatalogue(OptionalWordForm::Fixed), absent_always);
+        ADD_FAILURE() << "an absent value of an Always channel is written";
+    } catch (const std::logic_error& error) {
+        EXPECT_STREQ(error.what(), "The channel value 'b' is absent, and its channel is always present.");
+    }
+    auto vector_channel = wordsCatalogue(OptionalWordForm::Fixed);
+    vector_channel.channels[2].components = 3u;
+    EXPECT_THROW(systems::appendCatalogueRowWords(words, vector_channel, row), std::invalid_argument);
+}
+
+TEST(RecordCatalogueRows, ARowOfRealsRoundTripsByNameAndRefusesOtherTypes)
+{
+    const RecordCatalogue catalogue{
+        .subject = "reals record",
+        .channels = {{.name = "measure"}, {.name = "energy", .presence = ChannelPresence::Optional},
+                     {.name = "owner_energy", .presence = ChannelPresence::SingleOwner}, {.name = "power"}},
+    };
+    const Row row{0.75, std::nullopt, -0.0, 1e-300};
+    RecordValues values;
+    systems::setRowValues(values, catalogue, row, "before.");
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(*values.find("before.energy")))
+        << "an absent entry is entered as the absent value";
+    EXPECT_TRUE(std::signbit(std::get<Real>(*values.find("before.owner_energy"))));
+    const auto read = systems::rowFromValues<std::optional<Real>>(catalogue, values, "before.");
+    ASSERT_EQ(read.size(), 4u);
+    EXPECT_TRUE(sameBits(*read[0], 0.75));
+    EXPECT_FALSE(read[1].has_value()) << "the absent value is read as std::nullopt";
+    EXPECT_TRUE(sameBits(*read[2], -0.0));
+    EXPECT_TRUE(sameBits(*read[3], 1e-300));
+
+    // A count and a text are not reals.
+    for (const auto& [value, name] : {std::pair{RecordValue(std::uint64_t{3}), "count"},
+                                      std::pair{RecordValue(std::string("text")), "text"}}) {
+        RecordValues other = values;
+        other.set("before.measure", value);
+        try {
+            (void)systems::rowFromValues<std::optional<Real>>(catalogue, other, "before.");
+            ADD_FAILURE() << "a " << name << " is read as a real";
+        } catch (const std::logic_error& error) {
+            EXPECT_STREQ(error.what(), "The channel value 'before.measure' is read as a real and holds another type.")
+                << name;
+        }
+    }
+    // A row of another size is a producer defect with the conversion's text.
+    try {
+        systems::setRowValues(values, catalogue, Row{1.0, 2.0});
+        ADD_FAILURE() << "a short row is entered";
+    } catch (const std::logic_error& error) {
+        EXPECT_STREQ(error.what(), "A row of reals record holds 2 entries for 4 channels.");
+    }
+}
+
 } // namespace
