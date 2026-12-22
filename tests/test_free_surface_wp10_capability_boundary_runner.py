@@ -145,6 +145,28 @@ def test_canonical_boundary_is_strict_and_explicitly_open(tmp_path):
     assert "isTwoBlockPartition(layout, 2 + 2 * dimension, 2)" in (
         checks["two_fluid_application_builder"]["required_fragments"]
     )
+    # The group freezes the shared-boundary test under the name it took when
+    # shared nonhomogeneous velocity data on an exterior marker became
+    # supported (registered once, installed on both phase restrictions); the
+    # earlier rejection name no longer exists in the binary.
+    two_fluid_application_group = next(
+        group
+        for group in matrix["groups"]
+        if group["id"] == "incompressible_two_fluid_application_serial"
+    )
+    assert two_fluid_application_group["binary_argument"] == (
+        "application_binary"
+    )
+    assert len(two_fluid_application_group["tests"]) == 19
+    assert (
+        "OpenVesselExamples."
+        "MaterialInterfaceDependencyRegistersSharedNonhomogeneousVelocityBoundary"
+    ) in two_fluid_application_group["tests"]
+    assert (
+        "OpenVesselExamples."
+        "MaterialInterfaceDependencyPreflightRejects"
+        "NonhomogeneousVelocityBoundaryBeforeMutation"
+    ) not in two_fluid_application_group["tests"]
     fe_group = next(
         group
         for group in matrix["groups"]

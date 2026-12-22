@@ -519,7 +519,7 @@ EXPECTED_GROUPS = {
             ),
             (
                 "OpenVesselExamples."
-                "MaterialInterfaceDependencyPreflightRejectsNonhomogeneousVelocityBoundaryBeforeMutation"
+                "MaterialInterfaceDependencyRegistersSharedNonhomogeneousVelocityBoundary"
             ),
             (
                 "OpenVesselExamples."

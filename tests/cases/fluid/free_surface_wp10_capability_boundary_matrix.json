@@ -571,7 +571,7 @@
         "LevelSetEquationTranslator.TranslatesMaterialInterfacePhasePairVelocity",
         "OpenVesselExamples.SimulationDependencyPreflightResolvesTwoFluidMaterialInterfaceInEitherOrder",
         "OpenVesselExamples.SimulationBuilderBuildsCompleteTwoFluidMaterialInterfaceSystem",
-        "OpenVesselExamples.MaterialInterfaceDependencyPreflightRejectsNonhomogeneousVelocityBoundaryBeforeMutation",
+        "OpenVesselExamples.MaterialInterfaceDependencyRegistersSharedNonhomogeneousVelocityBoundary",
         "OpenVesselExamples.MaterialInterfaceDependencyPreflightRejectsDuplicateVelocityBoundaryBeforeMutation",
         "OpenVesselExamples.MaterialInterfaceDependencyPreflightRejectsNonfiniteBodyForceBeforeMutation",
         "OpenVesselExamples.MaterialInterfaceDependencyPreflightRejectsNonfinitePressureJumpBeforeMutation",
