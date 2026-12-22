@@ -196,6 +196,37 @@ TEST(ParameterAdmission, BoundsReadTheirOpenFlags)
     EXPECT_TRUE(params::admits(count, params::Value{1}, 2, error));
 }
 
+// Components at an index at or beyond the spatial dimension must be exactly
+// zero (either sign); a dimension of zero leaves no free component and a
+// dimension of three none to check; values without components are not read.
+TEST(ParameterAdmission, ComponentsBeyondTheDimensionMustBeZero)
+{
+    const params::Spec vector{.key = "g", .type = params::ValueType::Vec3, .require_finite = true,
+                              .zero_beyond_dimension = true};
+    const params::Spec list{.key = "l", .type = params::ValueType::RealVector, .zero_beyond_dimension = true};
+    std::string error;
+    EXPECT_TRUE(params::admits(vector, params::Value{params::Vector3{1.0, -9.81, 0.0}}, 2, error));
+    EXPECT_TRUE(params::admits(vector, params::Value{params::Vector3{1.0, -9.81, -0.0}}, 2, error));
+    EXPECT_FALSE(params::admits(vector, params::Value{params::Vector3{1.0, -9.81, 1e-300}}, 2, error));
+    EXPECT_NE(error.find("beyond the spatial dimension"), std::string::npos) << error;
+    EXPECT_TRUE(params::admits(vector, params::Value{params::Vector3{1.0, 2.0, 3.0}}, 3, error));
+    EXPECT_FALSE(params::admits(vector, params::Value{params::Vector3{0.0, 2.0, 0.0}}, 1, error));
+    EXPECT_FALSE(params::admits(vector, params::Value{params::Vector3{1.0, 0.0, 0.0}}, 0, error));
+    EXPECT_TRUE(params::admits(vector, params::Value{params::Vector3{0.0, -0.0, 0.0}}, 0, error));
+    EXPECT_FALSE(params::admits(vector, params::Value{params::Vector3{1.0, 0.0, 0.0}}, -1, error));
+    EXPECT_TRUE(params::admits(list, params::Value{std::vector<Real>{4.0, 5.0, 0.0, 0.0}}, 2, error));
+    EXPECT_FALSE(params::admits(list, params::Value{std::vector<Real>{4.0, 5.0, 0.0, 6.0}}, 2, error));
+    // The finite rule comes first.
+    EXPECT_FALSE(params::admits(vector, params::Value{params::Vector3{kNaN, 0.0, 1.0}}, 2, error));
+    EXPECT_NE(error.find("not finite"), std::string::npos) << error;
+    // Without the flag a third component is admitted in two dimensions.
+    const params::Spec unchecked{.key = "u", .type = params::ValueType::Vec3};
+    EXPECT_TRUE(params::admits(unchecked, params::Value{params::Vector3{1.0, 2.0, 3.0}}, 2, error));
+    // A scalar has no component to read.
+    const params::Spec scalar{.key = "s", .type = params::ValueType::Real, .zero_beyond_dimension = true};
+    EXPECT_TRUE(params::admits(scalar, params::Value{7.0}, 0, error));
+}
+
 TEST(ParameterAdmission, TheEffectiveValueIsTheValueElseTheDefault)
 {
     const params::Spec with_default{.key = "m", .type = params::ValueType::Real, .required = false,

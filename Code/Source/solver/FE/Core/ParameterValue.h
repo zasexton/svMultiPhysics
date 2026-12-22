@@ -121,6 +121,9 @@ struct Spec {
     bool upper_bound_open{false};
     /// Every real the value holds is finite (as options::RealCodec::require_finite).
     bool require_finite{false};
+    /// A Vector3 or real-vector value holds exactly zero (+0.0 or -0.0) in
+    /// every component at an index at or beyond the spatial dimension.
+    bool zero_beyond_dimension{false};
 
     bool operator==(const Spec&) const = default;
 };
@@ -159,6 +162,27 @@ namespace detail {
 
 } // namespace detail
 
+namespace detail {
+
+/// Whether every component of a vector value at an index at or beyond
+/// @p dimension (a negative dimension read as zero) is zero; a value of
+/// another kind has none.
+[[nodiscard]] inline bool zeroBeyondDimension(const Value& value, int dimension) noexcept
+{
+    const auto first = static_cast<std::size_t>(std::max(dimension, 0));
+    const auto zero_from = [first](const auto& components) {
+        for (std::size_t k = first; k < components.size(); ++k) {
+            if (components[k] != Real{0.0}) return false;
+        }
+        return true;
+    };
+    if (const auto* v = std::get_if<Vector3>(&value)) return zero_from(*v);
+    if (const auto* v = std::get_if<std::vector<Real>>(&value)) return zero_from(*v);
+    return true;
+}
+
+} // namespace detail
+
 /**
  * @brief Whether the present value @p value is admissible under @p spec;
  *        false with @p error set at the first rule that fails.
@@ -166,10 +190,12 @@ namespace detail {
  * The rules, in order: the value's type is the spec's (valueTypesCompatible:
  * any type when the spec expects Any); every real it holds is finite when the
  * spec requires it; a Real or Int value lies within the spec's bounds
- * (numeric::withinBounds with the bounds' open flags).  Presence is the
- * caller's rule, checked before.  The spatial dimension is read by no rule yet.
+ * (numeric::withinBounds with the bounds' open flags); a vector value of a
+ * spec with zero_beyond_dimension is zero in every component at an index at
+ * or beyond the spatial dimension @p dimension (every component when it is
+ * zero).  Presence is the caller's rule, checked before.
  */
-[[nodiscard]] inline bool admits(const Spec& spec, const Value& value, int /*dimension*/, std::string& error)
+[[nodiscard]] inline bool admits(const Spec& spec, const Value& value, int dimension, std::string& error)
 {
     const ValueType type = typeOf(value);
     if (!valueTypesCompatible(spec.type, type)) {
@@ -191,6 +217,10 @@ namespace detail {
         !numeric::withinBounds(*number, spec.lower_bound, spec.lower_bound_open, spec.upper_bound,
                                spec.upper_bound_open)) {
         error = "'" + spec.key + "' lies outside the bounds of its spec";
+        return false;
+    }
+    if (spec.zero_beyond_dimension && !detail::zeroBeyondDimension(value, dimension)) {
+        error = "'" + spec.key + "' holds a nonzero component beyond the spatial dimension";
         return false;
     }
     return true;

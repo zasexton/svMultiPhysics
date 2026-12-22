@@ -91,6 +91,7 @@ void ParameterRegistry::mergeInto(params::Spec& dst, const params::Spec& src)
         }
     }
     dst.require_finite = dst.require_finite || src.require_finite;
+    dst.zero_beyond_dimension = dst.zero_beyond_dimension || src.zero_beyond_dimension;
     if (dst.units.empty() && !src.units.empty()) {
         dst.units = src.units;
     }

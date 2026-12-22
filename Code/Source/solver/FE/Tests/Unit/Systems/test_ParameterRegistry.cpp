@@ -217,6 +217,15 @@ TEST(ParameterRegistry, MergedSpecsKeepTheTighterBoundWithItsOpenFlag)
     EXPECT_TRUE(equal->lower_bound_open);
     EXPECT_TRUE(equal->require_finite);
 
+    // A merged spec keeps a zero-beyond-dimension requirement of either.
+    registry.add(params::Spec{.key = "v", .type = params::ValueType::Vec3});
+    registry.add(params::Spec{.key = "v", .type = params::ValueType::Vec3, .zero_beyond_dimension = true});
+    registry.add(params::Spec{.key = "v", .type = params::ValueType::Vec3});
+    const auto* vector = registry.find("v");
+    ASSERT_NE(vector, nullptr);
+    EXPECT_TRUE(vector->zero_beyond_dimension);
+    EXPECT_FALSE(registry.find("a")->zero_beyond_dimension);
+
     // A looser bound leaves the open flag of the tighter one.
     registry.add(params::Spec{.key = "c", .type = params::ValueType::Real, .upper_bound = 1.0});
     registry.add(params::Spec{.key = "c", .type = params::ValueType::Real, .upper_bound = 5.0,
