@@ -24,8 +24,13 @@
 
 #include "FE/Backends/Interfaces/GenericVector.h"
 #include "FE/Core/LogRecord.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
+#include "FE/LevelSet/EnergyBalanceStepParticipant.h"
+#include "FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h"
+#include "FE/Systems/EnergyBalanceLedger.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/OperatorStageMetadata.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "FE/TimeStepping/StepContext.h"
 #include "FE/TimeStepping/StepController.h"
 #include "FE/TimeStepping/StepParticipants.h"
@@ -41,6 +46,29 @@
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
+/**
+ * Log the physical-endpoint channels of an accepted-step account (map entry
+ * R2.139; rank 0 prints it): @p channels as
+ * FE::level_set::maintenanceStepEndpointChannels returned them for
+ * @p account, with the values of the preceding accepted group.
+ */
+void logLevelSetMaintenancePhysicalEndpointChannels(
+    const FE::level_set::MaintenanceStepAccount&
+        account,
+    svmp::FE::RecordValues channels,
+    std::uint64_t preceding_accepted_step,
+    double preceding_accepted_time,
+    std::uint64_t preceding_state_revision,
+    std::uint64_t preceding_snapshot_set_revision,
+    std::uint64_t preceding_mesh_topology_set_revision,
+    std::uint64_t preceding_cut_topology_set_revision,
+    std::optional<std::uint64_t>
+        preceding_extension_map_revision,
+    std::size_t preceding_functional_count,
+    double preceding_surface_wall_energy,
+    std::optional<double> preceding_gravitational_energy,
+    std::optional<int> active_volume_owner_interface_marker);
+
 class EnergyParticipant final
     : public svmp::FE::timestepping::IStepParticipant,
       private svmp::FE::timestepping::StepContext {
@@ -53,7 +81,11 @@ public:
     std::uint64_t algebraic_state_revision{0u};
     std::vector<svmp::FE::systems::ResidualWorkPairing>
         pairings{};
-    FreeSurfaceResidualWorkChannels channels{};
+    /// The row of post::freeSurfaceResidualWorkRecord(): each channel's step
+    /// work, absent until staged.
+    std::vector<std::optional<svmp::FE::Real>> channels =
+        std::vector<std::optional<svmp::FE::Real>>(
+            post::freeSurfaceResidualWorkRecord().channels.size());
     /// The time level of the observed stage.
     svmp::FE::systems::OperatorStageMeasurementMetadata time_level{};
   };
@@ -129,7 +161,7 @@ public:
   void clearPendingAccount() noexcept;
 
   svmp::FE::systems::EnergyBalanceLedger free_surface_energy_ledger{
-      freeSurfaceEnergyBalanceCatalogue()};
+      post::freeSurfaceEnergyBalanceCatalogue()};
   std::uint64_t free_surface_energy_transaction_sequence{0u};
   bool free_surface_energy_history_contiguous{true};
   std::uint64_t free_surface_energy_attempt{0u};

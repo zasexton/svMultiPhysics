@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h"
+#include "FE/LevelSet/EnergyBalanceStepParticipant.h"
 #include "FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h"
 #include "FE/Systems/OperatorStageMetadata.h"
 
@@ -33,9 +33,7 @@ using svmp::FE::level_set::SubstageAccountBreakdown;
 using svmp::FE::level_set::MaintenanceLedgerAttempt;
 using svmp::FE::level_set::MaintenanceStepAccount;
 using svmp::FE::level_set::accumulateMaintenanceStepAccount;
-using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannels;
-using svmp::Physics::formulations::navier_stokes::free_surface::evaluateFreeSurfaceResidualWorkChannels;
-using svmp::Physics::formulations::navier_stokes::free_surface::evaluateLevelSetMaintenancePhysicalEndpointChannels;
+using svmp::FE::level_set::maintenanceStepEndpointChannels;
 using svmp::FE::level_set::MaintenanceSubstageLedger;
 using svmp::FE::level_set::LevelSetMaintenanceTransactionDecision;
 using svmp::FE::level_set::collectiveLevelSetMaintenanceTransactionDecision;

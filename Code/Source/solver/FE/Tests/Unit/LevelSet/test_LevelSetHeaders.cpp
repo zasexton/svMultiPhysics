@@ -5,6 +5,7 @@
 #include "LevelSet/LevelSetCutTopology.h"
 #include "LevelSet/LevelSetCutVolumeMeasures.h"
 #include "LevelSet/LevelSetDiagnostics.h"
+#include "LevelSet/EnergyBalanceStepParticipant.h"
 #include "LevelSet/LevelSetGeometry.h"
 #include "LevelSet/LevelSetInterfaceLifecycle.h"
 #include "LevelSet/LevelSetMaintenanceSchedule.h"

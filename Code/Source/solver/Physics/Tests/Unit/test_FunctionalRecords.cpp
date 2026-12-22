@@ -38,6 +38,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1412,6 +1413,39 @@ void expectEachRow(const std::vector<RowCase>& cases)
     }
 }
 
+/// The energy endpoint of the golden group of the first step, recorded and then
+/// read back from the history after @p edit, with the formulation's step
+/// sources (FE::level_set::acceptedGroupBalanceEndpoint): "read", or the type
+/// and text of the refusal.
+std::pair<std::string, std::string> energyEndpointOutcome(const std::function<void(Records&)>& edit)
+{
+    namespace post = svmp::Physics::formulations::navier_stokes::post;
+    testing::internal::CaptureStdout();
+    std::pair<std::string, std::string> result{"read", ""};
+    {
+        GoldenFunctionalSystem golden;
+        declareFunctionalGroup(golden.system, golden.ownerDeclaration());
+        declareFunctionalGroup(golden.system, golden.plainDeclaration());
+        golden.system.setup({});
+        recordFunctionalGroups(golden.system, 1u, 0.35, 0.05, 13u, 13u, goldenStates(golden, false, nullptr));
+        const auto history = acceptedGroupHistory(golden.system);
+        Records records(history.begin(), history.end());
+        edit(records);
+        std::vector<std::optional<Real>> endpoint_row;
+        std::vector<std::optional<Real>> endpoint_work_row;
+        try {
+            (void)svmp::FE::level_set::acceptedGroupBalanceEndpoint(records, post::freeSurfaceEnergyStepSources(),
+                                                                    endpoint_row, endpoint_work_row);
+        } catch (const std::invalid_argument& e) {
+            result = {"invalid_argument", e.what()};
+        } catch (const std::exception& e) {
+            result = {"another type", e.what()};
+        }
+    }
+    (void)testing::internal::GetCapturedStdout();
+    return result;
+}
+
 } // namespace row_cases
 
 TEST(FunctionalRecords, EachGroupCheckRowRaisesItsText)
@@ -1587,6 +1621,34 @@ TEST(FunctionalRecords, EachGroupCheckRowRaisesItsText)
                  Group::endpoint_difference_kinetic_identity_residual},
                 "backward-Euler kinetic work does not match its declaration or contains an invalid value");
     expectEachRow(cases);
+}
+
+// The accepted group's energy endpoint refuses with the formulation's texts
+// (NavierStokesPostProcessing.h data), each in its documented step: an empty
+// group, a record off the group's endpoint or without a finite summed value,
+// a second active-volume owner, an inadmissible value.
+TEST(FunctionalGroupEnergyEndpoint, RefusesWithTheFormulationTextsInItsDocumentedSteps)
+{
+    using namespace row_cases;
+    namespace post = svmp::Physics::formulations::navier_stokes::post;
+    using Refusal = std::pair<std::string, std::string>;
+    EXPECT_EQ(energyEndpointOutcome([](Records&) {}), (Refusal{"read", ""}));
+    EXPECT_EQ(energyEndpointOutcome([](Records& r) { r.clear(); }),
+              (Refusal{"invalid_argument", post::kFreeSurfaceEnergyEndpointEmpty}));
+    EXPECT_EQ(energyEndpointOutcome([](Records& r) { r[1].stamp.step = 2u; }),
+              (Refusal{"invalid_argument", post::kFreeSurfaceEnergyEndpointInconsistent}))
+        << "a record off the first record's step";
+    EXPECT_EQ(energyEndpointOutcome([](Records& r) {
+                  r[1].values[Group::liquid_gas_surface_energy] = std::numeric_limits<Real>::infinity();
+              }),
+              (Refusal{"invalid_argument", post::kFreeSurfaceEnergyEndpointInconsistent}))
+        << "a value summed over every record that is not finite";
+    EXPECT_EQ(energyEndpointOutcome([](Records& r) { r.push_back(r[0]); }),
+              (Refusal{"invalid_argument", post::kFreeSurfaceEnergyEndpointOwner}))
+        << "a second active-volume owner";
+    EXPECT_EQ(energyEndpointOutcome([](Records& r) { owner(r)[Group::kinetic_energy] = Real{-0.5}; }),
+              (Refusal{"invalid_argument", post::kFreeSurfaceEnergyEndpointInadmissible}))
+        << "a negative kinetic energy";
 }
 
 TEST(FunctionalRecords, EachContactStageCheckRowRaisesItsText)

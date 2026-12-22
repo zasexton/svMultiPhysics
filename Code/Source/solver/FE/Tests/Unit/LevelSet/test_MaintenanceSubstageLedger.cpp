@@ -22,7 +22,9 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -331,6 +333,132 @@ TEST(MaintenanceSubstageLedger, TheEndpointRefusesASecondOwnerThenASumThatIsNotF
     large_first.values[kD] = 0.25;
     large_second.values[kD] = 0.5;
     EXPECT_EQ(accountRefusal({large_first, large_second}), (Refusal{"invalid_argument", "two d owners"}));
+}
+
+/// testSchema with the endpoint channels of an account: their inputs (a
+/// Transport endpoint, a positive duration, a finite optional preceding a),
+/// the change of sum_a since the preceding value and the work dt * sum_q
+/// (nonnegative), and a residual-work record of two channels whose works the
+/// values name.
+ls::MaintenanceLedgerSchema endpointSchema()
+{
+    constexpr auto kOptional = systems::ChannelPresence::Optional;
+    auto schema = testSchema();
+    schema.texts.endpoint_inputs_invalid = "endpoint inputs invalid";
+    schema.texts.endpoint_channels_invalid = "endpoint channels invalid";
+    schema.endpoint_inputs = {{.name = "post_transport.algebraic_state_revision", .finite = false},
+                              {.name = "dt", .positive = true},
+                              {.name = "preceding_a", .presence = kOptional}};
+    schema.endpoint_channels = {
+        {.name = "a_change",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {term("post_transport.sum_a"), term("preceding_a")},
+                      .signs = {1, -1}},
+         .presence = kOptional},
+        {.name = "q_work",
+         .nonnegative = true,
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {systems::ChannelTerm{.factors = {{"dt"}, {"post_transport.sum_q"}}}}},
+         .presence = kOptional}};
+    schema.residual_work_record =
+        systems::RecordCatalogue{.subject = "test work", .channels = {{.name = "m"}, {.name = "n"}}};
+    schema.residual_work_suffix = "_w";
+    schema.residual_work_list = "works";
+    return schema;
+}
+
+/// An account over dt 0.25 whose Transport endpoint holds sum_a 4 and sum_q
+/// 0.5; its start and end endpoints are absent (the channels read neither).
+ls::MaintenanceStepAccount transportEndpointAccount()
+{
+    ls::MaintenanceStepAccount account{.step = 4u, .attempt = 1u, .time = 0.5, .dt = 0.25};
+    account.post_transport = ls::MaintenanceStepAccount::Endpoint{.algebraic_state_revision = 12u,
+                                                                  .snapshot_set_revision = 21u,
+                                                                  .mesh_topology_set_revision = 3u,
+                                                                  .cut_topology_set_revision = 5u,
+                                                                  .values = Row(kEndCount)};
+    account.post_transport->values[kSumA] = 4.0;
+    account.post_transport->values[kSumQ] = 0.5;
+    return account;
+}
+
+/// The real entered under @p name, std::nullopt for the absent value.
+std::optional<Real> enteredReal(const svmp::FE::RecordValues& values, std::string_view name)
+{
+    const auto* value = values.find(name);
+    if (value == nullptr) {
+        ADD_FAILURE() << "no value is entered under " << name;
+        return std::nullopt;
+    }
+    if (std::holds_alternative<std::monostate>(*value)) {
+        return std::nullopt;
+    }
+    return std::get<Real>(*value);
+}
+
+/// The endpoint channels of @p account against the preceding value @p preceding_a.
+svmp::FE::RecordValues endpointChannels(const ls::MaintenanceStepAccount& account, std::optional<Real> preceding_a)
+{
+    const std::vector<std::pair<std::string, std::optional<Real>>> preceding{{"preceding_a", preceding_a}};
+    return ls::maintenanceStepEndpointChannels(endpointSchema(), account, preceding);
+}
+
+/// The type and text of the refusal of endpointChannels, or "derived".
+std::pair<std::string, std::string> endpointRefusal(const ls::MaintenanceStepAccount& account,
+                                                    std::optional<Real> preceding_a)
+{
+    try {
+        (void)endpointChannels(account, preceding_a);
+    } catch (const std::invalid_argument& error) {
+        return {"invalid_argument", error.what()};
+    } catch (const std::overflow_error& error) {
+        return {"overflow_error", error.what()};
+    } catch (const std::exception& error) {
+        return {"another type", error.what()};
+    }
+    return {"derived", ""};
+}
+
+TEST(MaintenanceSubstageLedger, EndpointChannelsDeriveFromTheAccountAndThePrecedingValuesAndNameTheWorks)
+{
+    const auto values = endpointChannels(transportEndpointAccount(), 1.5);
+    EXPECT_EQ(enteredReal(values, "preceding_a"), std::optional<Real>(1.5)) << "the preceding value by its name";
+    EXPECT_EQ(enteredReal(values, "a_change"), std::optional<Real>(2.5)) << "4 - 1.5";
+    EXPECT_EQ(enteredReal(values, "q_work"), std::optional<Real>(0.125)) << "the duration times the rate";
+    EXPECT_FALSE(enteredReal(values, "m_w").has_value()) << "the work of each residual-work channel, absent";
+    EXPECT_FALSE(enteredReal(values, "n_w").has_value());
+    const auto works = values.names("works");
+    EXPECT_EQ(std::vector<std::string>(works.begin(), works.end()), (std::vector<std::string>{"m_w", "n_w"}))
+        << "the work names in the record's order, under the schema's list";
+
+    // An absent preceding value leaves the change that reads it absent.
+    const auto partial = endpointChannels(transportEndpointAccount(), std::nullopt);
+    EXPECT_FALSE(enteredReal(partial, "a_change").has_value());
+    EXPECT_EQ(enteredReal(partial, "q_work"), std::optional<Real>(0.125));
+}
+
+TEST(MaintenanceSubstageLedger, EndpointChannelsCheckTheirInputsBeforeTheDeriveAndTheChannelsAfter)
+{
+    using Refusal = std::pair<std::string, std::string>;
+    const Refusal inputs{"invalid_argument", "endpoint inputs invalid"};
+    const Refusal channels{"overflow_error", "endpoint channels invalid"};
+    constexpr Real kLargest = std::numeric_limits<Real>::max();
+    EXPECT_EQ(endpointRefusal(transportEndpointAccount(), 1.5), (Refusal{"derived", ""}));
+    auto account = transportEndpointAccount();
+    account.post_transport.reset();
+    EXPECT_EQ(endpointRefusal(account, 1.5), inputs) << "no Transport endpoint";
+    EXPECT_EQ(endpointRefusal(transportEndpointAccount(), std::numeric_limits<Real>::infinity()), inputs)
+        << "a preceding value that is not finite";
+    account = transportEndpointAccount();
+    account.dt = 0.0;
+    EXPECT_EQ(endpointRefusal(account, 1.5), inputs) << "a duration that is not positive";
+    account.post_transport->values[kSumQ] = -0.5;
+    EXPECT_EQ(endpointRefusal(account, 1.5), inputs) << "the inputs, before a negative work is derived";
+    account.dt = 0.25;
+    EXPECT_EQ(endpointRefusal(account, 1.5), channels) << "a negative work: a derived channel's flag";
+    account = transportEndpointAccount();
+    account.post_transport->values[kSumA] = kLargest;
+    EXPECT_EQ(endpointRefusal(account, -kLargest), channels) << "a change past the largest real";
 }
 
 TEST(MaintenanceSubstageLedger, InterfaceWordsAreTheProvenanceThenTheCatalogueRow)

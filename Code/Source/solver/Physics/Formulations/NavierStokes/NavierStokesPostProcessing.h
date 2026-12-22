@@ -32,6 +32,8 @@
 #include "FE/Forms/IntegrationDomain.h"
 #include "FE/Forms/Vocabulary.h"
 #include "FE/Geometry/CutQuadrature.h"
+#include "FE/Constraints/SmallCutAggregationConstraint.h"
+#include "FE/LevelSet/EnergyBalanceStepParticipant.h"
 #include "FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h"
 #include "FE/Systems/DiagnosticRegistry.h"
 #include "FE/Systems/EnergyBalanceLedger.h"
@@ -2350,12 +2352,14 @@ inline constexpr const char* kMaintenanceLedgerValuesInvalid =
     };
 }
 
-/// The functional-group record channels a maintenance value reads (freeSurfaceFunctionalGroupCatalogue() names), then
-/// the two it derives, each in the producer's operand order.
+/// The functional-group record channels a maintenance value and a group's energy endpoint read
+/// (freeSurfaceFunctionalGroupCatalogue() and freeSurfaceContactStageCatalogue() names; the active-volume owner's
+/// values are held by its record alone), then the two it derives, each in the producer's operand order.
 [[nodiscard]] inline FE::systems::RecordCatalogue maintenanceLedgerRecordSource()
 {
     using Rule = FE::systems::ChannelIdentity::Rule;
     constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    constexpr auto kOwner = FE::systems::ChannelPresence::SingleOwner;
     const auto term = [](const char* channel) { return FE::systems::ChannelTerm{.factors = {{channel}}}; };
     return FE::systems::RecordCatalogue{
         .subject = "level-set maintenance interface source",
@@ -2363,11 +2367,15 @@ inline constexpr const char* kMaintenanceLedgerValuesInvalid =
             {.name = "liquid_volume"}, {.name = "liquid_gas_area"}, {.name = "wetted_wall_area"},
             {.name = "contact_measure"}, {.name = "liquid_gas_surface_energy"}, {.name = "young_wall_energy"},
             {.name = "volume_constraint_potential"}, {.name = "total_potential"},
-            {.name = "kinetic_energy", .presence = kOptional}, {.name = "gravitational_energy", .presence = kOptional},
-            {.name = "gravitational_potential_power", .presence = kOptional},
+            {.name = "kinetic_energy", .presence = kOwner}, {.name = "gravitational_energy", .presence = kOwner},
+            {.name = "gravitational_potential_power", .presence = kOwner},
             {.name = "endpoint_volume_constraint_power", .presence = kOptional},
             {.name = "bulk_viscous_dissipation_rate", .presence = kOptional},
             {.name = "exterior_pressure_power", .presence = kOptional},
+            {.name = "backward_euler_kinetic_before_on_endpoint_domain", .presence = kOptional},
+            {.name = "backward_euler_time_discretization_loss", .presence = kOptional},
+            {.name = "contact_stage_line_friction_dissipation", .presence = kOptional},
+            {.name = "contact_stage_wall_slip_dissipation", .presence = kOptional},
             {.name = "surface_wall_potential_power",
              .identity = {.rule = Rule::LinearCombination,
                           .terms = {term("endpoint_liquid_gas_surface_energy_power"),
@@ -2424,8 +2432,89 @@ inline constexpr const char* kMaintenanceLedgerValuesInvalid =
     };
 }
 
+// ---------------------------------------------------------------------------
+// The physical endpoint channels of the accepted-step maintenance account
+// (map entry R2.139): the inputs they read, then the channels derived from
+// the account's post-transport endpoint ("post_transport.<member>") and the
+// preceding accepted energies, each absent when a value it reads is absent
+// ---------------------------------------------------------------------------
+
+/// A post-transport endpoint, a finite positive duration and finite preceding energies.
+[[nodiscard]] inline std::span<const FE::systems::ChannelDeclaration> maintenancePhysicalEndpointInputs()
+{
+    static const std::array<FE::systems::ChannelDeclaration, 4> channels{{
+        {.name = "post_transport.algebraic_state_revision", .finite = false},
+        {.name = "dt", .positive = true},
+        {.name = "preceding_gravitational_energy", .presence = FE::systems::ChannelPresence::Optional},
+        {.name = "preceding_surface_wall_energy", .presence = FE::systems::ChannelPresence::Optional},
+    }};
+    return channels;
+}
+
+/// The channels in derive order (each coupling work after its energy change), finite when present and the
+/// dissipation nonnegative: the energy changes since the preceding accepted group, the coupling works (the change
+/// minus dt times the potential power: the duration times the step-mean rate), the dissipation and the exterior work
+/// (dt times the power).  FE::level_set::maintenanceStepEndpointChannels derives them through the schema.
+[[nodiscard]] inline std::span<const FE::systems::ChannelDeclaration> maintenancePhysicalEndpointChannels()
+{
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    static const std::array<FE::systems::ChannelDeclaration, 6> channels{{
+        {.name = "surface_wall_energy_change",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"post_transport.liquid_gas_surface_energy"}}},
+                                {.factors = {{"post_transport.solid_liquid_wall_energy"}}},
+                                {.factors = {{"preceding_surface_wall_energy"}}}},
+                      .signs = {1, 1, -1}},
+         .presence = kOptional},
+        {.name = "surface_transport_coupling_work",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"surface_wall_energy_change"}}},
+                                {.factors = {{"dt"}, {"post_transport.surface_wall_potential_power"}}}},
+                      .signs = {1, -1}},
+         .presence = kOptional},
+        {.name = "gravitational_energy_change",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"post_transport.gravitational_energy"}}},
+                                {.factors = {{"preceding_gravitational_energy"}}}},
+                      .signs = {1, -1}},
+         .presence = kOptional},
+        {.name = "gravitational_transport_coupling_work",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"gravitational_energy_change"}}},
+                                {.factors = {{"dt"}, {"post_transport.gravitational_potential_power"}}}},
+                      .signs = {1, -1}},
+         .presence = kOptional},
+        {.name = "bulk_viscous_dissipation_rate", .nonnegative = true,
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"post_transport.bulk_viscous_dissipation_rate"}}}}},
+         .presence = kOptional},
+        {.name = "external_pressure_work",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"dt"}, {"post_transport.external_pressure_power"}}}}},
+         .presence = kOptional},
+    }};
+    return channels;
+}
+
+/// The step work of each residual-work channel, the channels in their order (one row).
+[[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfaceResidualWorkRecord()
+{
+    using free_surface::residualWorkChannelNames;
+    static const FE::systems::RecordCatalogue record{
+        .subject = "free-surface residual work",
+        .channels = {{.name = std::string(residualWorkChannelNames[0])},
+                     {.name = std::string(residualWorkChannelNames[1])},
+                     {.name = std::string(residualWorkChannelNames[2])},
+                     {.name = std::string(residualWorkChannelNames[3])},
+                     {.name = std::string(residualWorkChannelNames[4])},
+                     {.name = std::string(residualWorkChannelNames[5])},
+                     {.name = std::string(residualWorkChannelNames[6])}}};
+    return record;
+}
+
 /// The level-set maintenance ledger's schema: the catalogues above, the potential and account channels, the texts
-/// that name them and the R2.144, R2.143 and R2.135 layouts.
+/// that name them, the R2.144, R2.143 and R2.135 layouts, and the R2.139 inputs, channels and residual works.
 [[nodiscard]] inline const std::shared_ptr<const FE::level_set::MaintenanceLedgerSchema>& maintenanceLedgerSchema()
 {
     static const std::shared_ptr<const FE::level_set::MaintenanceLedgerSchema> schema =
@@ -2469,10 +2558,20 @@ inline constexpr const char* kMaintenanceLedgerValuesInvalid =
                     .numerical_maintenance_residual_too_large = "Accepted-step numerical-maintenance work does not "
                                                                 "telescope to its modeled-energy endpoints.",
                     .substage_account_sum_not_finite = "Accepted-step maintenance modeled-energy sum is not finite.",
+                    .endpoint_inputs_invalid = "Physical endpoint energy channels require a complete post-Transport "
+                                               "endpoint, positive duration, and finite preceding energies.",
+                    .endpoint_channels_invalid =
+                        "Physical endpoint energy-channel evaluation is not finite or has negative dissipation.",
                 },
             .row_layout = levelSetMaintenanceWorkRowRecordLayout(),
             .attempt_layout = levelSetMaintenanceWorkAttemptRecordLayout(),
             .account_layout = levelSetMaintenanceAcceptedStepEnergyRecordLayout(),
+            .endpoint_inputs = {maintenancePhysicalEndpointInputs().begin(), maintenancePhysicalEndpointInputs().end()},
+            .endpoint_channels = {maintenancePhysicalEndpointChannels().begin(),
+                                  maintenancePhysicalEndpointChannels().end()},
+            .residual_work_record = freeSurfaceResidualWorkRecord(),
+            .residual_work_suffix = "_work",
+            .residual_work_list = "residual_work",
         });
     return schema;
 }
@@ -2502,92 +2601,171 @@ struct MaintenanceLedgerEndpointChannel {
 // The free-surface energy balance: the records its channels read, its channels
 // ---------------------------------------------------------------------------
 
-/// One accepted functional group's energies, powers and rates (one row per group).
+/// The texts of an accepted group's energy endpoint: a group without records, a record off the group's endpoint or
+/// without its stored energy, not exactly one active-volume owner, and an inadmissible value.
+inline constexpr const char* kFreeSurfaceEnergyEndpointEmpty =
+    "A free-surface energy endpoint requires one nonempty accepted functional group.";
+inline constexpr const char* kFreeSurfaceEnergyEndpointInconsistent =
+    "Accepted free-surface energy endpoint records have inconsistent metadata, provenance, or stored energy.";
+inline constexpr const char* kFreeSurfaceEnergyEndpointOwner =
+    "A complete one-phase free-surface energy endpoint requires exactly one active-volume owner.";
+inline constexpr const char* kFreeSurfaceEnergyEndpointInadmissible =
+    "The accepted free-surface energy endpoint contains a nonfinite or inadmissible value.";
+
+/// One accepted functional group's energies, powers and rates (one row per group), read from its records: the
+/// active-volume owner's energies, and its dissipation in the owner's row; the surface and wall energies summed over
+/// every record; the endpoint powers summed when every record has them; the stage dissipations summed over the records
+/// evaluated at a stage.  Each value finite, the kinetic and surface energies and the dissipations not negative.
 [[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfaceEnergyEndpointRecord()
 {
+    using Reduction = FE::systems::ChannelReadout::Reduction;
+    constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    constexpr const char* kSource = "level-set maintenance interface source";
+    const auto owner = [&](const char* channel, const char* rows_with = "") {
+        return FE::systems::ChannelReadout{.record = kSource, .channel = channel, .reduction = Reduction::OwnerValue,
+                                           .failure = kFreeSurfaceEnergyEndpointOwner, .rows_with = rows_with};
+    };
+    const auto sum = [&](const char* channel, Reduction reduction, const char* failure, const char* rows_with = "") {
+        return FE::systems::ChannelReadout{.record = kSource, .channel = channel, .reduction = reduction,
+                                           .failure = failure, .non_finite = kFreeSurfaceEnergyEndpointInadmissible,
+                                           .rows_with = rows_with};
+    };
     static const FE::systems::RecordCatalogue record{
         .subject = "free-surface accepted energy endpoint",
-        .channels = {{.name = "kinetic_energy"}, {.name = "gravitational_energy"},
-                     {.name = "gravitational_potential_power"}, {.name = "liquid_gas_surface_energy"},
-                     {.name = "solid_liquid_wall_energy"}, {.name = "surface_wall_potential_power"},
-                     {.name = "bulk_viscous_dissipation_rate"}, {.name = "external_pressure_power"},
-                     {.name = "navier_slip_dissipation_rate"}, {.name = "line_friction_dissipation_rate"}}};
+        .channels = {
+            {.name = "kinetic_energy", .nonnegative = true, .readout = owner("kinetic_energy")},
+            {.name = "gravitational_energy", .readout = owner("gravitational_energy")},
+            {.name = "gravitational_potential_power", .readout = owner("gravitational_potential_power")},
+            {.name = "liquid_gas_surface_energy", .nonnegative = true,
+             .readout =
+                 sum("liquid_gas_surface_energy", Reduction::SumOverRows, kFreeSurfaceEnergyEndpointInconsistent)},
+            {.name = "solid_liquid_wall_energy",
+             .readout = sum("young_wall_energy", Reduction::SumOverRows, kFreeSurfaceEnergyEndpointInconsistent)},
+            {.name = "surface_wall_potential_power", .presence = kOptional,
+             .readout = sum("surface_wall_potential_power", Reduction::SumIfComplete, "")},
+            {.name = "bulk_viscous_dissipation_rate", .nonnegative = true, .presence = kOptional,
+             .readout = owner("bulk_viscous_dissipation_rate", "kinetic_energy")},
+            {.name = "external_pressure_power", .presence = kOptional,
+             .readout = sum("exterior_pressure_power", Reduction::SumIfComplete, "")},
+            {.name = "navier_slip_dissipation_rate", .nonnegative = true,
+             .readout = sum("contact_stage_wall_slip_dissipation", Reduction::SumIfComplete, "",
+                            "contact_stage_wall_slip_dissipation")},
+            {.name = "line_friction_dissipation_rate", .nonnegative = true,
+             .readout = sum("contact_stage_line_friction_dissipation", Reduction::SumIfComplete, "",
+                            "contact_stage_line_friction_dissipation")}}};
     return record;
 }
 
-/// The endpoint-difference kinetic work of the accepted endpoint (one row).
+/// The endpoint-difference kinetic work of the accepted endpoint (one row), read from the owner's record.
 [[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfaceKineticWorkRecord()
 {
+    const auto owner = [](const char* channel) {
+        return FE::systems::ChannelReadout{.record = "level-set maintenance interface source", .channel = channel,
+                                           .reduction = FE::systems::ChannelReadout::Reduction::OwnerValue,
+                                           .failure = kFreeSurfaceEnergyEndpointOwner, .rows_with = "kinetic_energy"};
+    };
     static const FE::systems::RecordCatalogue record{
         .subject = "free-surface backward-Euler kinetic work",
-        .channels = {{.name = "kinetic_energy_before_on_endpoint_domain"}, {.name = "time_discretization_loss"}}};
+        .channels = {{.name = "kinetic_energy_before_on_endpoint_domain",
+                      .readout = owner("backward_euler_kinetic_before_on_endpoint_domain")},
+                     {.name = "time_discretization_loss",
+                      .readout = owner("backward_euler_time_discretization_loss")}}};
     return record;
 }
 
-/// The step work of each residual-work channel, the channels in their order (one row).
-[[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfaceResidualWorkRecord()
-{
-    using free_surface::residualWorkChannelNames;
-    static const FE::systems::RecordCatalogue record{
-        .subject = "free-surface residual work",
-        .channels = {{.name = std::string(residualWorkChannelNames[0])},
-                     {.name = std::string(residualWorkChannelNames[1])},
-                     {.name = std::string(residualWorkChannelNames[2])},
-                     {.name = std::string(residualWorkChannelNames[3])},
-                     {.name = std::string(residualWorkChannelNames[4])},
-                     {.name = std::string(residualWorkChannelNames[5])},
-                     {.name = std::string(residualWorkChannelNames[6])}}};
-    return record;
-}
+/// The position of each channel of freeSurfaceEnergyEndpointRecord() and freeSurfaceKineticWorkRecord() in a row, in
+/// the records' declared order.
+struct FreeSurfaceEnergyEndpointRecordChannel {
+    enum : std::size_t {
+        kinetic_energy, gravitational_energy, gravitational_potential_power, liquid_gas_surface_energy,
+        solid_liquid_wall_energy, surface_wall_potential_power, bulk_viscous_dissipation_rate,
+        external_pressure_power, navier_slip_dissipation_rate, line_friction_dissipation_rate, count
+    };
+};
+struct FreeSurfaceKineticWorkRecordChannel {
+    enum : std::size_t { kinetic_energy_before_on_endpoint_domain, time_discretization_loss, count };
+};
 
 /// The channels in summation and log order (5 stored, 3 rates, 4 external and 17 numerical works), each read from a
-/// record above by its readout or supplied by the candidate.  The identities are signed sums over the ledger's staged
-/// values and their inputs, a rate P entering as {dt, P} (the duration times the step-mean rate): the exterior-pressure
-/// work dt P, the kinetic domain transport (kinetic energy before on the endpoint domain less the kinetic energy
-/// before), the gravitational and surface/wall couplings (the physical-endpoint energies less those before, less
-/// dt times the endpoint power).
+/// record above by its readout or supplied by the candidate, each with its declared source but for the residual works
+/// (their declarations' owners) and the boundary's coverage channels (the coverage's owner).  The two stage
+/// dissipations and the aggregation work key their sources on a run fact.  The identities are signed sums over the
+/// ledger's staged values and their inputs, a rate P entering as {dt, P} (the duration times the step-mean rate): the
+/// exterior-pressure work dt P, the kinetic domain transport (kinetic energy before on the endpoint domain less the
+/// kinetic energy before), the gravitational and surface/wall couplings (the physical-endpoint energies less those
+/// before, less dt times the endpoint power).
 [[nodiscard]] inline std::array<std::vector<FE::systems::ChannelDeclaration>, 4> freeSurfaceEnergyChannels()
 {
     using Rule = FE::systems::ChannelIdentity::Rule;
     using Readout = FE::systems::ChannelReadout;
+    using Source = FE::systems::DeclaredChannelSource;
+    constexpr auto kProduced = FE::systems::EnergyChannelApplicability::Produced;
+    constexpr auto kNotApplicable = FE::systems::EnergyChannelApplicability::NotApplicable;
     const auto term = [](std::vector<FE::systems::ChannelFactor> factors) {
         return FE::systems::ChannelTerm{.factors = std::move(factors)};
     };
+    const auto produced = [](const char* owner) {
+        return Source{.source = {.applicability = kProduced, .owner = owner}};
+    };
+    const auto inapplicable = [](const char* owner) {
+        return Source{.source = {.applicability = kNotApplicable, .owner = owner}};
+    };
+    const auto keyed = [](std::string_view fact, const char* owner, const char* otherwise) {
+        return Source{.source = {.applicability = kProduced, .owner = owner}, .fact = std::string(fact),
+                      .source_otherwise = {.applicability = kNotApplicable, .owner = otherwise}};
+    };
+    constexpr const char* kStoredEnergy = "FreeSurfaceGeometrySnapshot.active_volume_energy";
+    constexpr const char* kDiscreteFunctional = "FreeSurfaceGeometrySnapshot.discrete_functional";
+    constexpr const char* kKineticWork = "FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work";
+    constexpr const char* kSlip = "FreeSurfaceGeometrySnapshot.contact_stage_navier_slip";
+    constexpr const char* kFriction = "FreeSurfaceGeometrySnapshot.contact_stage_line_friction";
     const auto& endpoint = freeSurfaceEnergyEndpointRecord().subject;
     const auto& kinetic_work = freeSurfaceKineticWorkRecord().subject;
     const auto& residual_work = freeSurfaceResidualWorkRecord().subject;
     return {{
-        {{.name = "kinetic", .nonnegative = true, .readout = Readout{.record = endpoint, .channel = "kinetic_energy"}},
-         {.name = "gravitational", .readout = Readout{.record = endpoint, .channel = "gravitational_energy"}},
+        {{.name = "kinetic", .nonnegative = true, .readout = Readout{.record = endpoint, .channel = "kinetic_energy"},
+          .source = produced(kStoredEnergy)},
+         {.name = "gravitational", .readout = Readout{.record = endpoint, .channel = "gravitational_energy"},
+          .source = produced(kStoredEnergy)},
          {.name = "liquid_gas_surface", .nonnegative = true,
-          .readout = Readout{.record = endpoint, .channel = "liquid_gas_surface_energy"}},
-         {.name = "solid_liquid_wall", .readout = Readout{.record = endpoint, .channel = "solid_liquid_wall_energy"}},
-         {.name = "gas_or_compressibility"}},
-        {{.name = "bulk_viscous", .readout = Readout{.record = endpoint, .channel = "bulk_viscous_dissipation_rate"}},
-         {.name = "navier_slip", .readout = Readout{.record = endpoint, .channel = "navier_slip_dissipation_rate"}},
+          .readout = Readout{.record = endpoint, .channel = "liquid_gas_surface_energy"},
+          .source = produced(kDiscreteFunctional)},
+         {.name = "solid_liquid_wall", .readout = Readout{.record = endpoint, .channel = "solid_liquid_wall_energy"},
+          .source = produced(kDiscreteFunctional)},
+         {.name = "gas_or_compressibility",
+          .source = inapplicable("OnePhaseLiquidPrescribedExteriorPressure.gas_energy")}},
+        {{.name = "bulk_viscous", .readout = Readout{.record = endpoint, .channel = "bulk_viscous_dissipation_rate"},
+          .source = produced("FreeSurfaceGeometrySnapshot.active_volume_dissipation")},
+         {.name = "navier_slip", .readout = Readout{.record = endpoint, .channel = "navier_slip_dissipation_rate"},
+          .source = keyed(FE::level_set::kStageEvaluatedGroupFact, kSlip, kSlip)},
          {.name = "line_friction",
-          .readout = Readout{.record = endpoint, .channel = "line_friction_dissipation_rate"}}},
+          .readout = Readout{.record = endpoint, .channel = "line_friction_dissipation_rate"},
+          .source = keyed(FE::level_set::kStageEvaluatedGroupFact, kFriction, kFriction)}},
         {{.name = "pressure",
           .identity = {.rule = Rule::LinearCombination, .input = "external_pressure_power",
                        .terms = {term({{"dt"}, {"external_pressure_power"}})}},
-          .readout = Readout{.record = endpoint, .channel = "external_pressure_power"}},
+          .readout = Readout{.record = endpoint, .channel = "external_pressure_power"},
+          .source = produced("FreeSurfaceGeometrySnapshot.external_pressure_power")},
          {.name = "body_force", .readout = Readout{.record = residual_work, .channel = "nonconservative_body_force"}},
          {.name = "imposed_traction"}, {.name = "open_boundary_flux"}},
         {{.name = "time_discretization",
-          .readout = Readout{.record = kinetic_work, .channel = "time_discretization_loss", .negate = true}},
+          .readout = Readout{.record = kinetic_work, .channel = "time_discretization_loss", .negate = true},
+          .source = produced(kKineticWork)},
          {.name = "kinetic_domain_transport",
           .identity = {.rule = Rule::LinearCombination, .input = "kinetic_energy_before_on_endpoint_domain",
                        .terms = {term({{"kinetic_energy_before_on_endpoint_domain"}}),
                                  term({{"stored.kinetic.before"}})},
                        .signs = {1, -1}},
-          .readout = Readout{.record = kinetic_work, .channel = "kinetic_energy_before_on_endpoint_domain"}},
+          .readout = Readout{.record = kinetic_work, .channel = "kinetic_energy_before_on_endpoint_domain"},
+          .source = produced(kKineticWork)},
          {.name = "gravitational_transport_coupling",
           .identity = {.rule = Rule::LinearCombination, .input = "gravitational_potential_power",
                        .terms = {term({{"stored.gravitational.physical_endpoint"}}),
                                  term({{"stored.gravitational.before"}}),
                                  term({{"dt"}, {"gravitational_potential_power"}})},
                        .signs = {1, -1, -1}},
-          .readout = Readout{.record = endpoint, .channel = "gravitational_potential_power"}},
+          .readout = Readout{.record = endpoint, .channel = "gravitational_potential_power"},
+          .source = produced(kStoredEnergy)},
          {.name = "convection", .readout = Readout{.record = residual_work, .channel = "convection"}},
          {.name = "pressure_continuity", .readout = Readout{.record = residual_work, .channel = "pressure_continuity"}},
          {.name = "surface_transport_coupling",
@@ -2598,79 +2776,96 @@ struct MaintenanceLedgerEndpointChannel {
                                  term({{"stored.solid_liquid_wall.before"}}),
                                  term({{"dt"}, {"surface_wall_potential_power"}})},
                        .signs = {1, 1, -1, -1, -1}},
-          .readout = Readout{.record = endpoint, .channel = "surface_wall_potential_power"}},
+          .readout = Readout{.record = endpoint, .channel = "surface_wall_potential_power"},
+          .source = produced("FreeSurfaceGeometrySnapshot.endpoint_functional_power")},
          {.name = "weak_boundary", .readout = Readout{.record = residual_work, .channel = "weak_boundary"}},
          {.name = "vms_pspg", .readout = Readout{.record = residual_work, .channel = "vms_pspg"}},
          {.name = "cut_stabilization", .readout = Readout{.record = residual_work, .channel = "cut_stabilization"}},
          {.name = "ghost_penalty", .readout = Readout{.record = residual_work, .channel = "ghost_penalty"}},
-         {.name = "aggregation"}, {.name = "extension"}, {.name = "pruning"}, {.name = "limiting"},
-         {.name = "redistancing"}, {.name = "local_reconciliation"}, {.name = "global_correction"}},
+         {.name = "aggregation",
+          .source = keyed(FE::level_set::kAggregationPresentFact,
+                          "SmallCutAggregationConstraint.accepted_projection_neutrality",
+                          "SmallCutAggregationConstraint.accepted_projection")},
+         {.name = "extension", .source = inapplicable("LevelSetVelocityExtensionMap.direct_energy_work")},
+         {.name = "pruning", .source = inapplicable("FreeSurfaceGeometrySnapshot.pruning")},
+         {.name = "limiting", .source = inapplicable("LevelSetMaintenanceWorkLedger.limiting")},
+         {.name = "redistancing", .source = inapplicable("LevelSetMaintenanceWorkLedger.redistancing")},
+         {.name = "local_reconciliation", .source = inapplicable("LevelSetMaintenanceWorkLedger.local_reconciliation")},
+         {.name = "global_correction", .source = inapplicable("LevelSetMaintenanceWorkLedger.global_correction")}},
     }};
 }
 
-// ---------------------------------------------------------------------------
-// The physical endpoint channels of the accepted-step maintenance account
-// (map entry R2.139): the inputs they read, then the channels derived from
-// the account's post-transport endpoint ("post_transport.<member>") and the
-// preceding accepted energies, each absent when a value it reads is absent
-// ---------------------------------------------------------------------------
-
-/// A post-transport endpoint, a finite positive duration and finite preceding energies.
-[[nodiscard]] inline std::span<const FE::systems::ChannelDeclaration> maintenancePhysicalEndpointInputs()
+/// The free-surface energy balance: the channels above.
+[[nodiscard]] inline const FE::systems::EnergyBalanceCatalogue& freeSurfaceEnergyBalanceCatalogue()
 {
-    static const std::array<FE::systems::ChannelDeclaration, 4> channels{{
-        {.name = "post_transport.algebraic_state_revision", .finite = false},
-        {.name = "dt", .positive = true},
-        {.name = "preceding_gravitational_energy", .presence = FE::systems::ChannelPresence::Optional},
-        {.name = "preceding_surface_wall_energy", .presence = FE::systems::ChannelPresence::Optional},
-    }};
-    return channels;
+    static const FE::systems::EnergyBalanceCatalogue catalogue("free-surface energy", freeSurfaceEnergyChannels());
+    return catalogue;
 }
 
-/// The channels in derive order (each coupling work after its energy change), finite when present and the
-/// dissipation nonnegative: the energy changes since the preceding accepted group, the coupling works (the change
-/// minus dt times the endpoint potential power), the dissipation and the exterior work (dt times the power).
-[[nodiscard]] inline std::span<const FE::systems::ChannelDeclaration> maintenancePhysicalEndpointChannels()
+/// The requirements of a complete fixed-topology one-phase balance between two accepted groups: the labels of its
+/// rules, the endpoint powers, dissipations and kinetic work the accepted group holds, the closed boundary's coverage
+/// and the aggregation fact.
+[[nodiscard]] inline const FE::systems::EndpointBalanceRequirements& freeSurfaceEnergyBalanceRequirements()
 {
-    using Rule = FE::systems::ChannelIdentity::Rule;
-    constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
-    static const std::array<FE::systems::ChannelDeclaration, 6> channels{{
-        {.name = "surface_wall_energy_change",
-         .identity = {.rule = Rule::LinearCombination,
-                      .terms = {{.factors = {{"post_transport.liquid_gas_surface_energy"}}},
-                                {.factors = {{"post_transport.solid_liquid_wall_energy"}}},
-                                {.factors = {{"preceding_surface_wall_energy"}}}},
-                      .signs = {1, 1, -1}},
-         .presence = kOptional},
-        {.name = "surface_transport_coupling_work",
-         .identity = {.rule = Rule::LinearCombination,
-                      .terms = {{.factors = {{"surface_wall_energy_change"}}},
-                                {.factors = {{"dt"}, {"post_transport.surface_wall_potential_power"}}}},
-                      .signs = {1, -1}},
-         .presence = kOptional},
-        {.name = "gravitational_energy_change",
-         .identity = {.rule = Rule::LinearCombination,
-                      .terms = {{.factors = {{"post_transport.gravitational_energy"}}},
-                                {.factors = {{"preceding_gravitational_energy"}}}},
-                      .signs = {1, -1}},
-         .presence = kOptional},
-        {.name = "gravitational_transport_coupling_work",
-         .identity = {.rule = Rule::LinearCombination,
-                      .terms = {{.factors = {{"gravitational_energy_change"}}},
-                                {.factors = {{"dt"}, {"post_transport.gravitational_potential_power"}}}},
-                      .signs = {1, -1}},
-         .presence = kOptional},
-        {.name = "bulk_viscous_dissipation_rate", .nonnegative = true,
-         .identity = {.rule = Rule::LinearCombination,
-                      .terms = {{.factors = {{"post_transport.bulk_viscous_dissipation_rate"}}}}},
-         .presence = kOptional},
-        {.name = "external_pressure_work",
-         .identity = {.rule = Rule::LinearCombination,
-                      .terms = {{.factors = {{"dt"}, {"post_transport.external_pressure_power"}}}}},
-         .presence = kOptional},
-    }};
-    return channels;
+    const auto& endpoint = freeSurfaceEnergyEndpointRecord().subject;
+    const auto& kinetic_work = freeSurfaceKineticWorkRecord().subject;
+    static const FE::systems::EndpointBalanceRequirements requirements{
+        .labels = {.transaction = "transaction_id", .attempt = "attempt_index",
+                   .preceding_history = "preceding_complete_energy_history",
+                   .consecutive_steps = "consecutive_accepted_steps",
+                   .positive_step = "positive_backward_euler_duration",
+                   .consecutive_times = "consecutive_endpoint_times",
+                   .nonzero_revisions = "nonzero_algebraic_revisions",
+                   .residual_stage = "accepted_operator_residual_work_stage",
+                   .common_endpoint = "common_unmodified_operator_and_stored_energy_endpoint",
+                   .fixed_topology = "fixed_mesh_and_cut_topology", .extension_map = "extension_work_classification",
+                   .pruning = "pruning_work_classification",
+                   .numerical_maintenance = "zero_numerical_maintenance_substage_coverage",
+                   .rootless_aggregation = "rootless_aggregation_event_classification",
+                   .aggregation_neutrality = "accepted_aggregation_projection_neutrality",
+                   .coverage_owner = "external_boundary_energy_owner",
+                   .residual_count = "seven_residual_work_declarations", .residual_work_suffix = "_work",
+                   .residual_owner_prefix = "residual_owner_"},
+        .after_channels = {{endpoint, "surface_wall_potential_power", "surface_wall_endpoint_power"},
+                           {endpoint, "bulk_viscous_dissipation_rate", "bulk_viscous_endpoint_dissipation"},
+                           {endpoint, "external_pressure_power", "prescribed_exterior_pressure_power"},
+                           {kinetic_work, "kinetic_energy_before_on_endpoint_domain",
+                            "backward_euler_kinetic_identity"},
+                           {kinetic_work, "time_discretization_loss", "backward_euler_kinetic_identity"},
+                           {endpoint, "navier_slip_dissipation_rate", "navier_slip_dissipation_classification"},
+                           {endpoint, "line_friction_dissipation_rate", "line_friction_dissipation_classification"}},
+        .inapplicable_coverage = {{"imposed_traction", "imposed_traction_work_producer"},
+                                  {"open_boundary_flux", "open_boundary_energy_flux_producer"}},
+        .coverage_facts = {{"homogeneous_velocity_data", "prescribed_boundary_motion_work"},
+                           {"pressure_dirichlet_absent", "pressure_dirichlet_boundary_flux"}},
+        .aggregation_fact = std::string(FE::level_set::kAggregationPresentFact),
+    };
+    return requirements;
 }
+
+/// The catalogues and texts of an accepted group's energy endpoint: one row per record of the maintenance ledger's
+/// record source, read into the endpoint and kinetic-work records.
+[[nodiscard]] inline const FE::level_set::EnergyBalanceStepSources& freeSurfaceEnergyStepSources()
+{
+    static const FE::level_set::EnergyBalanceStepSources sources{
+        .group_source = &maintenanceLedgerSchema()->record_source,
+        .endpoint_record = &freeSurfaceEnergyEndpointRecord(),
+        .endpoint_work_record = &freeSurfaceKineticWorkRecord(),
+        .texts = {.empty_group = kFreeSurfaceEnergyEndpointEmpty,
+                  .inconsistent_record = kFreeSurfaceEnergyEndpointInconsistent,
+                  .inadmissible_value = kFreeSurfaceEnergyEndpointInadmissible},
+    };
+    return sources;
+}
+
+/// The texts of the aggregation classification of the accepted state
+/// (FE::constraints::classifyAcceptedAggregationProjection).
+inline constexpr FE::constraints::AcceptedAggregationProjectionTexts kAcceptedAggregationProjectionTexts{
+    .null_report = "Accepted aggregation energy classification received a null prolongation report.",
+    .slave_outside = "Accepted aggregation energy classification has a slave outside the FE-ordered state.",
+    .master_outside = "Accepted aggregation energy classification has a master outside the FE-ordered state.",
+    .residual_not_finite = "Accepted aggregation constraint residual is not finite.",
+};
 
 } // namespace post
 } // namespace navier_stokes

@@ -83,6 +83,27 @@ void keepConsolePrecision()
 
 using FunctionalChannel = post::FreeSurfaceFunctionalChannel;
 
+// The names of the residual-work record's channels, in its order.
+const std::vector<std::string>& residualWorkRecordChannelNames()
+{
+  static const std::vector<std::string> names = [] {
+    std::vector<std::string> channels;
+    for (const auto& channel : post::freeSurfaceResidualWorkRecord().channels) {
+      channels.push_back(channel.name);
+    }
+    return channels;
+  }();
+  return names;
+}
+
+// The position of @p channel in the residual-work record's row.
+constexpr std::size_t residualWork(FreeSurfaceResidualWorkChannel channel)
+{
+  return static_cast<std::size_t>(channel);
+}
+
+using Channel = FreeSurfaceResidualWorkChannel;
+
 /// The real at @p position of a functional-group record row, or null when the row holds none there.
 const svmp::FE::Real* recordReal(const std::vector<svmp::FE::RecordValue>& row, std::size_t position) noexcept
 {
@@ -90,6 +111,43 @@ const svmp::FE::Real* recordReal(const std::vector<svmp::FE::RecordValue>& row, 
 }
 
 } // namespace
+
+void logLevelSetMaintenancePhysicalEndpointChannels(
+    const FE::level_set::MaintenanceStepAccount&
+        account,
+    svmp::FE::RecordValues channels,
+    std::uint64_t preceding_accepted_step,
+    double preceding_accepted_time,
+    std::uint64_t preceding_state_revision,
+    std::uint64_t preceding_snapshot_set_revision,
+    std::uint64_t preceding_mesh_topology_set_revision,
+    std::uint64_t preceding_cut_topology_set_revision,
+    std::optional<std::uint64_t>
+        preceding_extension_map_revision,
+    std::size_t preceding_functional_count,
+    double preceding_surface_wall_energy,
+    std::optional<double> preceding_gravitational_energy,
+    std::optional<int> active_volume_owner_interface_marker)
+{
+  if (!account.post_transport.has_value()) {
+    throw std::logic_error(
+        "[svMultiPhysics::Application] Physical endpoint channel logging requires a post-Transport endpoint.");
+  }
+  // Map entry R2.139; rank 0 prints it.
+  channels.set("preceding_accepted_step", preceding_accepted_step)
+      .set("preceding_accepted_time", preceding_accepted_time)
+      .set("preceding_state_revision", preceding_state_revision)
+      .set("preceding_snapshot_set_revision", preceding_snapshot_set_revision)
+      .set("preceding_mesh_topology_set_revision", preceding_mesh_topology_set_revision)
+      .set("preceding_cut_topology_set_revision", preceding_cut_topology_set_revision)
+      .set("preceding_extension_map_revision", preceding_extension_map_revision)
+      .set("preceding_functional_count", preceding_functional_count)
+      .set("preceding_surface_wall_energy", preceding_surface_wall_energy)
+      .set("preceding_gravitational_energy", preceding_gravitational_energy)
+      .set("active_volume_owner_interface_marker", active_volume_owner_interface_marker);
+  svmp::FE::logRecord(svmp::FE::renderRecord(
+      levelSetMaintenancePhysicalEndpointChannelsRecordLayout(), channels, true));
+}
 
 EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& context)
     : svmp::FE::timestepping::StepContext(context),
@@ -130,8 +188,7 @@ EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& 
   // 0 when produced and 1 otherwise, its operator tag and its owner.
   std::uint64_t residual_work_declaration_fingerprint =
       14695981039346656037ull;
-  const auto residual_work_channel_names =
-      freeSurfaceResidualWorkChannelNames();
+  const auto& residual_work_channel_names = residualWorkRecordChannelNames();
   for (const auto& declaration :
        free_surface_residual_work_declarations) {
     mixConservativePhaseArtifactFingerprint(
@@ -413,8 +470,10 @@ void EnergyParticipant::onCandidateStage(
       active_comm,
       svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText,
       "[svMultiPhysics::Application] Free-surface residual work was not evaluated on the live converged candidate state.");
-  auto channels = evaluateFreeSurfaceResidualWorkChannels(
-          pairings, level.dt);
+  const auto works = svmp::FE::systems::evaluateResidualStepWork(
+      pairings, residualWorkRecordChannelNames(), level.dt,
+      post::freeSurfaceResidualWorkRecord().subject);
+  std::vector<std::optional<svmp::FE::Real>> channels(works.begin(), works.end());
   pending_free_surface_residual_work_stage.emplace(
       FreeSurfaceResidualWorkStage{
           .step = level.prospective_accepted_step,
@@ -440,13 +499,14 @@ void EnergyParticipant::onCandidateStage(
                 .value("time", staged.time)
                 .value("dt", staged.dt)
                 .value("algebraic_state_revision", staged.algebraic_state_revision)
-                .value("convection_work", *staged.channels.convection)
-                .value("pressure_continuity_work", *staged.channels.pressure_continuity)
-                .value("nonconservative_body_force_work", *staged.channels.nonconservative_body_force)
-                .value("weak_boundary_work", *staged.channels.weak_boundary)
-                .value("vms_pspg_work", *staged.channels.vms_pspg)
-                .value("cut_stabilization_work", *staged.channels.cut_stabilization)
-                .value("ghost_penalty_work", *staged.channels.ghost_penalty)
+                .value("convection_work", *staged.channels[residualWork(Channel::Convection)])
+                .value("pressure_continuity_work", *staged.channels[residualWork(Channel::PressureContinuity)])
+                .value("nonconservative_body_force_work",
+                       *staged.channels[residualWork(Channel::NonconservativeBodyForce)])
+                .value("weak_boundary_work", *staged.channels[residualWork(Channel::WeakBoundary)])
+                .value("vms_pspg_work", *staged.channels[residualWork(Channel::VmsPspg)])
+                .value("cut_stabilization_work", *staged.channels[residualWork(Channel::CutStabilization)])
+                .value("ghost_penalty_work", *staged.channels[residualWork(Channel::GhostPenalty)])
                 .text("accepted_state_contribution", "staged_not_published"));
 }
 
@@ -789,11 +849,13 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
             svmp::FE::revisionSetDigest(preceding_mesh_topology_set);
         const auto preceding_cut_topology_set_revision =
             svmp::FE::revisionSetDigest(preceding_cut_topology_set);
+        const std::array<std::pair<std::string, std::optional<svmp::FE::Real>>, 2> preceding_energies{{
+            {"preceding_gravitational_energy", preceding_gravitational_energy},
+            {"preceding_surface_wall_energy", preceding_surface_wall_energy},
+        }};
         pending_accepted_step_physical_endpoint_channels =
-            evaluateLevelSetMaintenancePhysicalEndpointChannels(
-                    account,
-                    preceding_gravitational_energy,
-                    preceding_surface_wall_energy);
+            FE::level_set::maintenanceStepEndpointChannels(
+                *post::maintenanceLedgerSchema(), account, preceding_energies);
         if (evaluate_free_surface_residual_work) {
           if (!pending_free_surface_residual_work_stage
                    .has_value() ||
@@ -816,19 +878,15 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
             throw std::logic_error(
                 "[svMultiPhysics::Application] Accepted residual-work stage does not match the physical maintenance-chain start.");
           }
-          // The residual works by name, in the order of the channel
-          // names (FreeSurfaceResidualWorkChannels' members).
+          // The residual works by name, in the order of the residual-work
+          // record's channels.
           auto& physical_channels =
               *pending_accepted_step_physical_endpoint_channels;
           const auto names = physical_channels.names("residual_work");
           const auto& works = residual_work_stage.channels;
-          physical_channels.set(names[0], works.convection)
-              .set(names[1], works.pressure_continuity)
-              .set(names[2], works.nonconservative_body_force)
-              .set(names[3], works.weak_boundary)
-              .set(names[4], works.vms_pspg)
-              .set(names[5], works.cut_stabilization)
-              .set(names[6], works.ghost_penalty);
+          for (std::size_t index = 0u; index < names.size(); ++index) {
+            physical_channels.set(names[index], works[index]);
+          }
         }
         logLevelSetMaintenancePhysicalEndpointChannels(
             account,
@@ -1171,7 +1229,7 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
             std::span<const svmp::FE::Real>(
                 accepted_state_solution.data(),
                 accepted_state_solution.size()),
-            kAcceptedAggregationProjectionTexts);
+            post::kAcceptedAggregationProjectionTexts);
     const char* const aggregation_text =
         "[svMultiPhysics::Application] Accepted aggregation energy classification differs across the active FE communicator.";
     const std::array<std::uint64_t, 5> aggregation_words{
@@ -1202,51 +1260,66 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
           functional_history.size() - 2u * declaration_count;
       const auto current_group_begin =
           functional_history.size() - declaration_count;
+      const auto& energy_sources = post::freeSurfaceEnergyStepSources();
+      std::array<std::vector<std::optional<svmp::FE::Real>>, 1> before_rows;
+      std::array<std::vector<std::optional<svmp::FE::Real>>, 1> before_work_rows;
+      std::array<std::vector<std::optional<svmp::FE::Real>>, 1> after_rows;
+      std::array<std::vector<std::optional<svmp::FE::Real>>, 1> after_work_rows;
       const auto before_energy =
-          summarizeAcceptedFreeSurfaceEnergyGroup(
+          svmp::FE::level_set::acceptedGroupBalanceEndpoint(
               functional_history.subspan(
-                  previous_group_begin, declaration_count));
+                  previous_group_begin, declaration_count),
+              energy_sources, before_rows[0], before_work_rows[0]);
       const auto after_energy =
-          summarizeAcceptedFreeSurfaceEnergyGroup(
+          svmp::FE::level_set::acceptedGroupBalanceEndpoint(
               functional_history.subspan(
-                  current_group_begin, declaration_count));
+                  current_group_begin, declaration_count),
+              energy_sources, after_rows[0], after_work_rows[0]);
 
-      FreeSurfaceResidualWorkChannels residual_work;
-      std::uint64_t residual_work_state_revision = 0u;
-      svmp::FE::systems::OperatorStageMeasurementMetadata
-          residual_work_level;
+      std::array<std::vector<std::optional<svmp::FE::Real>>, 1> residual_work_rows{
+          std::vector<std::optional<svmp::FE::Real>>(
+              post::freeSurfaceResidualWorkRecord().channels.size())};
+      svmp::FE::systems::EndpointBalanceFacts facts{
+          .transaction_id = free_surface_energy_transaction_sequence + 1u,
+          .attempt = free_surface_energy_attempt,
+          .preceding_history_complete = free_surface_energy_history_contiguous,
+          .numerical_maintenance_absent =
+              !pending_accepted_step_maintenance_energy_account
+                   .has_value() ||
+              pending_accepted_step_maintenance_energy_account
+                      ->modeled_energy_breakdown
+                      .numerical_maintenance_total.row_count == 0u,
+          .aggregation_neutral = aggregation_energy.neutral,
+          .aggregation_rootless = aggregation_energy.rootless,
+      };
       if (pending_free_surface_residual_work_stage.has_value()) {
-        residual_work =
+        residual_work_rows[0] =
             pending_free_surface_residual_work_stage->channels;
-        residual_work_state_revision =
+        facts.residual_work_state_revision =
             pending_free_surface_residual_work_stage
                 ->algebraic_state_revision;
-        residual_work_level =
+        facts.residual_work_level =
             pending_free_surface_residual_work_stage->time_level;
       }
-      const bool numerical_maintenance_absent =
-          !pending_accepted_step_maintenance_energy_account
-               .has_value() ||
-          pending_accepted_step_maintenance_energy_account
-                  ->modeled_energy_breakdown
-                  .numerical_maintenance_total.row_count == 0u;
+      using State = svmp::FE::systems::EnergyBalanceRecordState;
+      const std::array<svmp::FE::systems::EndpointRecordRead, 5> reads{{
+          {State::Before, energy_sources.endpoint_record, before_rows},
+          {State::PhysicalEndpoint, energy_sources.endpoint_record, after_rows},
+          {State::After, energy_sources.endpoint_record, after_rows},
+          {State::PhysicalEndpoint, energy_sources.endpoint_work_record, after_work_rows},
+          {State::PhysicalEndpoint, &post::freeSurfaceResidualWorkRecord(), residual_work_rows},
+      }};
+      svmp::FE::RecordValues source_facts;
+      source_facts
+          .set(svmp::FE::level_set::kStageEvaluatedGroupFact, has_dynamic_contact_stage)
+          .set(svmp::FE::level_set::kAggregationPresentFact, aggregation_energy.present);
       complete_energy_candidate =
-          buildFixedTopologyOnePhaseEnergyCandidate(
-              complete_energy_build,
-              free_surface_energy_transaction_sequence + 1u,
-              free_surface_energy_attempt,
-              free_surface_energy_history_contiguous,
-              before_energy,
-              after_energy,
-              residual_work_state_revision,
-              residual_work_level,
-              residual_work,
+          complete_energy_build.endpointBalance(
+              post::freeSurfaceEnergyBalanceRequirements(), facts,
+              before_energy, after_energy, reads,
+              post::freeSurfaceResidualWorkRecord(),
               free_surface_residual_work_declarations,
-              free_surface_boundary_energy_declaration,
-              numerical_maintenance_absent,
-              aggregation_energy.present,
-              aggregation_energy.neutral,
-              aggregation_energy.rootless);
+              free_surface_boundary_energy_declaration, source_facts);
     }
 
     if (!complete_energy_candidate.has_value()) {
@@ -1336,14 +1409,19 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
                   .boolean("maintenance_chain_start_available", maintenance_chain_start_available)
                   .boolean("maintenance_chain_start_matches", maintenance_chain_start_matches)
                   .boolean("physical_channel_connection_complete", physical_channel_connection_complete)
-                  .value("accepted_state_convection_work", *residual_work_stage.channels.convection)
-                  .value("accepted_state_pressure_continuity_work", *residual_work_stage.channels.pressure_continuity)
+                  .value("accepted_state_convection_work",
+                         *residual_work_stage.channels[residualWork(Channel::Convection)])
+                  .value("accepted_state_pressure_continuity_work",
+                         *residual_work_stage.channels[residualWork(Channel::PressureContinuity)])
                   .value("accepted_state_nonconservative_body_force_work",
-                         *residual_work_stage.channels.nonconservative_body_force)
-                  .value("accepted_state_weak_boundary_work", *residual_work_stage.channels.weak_boundary)
-                  .value("accepted_state_vms_pspg_work", *residual_work_stage.channels.vms_pspg)
-                  .value("accepted_state_cut_stabilization_work", *residual_work_stage.channels.cut_stabilization)
-                  .value("accepted_state_ghost_penalty_work", *residual_work_stage.channels.ghost_penalty)
+                         *residual_work_stage.channels[residualWork(Channel::NonconservativeBodyForce)])
+                  .value("accepted_state_weak_boundary_work",
+                         *residual_work_stage.channels[residualWork(Channel::WeakBoundary)])
+                  .value("accepted_state_vms_pspg_work", *residual_work_stage.channels[residualWork(Channel::VmsPspg)])
+                  .value("accepted_state_cut_stabilization_work",
+                         *residual_work_stage.channels[residualWork(Channel::CutStabilization)])
+                  .value("accepted_state_ghost_penalty_work",
+                         *residual_work_stage.channels[residualWork(Channel::GhostPenalty)])
                   .boolean("complete_energy_record_connected", accepted_complete_energy_record_connected));
     pending_free_surface_residual_work_stage.reset();
   }
@@ -1365,9 +1443,13 @@ void EnergyParticipant::recordRejectedAttempt(
       throw std::logic_error(
           "[svMultiPhysics::Application] A rejected free-surface energy attempt requires one complete accepted functional endpoint.");
     }
+    std::vector<std::optional<svmp::FE::Real>> before_row;
+    std::vector<std::optional<svmp::FE::Real>> before_work_row;
     const auto before =
-        summarizeAcceptedFreeSurfaceEnergyGroup(
-            functional_history.last(declaration_count));
+        svmp::FE::level_set::acceptedGroupBalanceEndpoint(
+            functional_history.last(declaration_count),
+            post::freeSurfaceEnergyStepSources(), before_row,
+            before_work_row);
     const auto accepted_step =
         static_cast<std::uint64_t>(h.stepIndex());
     const double accepted_time_scale = std::max(

@@ -6185,8 +6185,9 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const auto account = svmp::FE::level_set::accumulateMaintenanceStepAccount(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(),
       maintenance.acceptedAttempts(), maintenance.acceptedRows());
   ASSERT_TRUE(account.has_value());
-  const auto channels = fs::evaluateLevelSetMaintenancePhysicalEndpointChannels(
-      *account, std::nullopt, 1.25);
+  const std::array<std::pair<std::string, std::optional<svmp::FE::Real>>, 2> preceding{{
+      {"preceding_gravitational_energy", std::nullopt}, {"preceding_surface_wall_energy", 1.25}}};
+  const auto channels = application::core::maintenanceStepEndpointChannels(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(), *account, preceding);
 
   const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange(
       [&] {
@@ -7068,12 +7069,10 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   ASSERT_TRUE(
       step_breakdown.numerical_maintenance_total
           .accepted_modeled_energy_change.has_value());
+  const std::array<std::pair<std::string, std::optional<svmp::FE::Real>>, 2> preceding{{
+      {"preceding_gravitational_energy", 2.1}, {"preceding_surface_wall_energy", 3.0}}};
   const auto physical_channels =
-      application::core::
-          evaluateLevelSetMaintenancePhysicalEndpointChannels(
-              *step_account,
-              /*preceding_gravitational_energy=*/2.1,
-              /*preceding_surface_wall_energy=*/3.0);
+      application::core::maintenanceStepEndpointChannels(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(), *step_account, preceding);
   ASSERT_TRUE(
       physical_channels.real("surface_wall_energy_change").has_value());
   ASSERT_TRUE(

@@ -958,10 +958,17 @@ TEST(AcceptedInterfaceRecords, TheRecordTableNamesEveryValueTheChecksRead)
     ASSERT_EQ(values.rows("stage_rows").size(), 1u);
     EXPECT_TRUE(std::holds_alternative<std::monostate>(
         *values.rows("stage_rows").front().find("secant.previous_accepted_step")));
-    // A record without a stage leaves stage_time absent.
+    // A record without a stage leaves stage_time and the stage catalogue's table channels absent; without a stage
+    // catalogue it names none of them.
     record.stages.clear();
-    EXPECT_TRUE(std::holds_alternative<std::monostate>(
-        *functionalGroupRecordValues(record, d, *d.catalogue).find("stage_time")));
+    const auto stageless = functionalGroupRecordValues(record, d, *d.catalogue);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(*stageless.find("stage_time")));
+    ASSERT_NE(stageless.find("stage_total"), nullptr);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(*stageless.find("stage_total")));
+    EXPECT_EQ(stageless.find("stage_fraction"), nullptr);
+    auto without_catalogue = d;
+    without_catalogue.stage_catalogue.reset();
+    EXPECT_EQ(functionalGroupRecordValues(record, without_catalogue, *d.catalogue).find("stage_total"), nullptr);
 }
 
 TEST(AcceptedInterfaceRecords, ContentKeysFollowTheWordsWithoutTheLawOrTheSignOfZero)

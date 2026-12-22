@@ -679,7 +679,9 @@ struct FunctionalGroupCoverage {
  * (absent without a stage), stage_fraction, stage_previous_state_revision,
  * stage_endpoint_state_revision, stage_state_revision,
  * stage_snapshot_revision, stage_source_value_revision and
- * stage_integrator_parameters, the table row of the stage catalogue, and its
+ * stage_integrator_parameters, the table row of the stage catalogue (without
+ * a stage, each of its channels absent when the declaration has a stage
+ * catalogue, so a source catalogue reads them as absent), and its
  * boundary rows as child rows of the stage catalogue's instance_group with
  * the names above and the centroid secant of the row's marker
  * (secant.previous_accepted_step absent without one, then

@@ -157,13 +157,11 @@
 
 namespace application::core {
 
-// The complete energy record of a level-set run
-// (Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h) on the FE energy-balance ledger
-// (FE/Systems/EnergyBalanceLedger.h).
-using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedEnergyGroup;
-using svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceEnergyBalanceCatalogue;
-using svmp::Physics::formulations::navier_stokes::free_surface::summarizeAcceptedFreeSurfaceEnergyGroup;
-using svmp::Physics::formulations::navier_stokes::free_surface::buildFixedTopologyOnePhaseEnergyCandidate;
+// The complete energy record of a level-set run on the FE energy-balance ledger (FE/Systems/EnergyBalanceLedger.h):
+// the free-surface catalogue is data (Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h), each accepted
+// group's endpoint FE's (FE/LevelSet/EnergyBalanceStepParticipant.h).
+using svmp::Physics::formulations::navier_stokes::post::freeSurfaceEnergyBalanceCatalogue;
+using svmp::FE::level_set::acceptedGroupBalanceEndpoint;
 using svmp::FE::level_set::logMaintenancePublishedSince;
 using svmp::Physics::formulations::navier_stokes::free_surface::logLevelSetMaintenancePhysicalEndpointChannels;
 

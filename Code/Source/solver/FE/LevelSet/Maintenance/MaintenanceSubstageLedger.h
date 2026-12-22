@@ -42,6 +42,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace svmp {
@@ -89,6 +90,11 @@ struct MaintenanceLedgerTexts {
     const char* numerical_maintenance_residual_too_large{""};
     /// std::overflow_error: a substage's accepted account sum is not finite.
     const char* substage_account_sum_not_finite{""};
+    /// std::invalid_argument: the inputs of the endpoint channels do not hold
+    /// (maintenanceStepEndpointChannels).
+    const char* endpoint_inputs_invalid{""};
+    /// std::overflow_error: an endpoint channel does not hold its flags.
+    const char* endpoint_channels_invalid{""};
 };
 
 /**
@@ -113,6 +119,15 @@ struct MaintenanceLedgerTexts {
  *   part, its Always operands the per-interface part.
  * - @p row_layout, @p attempt_layout, @p account_layout: the record layouts of
  *   a row, an attempt and an account.
+ * - @p endpoint_inputs, @p endpoint_channels: the inputs an account's endpoint
+ *   channels require and the channels derived, in derive order, from the
+ *   account's values and the preceding accepted group's
+ *   (maintenanceStepEndpointChannels).
+ * - @p residual_work_record, @p residual_work_suffix, @p residual_work_list:
+ *   the endpoint channels' values also name the work of each channel of the
+ *   residual-work record, "<channel><suffix>" in the record's order, as the
+ *   absent value for the caller to fill, and list those names under the name
+ *   list @p residual_work_list.
  */
 struct MaintenanceLedgerSchema {
     systems::RecordCatalogue interface_channels{};
@@ -124,6 +139,11 @@ struct MaintenanceLedgerSchema {
     RecordLayout row_layout{};
     RecordLayout attempt_layout{};
     RecordLayout account_layout{};
+    std::vector<systems::ChannelDeclaration> endpoint_inputs{};
+    std::vector<systems::ChannelDeclaration> endpoint_channels{};
+    systems::RecordCatalogue residual_work_record{};
+    std::string residual_work_suffix{};
+    std::string residual_work_list{};
 };
 
 /// The declared channel values of one interface on its authoritative
@@ -380,6 +400,24 @@ void logMaintenanceLedgerAttempts(const MaintenanceLedgerSchema& schema,
 
 /// Logs an account (schema.account_layout; rank 0 prints it).
 void logMaintenanceStepAccount(const MaintenanceLedgerSchema& schema, const MaintenanceStepAccount& account);
+
+/**
+ * @brief The channels an account's endpoint gives against the preceding
+ *        accepted group: the account's values (maintenanceStepAccountValues),
+ *        @p preceding by name, the work "<channel><suffix>" of each channel
+ *        of schema.residual_work_record (suffix schema.residual_work_suffix)
+ *        as the absent value, those names in the record's order listed under
+ *        schema.residual_work_list, and the channels
+ *        schema.endpoint_channels derives from them, in order.
+ *
+ * The flags of schema.endpoint_inputs are checked first (std::invalid_argument
+ * with texts.endpoint_inputs_invalid), those of the derived channels after
+ * (std::overflow_error with texts.endpoint_channels_invalid).
+ */
+[[nodiscard]] RecordValues maintenanceStepEndpointChannels(
+    const MaintenanceLedgerSchema& schema,
+    const MaintenanceStepAccount& account,
+    std::span<const std::pair<std::string, std::optional<Real>>> preceding);
 
 /// Logs the attempts, then the rows, that @p ledger published with @p status
 /// (Accepted or Rejected) since @p mark.

@@ -1099,6 +1099,33 @@ void logMaintenanceStepAccount(const MaintenanceLedgerSchema& schema, const Main
     logRecord(renderRecord(schema.account_layout, maintenanceStepAccountValues(schema, account), true));
 }
 
+RecordValues maintenanceStepEndpointChannels(const MaintenanceLedgerSchema& schema,
+                                             const MaintenanceStepAccount& account,
+                                             std::span<const std::pair<std::string, std::optional<Real>>> preceding)
+{
+    auto values = maintenanceStepAccountValues(schema, account);
+    for (const auto& [name, value] : preceding) {
+        values.set(name, value);
+    }
+    std::vector<std::string> work_names;
+    work_names.reserve(schema.residual_work_record.channels.size());
+    for (const auto& channel : schema.residual_work_record.channels) {
+        work_names.push_back(channel.name + schema.residual_work_suffix);
+        values.setAbsent(work_names.back());
+    }
+    values.setNames(schema.residual_work_list, std::move(work_names));
+    if (const auto failure = systems::firstChannelCheckFailure(schema.endpoint_inputs, {}, values,
+                                                               schema.texts.endpoint_inputs_invalid)) {
+        throw std::invalid_argument(std::string(*failure));
+    }
+    systems::deriveChannels(schema.endpoint_channels, values);
+    if (const auto failure = systems::firstChannelCheckFailure(schema.endpoint_channels, {}, values,
+                                                               schema.texts.endpoint_channels_invalid)) {
+        throw std::overflow_error(std::string(*failure));
+    }
+    return values;
+}
+
 void logMaintenancePublishedSince(const MaintenanceSubstageLedger& ledger,
                                   const MaintenanceLedgerMark& mark,
                                   Status status)

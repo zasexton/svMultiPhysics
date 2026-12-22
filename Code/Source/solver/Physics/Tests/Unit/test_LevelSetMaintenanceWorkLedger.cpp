@@ -1546,6 +1546,38 @@ TEST(LevelSetMaintenanceWorkLedger, ChannelPositionsNameTheirCatalogueRows)
     expect_position(endpoint, Endpoint::external_pressure_power, "external_pressure_power");
     expect_position(endpoint, Endpoint::bulk_viscous_dissipation_rate, "bulk_viscous_dissipation_rate");
     expect_position(endpoint, Endpoint::modeled_stored_energy, "modeled_stored_energy");
+
+    // The energy balance's records: the accepted group's energy endpoint, its kinetic work and the residual work,
+    // whose positions are the residual-work enumerators (the one name table).
+    using EnergyEndpoint = post::FreeSurfaceEnergyEndpointRecordChannel;
+    const auto& energy = post::freeSurfaceEnergyEndpointRecord();
+    EXPECT_EQ(energy.channels.size(), std::size_t{EnergyEndpoint::count});
+    expect_position(energy, EnergyEndpoint::kinetic_energy, "kinetic_energy");
+    expect_position(energy, EnergyEndpoint::gravitational_energy, "gravitational_energy");
+    expect_position(energy, EnergyEndpoint::gravitational_potential_power, "gravitational_potential_power");
+    expect_position(energy, EnergyEndpoint::liquid_gas_surface_energy, "liquid_gas_surface_energy");
+    expect_position(energy, EnergyEndpoint::solid_liquid_wall_energy, "solid_liquid_wall_energy");
+    expect_position(energy, EnergyEndpoint::surface_wall_potential_power, "surface_wall_potential_power");
+    expect_position(energy, EnergyEndpoint::bulk_viscous_dissipation_rate, "bulk_viscous_dissipation_rate");
+    expect_position(energy, EnergyEndpoint::external_pressure_power, "external_pressure_power");
+    expect_position(energy, EnergyEndpoint::navier_slip_dissipation_rate, "navier_slip_dissipation_rate");
+    expect_position(energy, EnergyEndpoint::line_friction_dissipation_rate, "line_friction_dissipation_rate");
+    using KineticWork = post::FreeSurfaceKineticWorkRecordChannel;
+    const auto& kinetic_work = post::freeSurfaceKineticWorkRecord();
+    EXPECT_EQ(kinetic_work.channels.size(), std::size_t{KineticWork::count});
+    expect_position(kinetic_work, KineticWork::kinetic_energy_before_on_endpoint_domain,
+                    "kinetic_energy_before_on_endpoint_domain");
+    expect_position(kinetic_work, KineticWork::time_discretization_loss, "time_discretization_loss");
+    namespace free_surface = svmp::Physics::formulations::navier_stokes::free_surface;
+    using Residual = free_surface::FreeSurfaceResidualWorkChannel;
+    const auto& residual = post::freeSurfaceResidualWorkRecord();
+    EXPECT_EQ(residual.channels.size(), free_surface::residualWorkChannelNames.size());
+    for (const auto channel : {Residual::Convection, Residual::PressureContinuity, Residual::NonconservativeBodyForce,
+                               Residual::WeakBoundary, Residual::VmsPspg, Residual::CutStabilization,
+                               Residual::GhostPenalty}) {
+        const auto position = static_cast<std::size_t>(channel);
+        expect_position(residual, position, std::string(free_surface::residualWorkChannelNames[position]).c_str());
+    }
 }
 
 /// The text of the first refusal of staging @p value, or "staged".

@@ -8,10 +8,10 @@
 
 // The free-surface energy ledger: the FE energy-balance ledger
 // (FE/Systems/EnergyBalanceLedger.h) over the free-surface channel catalogue
-// (Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h).
+// (Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h).
 
 #include "FE/Systems/EnergyBalanceLedger.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 #include "../Support/FreeSurfaceLifecycleReferenceCapture.h"
 #include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
@@ -56,14 +56,14 @@ class FreeSurfaceEnergyLedger : public svmp::FE::systems::EnergyBalanceLedger {
 public:
   FreeSurfaceEnergyLedger()
       : svmp::FE::systems::EnergyBalanceLedger(
-            svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceEnergyBalanceCatalogue())
+            svmp::Physics::formulations::navier_stokes::post::freeSurfaceEnergyBalanceCatalogue())
   {
   }
 };
 
 const svmp::FE::systems::EnergyBalanceCatalogue& catalogue()
 {
-  return svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceEnergyBalanceCatalogue();
+  return svmp::Physics::formulations::navier_stokes::post::freeSurfaceEnergyBalanceCatalogue();
 }
 
 FreeSurfaceEnergyAttemptMetadata metadata(
@@ -426,7 +426,7 @@ TEST(FreeSurfaceEnergyLedger, ChecksInstalledRootlessPinsOnTheAcceptedState)
   namespace fe = svmp::FE;
   namespace ag = svmp::FE::constraints;
   using svmp::FE::constraints::classifyAcceptedAggregationProjection;
-  const auto& texts = svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedAggregationProjectionTexts;
+  const auto& texts = svmp::Physics::formulations::navier_stokes::post::kAcceptedAggregationProjectionTexts;
   auto report = std::make_shared<ag::SmallCutAggregationProlongationReport>();
   report->rows.push_back({
       .slave_dof = 1,
@@ -1354,7 +1354,11 @@ TEST(FreeSurfaceEnergyLedger,
 {
   namespace fs =
       svmp::Physics::formulations::navier_stokes::free_surface;
-  const auto names = fs::freeSurfaceResidualWorkChannelNames();
+  std::vector<std::string> names;
+  for (const auto& channel :
+       svmp::Physics::formulations::navier_stokes::post::freeSurfaceResidualWorkRecord().channels) {
+    names.push_back(channel.name);
+  }
   ASSERT_EQ(names.size(), 7u);
   ASSERT_EQ(fs::residualWorkChannelNames.size(), names.size());
   for (std::size_t position = 0; position < names.size(); ++position) {

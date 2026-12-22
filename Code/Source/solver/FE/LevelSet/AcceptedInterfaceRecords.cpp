@@ -594,6 +594,11 @@ RecordValues functionalGroupRecordValues(const FunctionalGroupRecord& record,
     const AcceptedInterfaceStage* stage = ownStage(record);
     if (stage == nullptr) {
         values.setAbsent("stage_time");
+        if (declaration.stage_catalogue) {
+            const auto& stage_catalogue = *declaration.stage_catalogue;
+            systems::setRowValues(values, stage_catalogue,
+                                  std::vector<RecordValue>(systems::catalogueRowSize(stage_catalogue)));
+        }
         return values;
     }
     const auto& stage_catalogue = stageCatalogueOf(declaration);
