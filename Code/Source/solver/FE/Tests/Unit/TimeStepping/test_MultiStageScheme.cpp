@@ -190,6 +190,29 @@ private:
 
 } // namespace
 
+// The two weight functions of a theta step are the weights its solve used to
+// write in place, bit for bit: the stage keeps the time-derivative terms in
+// full and weighs the others by theta; the added start residual has no
+// time-derivative term and weighs the others by 1 - theta, rounded once.
+TEST(MultiStageScheme, ThetaStepWeightsAreTheSolveWeights)
+{
+    using svmp::FE::Real;
+    for (const double theta : {0.5, 1.0, 0.3}) {
+        SCOPED_TRACE(::testing::Message() << "theta = " << theta);
+        const auto stage = svmp::FE::timestepping::thetaStepStageWeights(theta);
+        const auto addition = svmp::FE::timestepping::thetaStepAdditionWeights(theta);
+        EXPECT_EQ(ts_test::bits(stage.time_derivative), ts_test::bits(static_cast<Real>(1.0)));
+        EXPECT_EQ(ts_test::bits(stage.non_time_derivative), ts_test::bits(static_cast<Real>(theta)));
+        EXPECT_EQ(ts_test::bits(addition.time_derivative), ts_test::bits(static_cast<Real>(0.0)));
+        EXPECT_EQ(ts_test::bits(addition.non_time_derivative), ts_test::bits(static_cast<Real>(1.0 - theta)));
+    }
+    // At theta = 1/2 both weights are exactly one half, and at theta = 0.3 the
+    // added weight is the once-rounded 0.7, not the literal.
+    EXPECT_EQ(svmp::FE::timestepping::thetaStepAdditionWeights(0.5).non_time_derivative, 0.5);
+    EXPECT_EQ(ts_test::bits(svmp::FE::timestepping::thetaStepAdditionWeights(0.3).non_time_derivative),
+              0x3fe6666666666666u);
+}
+
 TEST(WeightedIntegrator, OverridesTermWeightsButPreservesStencils)
 {
     auto base = std::make_shared<const FakeIntegrator>();

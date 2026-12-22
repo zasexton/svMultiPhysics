@@ -27,6 +27,21 @@ struct StageWeights {
     Real non_time_derivative{1.0};
 };
 
+/// The weights of the implicit stage of a theta step: the time-derivative terms
+/// in full and every other term at @p theta.  Every theta step the time loop
+/// solves, and every statement of where it evaluated its residual, reads them.
+[[nodiscard]] inline StageWeights thetaStepStageWeights(double theta) noexcept
+{
+    return {static_cast<Real>(1.0), static_cast<Real>(theta)};
+}
+
+/// The weights of the residual a theta step adds at the state it starts from:
+/// no time-derivative term and every other term at 1 - @p theta.
+[[nodiscard]] inline StageWeights thetaStepAdditionWeights(double theta) noexcept
+{
+    return {static_cast<Real>(0.0), static_cast<Real>(1.0 - theta)};
+}
+
 struct ResidualAdditionSpec {
     std::shared_ptr<const systems::TimeIntegrator> integrator{};
     StageWeights weights{};

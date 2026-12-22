@@ -39,7 +39,8 @@ StepIntegration stepIntegrationForStep(const TimeLoopOptions& options,
             out.integrator = std::make_shared<systems::BackwardDifferenceIntegrator>();
             return out;
         case SchemeKind::BDF2:
-            FE_THROW_IF(step_index < 1, InvalidArgumentException,
+            FE_THROW_IF(startingThetaAtStep(startingStepTheta(options), step_index).has_value(),
+                        InvalidArgumentException,
                         "stepIntegrationForStep: step 0 of BDF2 is the TimeLoop's Crank-Nicolson start, which "
                         "averages endpoint residuals; no TimeIntegrator holds it");
             out.integrator = std::make_shared<systems::BDF2Integrator>();
@@ -58,6 +59,16 @@ StepIntegration stepIntegrationForStep(const TimeLoopOptions& options,
             break;
     }
     FE_NOT_IMPLEMENTED("stepIntegrationForStep: no step integration is recorded for this scheme");
+}
+
+std::optional<double> startingStepTheta(const TimeLoopOptions& options) noexcept
+{
+    return options.scheme == SchemeKind::BDF2 ? std::optional<double>{0.5} : std::nullopt;
+}
+
+std::optional<double> startingThetaAtStep(std::optional<double> starting_theta, int step_index) noexcept
+{
+    return step_index < 1 ? starting_theta : std::nullopt;
 }
 
 bool generalizedAlphaFirstOrderFamilyContains(Real alpha_m, Real alpha_f, Real gamma, Real dt) noexcept

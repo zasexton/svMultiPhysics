@@ -30,6 +30,7 @@
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "TimeStepping/DiscreteEnergyLaw.h"
 #include "TimeStepping/GeneralizedAlpha.h"
+#include "TimeStepping/MultiStageScheme.h"
 #include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
@@ -37,6 +38,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -343,11 +345,39 @@ TEST(DiscreteEnergyIdentity, Bdf2WithTrapezoidalStartHoldsOnTheTimeLoopSequence)
         stencil.a[0] += shift;
         stencil.a[1] -= shift;
         const auto wrong = evaluateRun(*model, run, [&](int step) {
-            return step == 0 ? endpointTrapezoidalEnergyLaw(dt) : oneLegEnergyLaw(stencil, dt);
+            return step == 0 ? endpointTrapezoidalEnergyLaw(dt, *startingStepTheta(run.options))
+                             : oneLegEnergyLaw(stencil, dt);
         });
         EXPECT_LE(wrong.max_identity_defect, 1e-12);
         EXPECT_GE(*wrong.max_balance_defect, 1e-7) << "dt=" << dt;
         std::printf("[energy] bdf2 dt=%g wrong-weight balance defect %.3e\n", dt, *wrong.max_balance_defect);
+    }
+}
+
+// The endpoint-trapezoidal law's two pairing weights are the theta step's
+// weights times the step, read from the functions the solve reads, at the
+// starting step's theta; identity (9) holds only at theta = 1/2, so the law
+// refuses every other theta.
+TEST(DiscreteEnergyIdentity, EndpointTrapezoidalLawReadsTheThetaStepWeights)
+{
+    const double dt = 0.1;
+    const auto theta = startingStepTheta(schemeOptions(SchemeKind::BDF2));
+    ASSERT_TRUE(theta.has_value());
+    const auto law = endpointTrapezoidalEnergyLaw(dt, *theta);
+    ASSERT_EQ(law.pairing.size(), 2u);
+    EXPECT_EQ(bits(law.pairing[0].weight), bits(thetaStepAdditionWeights(*theta).non_time_derivative * Real{dt}));
+    EXPECT_EQ(bits(law.pairing[1].weight), bits(thetaStepStageWeights(*theta).non_time_derivative * Real{dt}));
+    EXPECT_EQ(bits(law.pairing[0].weight), bits(0.5 * Real{dt}));
+    EXPECT_EQ(law.pairing[0].time_fraction, 0.0);
+    EXPECT_EQ(law.pairing[1].time_fraction, 1.0);
+    // The law of the starting step is this law.
+    const auto first = energyLawForStep(schemeOptions(SchemeKind::BDF2), 0, dt, dt);
+    EXPECT_EQ(first.name, law.name);
+    ASSERT_EQ(first.pairing.size(), 2u);
+    EXPECT_EQ(bits(first.pairing[0].weight), bits(law.pairing[0].weight));
+    EXPECT_EQ(bits(first.pairing[1].weight), bits(law.pairing[1].weight));
+    for (const double other : {0.3, 1.0, std::numeric_limits<double>::quiet_NaN()}) {
+        EXPECT_THROW((void)endpointTrapezoidalEnergyLaw(dt, other), InvalidArgumentException) << other;
     }
 }
 

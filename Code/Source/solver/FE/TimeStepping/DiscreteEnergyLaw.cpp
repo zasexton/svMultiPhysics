@@ -9,6 +9,8 @@
 
 #include "Core/FEException.h"
 #include "Systems/TimeIntegrator.h"
+#include "TimeStepping/MultiStageScheme.h"
+#include "TimeStepping/StepIntegration.h"
 
 #include <algorithm>
 #include <cmath>
@@ -129,18 +131,25 @@ DiscreteEnergyLaw oneLegEnergyLaw(const assembly::TimeDerivativeStencil& dt1, do
     return law;
 }
 
-DiscreteEnergyLaw endpointTrapezoidalEnergyLaw(double step)
+DiscreteEnergyLaw endpointTrapezoidalEnergyLaw(double step, double theta)
 {
     requirePositiveStep(step, "endpointTrapezoidalEnergyLaw");
+    FE_THROW_IF(theta != 0.5, InvalidArgumentException,
+                "endpointTrapezoidalEnergyLaw: identity (9) holds for the theta step at theta = 1/2 only");
     const Real k = static_cast<Real>(step);
 
     DiscreteEnergyLaw law;
     law.name = "endpoint trapezoidal";
     law.step = step;
-    law.pairing.push_back(EnergyPairingTerm{
-        .weight = 0.5 * k, .rate = {rate(1, 1.0)}, .state = {state(1, 1.0)}, .time_fraction = 0.0});
-    law.pairing.push_back(EnergyPairingTerm{
-        .weight = 0.5 * k, .rate = {rate(0, 1.0)}, .state = {state(0, 1.0)}, .time_fraction = 1.0});
+    // The theta step's two residuals: the start state's, then the end state's.
+    law.pairing.push_back(EnergyPairingTerm{.weight = thetaStepAdditionWeights(theta).non_time_derivative * k,
+                                            .rate = {rate(1, 1.0)},
+                                            .state = {state(1, 1.0)},
+                                            .time_fraction = 0.0});
+    law.pairing.push_back(EnergyPairingTerm{.weight = thetaStepStageWeights(theta).non_time_derivative * k,
+                                            .rate = {rate(0, 1.0)},
+                                            .state = {state(0, 1.0)},
+                                            .time_fraction = 1.0});
     law.energy.push_back(EnergySquareTerm{.weight = 0.5, .combination = {state(0, 1.0)}});
     law.energy.push_back(EnergySquareTerm{.weight = 0.125 * k * k, .combination = {rate(0, 1.0)}});
     return law;
@@ -194,8 +203,8 @@ DiscreteEnergyLaw energyLawForStep(const TimeLoopOptions& options,
             return oneLegEnergyLaw(*context.dt1, step);
         }
         case SchemeKind::BDF2: {
-            if (step_index < 1) {
-                return endpointTrapezoidalEnergyLaw(step);
+            if (const auto theta = startingThetaAtStep(startingStepTheta(options), step_index)) {
+                return endpointTrapezoidalEnergyLaw(step, *theta);
             }
             systems::SystemStateView view;
             view.dt = step;

@@ -32,6 +32,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -54,13 +55,30 @@ struct StepIntegration {
  * (previous_step, step), for a run that carries its rate from the first step
  * (utils::generalizedAlphaFirstOrderForAttempt with a continuing rate from
  * step 1), and their stage-to-endpoint map.  Refused: step 0 of
- * BDF2 (the TimeLoop's Crank-Nicolson start averages endpoint residuals; no
- * TimeIntegrator holds that step) and every other scheme.
+ * BDF2, its starting step (startingThetaAtStep; the TimeLoop's Crank-Nicolson
+ * start averages endpoint residuals; no TimeIntegrator holds that step) and
+ * every other scheme.
  */
 [[nodiscard]] StepIntegration stepIntegrationForStep(const TimeLoopOptions& options,
                                                      int step_index,
                                                      double step,
                                                      double previous_step);
+
+/**
+ * @brief The theta of the theta step the TimeLoop takes as the starting step of a run with @p options, or empty
+ *        when its starting step is not a theta step
+ *
+ * BDF2: 0.5 (the Crank-Nicolson start, which gives the global scheme its order).  Every other scheme: empty.  With
+ * startingThetaAtStep it is the one source of the starting step's theta: the TimeLoop's solve, the energy law of
+ * that step, its step integration and its evaluation samples read it, with the weights of thetaStepStageWeights
+ * and thetaStepAdditionWeights.
+ */
+[[nodiscard]] std::optional<double> startingStepTheta(const TimeLoopOptions& options) noexcept;
+
+/// @p starting_theta when the step with index @p step_index (TimeHistory::stepIndex() of its attempt) is the
+/// starting step of its run (step_index < 1); otherwise empty.  The one statement of which step starts a run.
+[[nodiscard]] std::optional<double> startingThetaAtStep(std::optional<double> starting_theta,
+                                                        int step_index) noexcept;
 
 /**
  * @brief Whether (alpha_m, alpha_f, gamma) are parameters this time loop issues for a first-order

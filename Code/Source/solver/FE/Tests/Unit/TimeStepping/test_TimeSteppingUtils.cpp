@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -316,6 +317,37 @@ TEST(TimeLevel, CapabilityTableCoversEveryScheme)
         }
         EXPECT_EQ(ts_test::issuedRow(row.scheme).capabilities, row.capabilities);
     }
+}
+
+// The starting step's theta has one source: 1/2 for BDF2, whose first step the
+// time loop takes as a theta step, and none for every other scheme; the
+// starting step is the step of index 0 (also a negative index), and only that
+// step carries it.  stepIntegrationForStep refuses exactly that step of BDF2.
+TEST(TimeLevel, StartingStepThetaIsIssuedForTheStartingStepOnly)
+{
+    ASSERT_EQ(ts_test::kSchemeKinds.size(), 13u);
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto options = schemeOptions(scheme);
+        SCOPED_TRACE(std::string(ts::operatorStageRecordName(options)));
+        const auto theta = ts::startingStepTheta(options);
+        EXPECT_EQ(theta.has_value(), scheme == ts::SchemeKind::BDF2);
+        for (const int step_index : {0, 1, 2}) {
+            const auto at_step = ts::startingThetaAtStep(theta, step_index);
+            if (scheme == ts::SchemeKind::BDF2 && step_index == 0) {
+                ASSERT_TRUE(at_step.has_value());
+                EXPECT_EQ(bits(*at_step), bits(0.5));
+            } else {
+                EXPECT_FALSE(at_step.has_value()) << "step " << step_index;
+            }
+        }
+    }
+    EXPECT_EQ(ts::startingThetaAtStep(0.3, 0), std::optional<double>{0.3});
+    EXPECT_EQ(ts::startingThetaAtStep(0.3, -1), std::optional<double>{0.3});
+    EXPECT_FALSE(ts::startingThetaAtStep(0.3, 1).has_value());
+    EXPECT_FALSE(ts::startingThetaAtStep(std::nullopt, 0).has_value());
+    const auto bdf2 = schemeOptions(ts::SchemeKind::BDF2);
+    EXPECT_THROW((void)ts::stepIntegrationForStep(bdf2, 0, 0.1, 0.1), svmp::FE::InvalidArgumentException);
+    EXPECT_NO_THROW((void)ts::stepIntegrationForStep(bdf2, 1, 0.1, 0.1));
 }
 
 // A requested first-rate initialization is applied only by the integrator that

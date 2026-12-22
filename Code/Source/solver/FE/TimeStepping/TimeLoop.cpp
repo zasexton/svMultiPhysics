@@ -2022,14 +2022,12 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
     auto solveThetaStep = [&](double theta, double solve_time, double dt) -> NewtonReport {
         ImplicitStageSpec stage;
         stage.integrator = bdf1;
-        stage.weights.time_derivative = static_cast<Real>(1.0);
-        stage.weights.non_time_derivative = static_cast<Real>(theta);
+        stage.weights = thetaStepStageWeights(theta);
         stage.solve_time = solve_time;
 
         ResidualAdditionSpec add;
         add.integrator = bdf1;
-        add.weights.time_derivative = static_cast<Real>(0.0);
-        add.weights.non_time_derivative = static_cast<Real>(1.0 - theta);
+        add.weights = thetaStepAdditionWeights(theta);
 
         systems::SystemStateView prev_state;
         prev_state.time = history.time();
@@ -3497,10 +3495,10 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                             });
                     }
                 } else if (options_.scheme == SchemeKind::BDF2) {
-                    if (history.stepIndex() < 1) {
+                    if (const auto theta = startingThetaAtStep(startingStepTheta(options_), history.stepIndex())) {
                         // Use a 2nd-order starter (Crank–Nicolson) so the global BDF2
                         // scheme reaches its expected temporal order.
-                        nr = solveThetaStep(/*theta=*/0.5, solve_time, dt);
+                        nr = solveThetaStep(*theta, solve_time, dt);
                     } else {
                         systems::TransientSystem transient_step(transient.system(), bdf2);
                         nr = newton.solveStep(transient_step, *bound_linear, solve_time, history, workspace);
@@ -4499,14 +4497,12 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     const double stage1_time = t + dt1;
                     ImplicitStageSpec stage1;
                     stage1.integrator = bdf1;
-                    stage1.weights.time_derivative = static_cast<Real>(1.0);
-                    stage1.weights.non_time_derivative = static_cast<Real>(0.5);
+                    stage1.weights = thetaStepStageWeights(0.5);
                     stage1.solve_time = stage1_time;
 
                     ResidualAdditionSpec stage1_add;
                     stage1_add.integrator = bdf1;
-                    stage1_add.weights.time_derivative = static_cast<Real>(0.0);
-                    stage1_add.weights.non_time_derivative = static_cast<Real>(0.5);
+                    stage1_add.weights = thetaStepAdditionWeights(0.5);
 
                     systems::SystemStateView stage1_prev_state;
                     stage1_prev_state.time = history.time();

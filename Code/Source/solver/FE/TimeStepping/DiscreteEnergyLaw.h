@@ -120,8 +120,18 @@ struct DiscreteEnergyLaw {
  */
 [[nodiscard]] DiscreteEnergyLaw oneLegEnergyLaw(const assembly::TimeDerivativeStencil& dt1, double step);
 
-/// Identity (9) of the endpoint-trapezoidal (Crank-Nicolson) step of length @p step.
-[[nodiscard]] DiscreteEnergyLaw endpointTrapezoidalEnergyLaw(double step);
+/**
+ * @brief Identity (9) of the endpoint-trapezoidal (Crank-Nicolson) theta step
+ *        of length @p step at @p theta
+ *
+ * Its two pairing terms are the theta step's two residuals: the start state's
+ * at time fraction 0 with the weight thetaStepAdditionWeights(theta) times the
+ * step, and the end state's at time fraction 1 with the weight
+ * thetaStepStageWeights(theta) times the step.  Identity (9) holds at theta =
+ * 1/2 only, so every other theta is refused (as generalizedAlphaEnergyLaw
+ * refuses other parameters).
+ */
+[[nodiscard]] DiscreteEnergyLaw endpointTrapezoidalEnergyLaw(double step, double theta);
 
 /**
  * @brief Identity (8) of the carried-rate first-order generalized-alpha step
@@ -137,8 +147,9 @@ struct DiscreteEnergyLaw {
  * @brief The law of step @p step_index of a TimeLoop run with @p options
  *
  * BackwardEuler: the one-leg law of the BDF1 stencil.  BDF2: the endpoint
- * trapezoidal law at step 0 (the TimeLoop's Crank-Nicolson start), then the
- * one-leg law of the BDF2 integrator's stencil for (step, previous_step).
+ * trapezoidal law at its starting step (the TimeLoop's Crank-Nicolson start,
+ * at startingStepTheta through startingThetaAtStep), then the one-leg law of
+ * the BDF2 integrator's stencil for (step, previous_step).
  * GeneralizedAlpha: the law of the first-order parameters the TimeLoop uses
  * for (previous_step, step), for a run that carries its rate from the first
  * step (utils::generalizedAlphaFirstOrderForAttempt).  Other schemes are
