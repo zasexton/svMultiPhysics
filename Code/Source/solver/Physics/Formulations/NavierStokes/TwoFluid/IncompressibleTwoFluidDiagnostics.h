@@ -14,6 +14,7 @@
  */
 
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
+#include "FE/LevelSet/LevelSetPhaseGeometryReconciliation.h"
 
 #include <array>
 #include <cstddef>
@@ -177,60 +178,6 @@ struct IncompressibleTwoFluidDiagnosticState {
     IncompressibleTwoFluidPhaseDiagnosticState positive_phase{};
 };
 
-/** One phase's before/after momentum contract across phase maintenance. */
-struct IncompressibleTwoFluidPhaseMomentumReconciliation {
-    FE::geometry::CutIntegrationSide side{
-        FE::geometry::CutIntegrationSide::Negative};
-    FE::Real density{0.0};
-    FE::Real raw_volume{0.0};
-    FE::Real corrected_volume{0.0};
-    FE::Real raw_mass{0.0};
-    FE::Real corrected_mass{0.0};
-    std::array<FE::Real, 3> raw_momentum{{0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> corrected_momentum{{0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> momentum_delta{{0.0, 0.0, 0.0}};
-    FE::Real momentum_delta_norm{0.0};
-    /// Largest quadrature speed of the raw and corrected phase.
-    FE::Real maximum_speed{0.0};
-    /// Phase mass times maximum_speed, an upper bound of |momentum|.  A phase
-    /// near rest has almost no net momentum, so the change is measured
-    /// against this scale as well.
-    FE::Real momentum_scale{0.0};
-    /// max(|raw momentum|, |corrected momentum|, momentum_scale).
-    FE::Real momentum_reference_norm{0.0};
-    /// relative_tolerance * momentum_reference_norm plus the momentum the
-    /// corrected volume can carry, density * maximum_speed * |volume change|:
-    /// a geometry correction that moves volume between the phases moves its
-    /// momentum with it.
-    FE::Real allowed_momentum_delta{0.0};
-    bool satisfied{false};
-
-    [[nodiscard]] friend bool operator==(
-        const IncompressibleTwoFluidPhaseMomentumReconciliation&,
-        const IncompressibleTwoFluidPhaseMomentumReconciliation&) = default;
-};
-
-/**
- * Accepted-step phase/momentum contract for conservative phase maintenance.
- *
- * The initial supported policy never applies a hidden velocity correction.
- * A geometry/phase correction is accepted only when both phasewise momentum
- * deltas satisfy the declared relative gate.
- */
-struct IncompressibleTwoFluidMomentumReconciliation {
-    int interface_marker{-1};
-    FE::interfaces::LevelSetGeometryRevision raw_geometry_revision{};
-    FE::interfaces::LevelSetGeometryRevision corrected_geometry_revision{};
-    std::uint64_t raw_algebraic_revision{0u};
-    std::uint64_t corrected_algebraic_revision{0u};
-    FE::Real relative_tolerance{0.0};
-    bool velocity_update_applied{false};
-    bool satisfied{false};
-    IncompressibleTwoFluidPhaseMomentumReconciliation negative_phase{};
-    IncompressibleTwoFluidPhaseMomentumReconciliation positive_phase{};
-
-};
-
 /** Evaluate rank-owned additive quantities on one immutable snapshot. */
 [[nodiscard]] IncompressibleTwoFluidDiagnosticAccumulator
 evaluateLocalIncompressibleTwoFluidDiagnostics(
@@ -247,21 +194,19 @@ finalizeIncompressibleTwoFluidDiagnostics(
     const IncompressibleTwoFluidDiagnosticAccumulator& accumulator,
     const IncompressibleTwoFluidDiagnosticParameters& parameters);
 
-/** Build the explicit no-hidden-update phasewise momentum contract. */
-[[nodiscard]] IncompressibleTwoFluidMomentumReconciliation
-buildIncompressibleTwoFluidMomentumReconciliation(
-    int interface_marker,
-    const FE::interfaces::LevelSetGeometryRevision& raw_geometry_revision,
-    const IncompressibleTwoFluidDiagnosticState& raw,
-    std::uint64_t raw_algebraic_revision,
-    const FE::interfaces::LevelSetGeometryRevision& corrected_geometry_revision,
-    const IncompressibleTwoFluidDiagnosticState& corrected,
-    std::uint64_t corrected_algebraic_revision,
-    FE::Real relative_tolerance);
-
-/** Reject any inconsistent or non-finite reconciliation record. */
-void validateIncompressibleTwoFluidMomentumReconciliation(
-    const IncompressibleTwoFluidMomentumReconciliation& reconciliation);
+/**
+ * The state the phase-integral audit of conservative-phase maintenance reads
+ * (FE level_set::auditPhaseIntegral): @p diagnostics evaluated on the
+ * snapshot of @p geometry_revision at the state of @p algebraic_revision,
+ * each phase's density as the side coefficient, its volume, mass and
+ * momentum as the measure, weighted measure and integral, and its largest
+ * quadrature speed as the field's largest pointwise norm.
+ */
+[[nodiscard]] FE::level_set::PhaseIntegralState
+twoFluidPhaseIntegralState(
+    const FE::interfaces::LevelSetGeometryRevision& geometry_revision,
+    const IncompressibleTwoFluidDiagnosticState& diagnostics,
+    std::uint64_t algebraic_revision);
 
 } // namespace svmp::Physics::formulations::navier_stokes::two_fluid
 

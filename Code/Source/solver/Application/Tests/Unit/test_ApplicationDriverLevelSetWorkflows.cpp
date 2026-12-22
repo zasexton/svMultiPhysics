@@ -635,7 +635,7 @@ TEST(ApplicationDriverTwoFluidAcceptedStageTelemetry,
 /// 0.25) moves from momentum (100, 0) to (@p corrected_negative_momentum,
 /// 0), the positive phase (density 1, volume 0.75) keeps (0.5, 0); every
 /// printed value is exact.
-svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidMomentumReconciliation
+svmp::FE::level_set::PhaseIntegralAudit
 twoFluidMomentumReconciliation(int marker, svmp::FE::Real corrected_negative_momentum,
                                svmp::FE::Real tolerance)
 {
@@ -664,8 +664,10 @@ twoFluidMomentumReconciliation(int marker, svmp::FE::Real corrected_negative_mom
   auto corrected_geometry = raw_geometry;
   corrected_geometry.source_value_revision = 12u;
   corrected_geometry.snapshot_revision_key = 302u;
-  return tf::buildIncompressibleTwoFluidMomentumReconciliation(
-      marker, raw_geometry, raw, 401u, corrected_geometry, corrected, 402u, tolerance);
+  return svmp::FE::level_set::auditPhaseIntegral(
+      marker, tf::twoFluidPhaseIntegralState(raw_geometry, raw, 401u),
+      tf::twoFluidPhaseIntegralState(corrected_geometry, corrected, 402u), tolerance,
+      svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
 }
 
 // CL0 rule 6 (R1.180): the candidate gate prints the record of every

@@ -50,6 +50,7 @@
 #include "FE/Interfaces/ContactLineGeometryCertificate.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/LevelSet/ConservativePhaseRecordSchema.h"
+#include "FE/LevelSet/LevelSetPhaseGeometryReconciliation.h"
 #include "FE/LevelSet/LevelSetRecordLabels.h"
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/FormsInstaller.h"
@@ -1615,6 +1616,18 @@ inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative",
                  FE::recordLiteral("phase_iteration_scope", "shared_coupled_solve")})}};
     return layout;
 }
+
+/// The refusal texts of the two-fluid momentum reconciliation, the FE
+/// phase-integral audit of each phase's momentum across conservative-phase
+/// maintenance (FE level_set::auditPhaseIntegral).
+inline constexpr FE::level_set::PhaseIntegralAuditTexts twoFluidPhaseIntegralAuditTexts{
+    .invalid_side_states = "incompressible two-fluid momentum reconciliation received invalid phase states",
+    .side_invalid = "incompressible two-fluid momentum reconciliation phase record is invalid",
+    .delta_inconsistent = "incompressible two-fluid momentum reconciliation delta is inconsistent",
+    .side_gate_inconsistent = "incompressible two-fluid momentum reconciliation phase gate is inconsistent",
+    .provenance_invalid = "incompressible two-fluid momentum reconciliation provenance is invalid",
+    .metadata_invalid = "incompressible two-fluid momentum reconciliation metadata is invalid",
+    .verdict_inconsistent = "incompressible two-fluid momentum reconciliation aggregate gate is inconsistent"};
 
 // ---------------------------------------------------------------------------
 // The free-surface functional groups' selectors, boundary tags, contact law and

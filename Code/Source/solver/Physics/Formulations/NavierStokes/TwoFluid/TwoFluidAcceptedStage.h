@@ -40,7 +40,7 @@ evaluateCurrentTwoFluidStageDiagnostics(
     const svmp::MeshComm& comm);
 
 struct TwoFluidMomentumReconciliationBatch {
-  std::vector<IncompressibleTwoFluidMomentumReconciliation>
+  std::vector<svmp::FE::level_set::PhaseIntegralAudit>
       records{};
   bool satisfied{true};
 };

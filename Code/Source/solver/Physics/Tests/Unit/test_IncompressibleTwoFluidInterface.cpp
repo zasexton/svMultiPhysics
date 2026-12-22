@@ -1664,24 +1664,34 @@ TEST(IncompressibleTwoFluidDiagnostics,
           accumulator, parameters));
 }
 
+// The momentum reconciliation is FE's phase-integral audit
+// (FE level_set::auditPhaseIntegral; its arithmetic and its refusal order are
+// FE's PhaseIntegralAudit tests).  Each phase is a side: its density the
+// coefficient, its volume, mass and momentum the measure, weighted measure
+// and integral, its largest quadrature speed the field's largest pointwise
+// norm.  A refusal throws the module's text.
 TEST(IncompressibleTwoFluidDiagnostics,
-     MomentumReconciliationAcceptsMeasurePreservingConstantVelocity) {
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticState raw;
+     MomentumReconciliationAuditsEachPhaseAsASide) {
+  namespace ns = svmp::Physics::formulations::navier_stokes;
+  namespace tf = ns::two_fluid;
+  tf::IncompressibleTwoFluidDiagnosticState raw;
   raw.snapshot_revision_key = 101u;
   raw.negative_phase.side = FE::geometry::CutIntegrationSide::Negative;
   raw.negative_phase.density = FE::Real{1000.0};
   raw.negative_phase.volume = FE::Real{0.2};
   raw.negative_phase.mass = FE::Real{200.0};
   raw.negative_phase.momentum = {{100.0, -50.0, 0.0}};
+  raw.negative_phase.maximum_quadrature_speed = FE::Real{0.75};
   raw.negative_phase.kinetic_energy = FE::Real{31.25};
   raw.positive_phase.side = FE::geometry::CutIntegrationSide::Positive;
   raw.positive_phase.density = FE::Real{1.0};
   raw.positive_phase.volume = FE::Real{0.8};
   raw.positive_phase.mass = FE::Real{0.8};
   raw.positive_phase.momentum = {{0.4, -0.2, 0.0}};
-  raw.positive_phase.kinetic_energy = FE::Real{0.125};
+  raw.positive_phase.maximum_quadrature_speed = FE::Real{0.5};
   auto corrected = raw;
   corrected.snapshot_revision_key = 102u;
+  corrected.negative_phase.maximum_quadrature_speed = FE::Real{1.5};
 
   FE::interfaces::LevelSetGeometryRevision raw_geometry;
   raw_geometry.source_id = "field:0";
@@ -1693,161 +1703,98 @@ TEST(IncompressibleTwoFluidDiagnostics,
   corrected_geometry.source_value_revision = 12u;
   corrected_geometry.snapshot_revision_key = 102u;
 
-  const auto record = svmp::Physics::formulations::navier_stokes::two_fluid::buildIncompressibleTwoFluidMomentumReconciliation(
-          71,
-          raw_geometry,
-          raw,
-          /*raw_algebraic_revision=*/201u,
-          corrected_geometry,
-          corrected,
-          /*corrected_algebraic_revision=*/202u,
-          FE::Real{1.0e-12});
+  const auto raw_state = tf::twoFluidPhaseIntegralState(raw_geometry, raw, 201u);
+  EXPECT_EQ(raw_state.evaluated_snapshot_revision_key, 101u);
+  EXPECT_EQ(raw_state.algebraic_revision, 201u);
+  EXPECT_EQ(raw_state.geometry_revision.snapshot_revision_key, 101u);
+  const std::array phases{&raw.negative_phase, &raw.positive_phase};
+  for (std::size_t index = 0; index < 2u; ++index) {
+    const auto& side = raw_state.sides[index];
+    EXPECT_EQ(side.side, phases[index]->side);
+    EXPECT_EQ(side.coefficient, phases[index]->density);
+    EXPECT_EQ(side.measure, phases[index]->volume);
+    EXPECT_EQ(side.weighted_measure, phases[index]->mass);
+    EXPECT_EQ(side.integral, phases[index]->momentum);
+    EXPECT_EQ(side.maximum_pointwise_norm, phases[index]->maximum_quadrature_speed);
+  }
+
+  const auto record = FE::level_set::auditPhaseIntegral(
+      71, raw_state, tf::twoFluidPhaseIntegralState(corrected_geometry, corrected, 202u),
+      FE::Real{1.0e-12}, ns::twoFluidPhaseIntegralAuditTexts);
   EXPECT_TRUE(record.satisfied);
-  EXPECT_FALSE(record.velocity_update_applied);
-  EXPECT_EQ(record.raw_algebraic_revision, 201u);
-  EXPECT_EQ(record.corrected_algebraic_revision, 202u);
-  EXPECT_EQ(record.raw_geometry_revision.snapshot_revision_key, 101u);
-  EXPECT_EQ(record.corrected_geometry_revision.snapshot_revision_key, 102u);
-  EXPECT_DOUBLE_EQ(record.negative_phase.momentum_delta_norm, 0.0);
-  EXPECT_DOUBLE_EQ(record.positive_phase.momentum_delta_norm, 0.0);
-  EXPECT_TRUE(record.negative_phase.satisfied);
-  EXPECT_TRUE(record.positive_phase.satisfied);
-  EXPECT_NO_THROW(
-      svmp::Physics::formulations::navier_stokes::two_fluid::validateIncompressibleTwoFluidMomentumReconciliation(
-          record));
-}
+  EXPECT_EQ(record.sides[0].maximum_pointwise_norm, FE::Real{1.5});
+  EXPECT_EQ(record.sides[0].integral_scale, FE::Real{200.0} * FE::Real{1.5});
+  EXPECT_NO_THROW(FE::level_set::requireConsistentPhaseIntegralAudit(
+      record, ns::twoFluidPhaseIntegralAuditTexts));
 
-// A phase near rest has almost no net momentum.  A geometry correction that
-// moves volume between the phases moves the momentum of that volume; that
-// change is accepted, an untracked change of the same phase is not.
-TEST(IncompressibleTwoFluidDiagnostics,
-     MomentumReconciliationAcceptsTheMomentumOfACorrectedVolumeNearRest) {
-  namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
-  tf::IncompressibleTwoFluidDiagnosticState raw;
-  raw.snapshot_revision_key = 501u;
-  raw.negative_phase.side = FE::geometry::CutIntegrationSide::Negative;
-  raw.negative_phase.density = FE::Real{1000.0};
-  raw.negative_phase.volume = FE::Real{0.2};
-  raw.negative_phase.mass = FE::Real{200.0};
-  raw.negative_phase.momentum = {{1.0e-9, 0.0, 0.0}};
-  raw.negative_phase.maximum_quadrature_speed = FE::Real{1.0e-3};
-  raw.positive_phase.side = FE::geometry::CutIntegrationSide::Positive;
-  raw.positive_phase.density = FE::Real{1.0};
-  raw.positive_phase.volume = FE::Real{0.8};
-  raw.positive_phase.mass = FE::Real{0.8};
-  raw.positive_phase.momentum = {{0.0, 0.0, 0.0}};
-  raw.positive_phase.maximum_quadrature_speed = FE::Real{1.0e-3};
-  auto corrected = raw;
-  corrected.snapshot_revision_key = 502u;
-  constexpr FE::Real dV = 1.0e-10;
-  corrected.negative_phase.volume += dV;
-  corrected.negative_phase.mass = corrected.negative_phase.density * corrected.negative_phase.volume;
-  corrected.positive_phase.volume -= dV;
-  corrected.positive_phase.mass = corrected.positive_phase.density * corrected.positive_phase.volume;
-  // The momentum of the moved volume: density * speed * dV = 1e-10.
-  corrected.negative_phase.momentum[0] += FE::Real{1000.0} * FE::Real{1.0e-3} * dV;
-
-  FE::interfaces::LevelSetGeometryRevision raw_geometry;
-  raw_geometry.source_id = "field:0";
-  raw_geometry.domain_id = "material_interface";
-  raw_geometry.interface_marker = 71;
-  raw_geometry.source_value_revision = 31u;
-  raw_geometry.snapshot_revision_key = 501u;
-  auto corrected_geometry = raw_geometry;
-  corrected_geometry.source_value_revision = 32u;
-  corrected_geometry.snapshot_revision_key = 502u;
-
-  const auto record = tf::buildIncompressibleTwoFluidMomentumReconciliation(
-      71, raw_geometry, raw, 601u, corrected_geometry, corrected, 602u, FE::Real{1.0e-10});
-  EXPECT_TRUE(record.negative_phase.satisfied)
-      << record.negative_phase.momentum_delta_norm << " > " << record.negative_phase.allowed_momentum_delta;
-  EXPECT_TRUE(record.satisfied);
-  EXPECT_DOUBLE_EQ(record.negative_phase.momentum_scale, corrected.negative_phase.mass * FE::Real{1.0e-3});
-  EXPECT_NO_THROW(tf::validateIncompressibleTwoFluidMomentumReconciliation(record));
-
-  // A change a hundred times larger is not carried by the volume.
-  auto untracked = corrected;
-  untracked.negative_phase.momentum[0] = raw.negative_phase.momentum[0] + FE::Real{1.0e-8};
-  const auto rejected = tf::buildIncompressibleTwoFluidMomentumReconciliation(
-      71, raw_geometry, raw, 601u, corrected_geometry, untracked, 603u, FE::Real{1.0e-10});
-  EXPECT_FALSE(rejected.negative_phase.satisfied);
-  EXPECT_NO_THROW(tf::validateIncompressibleTwoFluidMomentumReconciliation(rejected));
-}
-
-TEST(IncompressibleTwoFluidDiagnostics,
-     MomentumReconciliationRejectsUntrackedPhaseMomentumChange) {
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticState raw;
-  raw.snapshot_revision_key = 301u;
-  raw.negative_phase.side = FE::geometry::CutIntegrationSide::Negative;
-  raw.negative_phase.density = FE::Real{1000.0};
-  raw.negative_phase.volume = FE::Real{0.2};
-  raw.negative_phase.mass = FE::Real{200.0};
-  raw.negative_phase.momentum = {{100.0, 0.0, 0.0}};
-  raw.negative_phase.kinetic_energy = FE::Real{25.0};
-  raw.positive_phase.side = FE::geometry::CutIntegrationSide::Positive;
-  raw.positive_phase.density = FE::Real{1.0};
-  raw.positive_phase.volume = FE::Real{0.8};
-  raw.positive_phase.mass = FE::Real{0.8};
-  raw.positive_phase.momentum = {{0.4, 0.0, 0.0}};
-  raw.positive_phase.kinetic_energy = FE::Real{0.1};
-  auto corrected = raw;
-  corrected.snapshot_revision_key = 302u;
-  corrected.negative_phase.momentum[0] += FE::Real{0.1};
-  corrected.negative_phase.kinetic_energy = FE::Real{25.1};
-
-  FE::interfaces::LevelSetGeometryRevision raw_geometry;
-  raw_geometry.source_id = "field:0";
-  raw_geometry.domain_id = "material_interface";
-  raw_geometry.interface_marker = 71;
-  raw_geometry.source_value_revision = 21u;
-  raw_geometry.snapshot_revision_key = 301u;
-  auto corrected_geometry = raw_geometry;
-  corrected_geometry.source_value_revision = 22u;
-  corrected_geometry.snapshot_revision_key = 302u;
-
-  const auto record = svmp::Physics::formulations::navier_stokes::two_fluid::buildIncompressibleTwoFluidMomentumReconciliation(
-          71,
-          raw_geometry,
-          raw,
-          /*raw_algebraic_revision=*/401u,
-          corrected_geometry,
-          corrected,
-          /*corrected_algebraic_revision=*/402u,
-          FE::Real{1.0e-6});
-  EXPECT_FALSE(record.satisfied);
-  EXPECT_FALSE(record.negative_phase.satisfied);
-  EXPECT_TRUE(record.positive_phase.satisfied);
-  EXPECT_GT(record.negative_phase.momentum_delta_norm,
-            record.negative_phase.allowed_momentum_delta);
-  EXPECT_NO_THROW(
-      svmp::Physics::formulations::navier_stokes::two_fluid::validateIncompressibleTwoFluidMomentumReconciliation(
-          record));
-
+  const auto refusal = [&](auto&& call) -> std::string {
+    try {
+      call();
+    } catch (const std::invalid_argument& error) {
+      return error.what();
+    }
+    return {};
+  };
+  EXPECT_EQ(refusal([&] {
+              (void)FE::level_set::auditPhaseIntegral(
+                  71, raw_state, tf::twoFluidPhaseIntegralState(corrected_geometry, corrected, 202u),
+                  FE::Real{0.0}, ns::twoFluidPhaseIntegralAuditTexts);
+            }),
+            "incompressible two-fluid momentum reconciliation provenance is invalid");
+  auto heavier = corrected;
+  heavier.negative_phase.mass = FE::Real{201.0};
+  EXPECT_EQ(refusal([&] {
+              (void)FE::level_set::auditPhaseIntegral(
+                  71, raw_state, tf::twoFluidPhaseIntegralState(corrected_geometry, heavier, 202u),
+                  FE::Real{1.0e-12}, ns::twoFluidPhaseIntegralAuditTexts);
+            }),
+            "incompressible two-fluid momentum reconciliation received invalid phase states");
   auto malformed = record;
-  malformed.negative_phase.momentum_delta[0] = FE::Real{0.0};
-  EXPECT_THROW(
-      svmp::Physics::formulations::navier_stokes::two_fluid::validateIncompressibleTwoFluidMomentumReconciliation(
-          malformed),
-      std::invalid_argument);
-  EXPECT_THROW(
-      svmp::Physics::formulations::navier_stokes::two_fluid::buildIncompressibleTwoFluidMomentumReconciliation(
-          71,
-          raw_geometry,
-          raw,
-          401u,
-          corrected_geometry,
-          corrected,
-          402u,
-          FE::Real{0.0}),
-      std::invalid_argument);
+  malformed.sides[0].delta[0] = FE::Real{1.0};
+  EXPECT_EQ(refusal([&] {
+              FE::level_set::requireConsistentPhaseIntegralAudit(
+                  malformed, ns::twoFluidPhaseIntegralAuditTexts);
+            }),
+            "incompressible two-fluid momentum reconciliation delta is inconsistent");
+  malformed = record;
+  malformed.field_update_applied = true;
+  EXPECT_EQ(refusal([&] {
+              FE::level_set::requireConsistentPhaseIntegralAudit(
+                  malformed, ns::twoFluidPhaseIntegralAuditTexts);
+            }),
+            "incompressible two-fluid momentum reconciliation metadata is invalid");
+  malformed = record;
+  malformed.sides[1].allowed_delta = FE::Real{-1.0};
+  EXPECT_EQ(refusal([&] {
+              FE::level_set::requireConsistentPhaseIntegralAudit(
+                  malformed, ns::twoFluidPhaseIntegralAuditTexts);
+            }),
+            "incompressible two-fluid momentum reconciliation phase record is invalid");
+  malformed = record;
+  malformed.sides[1].reference_norm = FE::Real{2.0};
+  EXPECT_EQ(refusal([&] {
+              FE::level_set::requireConsistentPhaseIntegralAudit(
+                  malformed, ns::twoFluidPhaseIntegralAuditTexts);
+            }),
+            "incompressible two-fluid momentum reconciliation phase gate is inconsistent");
+  malformed = record;
+  malformed.satisfied = false;
+  EXPECT_EQ(refusal([&] {
+              FE::level_set::requireConsistentPhaseIntegralAudit(
+                  malformed, ns::twoFluidPhaseIntegralAuditTexts);
+            }),
+            "incompressible two-fluid momentum reconciliation aggregate gate is inconsistent");
 }
 
-// Every operand of the negative phase's mass identity is finite, but the
-// product it is compared with, density * volume = 1e300 * 1e10, overflows.
-// The reconciliation accepts the phase, and the record is satisfied.
+// OD-F3-3 (b): every operand of the negative phase's mass identity is finite,
+// but the product it is compared with, density * volume = 1e300 * 1e10,
+// overflows.  The reconciliation refuses the phase with the text of invalid
+// phase states; it accepted it before its identities compared through
+// finiteValuesAgree.
 TEST(IncompressibleTwoFluidDiagnostics,
-     MomentumReconciliationAcceptsAnOverflowedMassOperand) {
-  namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
+     MomentumReconciliationRefusesAnOverflowedMassOperand) {
+  namespace ns = svmp::Physics::formulations::navier_stokes;
+  namespace tf = ns::two_fluid;
   tf::IncompressibleTwoFluidDiagnosticState raw;
   raw.snapshot_revision_key = 701u;
   raw.negative_phase.side = FE::geometry::CutIntegrationSide::Negative;
@@ -1872,11 +1819,17 @@ TEST(IncompressibleTwoFluidDiagnostics,
   corrected_geometry.source_value_revision = 42u;
   corrected_geometry.snapshot_revision_key = 702u;
 
-  const auto record = tf::buildIncompressibleTwoFluidMomentumReconciliation(
-      71, raw_geometry, raw, 801u, corrected_geometry, corrected, 802u, FE::Real{1.0e-10});
-  EXPECT_TRUE(record.satisfied);
-  EXPECT_EQ(record.negative_phase.raw_mass, FE::Real{1.0e300});
-  EXPECT_NO_THROW(tf::validateIncompressibleTwoFluidMomentumReconciliation(record));
+  std::string refusal;
+  try {
+    (void)FE::level_set::auditPhaseIntegral(
+        71, tf::twoFluidPhaseIntegralState(raw_geometry, raw, 801u),
+        tf::twoFluidPhaseIntegralState(corrected_geometry, corrected, 802u), FE::Real{1.0e-10},
+        ns::twoFluidPhaseIntegralAuditTexts);
+  } catch (const std::invalid_argument& error) {
+    refusal = error.what();
+  }
+  EXPECT_EQ(refusal,
+            "incompressible two-fluid momentum reconciliation received invalid phase states");
 }
 
 TEST(IncompressibleTwoFluidInterface,
@@ -2797,15 +2750,14 @@ TEST(IncompressibleTwoFluidModule,
   corrected.geometry_revision.source_value_revision = 8u;
   corrected.geometry_revision.snapshot_revision_key = 92u;
   corrected.diagnostics.snapshot_revision_key = 92u;
-  const auto valid = svmp::Physics::formulations::navier_stokes::two_fluid::buildIncompressibleTwoFluidMomentumReconciliation(
-          declarations.front().interface_marker,
-          raw.geometry_revision,
-          raw.diagnostics,
-          /*raw_algebraic_revision=*/41u,
-          corrected.geometry_revision,
-          corrected.diagnostics,
-          /*corrected_algebraic_revision=*/43u,
-          FE::Real{1.0e-10});
+  const auto valid = FE::level_set::auditPhaseIntegral(
+      declarations.front().interface_marker,
+      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
+          raw.geometry_revision, raw.diagnostics, /*algebraic_revision=*/41u),
+      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
+          corrected.geometry_revision, corrected.diagnostics, /*algebraic_revision=*/43u),
+      FE::Real{1.0e-10},
+      svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
 
   auto wrong_revision = valid;
   wrong_revision.raw_algebraic_revision = 99u;
@@ -2823,15 +2775,14 @@ TEST(IncompressibleTwoFluidModule,
   auto changed = corrected;
   changed.diagnostics.negative_phase.momentum[0] = FE::Real{1.0};
   changed.diagnostics.negative_phase.kinetic_energy = FE::Real{1.0};
-  const auto failed = svmp::Physics::formulations::navier_stokes::two_fluid::buildIncompressibleTwoFluidMomentumReconciliation(
-          declarations.front().interface_marker,
-          raw.geometry_revision,
-          raw.diagnostics,
-          41u,
-          changed.geometry_revision,
-          changed.diagnostics,
-          43u,
-          FE::Real{1.0e-10});
+  const auto failed = FE::level_set::auditPhaseIntegral(
+      declarations.front().interface_marker,
+      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
+          raw.geometry_revision, raw.diagnostics, 41u),
+      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
+          changed.geometry_revision, changed.diagnostics, 43u),
+      FE::Real{1.0e-10},
+      svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
   ASSERT_FALSE(failed.satisfied);
   const std::array failed_records{failed};
   EXPECT_THROW(
@@ -2859,8 +2810,8 @@ TEST(IncompressibleTwoFluidModule,
   EXPECT_EQ(accepted.corrected_algebraic_revision,
             valid.corrected_algebraic_revision);
   EXPECT_EQ(accepted.relative_tolerance, valid.relative_tolerance);
-  EXPECT_EQ(accepted.negative_phase, valid.negative_phase);
-  EXPECT_EQ(accepted.positive_phase, valid.positive_phase);
+  EXPECT_EQ(accepted.sides[0], valid.sides[0]);
+  EXPECT_EQ(accepted.sides[1], valid.sides[1]);
 }
 
 std::array<FE::constraints::SmallCutAggregationRefreshReport, 4>
@@ -3465,8 +3416,7 @@ struct InterfaceRecordRun {
   /// aggregation evidence of @p state, and @p reconciliation when given.
   void stage(const FE::systems::OperatorStageMeasurementMetadata& metadata,
              const tf::AcceptedTwoFluidStageDiagnosticState& state,
-             const std::optional<
-                 tf::IncompressibleTwoFluidMomentumReconciliation>&
+             const std::optional<FE::level_set::PhaseIntegralAudit>&
                  reconciliation = std::nullopt,
              const FE::timestepping::AcceptedSolveTelemetry& solve =
                  convergedSolveTelemetry()) {
@@ -3514,7 +3464,7 @@ makeGeneralizedAlphaTwoFluidStageMetadata(std::uint64_t attempt) {
 /// The reconciliation of @p raw against a corrected snapshot (revision 92)
 /// with the same moments: raw algebraic revision 41 (the stage's state
 /// revision), corrected 43, tolerance 1e-10.
-tf::IncompressibleTwoFluidMomentumReconciliation
+FE::level_set::PhaseIntegralAudit
 makeUnchangedTwoFluidMomentumReconciliation(
     const tf::AcceptedTwoFluidStageDiagnosticState& raw,
     std::uint64_t corrected_algebraic_revision = 43u) {
@@ -3522,11 +3472,15 @@ makeUnchangedTwoFluidMomentumReconciliation(
   corrected.geometry_revision.source_value_revision = 8u;
   corrected.geometry_revision.snapshot_revision_key = 92u;
   corrected.diagnostics.snapshot_revision_key = 92u;
-  return tf::buildIncompressibleTwoFluidMomentumReconciliation(
-      raw.interface_marker, raw.geometry_revision, raw.diagnostics,
-      /*raw_algebraic_revision=*/41u, corrected.geometry_revision,
-      corrected.diagnostics, corrected_algebraic_revision,
-      FE::Real{1.0e-10});
+  return FE::level_set::auditPhaseIntegral(
+      raw.interface_marker,
+      tf::twoFluidPhaseIntegralState(raw.geometry_revision, raw.diagnostics,
+                                     /*algebraic_revision=*/41u),
+      tf::twoFluidPhaseIntegralState(corrected.geometry_revision,
+                                     corrected.diagnostics,
+                                     corrected_algebraic_revision),
+      FE::Real{1.0e-10},
+      svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
 }
 
 // Each conditional group of the record both ways: the prescribed jumps
@@ -3899,12 +3853,15 @@ TEST(IncompressibleTwoFluidModule,
   corrected.diagnostics.snapshot_revision_key = 92u;
   corrected.diagnostics.negative_phase.momentum[0] += FE::Real{0.0859375};
   corrected.diagnostics.positive_phase.momentum[1] -= FE::Real{0.03515625};
-  const auto reconciliation =
-      tf::buildIncompressibleTwoFluidMomentumReconciliation(
-          state.interface_marker, state.geometry_revision, state.diagnostics,
-          /*raw_algebraic_revision=*/41u, corrected.geometry_revision,
-          corrected.diagnostics, /*corrected_algebraic_revision=*/43u,
-          FE::Real{0.375});
+  const auto reconciliation = FE::level_set::auditPhaseIntegral(
+      state.interface_marker,
+      tf::twoFluidPhaseIntegralState(state.geometry_revision, state.diagnostics,
+                                     /*algebraic_revision=*/41u),
+      tf::twoFluidPhaseIntegralState(corrected.geometry_revision,
+                                     corrected.diagnostics,
+                                     /*algebraic_revision=*/43u),
+      FE::Real{0.375},
+      svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
 
   auto solve = convergedSolveTelemetry();
   solve.nonlinear.iterations = 13;
@@ -4070,7 +4027,7 @@ TEST(IncompressibleTwoFluidModule,
     options.require_conservative_phase_momentum_reconciliation = row.reconciled;
     InterfaceRecordRun run(std::move(options));
     const auto accepted_state = run.state();
-    std::optional<tf::IncompressibleTwoFluidMomentumReconciliation>
+    std::optional<FE::level_set::PhaseIntegralAudit>
         accepted_reconciliation;
     if (row.reconciled) {
       accepted_reconciliation =

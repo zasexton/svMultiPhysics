@@ -123,7 +123,7 @@ struct TwoFluidAcceptedStageDiagnosticHistoryRecord {
     TwoFluidAcceptedStageDiagnosticDeclaration declaration{};
     FE::systems::OperatorStageMeasurementMetadata stage{};
     AcceptedTwoFluidStageDiagnosticState state{};
-    std::optional<IncompressibleTwoFluidMomentumReconciliation>
+    std::optional<FE::level_set::PhaseIntegralAudit>
         momentum_reconciliation{};
     std::optional<TwoFluidAcceptedStageNumerics> numerics{};
 };

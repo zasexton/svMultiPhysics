@@ -7,13 +7,16 @@
 
 #include "LevelSet/LevelSetPhaseGeometryReconciliation.h"
 
+#include "Core/NumericValidation.h"
 #include "LevelSet/LevelSetConservativePhaseState.h"
 #include "LevelSet/LevelSetConservativePhaseWorkflow.h"
 #include "LevelSet/LevelSetGeometry.h"
 #include "LevelSet/LevelSetVolume.h"
 #include "Systems/FESystem.h"
+#include "Systems/SummationRounding.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +25,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -389,6 +393,258 @@ reconcileConservativePhaseGeometry(
   result.diagnostic =
       "Conservative phase local geometry correction did not reach its nodal moment tolerance within the bounded iteration count";
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Phase-integral audit of a maintenance step
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using svmp::FE::Real;
+
+/// The Euclidean norm of three components, accumulated in long double.
+[[nodiscard]] Real componentNorm(const std::array<Real, 3>& value) noexcept
+{
+  const long double squared =
+      static_cast<long double>(value[0]) * value[0] +
+      static_cast<long double>(value[1]) * value[1] +
+      static_cast<long double>(value[2]) * value[2];
+  return static_cast<Real>(std::sqrt(std::max(0.0L, squared)));
+}
+
+/// Two values of an audit agree within 64 machine epsilons.
+[[nodiscard]] bool auditValuesAgree(Real lhs, Real rhs) noexcept
+{
+  return systems::finiteValuesAgree(lhs, rhs, Real{64.0});
+}
+
+[[nodiscard]] PhaseIntegralAuditSide auditSide(
+    const PhaseIntegralSideState& raw,
+    const PhaseIntegralSideState& corrected,
+    Real relative_tolerance,
+    const PhaseIntegralAuditTexts& texts)
+{
+  if (raw.side != corrected.side || !std::isfinite(raw.coefficient) ||
+      !std::isfinite(corrected.coefficient) ||
+      !(raw.coefficient > Real{0.0}) ||
+      raw.coefficient != corrected.coefficient ||
+      !std::isfinite(raw.measure) || !std::isfinite(corrected.measure) ||
+      !std::isfinite(raw.weighted_measure) ||
+      !std::isfinite(corrected.weighted_measure) ||
+      raw.measure < Real{0.0} || corrected.measure < Real{0.0} ||
+      raw.weighted_measure < Real{0.0} ||
+      corrected.weighted_measure < Real{0.0} ||
+      !auditValuesAgree(raw.weighted_measure,
+                        raw.coefficient * raw.measure) ||
+      !auditValuesAgree(corrected.weighted_measure,
+                        corrected.coefficient * corrected.measure) ||
+      !std::ranges::all_of(raw.integral, numeric::isFinite) ||
+      !std::ranges::all_of(corrected.integral, numeric::isFinite)) {
+    throw std::invalid_argument(std::string(texts.invalid_side_states));
+  }
+  PhaseIntegralAuditSide side;
+  side.side = raw.side;
+  side.coefficient = raw.coefficient;
+  side.raw_measure = raw.measure;
+  side.corrected_measure = corrected.measure;
+  side.raw_weighted_measure = raw.weighted_measure;
+  side.corrected_weighted_measure = corrected.weighted_measure;
+  side.raw_integral = raw.integral;
+  side.corrected_integral = corrected.integral;
+  for (std::size_t component = 0u; component < 3u; ++component) {
+    side.delta[component] =
+        corrected.integral[component] - raw.integral[component];
+  }
+  side.delta_norm = componentNorm(side.delta);
+  side.maximum_pointwise_norm = std::max(raw.maximum_pointwise_norm,
+                                         corrected.maximum_pointwise_norm);
+  side.integral_scale =
+      std::max(raw.weighted_measure, corrected.weighted_measure) *
+      side.maximum_pointwise_norm;
+  side.reference_norm =
+      std::max({componentNorm(raw.integral),
+                componentNorm(corrected.integral), side.integral_scale});
+  side.allowed_delta =
+      relative_tolerance * side.reference_norm +
+      side.coefficient * side.maximum_pointwise_norm *
+          std::abs(corrected.measure - raw.measure);
+  side.satisfied = side.delta_norm <= side.allowed_delta;
+  return side;
+}
+
+void requireConsistentAuditSide(
+    const PhaseIntegralAuditSide& side,
+    geometry::CutIntegrationSide expected_side,
+    Real relative_tolerance,
+    const PhaseIntegralAuditTexts& texts)
+{
+  if (side.side != expected_side || !std::isfinite(side.coefficient) ||
+      !(side.coefficient > Real{0.0}) ||
+      !std::isfinite(side.raw_measure) ||
+      !std::isfinite(side.corrected_measure) ||
+      !std::isfinite(side.raw_weighted_measure) ||
+      !std::isfinite(side.corrected_weighted_measure) ||
+      side.raw_measure < Real{0.0} ||
+      side.corrected_measure < Real{0.0} ||
+      side.raw_weighted_measure < Real{0.0} ||
+      side.corrected_weighted_measure < Real{0.0} ||
+      !auditValuesAgree(side.raw_weighted_measure,
+                        side.coefficient * side.raw_measure) ||
+      !auditValuesAgree(side.corrected_weighted_measure,
+                        side.coefficient * side.corrected_measure) ||
+      !std::ranges::all_of(side.raw_integral, numeric::isFinite) ||
+      !std::ranges::all_of(side.corrected_integral, numeric::isFinite) ||
+      !std::ranges::all_of(side.delta, numeric::isFinite) ||
+      !std::isfinite(side.delta_norm) ||
+      !std::isfinite(side.reference_norm) ||
+      !std::isfinite(side.integral_scale) ||
+      !std::isfinite(side.maximum_pointwise_norm) ||
+      !std::isfinite(side.allowed_delta) ||
+      side.integral_scale < Real{0.0} ||
+      side.maximum_pointwise_norm < Real{0.0} ||
+      side.delta_norm < Real{0.0} ||
+      side.reference_norm < Real{0.0} ||
+      side.allowed_delta < Real{0.0}) {
+    throw std::invalid_argument(std::string(texts.side_invalid));
+  }
+  std::array<Real, 3> expected_delta{};
+  for (std::size_t component = 0u; component < 3u; ++component) {
+    expected_delta[component] =
+        side.corrected_integral[component] - side.raw_integral[component];
+    if (!auditValuesAgree(side.delta[component],
+                          expected_delta[component])) {
+      throw std::invalid_argument(std::string(texts.delta_inconsistent));
+    }
+  }
+  const Real expected_delta_norm = componentNorm(expected_delta);
+  const Real expected_reference_norm =
+      std::max({componentNorm(side.raw_integral),
+                componentNorm(side.corrected_integral), side.integral_scale});
+  const Real expected_allowed =
+      relative_tolerance * expected_reference_norm +
+      side.coefficient * side.maximum_pointwise_norm *
+          std::abs(side.corrected_measure - side.raw_measure);
+  const bool expected_satisfied = expected_delta_norm <= expected_allowed;
+  if (!auditValuesAgree(side.delta_norm, expected_delta_norm) ||
+      !auditValuesAgree(side.reference_norm, expected_reference_norm) ||
+      !auditValuesAgree(side.allowed_delta, expected_allowed) ||
+      side.satisfied != expected_satisfied) {
+    throw std::invalid_argument(std::string(texts.side_gate_inconsistent));
+  }
+}
+
+/// Whether two geometry revisions describe one source, mesh and quadrature.
+[[nodiscard]] bool sameAuditedGeometry(
+    const interfaces::LevelSetGeometryRevision& raw,
+    const interfaces::LevelSetGeometryRevision& corrected) noexcept
+{
+  return raw.source_id == corrected.source_id &&
+         raw.domain_id == corrected.domain_id &&
+         raw.isovalue == corrected.isovalue &&
+         raw.source_layout_revision == corrected.source_layout_revision &&
+         raw.mesh_geometry_revision == corrected.mesh_geometry_revision &&
+         raw.mesh_topology_revision == corrected.mesh_topology_revision &&
+         raw.ownership_revision == corrected.ownership_revision &&
+         raw.numbering_revision == corrected.numbering_revision &&
+         raw.quadrature_policy_key == corrected.quadrature_policy_key;
+}
+
+} // namespace
+
+PhaseIntegralAudit auditPhaseIntegral(
+    int interface_marker,
+    const PhaseIntegralState& raw,
+    const PhaseIntegralState& corrected,
+    svmp::FE::Real relative_tolerance,
+    const PhaseIntegralAuditTexts& texts)
+{
+  const auto& raw_geometry = raw.geometry_revision;
+  const auto& corrected_geometry = corrected.geometry_revision;
+  if (interface_marker < 0 || !std::isfinite(relative_tolerance) ||
+      !(relative_tolerance > Real{0.0}) || raw.algebraic_revision == 0u ||
+      corrected.algebraic_revision == 0u ||
+      raw.evaluated_snapshot_revision_key == 0u ||
+      corrected.evaluated_snapshot_revision_key == 0u ||
+      !raw_geometry.complete() || !corrected_geometry.complete() ||
+      raw_geometry.interface_marker != interface_marker ||
+      corrected_geometry.interface_marker != interface_marker ||
+      raw_geometry.snapshot_revision_key !=
+          raw.evaluated_snapshot_revision_key ||
+      corrected_geometry.snapshot_revision_key !=
+          corrected.evaluated_snapshot_revision_key ||
+      !sameAuditedGeometry(raw_geometry, corrected_geometry)) {
+    throw std::invalid_argument(std::string(texts.provenance_invalid));
+  }
+  PhaseIntegralAudit audit;
+  audit.interface_marker = interface_marker;
+  audit.raw_geometry_revision = raw_geometry;
+  audit.corrected_geometry_revision = corrected_geometry;
+  audit.raw_algebraic_revision = raw.algebraic_revision;
+  audit.corrected_algebraic_revision = corrected.algebraic_revision;
+  audit.relative_tolerance = relative_tolerance;
+  audit.field_update_applied = false;
+  for (std::size_t index = 0u; index < audit.sides.size(); ++index) {
+    audit.sides[index] = auditSide(raw.sides[index], corrected.sides[index],
+                                   relative_tolerance, texts);
+  }
+  audit.satisfied = audit.sides[0].satisfied && audit.sides[1].satisfied;
+  requireConsistentPhaseIntegralAudit(audit, texts);
+  return audit;
+}
+
+void requireConsistentPhaseIntegralAudit(const PhaseIntegralAudit& audit,
+                                         const PhaseIntegralAuditTexts& texts)
+{
+  const auto& raw_geometry = audit.raw_geometry_revision;
+  const auto& corrected_geometry = audit.corrected_geometry_revision;
+  if (audit.interface_marker < 0 ||
+      !std::isfinite(audit.relative_tolerance) ||
+      !(audit.relative_tolerance > Real{0.0}) ||
+      audit.raw_algebraic_revision == 0u ||
+      audit.corrected_algebraic_revision == 0u ||
+      audit.field_update_applied || !raw_geometry.complete() ||
+      !corrected_geometry.complete() ||
+      raw_geometry.interface_marker != audit.interface_marker ||
+      corrected_geometry.interface_marker != audit.interface_marker ||
+      raw_geometry.snapshot_revision_key == 0u ||
+      corrected_geometry.snapshot_revision_key == 0u ||
+      !sameAuditedGeometry(raw_geometry, corrected_geometry)) {
+    throw std::invalid_argument(std::string(texts.metadata_invalid));
+  }
+  requireConsistentAuditSide(audit.sides[0],
+                             geometry::CutIntegrationSide::Negative,
+                             audit.relative_tolerance, texts);
+  requireConsistentAuditSide(audit.sides[1],
+                             geometry::CutIntegrationSide::Positive,
+                             audit.relative_tolerance, texts);
+  if (audit.satisfied != (audit.sides[0].satisfied && audit.sides[1].satisfied)) {
+    throw std::invalid_argument(std::string(texts.verdict_inconsistent));
+  }
+}
+
+const ConservativePhaseRequest* matchingConservativePhaseRequest(
+    std::span<const ConservativePhaseRequest> requests,
+    const LevelSetGeometryDeclaration& interface,
+    std::string_view level_set_field_name,
+    std::size_t& match_count)
+{
+  const auto maintains = [&](const ConservativePhaseRequest& request) {
+    const auto& configuration = *request.configuration;
+    return configuration.transport.conservative_phase.enabled &&
+           configuration.transport.conservative_phase.reconcile_geometry &&
+           configuration.transport.level_set.field_name ==
+               level_set_field_name &&
+           configuration.isovalue == interface.isovalue &&
+           configuration.transport.advection.source ==
+               LevelSetAdvectionSource::MaterialInterfacePhasePair &&
+           configuration.transport.advection.material_interface_marker ==
+               interface.interface_marker;
+  };
+  match_count = static_cast<std::size_t>(
+      std::count_if(requests.begin(), requests.end(), maintains));
+  const auto first = std::find_if(requests.begin(), requests.end(), maintains);
+  return first == requests.end() ? nullptr : &*first;
 }
 
 } // namespace level_set

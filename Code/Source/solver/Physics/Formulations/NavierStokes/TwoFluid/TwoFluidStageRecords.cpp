@@ -239,28 +239,28 @@ void appendTwoFluidDiagnosticState(
 
 void appendTwoFluidPhaseMomentumReconciliation(
     CanonicalWords& tokens,
-    const IncompressibleTwoFluidPhaseMomentumReconciliation& phase)
+    const level_set::PhaseIntegralAuditSide& phase)
 {
     appendCanonicalZeroExtended(tokens, phase.side);
     const std::array<Real, 9> scalars{
-        phase.density,
-        phase.raw_volume,
-        phase.corrected_volume,
-        phase.raw_mass,
-        phase.corrected_mass,
-        phase.momentum_delta_norm,
-        phase.maximum_speed,
-        phase.momentum_scale,
-        phase.momentum_reference_norm};
+        phase.coefficient,
+        phase.raw_measure,
+        phase.corrected_measure,
+        phase.raw_weighted_measure,
+        phase.corrected_weighted_measure,
+        phase.delta_norm,
+        phase.maximum_pointwise_norm,
+        phase.integral_scale,
+        phase.reference_norm};
     for (const auto value : scalars) {
         appendCanonicalReal(
             tokens, value);
     }
     appendCanonicalReal(
-        tokens, phase.allowed_momentum_delta);
-    for (const auto& vector : {phase.raw_momentum,
-                               phase.corrected_momentum,
-                               phase.momentum_delta}) {
+        tokens, phase.allowed_delta);
+    for (const auto& vector : {phase.raw_integral,
+                               phase.corrected_integral,
+                               phase.delta}) {
         for (const auto value : vector) {
             appendCanonicalReal(
                 tokens, value);
@@ -271,7 +271,7 @@ void appendTwoFluidPhaseMomentumReconciliation(
 
 void appendTwoFluidMomentumReconciliation(
     CanonicalWords& tokens,
-    const IncompressibleTwoFluidMomentumReconciliation& record)
+    const level_set::PhaseIntegralAudit& record)
 {
     appendCanonicalZeroExtended(tokens, record.interface_marker);
     appendTwoFluidGeometryRevision(tokens, record.raw_geometry_revision);
@@ -280,12 +280,12 @@ void appendTwoFluidMomentumReconciliation(
     appendCanonicalWord(tokens, record.corrected_algebraic_revision);
     appendCanonicalReal(
         tokens, record.relative_tolerance);
-    appendCanonicalWord(tokens, record.velocity_update_applied ? 1u : 0u);
+    appendCanonicalWord(tokens, record.field_update_applied ? 1u : 0u);
     appendCanonicalWord(tokens, record.satisfied ? 1u : 0u);
     appendTwoFluidPhaseMomentumReconciliation(
-        tokens, record.negative_phase);
+        tokens, record.sides[0]);
     appendTwoFluidPhaseMomentumReconciliation(
-        tokens, record.positive_phase);
+        tokens, record.sides[1]);
 }
 
 void appendTwoFluidAcceptedStagePhaseNumerics(
@@ -475,8 +475,9 @@ struct TwoFluidDiagnosticGroupFamily {
             "shared stage, or required momentum/numerical evidence is missing");
         if (pending.momentum_reconciliation.has_value()) {
             try {
-                validateIncompressibleTwoFluidMomentumReconciliation(
-                    *pending.momentum_reconciliation);
+                level_set::requireConsistentPhaseIntegralAudit(
+                    *pending.momentum_reconciliation,
+                    twoFluidPhaseIntegralAuditTexts);
             } catch (const std::invalid_argument& error) {
                 throw InvalidArgumentException(
                     std::string(
@@ -691,10 +692,10 @@ RecordValues twoFluidInterfaceRecordValues(
             .set("raw_algebraic_revision", reconciliation->raw_algebraic_revision)
             .set("corrected_algebraic_revision", reconciliation->corrected_algebraic_revision)
             .set("momentum_relative_tolerance", reconciliation->relative_tolerance)
-            .set("negative_momentum_delta_norm", reconciliation->negative_phase.momentum_delta_norm)
-            .set("negative_allowed_momentum_delta", reconciliation->negative_phase.allowed_momentum_delta)
-            .set("positive_momentum_delta_norm", reconciliation->positive_phase.momentum_delta_norm)
-            .set("positive_allowed_momentum_delta", reconciliation->positive_phase.allowed_momentum_delta);
+            .set("negative_momentum_delta_norm", reconciliation->sides[0].delta_norm)
+            .set("negative_allowed_momentum_delta", reconciliation->sides[0].allowed_delta)
+            .set("positive_momentum_delta_norm", reconciliation->sides[1].delta_norm)
+            .set("positive_allowed_momentum_delta", reconciliation->sides[1].allowed_delta);
     } else {
         values.setAbsent("corrected_snapshot_revision");
     }
@@ -1162,11 +1163,11 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
 }
 
 void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
-    std::span<const IncompressibleTwoFluidMomentumReconciliation>
+    std::span<const level_set::PhaseIntegralAudit>
         reconciliations)
 {
     const auto collective = activeCollectiveCommunicator(*system_);
-    std::vector<IncompressibleTwoFluidMomentumReconciliation>
+    std::vector<level_set::PhaseIntegralAudit>
         staged;
 
     // The reconciliation words hold no value without cross-rank identity.
@@ -1206,8 +1207,8 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
 
             auto& reconciliation = staged[reconciliation_index++];
             try {
-                validateIncompressibleTwoFluidMomentumReconciliation(
-                    reconciliation);
+                level_set::requireConsistentPhaseIntegralAudit(
+                    reconciliation, twoFluidPhaseIntegralAuditTexts);
             } catch (const std::invalid_argument& error) {
                 throw InvalidArgumentException(
                     std::string(
@@ -1216,8 +1217,8 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
             }
             const auto& raw = pending.state.diagnostics;
             const auto& raw_revision = pending.state.geometry_revision;
-            const auto& negative = reconciliation.negative_phase;
-            const auto& positive = reconciliation.positive_phase;
+            const auto& negative = reconciliation.sides[0];
+            const auto& positive = reconciliation.sides[1];
             const bool raw_revision_matches =
                 reconciliation.raw_geometry_revision.sameSourceState(
                     raw_revision) &&
@@ -1225,16 +1226,16 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
                     raw_revision.snapshot_revision_key;
             const bool negative_matches =
                 negative.side == raw.negative_phase.side &&
-                negative.density == raw.negative_phase.density &&
-                negative.raw_volume == raw.negative_phase.volume &&
-                negative.raw_mass == raw.negative_phase.mass &&
-                negative.raw_momentum == raw.negative_phase.momentum;
+                negative.coefficient == raw.negative_phase.density &&
+                negative.raw_measure == raw.negative_phase.volume &&
+                negative.raw_weighted_measure == raw.negative_phase.mass &&
+                negative.raw_integral == raw.negative_phase.momentum;
             const bool positive_matches =
                 positive.side == raw.positive_phase.side &&
-                positive.density == raw.positive_phase.density &&
-                positive.raw_volume == raw.positive_phase.volume &&
-                positive.raw_mass == raw.positive_phase.mass &&
-                positive.raw_momentum == raw.positive_phase.momentum;
+                positive.coefficient == raw.positive_phase.density &&
+                positive.raw_measure == raw.positive_phase.volume &&
+                positive.raw_weighted_measure == raw.positive_phase.mass &&
+                positive.raw_integral == raw.positive_phase.momentum;
             FE_THROW_IF(
                 !reconciliation.satisfied ||
                     reconciliation.interface_marker !=
@@ -1254,7 +1255,7 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
     requireAgreedRecordWords(collective, kReconciliationWordsTexts, binding_words);
 
     static_assert(std::is_nothrow_move_constructible_v<
-                  IncompressibleTwoFluidMomentumReconciliation>);
+                  level_set::PhaseIntegralAudit>);
     std::size_t reconciliation_index = 0u;
     for (auto& pending : records_.mutablePending()) {
         if (pending.declaration

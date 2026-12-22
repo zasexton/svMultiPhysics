@@ -4471,12 +4471,12 @@ buildCurrentTwoFluidMomentumReconciliations(
             .value("raw_algebraic_revision", record.raw_algebraic_revision)
             .value("corrected_algebraic_revision", record.corrected_algebraic_revision)
             .real("tolerance", record.relative_tolerance)
-            .real("negative_delta_norm", record.negative_phase.momentum_delta_norm)
-            .real("negative_momentum_scale", record.negative_phase.momentum_scale)
-            .real("negative_allowed_delta", record.negative_phase.allowed_momentum_delta)
-            .real("positive_delta_norm", record.positive_phase.momentum_delta_norm)
-            .real("positive_momentum_scale", record.positive_phase.momentum_scale)
-            .real("positive_allowed_delta", record.positive_phase.allowed_momentum_delta)
+            .real("negative_delta_norm", record.sides[0].delta_norm)
+            .real("negative_momentum_scale", record.sides[0].integral_scale)
+            .real("negative_allowed_delta", record.sides[0].allowed_delta)
+            .real("positive_delta_norm", record.sides[1].delta_norm)
+            .real("positive_momentum_scale", record.sides[1].integral_scale)
+            .real("positive_allowed_delta", record.sides[1].allowed_delta)
             .boolean("velocity_update_applied", false)
             .text("status", record.satisfied ? "satisfied" : "rejected"));
   }

@@ -12886,7 +12886,7 @@ struct DistributedTwoFluidStage {
 
     /// The reconciliation of the state against a corrected snapshot
     /// (revision 92) with the same moments.
-    [[nodiscard]] svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidMomentumReconciliation
+    [[nodiscard]] FE::level_set::PhaseIntegralAudit
     reconciliation(std::uint64_t raw_algebraic_revision,
                    std::uint64_t corrected_algebraic_revision) const
     {
@@ -12894,15 +12894,15 @@ struct DistributedTwoFluidStage {
         corrected_state.geometry_revision.source_value_revision = 8u;
         corrected_state.geometry_revision.snapshot_revision_key = 92u;
         corrected_state.diagnostics.snapshot_revision_key = 92u;
-        return svmp::Physics::formulations::navier_stokes::two_fluid::buildIncompressibleTwoFluidMomentumReconciliation(
+        return FE::level_set::auditPhaseIntegral(
             declaration.interface_marker,
-            state.geometry_revision,
-            state.diagnostics,
-            raw_algebraic_revision,
-            corrected_state.geometry_revision,
-            corrected_state.diagnostics,
-            corrected_algebraic_revision,
-            FE::Real{1.0e-10});
+            svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
+                state.geometry_revision, state.diagnostics, raw_algebraic_revision),
+            svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
+                corrected_state.geometry_revision, corrected_state.diagnostics,
+                corrected_algebraic_revision),
+            FE::Real{1.0e-10},
+            svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
     }
 
     MPI_Comm comm;
@@ -13005,16 +13005,15 @@ TEST(FreeSurfaceCutStabilityMPI,
         93u + static_cast<std::uint64_t>(rank);
     rank_divergent_corrected.diagnostics.snapshot_revision_key =
         93u + static_cast<std::uint64_t>(rank);
-    const auto rank_divergent_reconciliation = svmp::Physics::formulations::navier_stokes::two_fluid::buildIncompressibleTwoFluidMomentumReconciliation(
-            declaration.interface_marker,
-            state.geometry_revision,
-            state.diagnostics,
-            /*raw_algebraic_revision=*/43u,
-            rank_divergent_corrected.geometry_revision,
-            rank_divergent_corrected.diagnostics,
-            /*corrected_algebraic_revision=*/63u +
-                static_cast<std::uint64_t>(rank),
-            FE::Real{1.0e-10});
+    const auto rank_divergent_reconciliation = FE::level_set::auditPhaseIntegral(
+        declaration.interface_marker,
+        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
+            state.geometry_revision, state.diagnostics, /*algebraic_revision=*/43u),
+        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
+            rank_divergent_corrected.geometry_revision, rank_divergent_corrected.diagnostics,
+            /*algebraic_revision=*/63u + static_cast<std::uint64_t>(rank)),
+        FE::Real{1.0e-10},
+        svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
     const std::array rank_divergent_reconciliations{
         rank_divergent_reconciliation};
     EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).bindPendingTwoFluidMomentumReconciliations(

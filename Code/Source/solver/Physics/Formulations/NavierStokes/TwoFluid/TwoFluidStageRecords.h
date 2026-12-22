@@ -66,7 +66,7 @@ public:
       std::span<const AcceptedTwoFluidStageDiagnosticState> states);
   /** Bind required post-maintenance momentum records to the pending group. */
   void bindPendingTwoFluidMomentumReconciliations(
-      std::span<const IncompressibleTwoFluidMomentumReconciliation>
+      std::span<const FE::level_set::PhaseIntegralAudit>
           reconciliations);
   /** Bind solver and canonical phase-stability evidence to the pending group. */
   void bindPendingTwoFluidAcceptedStageNumerics(

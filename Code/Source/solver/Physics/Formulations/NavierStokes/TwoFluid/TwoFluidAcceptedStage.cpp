@@ -14,10 +14,13 @@
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
 #include "FE/Interfaces/LevelSetInterfaceDomain.h"
 #include "FE/Interfaces/SnapshotFieldEvaluator.h"
+#include "FE/LevelSet/LevelSetGeometry.h"
 #include "FE/LevelSet/LevelSetOptions.h"
+#include "FE/LevelSet/LevelSetPhaseGeometryReconciliation.h"
 #include "FE/Systems/FESystemHandle.h"
 #include "FE/Systems/SnapshotFieldAccess.h"
 #include "FE/Systems/SystemCollectives.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
 
 #include <algorithm>
@@ -299,28 +302,21 @@ buildCurrentTwoFluidMomentumReconciliations(
       }
       const auto& level_set_name =
           sim.fe_system->fieldRecord(declaration.level_set_field).name;
-      const auto matches = [&](const auto& request) {
-        return request.configuration->transport.conservative_phase.enabled &&
-               request.configuration->transport.conservative_phase.reconcile_geometry &&
-               request.configuration->transport.level_set.field_name == level_set_name &&
-               request.configuration->isovalue == declaration.level_set_isovalue &&
-               request.configuration->transport.advection.source ==
-                   svmp::FE::level_set::LevelSetAdvectionSource::
-                       MaterialInterfacePhasePair &&
-               request.configuration->transport.advection.material_interface_marker ==
-                   declaration.interface_marker;
-      };
-      const auto count = static_cast<std::size_t>(std::count_if(
-          maintenance_requests.begin(),
-          maintenance_requests.end(),
-          matches));
+      std::size_t count = 0u;
+      const auto* request =
+          svmp::FE::level_set::matchingConservativePhaseRequest(
+              maintenance_requests,
+              {.level_set_field = declaration.level_set_field,
+               .domain_id = declaration.geometry_domain_id,
+               .isovalue = declaration.level_set_isovalue,
+               .interface_marker = declaration.interface_marker},
+              level_set_name,
+              count);
       if (count != 1u ||
           pending[index].declaration != declaration) {
         throw std::runtime_error(
             "Two-fluid momentum reconciliation requires exactly one matching conservative material-interface maintenance request.");
       }
-      const auto request = std::find_if(
-          maintenance_requests.begin(), maintenance_requests.end(), matches);
       const auto tolerance =
           request->configuration->transport.conservative_phase.phase_integral_relative_tolerance;
       if (!std::isfinite(tolerance) ||
@@ -357,15 +353,16 @@ buildCurrentTwoFluidMomentumReconciliations(
          ++required) {
       const auto& raw = pending[required_indices[required]];
       const auto& corrected = corrected_states[required];
-      auto reconciliation = buildIncompressibleTwoFluidMomentumReconciliation(
-              raw.declaration.interface_marker,
-              raw.state.geometry_revision,
-              raw.state.diagnostics,
-              raw.stage.state_revision,
-              corrected.geometry_revision,
-              corrected.diagnostics,
-              corrected_algebraic_revision,
-              tolerances[required]);
+      auto reconciliation = svmp::FE::level_set::auditPhaseIntegral(
+          raw.declaration.interface_marker,
+          twoFluidPhaseIntegralState(raw.state.geometry_revision,
+                                     raw.state.diagnostics,
+                                     raw.stage.state_revision),
+          twoFluidPhaseIntegralState(corrected.geometry_revision,
+                                     corrected.diagnostics,
+                                     corrected_algebraic_revision),
+          tolerances[required],
+          twoFluidPhaseIntegralAuditTexts);
       batch.satisfied = batch.satisfied && reconciliation.satisfied;
       batch.records.push_back(std::move(reconciliation));
     }
