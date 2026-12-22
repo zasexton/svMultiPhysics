@@ -873,9 +873,9 @@ TEST(StepParticipants, AttemptStageParticipantArmsOnADeclaredStageOfARowThatObse
                              int order) {
         const auto row = ts::test::issuedRow(scheme, order);
         return ts::AttemptStageContext{.system = &system,
+                                       .run = {.transient_scheme = {.stage_capabilities = row.capabilities,
+                                                                    .stage_record_name = row.record_name}},
                                        .declared = declared,
-                                       .stage_capabilities = row.capabilities,
-                                       .stage_record_name = row.record_name,
                                        .state_size = 4,
                                        .captured_fields = {run.field},
                                        .identity_factor = 512.0,
@@ -953,8 +953,8 @@ TEST(StepParticipants, AttemptStageParticipantAgreesTheAttemptLevelOrRefusesWith
     const auto endpoint_row = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
     auto endpoint_context = participant.context();
     endpoint_context.declared = false;
-    endpoint_context.stage_capabilities = endpoint_row.capabilities;
-    endpoint_context.stage_record_name = endpoint_row.record_name;
+    endpoint_context.run.transient_scheme.stage_capabilities = endpoint_row.capabilities;
+    endpoint_context.run.transient_scheme.stage_record_name = endpoint_row.record_name;
     const ts::AttemptStageParticipant endpoint(endpoint_context);
     EXPECT_EQ(endpoint.agreedAttemptTimeLevel(history, 0, "agreed_level_test"),
               ts::endpointTimeLevel(endpoint_row.capabilities, endpoint_row.record_name, 1, history, 0));
@@ -1123,7 +1123,7 @@ TEST(StepParticipants, AttemptStageStatesAtASampledLevelEvaluateTheOwnStageLast)
         }
     };
     auto starter = ts::test::issuedEndpointLevel(ts::SchemeKind::BDF2, attempt);
-    starter.evaluation_samples = context.integration_source.samples(starter, 0);
+    starter.evaluation_samples = context.run.transient_scheme.integration_source.samples(starter, 0);
     ASSERT_EQ(starter.evaluation_samples.size(), 2u);
     expect_points(starter, {0u, 1u});
     const auto points = ts::attemptStageStatesAtLevel(starter, none, start, end, context);
@@ -1158,7 +1158,7 @@ TEST(StepParticipants, AttemptStageParticipantAttachesTheSamplesItsSourceIssues)
     const auto& participant = *run.participant;
     ASSERT_FALSE(participant.armed()) << "the row certifies no observation";
     const auto row = ts::test::issuedRow(ts::SchemeKind::BDF2);
-    ASSERT_EQ(participant.context().integration_source, row.integration_source);
+    ASSERT_EQ(participant.context().run.transient_scheme.integration_source, row.integration_source);
     for (const int step_index : {0, 1}) {
         SCOPED_TRACE(step_index);
         const auto history = attemptHistory(0.2, 0.1, 0.3, step_index);
@@ -1170,7 +1170,7 @@ TEST(StepParticipants, AttemptStageParticipantAttachesTheSamplesItsSourceIssues)
         EXPECT_TRUE(svmp::FE::systems::operatorStageTimeIdentities(level, 512.0).samples);
     }
     auto context = participant.context();
-    context.integration_source = {};
+    context.run.transient_scheme.integration_source = {};
     const ts::AttemptStageParticipant without_source(context);
     const auto history = attemptHistory(0.2, 0.1, 0.3, 0);
     EXPECT_EQ(without_source.agreedAttemptTimeLevel(history, 0, "agreed_level_test"),

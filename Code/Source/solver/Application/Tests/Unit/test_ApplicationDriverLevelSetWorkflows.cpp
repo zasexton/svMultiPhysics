@@ -114,8 +114,12 @@ svmp::FE::timestepping::AttemptStageContext contactCaptureContext(
 {
   const auto row = svmp::FE::timestepping::test::issuedRow(scheme);
   return svmp::FE::level_set::stageCaptureContext(
-      system, activeFESystemCommunicator(system), true, row.capabilities,
-      row.record_name, row.integration_source,
+      system,
+      {.transient_scheme = {.stage_capabilities = row.capabilities,
+                            .stage_record_name = row.record_name,
+                            .integration_source = row.integration_source},
+       .comm = activeFESystemCommunicator(system)},
+      true,
       svmp::FE::level_set::functionalGroupHistory(system).declarations(),
       system.dofHandler().getNumDofs());
 }
@@ -128,10 +132,9 @@ svmp::FE::timestepping::AttemptStageContext contactStageContext(
     svmp::FE::GlobalIndex state_size)
 {
   return svmp::FE::level_set::stageCaptureContext(
-      *context.sim.fe_system, context.active_comm, declared,
-      context.transient_scheme.stage_capabilities,
-      context.transient_scheme.stage_record_name,
-      context.transient_scheme.integration_source, declarations, state_size);
+      *context.sim.fe_system,
+      svmp::FE::timestepping::candidateStageRun(context), declared,
+      declarations, state_size);
 }
 
 // @p capture as the optional capture of an attempt.
@@ -10652,7 +10655,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto run_row = ts::test::issuedRow(ts::SchemeKind::BDF2);
   const auto capture_context =
       contactCaptureContext(*sim.fe_system, ts::SchemeKind::BDF2);
-  ASSERT_EQ(capture_context.integration_source, run_row.integration_source);
+  ASSERT_EQ(capture_context.run.transient_scheme.integration_source,
+            run_row.integration_source);
   const ts::AttemptStageParticipant contact(capture_context);
   ASSERT_FALSE(contact.armed());
   ts::TimeHistory history;

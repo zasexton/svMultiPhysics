@@ -402,9 +402,9 @@ inline void addFirstOrderOperator(systems::FESystem& system, FieldId field,
 {
     const auto row = issuedRow(scheme);
     context.declared = true;
-    context.stage_capabilities = row.capabilities;
-    context.stage_record_name = row.record_name;
-    context.integration_source = row.integration_source;
+    context.run.transient_scheme.stage_capabilities = row.capabilities;
+    context.run.transient_scheme.stage_record_name = row.record_name;
+    context.run.transient_scheme.integration_source = row.integration_source;
     return context;
 }
 
@@ -438,7 +438,7 @@ struct AttemptStageRun {
     run.system->setup();
     run.participant = std::make_shared<AttemptStageParticipant>(declaredStageContext(AttemptStageContext{
         .system = run.system.get(),
-        .comm = {},
+        .run = {},
         .state_size = run.system->dofHandler().getNumDofs(),
         .captured_fields = {run.field},
         .boundary_fingerprint = [](const assembly::IMeshAccess&) { return std::uint64_t{1u}; },

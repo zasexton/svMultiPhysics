@@ -60,6 +60,21 @@ systems::OperatorStageMeasurementMetadata certifiedStageLevel(const CandidateSta
     return level;
 }
 
+void requireCandidateStageReady(const CandidateStageObservation& observation,
+                                GlobalIndex state_size,
+                                const CandidateStageRun& run,
+                                const CandidateStageReadinessTexts& texts)
+{
+    const bool local_stage_ready =
+        candidateStageIssuedLevelReady(observation, state_size, run.transient_scheme.stage_capabilities);
+    if (systems::collectiveAnyTrue(!local_stage_ready, run.comm)) {
+        if (!local_stage_ready) {
+            throw std::runtime_error(std::string(texts.local));
+        }
+        throw std::runtime_error(std::string(texts.remote));
+    }
+}
+
 std::vector<AttemptStageState> attemptStageStatesAtLevel(const systems::OperatorStageMeasurementMetadata& level,
                                                          const std::optional<AttemptStageSnapshot>& capture,
                                                          std::span<const Real> start, std::span<const Real> end,
@@ -114,17 +129,17 @@ void requireAttemptStageCaptureConsensus(const std::optional<AttemptStageSnapsho
                                          const AttemptStageContext& context)
 {
     const std::uint64_t held = capture.has_value() ? 1u : 0u;
-    systems::requireWordConsensus(std::span<const std::uint64_t>(&held, 1u), context.comm,
+    systems::requireWordConsensus(std::span<const std::uint64_t>(&held, 1u), context.run.comm,
                                   context.texts.capture_presence_differs);
     if (capture.has_value()) {
-        systems::requireFieldSliceSnapshotConsensus(capture->time_level, capture->slices, context.comm,
+        systems::requireFieldSliceSnapshotConsensus(capture->time_level, capture->slices, context.run.comm,
                                                     context.slice_texts);
     }
 }
 
 AttemptStageParticipant::AttemptStageParticipant(AttemptStageContext context)
     : context_(std::move(context)),
-      armed_(context_.declared && context_.stage_capabilities.observation_available)
+      armed_(context_.declared && context_.run.transient_scheme.stage_capabilities.observation_available)
 {
 }
 
@@ -149,7 +164,8 @@ void AttemptStageParticipant::onCandidateStage(const CandidateStageObservation& 
         // each other.
         const auto& level = observation.time_level;
         const auto identities = systems::operatorStageTimeIdentities(level, context_.identity_factor);
-        if (!candidateStageIssuedLevelReady(observation, context_.state_size, context_.stage_capabilities) ||
+        if (!candidateStageIssuedLevelReady(observation, context_.state_size,
+                                            context_.run.transient_scheme.stage_capabilities) ||
             !identities.shape || !identities.finite_times || !identities.positive_step) {
             throw std::invalid_argument(std::string(texts.incomplete_level));
         }
@@ -176,14 +192,14 @@ void AttemptStageParticipant::onCandidateStage(const CandidateStageObservation& 
     } catch (...) {
         local_capture_failure = std::current_exception();
     }
-    systems::requireCollectivePhasePreparation(local_capture_failure, context_.comm, texts.capture_phase);
+    systems::requireCollectivePhasePreparation(local_capture_failure, context_.run.comm, texts.capture_phase);
     if (!captured.has_value()) {
         throw std::logic_error(std::string(texts.unavailable));
     }
     captured->slices = systems::captureFieldSlicesCollectively(*context_.system, context_.captured_fields,
-                                                               *observation.state_vector, context_.comm,
+                                                               *observation.state_vector, context_.run.comm,
                                                                context_.slice_texts);
-    systems::requireFieldSliceSnapshotConsensus(captured->time_level, captured->slices, context_.comm,
+    systems::requireFieldSliceSnapshotConsensus(captured->time_level, captured->slices, context_.run.comm,
                                                 context_.slice_texts);
     std::exception_ptr local_storage_failure;
     try {
@@ -191,7 +207,7 @@ void AttemptStageParticipant::onCandidateStage(const CandidateStageObservation& 
     } catch (...) {
         local_storage_failure = std::current_exception();
     }
-    systems::requireCollectivePhasePreparation(local_storage_failure, context_.comm, texts.storage_phase);
+    systems::requireCollectivePhasePreparation(local_storage_failure, context_.run.comm, texts.storage_phase);
 }
 
 void AttemptStageParticipant::beginAttempt(const TimeHistory& history)
@@ -218,7 +234,7 @@ void AttemptStageParticipant::requireCaptureConsumed() const
 void AttemptStageParticipant::requireNoPendingCapture(std::string_view text) const
 {
     const auto [minimum_pending, maximum_pending] =
-        systems::collectiveMinMaxUint64(pending_.has_value() ? 1u : 0u, context_.comm);
+        systems::collectiveMinMaxUint64(pending_.has_value() ? 1u : 0u, context_.run.comm);
     if (minimum_pending != maximum_pending || maximum_pending != 0u) {
         throw std::logic_error(std::string(text));
     }
@@ -286,22 +302,23 @@ systems::OperatorStageMeasurementMetadata AttemptStageParticipant::agreedAttempt
             throw std::logic_error(std::string(texts.stale_provenance));
         }
         resolved = attemptTimeLevel(
-            context_.stage_capabilities,
-            context_.stage_record_name,
+            context_.run.transient_scheme.stage_capabilities,
+            context_.run.transient_scheme.stage_record_name,
             context_.system->temporalOrder(),
             history,
             attempt);
         // The evaluation samples the integrator issues for the level.
-        resolved->evaluation_samples = context_.integration_source.samples(*resolved, history.stepIndex());
+        resolved->evaluation_samples =
+            context_.run.transient_scheme.integration_source.samples(*resolved, history.stepIndex());
     } catch (...) {
         local_failure = std::current_exception();
     }
-    systems::requireCollectivePhasePreparation(local_failure, context_.comm, phase);
+    systems::requireCollectivePhasePreparation(local_failure, context_.run.comm, phase);
     if (!resolved.has_value()) {
         throw std::logic_error(std::string(texts.level_unavailable));
     }
     systems::requireTimeLevelValueConsensus(
-        *resolved, {}, context_.comm,
+        *resolved, {}, context_.run.comm,
         {.words = texts.level_differs, .clock = texts.level_differs, .parameters = texts.level_differs});
     return *resolved;
 }

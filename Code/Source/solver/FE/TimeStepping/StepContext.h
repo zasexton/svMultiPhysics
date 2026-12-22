@@ -20,7 +20,9 @@
  * decides by what the run's integrator certifies about its attempts
  * (transient_scheme.stage_capabilities) and by what it issues for each
  * attempt (transient_scheme.integration_source), never by the scheme.
- * A service becomes an FE call once FE provides it.
+ * A service becomes an FE call once FE provides it.  candidateStageRun and
+ * candidateStageContext give the mesh-free form a candidate-stage participant
+ * takes (StepParticipants.h).
  */
 
 #include "Backends/Interfaces/BackendFactory.h"
@@ -29,6 +31,7 @@
 #include "Systems/OperatorStageMetadata.h"
 #include "Systems/TransientSystem.h"
 #include "TimeStepping/StepIntegration.h"
+#include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
 
@@ -80,26 +83,11 @@ struct RunComponents {
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 struct StepContext {
-    /// The run's transient time integration, as its participants see it.
-    struct TransientScheme {
-        /// The host's name of the integrator (a configuration word).
-        std::string_view canonical_name{};
-        /// What the run's integrator certifies about every attempt
-        /// (operatorStageCapabilities of the run's options and the system's
-        /// temporal order).
-        systems::OperatorStageCapabilities stage_capabilities{};
-        /// The record name of the levels it issues
-        /// (operatorStageRecordName of the run's options).
-        std::string_view stage_record_name{};
-        /// What it issues for each attempt (stepIntegrationSource of the
-        /// run's options; a default source issues nothing).
-        StepIntegrationSource integration_source{};
-    };
-
     /// The run's FE system, solution history and backend factory.
     RunComponents sim;
     /// The transient system the time loop solves.
     systems::TransientSystem& transient;
+    /// The run's transient time integration, as its participants see it.
     TransientScheme transient_scheme{};
     /// The active FE communicator of the run.
     svmp::MeshComm active_comm{};
@@ -117,6 +105,27 @@ struct StepContext {
     std::function<std::optional<std::uint64_t>()>
         current_velocity_extension_revision{};
 };
+
+/// What a candidate-stage participant reads of the run of @p context apart
+/// from its FE system.
+[[nodiscard]] inline CandidateStageRun candidateStageRun(const StepContext& context)
+{
+    return {.transient_scheme = context.transient_scheme,
+            .comm = systems::CollectiveCommunicator(context.active_comm)};
+}
+
+/// The candidate-stage context of the run of @p context: its FE system,
+/// candidateStageRun(@p context), and the run's fingerprint bound to its
+/// active communicator.
+[[nodiscard]] inline CandidateStageContext candidateStageContext(const StepContext& context)
+{
+    return {.system = context.sim.fe_system.get(),
+            .run = candidateStageRun(context),
+            .state_fingerprint = [fingerprint = context.collectiveMeshBoundaryStateFingerprint,
+                                  comm = context.active_comm](const backends::GenericVector& state) {
+                return fingerprint(state, comm);
+            }};
+}
 #endif
 
 } // namespace timestepping

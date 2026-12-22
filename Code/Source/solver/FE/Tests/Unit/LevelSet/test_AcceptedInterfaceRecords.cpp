@@ -1215,14 +1215,14 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
 
     RecordedSystem r;
     const systems::CollectiveCommunicator serial{};
-    const systems::OperatorStageCapabilities row{};
-    const auto context = stageCaptureContext(*r.s.system, serial, true, row, "row", {}, r.history.declarations(), 3);
+    const timestepping::CandidateStageRun run{.transient_scheme = {.stage_record_name = "row"}, .comm = serial};
+    const auto context = stageCaptureContext(*r.s.system, run, true, r.history.declarations(), 3);
     EXPECT_EQ(context.captured_fields, (std::vector<FieldId>{r.s.phi, r.s.w}));
     EXPECT_EQ(context.boundary_fingerprint(*r.s.mesh), interfaceStageBoundaryFingerprint(*r.s.mesh, r.history.declarations(), data));
     EXPECT_EQ(context.identity_factor, 512.0);
     EXPECT_EQ(context.texts.missing_capture, "missing capture");
     EXPECT_EQ(context.slice_texts.state_layout, std::string_view("state layout"));
-    EXPECT_EQ(context.stage_record_name, "row");
+    EXPECT_EQ(context.run.transient_scheme.stage_record_name, "row");
     EXPECT_EQ(context.state_size, 3);
 
     const std::vector<Real> endpoint{1.0, -2.0, 0.5};
@@ -1258,8 +1258,8 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
     GroupSystem plain;
     EXPECT_NO_THROW(functionalGroupHistory(*plain.system).bindPendingStagesToEndpoint(endpoint, 11u, serial));
     EXPECT_THROW(functionalGroupHistory(*plain.system).stagePendingStages({}, {}, serial), std::invalid_argument);
-    EXPECT_THROW((void)stageCaptureContext(*plain.system, serial, true, row, "row", {}, {}, 3), std::invalid_argument);
-    const auto undeclared = stageCaptureContext(*plain.system, serial, false, row, "row", {}, {}, 3);
+    EXPECT_THROW((void)stageCaptureContext(*plain.system, run, true, {}, 3), std::invalid_argument);
+    const auto undeclared = stageCaptureContext(*plain.system, run, false, {}, 3);
     EXPECT_TRUE(undeclared.captured_fields.empty());
     EXPECT_FALSE(undeclared.declared);
 }

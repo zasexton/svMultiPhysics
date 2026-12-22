@@ -35,14 +35,6 @@
 namespace svmp {
 namespace FE {
 
-namespace backends {
-class GenericVector;
-} // namespace backends
-
-namespace systems {
-class FESystem;
-} // namespace systems
-
 namespace timestepping {
 
 /// Throws when operator-stage measurements are declared
@@ -53,30 +45,19 @@ void requireMeshNormalStageSchemeCoverage(
     std::string_view scheme_name,
     int temporal_order);
 
-/// What the participant reads of the run.
-struct MeshNormalStageContext {
-    /// The FE system whose measurements the participant stages.
-    systems::FESystem* system{nullptr};
-    /// What the run's integrator certifies about every attempt
-    /// (operatorStageCapabilities of the time-loop options and the system's
-    /// temporal order, StepIntegration.h).
-    systems::OperatorStageCapabilities stage_capabilities{};
-    /// The name of the selected scheme, for the coverage error.
-    std::string_view scheme_name{};
-    /// The active FE communicator of the run.
-    systems::CollectiveCommunicator comm{};
-    /// Communicator-wide fingerprint of the content of a distributed FE
-    /// vector (collective over comm): the state and rate revisions of the
-    /// stage metadata.
-    std::function<std::uint64_t(const backends::GenericVector&)> state_fingerprint{};
-};
-
+/**
+ * The participant reads of the run its candidate-stage context: the FE system
+ * whose measurements it stages, what the run's integrator certifies about
+ * every attempt and the integrator's configuration word (for the coverage
+ * error), the active FE communicator, and the fingerprint of the stage
+ * metadata's state and rate revisions.
+ */
 class MeshNormalStageParticipant : public IStepParticipant {
 public:
     /// Checks the declarations and scheme support on the active FE
     /// communicator (collective); throws when they differ across ranks or
     /// the scheme is unsupported.
-    explicit MeshNormalStageParticipant(const MeshNormalStageContext& context);
+    explicit MeshNormalStageParticipant(const CandidateStageContext& context);
 
     /// CandidateStage when there are measurements to evaluate.
     [[nodiscard]] StepHook hooks() const noexcept override;
@@ -94,7 +75,7 @@ public:
     GlobalIndex fitted_ale_operator_stage_state_size{0};
 
 private:
-    MeshNormalStageContext context_;
+    CandidateStageContext context_;
 };
 
 } // namespace timestepping

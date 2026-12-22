@@ -64,6 +64,14 @@ namespace assembly {
 class IMeshAccess;
 } // namespace assembly
 
+namespace backends {
+class GenericVector;
+} // namespace backends
+
+namespace systems {
+class FESystem;
+} // namespace systems
+
 namespace timestepping {
 
 class TimeHistory;
@@ -200,6 +208,62 @@ public:
 certifiedStageLevel(const CandidateStageObservation& observation, std::uint64_t state_revision,
                     std::uint64_t rate_revision);
 
+/// The run's transient time integration, as its participants see it.
+struct TransientScheme {
+    /// The host's name of the integrator (a configuration word), for composed
+    /// texts only: no service decides by it.
+    std::string_view canonical_name{};
+    /// What the run's integrator certifies about every attempt
+    /// (operatorStageCapabilities of the run's options and the system's
+    /// temporal order).
+    systems::OperatorStageCapabilities stage_capabilities{};
+    /// The record name of the levels it issues
+    /// (operatorStageRecordName of the run's options).
+    std::string_view stage_record_name{};
+    /// What it issues for each attempt (stepIntegrationSource of the
+    /// run's options; a default source issues nothing).
+    StepIntegrationSource integration_source{};
+};
+
+/// What every candidate-stage participant reads of the run apart from the FE
+/// system: the run's transient time integration, as its participants see it,
+/// and the active FE communicator.
+struct CandidateStageRun {
+    TransientScheme transient_scheme{};
+    systems::CollectiveCommunicator comm{};
+};
+
+/// What a candidate-stage participant that stages records into the FE system
+/// reads of the run: the system, the run part and the communicator-wide
+/// fingerprint of the content of a distributed FE vector (collective over
+/// run.comm).
+struct CandidateStageContext {
+    systems::FESystem* system{nullptr};
+    CandidateStageRun run{};
+    std::function<std::uint64_t(const backends::GenericVector&)> state_fingerprint{};
+};
+
+/// The two refusals of requireCandidateStageReady: data of the caller.
+struct CandidateStageReadinessTexts {
+    std::string_view local{};   ///< this rank's observation is not ready
+    std::string_view remote{};  ///< another rank's observation is not ready
+};
+
+/**
+ * @brief Requires on every rank of @p run that @p observation carries a level
+ *        the run's integrator issued in the shape its row certifies
+ *        (candidateStageIssuedLevelReady with @p state_size and
+ *        run.transient_scheme.stage_capabilities); collective over run.comm.
+ *
+ * A rank whose observation is not ready throws
+ * std::runtime_error(texts.local), every other rank
+ * std::runtime_error(texts.remote).
+ */
+void requireCandidateStageReady(const CandidateStageObservation& observation,
+                                GlobalIndex state_size,
+                                const CandidateStageRun& run,
+                                const CandidateStageReadinessTexts& texts);
+
 /**
  * @brief The snapshot of one solve attempt's operator stage, taken from its
  *        candidate-stage observation: the time level the integrator issued
@@ -275,19 +339,14 @@ struct AttemptStageTexts {
 struct AttemptStageContext {
     /// The FE system whose state is captured.
     const systems::FESystem* system{nullptr};
-    /// The active FE communicator of the run.
-    systems::CollectiveCommunicator comm{};
+    /// The run's transient time integration (what its integrator certifies
+    /// about every attempt, the record name of the levels it issues and what
+    /// it issues for each attempt: the evaluation samples
+    /// agreedAttemptTimeLevel attaches to the level) and the active FE
+    /// communicator.
+    CandidateStageRun run{};
     /// Whether the run declares a stage whose operator stage is captured.
     bool declared{false};
-    /// What the run's integrator certifies about every attempt
-    /// (operatorStageCapabilities of the run's options and the system's
-    /// temporal order) and the record name of the levels it issues.
-    systems::OperatorStageCapabilities stage_capabilities{};
-    std::string_view stage_record_name{};
-    /// What the run's integrator issues for each attempt
-    /// (stepIntegrationSource of the run's options): the evaluation samples
-    /// agreedAttemptTimeLevel attaches to the level.
-    StepIntegrationSource integration_source{};
     /// The size of the state and rate vectors of a ready observation.
     GlobalIndex state_size{0};
     /// The fields whose slices are captured (captureFieldSlicesCollectively).
@@ -354,7 +413,7 @@ struct AttemptStageState {
 
 /**
  * @brief Every rank holds a capture or none, and the same one (collective
- *        over context.comm).
+ *        over context.run.comm).
  *
  * systems::requireWordConsensus of the one word "a capture is held"
  * (context.texts.capture_presence_differs, std::runtime_error); then, with a
@@ -453,8 +512,8 @@ public:
      * (captureProvenanceMatches; std::logic_error(texts.stale_provenance)),
      * then attemptTimeLevel with the context's capability row and record
      * name and the system's temporal order, and the evaluation samples
-     * context.integration_source issues for the level at
-     * history.stepIndex() attached to it.  Then
+     * context.run.transient_scheme.integration_source issues for the level
+     * at history.stepIndex() attached to it.  Then
      * std::logic_error(texts.level_unavailable) if no level resulted, and
      * systems::requireTimeLevelValueConsensus of the level with
      * texts.level_differs for each part.

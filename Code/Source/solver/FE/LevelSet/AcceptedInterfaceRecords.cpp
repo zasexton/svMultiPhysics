@@ -1858,10 +1858,7 @@ std::uint64_t interfaceStageBoundaryFingerprint(const assembly::IMeshAccess& mes
 }
 
 timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& system,
-                                                      const systems::CollectiveCommunicator& comm, bool declared,
-                                                      const systems::OperatorStageCapabilities& stage_capabilities,
-                                                      std::string_view stage_record_name,
-                                                      const timestepping::StepIntegrationSource& integration_source,
+                                                      const timestepping::CandidateStageRun& run, bool declared,
                                                       std::span<const FunctionalGroupDeclaration> declarations,
                                                       GlobalIndex state_size)
 {
@@ -1874,11 +1871,8 @@ timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& s
     const InterfaceStageCaptureData data = owner_data ? store->texts->stage_capture : InterfaceStageCaptureData{};
     return timestepping::AttemptStageContext{
         .system = &system,
-        .comm = comm,
+        .run = run,
         .declared = declared,
-        .stage_capabilities = stage_capabilities,
-        .stage_record_name = stage_record_name,
-        .integration_source = integration_source,
         .state_size = state_size,
         .captured_fields = interfaceStageCapturedFields(declarations),
         .boundary_fingerprint =

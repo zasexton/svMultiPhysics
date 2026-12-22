@@ -308,9 +308,10 @@ def test_wp8_production_source_contract_is_fail_closed(tmp_path):
             "contact_stage.attemptTimeLevel(",
         ),
         "nominal-context-capabilities": (
-            "free_surface_step_context.transient_scheme.stage_capabilities,",
-            "svmp::FE::timestepping::operatorStageCapabilities("
-            "svmp::FE::timestepping::TimeLoopOptions{}),",
+            "svmp::FE::timestepping::candidateStageRun(free_surface_step_context),",
+            "svmp::FE::timestepping::CandidateStageRun{.transient_scheme = "
+            "{.stage_capabilities = svmp::FE::timestepping::operatorStageCapabilities("
+            "svmp::FE::timestepping::TimeLoopOptions{})}},",
         ),
         "unsupported-scheme-diagnostic": (
             "currently supports backward Euler, BDF2, VSVO BDF, and "
@@ -471,7 +472,7 @@ def test_wp8_production_source_contract_is_fail_closed(tmp_path):
         )
     )
     collective_source = collective_path.read_text(encoding="utf-8")
-    anchor = "            context_.stage_capabilities,\n"
+    anchor = "            context_.run.transient_scheme.stage_capabilities,\n"
     participant_mutations = {
         "nominal-stage": (
             anchor,

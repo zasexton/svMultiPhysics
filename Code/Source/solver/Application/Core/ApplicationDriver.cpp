@@ -7918,22 +7918,16 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                 *sim.fe_system, level_set_advection_velocity);
           },
   };
+  // The candidate-stage context of the run (FE/TimeStepping/StepParticipants.h),
+  // the mesh-free form of the step context its candidate-stage participants take.
+  const auto candidate_stage_context =
+      svmp::FE::timestepping::candidateStageContext(free_surface_step_context);
   // Fitted-ALE operator-stage measurements: FE mesh-normal stage participant
   // (FE/TimeStepping/MeshNormalStageParticipant.h) on the run's FE system,
   // time-integration selection and active FE communicator.
   const auto fitted_ale_stage_participant =
       std::make_shared<svmp::FE::timestepping::MeshNormalStageParticipant>(
-          svmp::FE::timestepping::MeshNormalStageContext{
-              .system = sim.fe_system.get(),
-              .stage_capabilities = stage_capabilities,
-              .scheme_name = transient_scheme.canonical_name,
-              .comm = feCollectiveCommunicator(velocity_extension_artifact_comm),
-              .state_fingerprint =
-                  [comm = velocity_extension_artifact_comm](
-                      const svmp::FE::backends::GenericVector& state) {
-                    return collectiveMeshBoundaryStateFingerprint(state, comm);
-                  },
-          });
+          candidate_stage_context);
   auto& fitted_ale_stage = *fitted_ale_stage_participant;
   const bool& evaluate_fitted_ale_operator_stage =
       fitted_ale_stage.evaluate_fitted_ale_operator_stage;
@@ -7975,11 +7969,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       std::make_shared<svmp::FE::timestepping::AttemptStageParticipant>(
           svmp::FE::level_set::stageCaptureContext(
               *sim.fe_system,
-              free_surface_step_context.active_comm,
+              svmp::FE::timestepping::candidateStageRun(free_surface_step_context),
               has_dynamic_contact_stage,
-              free_surface_step_context.transient_scheme.stage_capabilities,
-              free_surface_step_context.transient_scheme.stage_record_name,
-              free_surface_step_context.transient_scheme.integration_source,
               free_surface_declarations,
               fitted_ale_operator_stage_state_size));
   auto& contact_stage = *contact_stage_participant;

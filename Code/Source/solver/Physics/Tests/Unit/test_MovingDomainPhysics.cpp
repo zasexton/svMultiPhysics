@@ -13675,19 +13675,19 @@ TEST(MovingDomainPhysics, CoupledFittedFreeSurfaceALEAndHarmonicMeshMotionSetup)
     for (const auto scheme : {FE::timestepping::SchemeKind::BackwardEuler,
                               FE::timestepping::SchemeKind::DG0,
                               FE::timestepping::SchemeKind::GeneralizedAlpha}) {
-        FE::timestepping::MeshNormalStageContext context;
+        FE::timestepping::CandidateStageContext context;
         context.system = &system;
-        context.stage_capabilities = FE::timestepping::test::issuedRow(scheme).capabilities;
+        context.run.transient_scheme.stage_capabilities = FE::timestepping::test::issuedRow(scheme).capabilities;
         const FE::timestepping::MeshNormalStageParticipant participant(context);
         EXPECT_TRUE(participant.evaluate_fitted_ale_operator_stage);
         EXPECT_EQ(participant.hooks(), FE::timestepping::StepHook::CandidateStage);
     }
     for (const auto scheme : {FE::timestepping::SchemeKind::BDF2,
                               FE::timestepping::SchemeKind::ThetaMethod}) {
-        FE::timestepping::MeshNormalStageContext context;
+        FE::timestepping::CandidateStageContext context;
         context.system = &system;
-        context.stage_capabilities = FE::timestepping::test::issuedRow(scheme).capabilities;
-        context.scheme_name = "unobserved";
+        context.run.transient_scheme.stage_capabilities = FE::timestepping::test::issuedRow(scheme).capabilities;
+        context.run.transient_scheme.canonical_name = "unobserved";
         try {
             const FE::timestepping::MeshNormalStageParticipant participant(context);
             static_cast<void>(participant);

@@ -6296,18 +6296,9 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       .current_velocity_extension_revision =
           [] { return std::optional<std::uint64_t>{}; },
   };
-  const auto fitted_ale = std::make_shared<ts::MeshNormalStageParticipant>(
-      ts::MeshNormalStageContext{
-          .system = sim.fe_system.get(),
-          .stage_capabilities = run_row.capabilities,
-          .scheme_name = "backward_euler",
-          .comm = feCollectiveCommunicator(active_comm),
-          .state_fingerprint =
-              [comm = active_comm](
-                  const svmp::FE::backends::GenericVector& state) {
-                return collectiveMeshBoundaryStateFingerprint(state, comm);
-              },
-      });
+  const auto candidate_stage_context = ts::candidateStageContext(context);
+  const auto fitted_ale =
+      std::make_shared<ts::MeshNormalStageParticipant>(candidate_stage_context);
   const auto two_fluid = std::make_shared<
       svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidStageParticipant>(
       context);
@@ -6316,11 +6307,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       context);
   const auto contact = std::make_shared<svmp::FE::timestepping::AttemptStageParticipant>(
       svmp::FE::level_set::stageCaptureContext(
-          *context.sim.fe_system, context.active_comm,
+          *context.sim.fe_system, ts::candidateStageRun(context),
           energy->has_dynamic_contact_stage,
-          context.transient_scheme.stage_capabilities,
-          context.transient_scheme.stage_record_name,
-          context.transient_scheme.integration_source,
           energy->free_surface_declarations,
           fitted_ale->fitted_ale_operator_stage_state_size));
   EXPECT_EQ(contact->hooks(), ts::StepHook::None);

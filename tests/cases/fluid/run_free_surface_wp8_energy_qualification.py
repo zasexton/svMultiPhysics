@@ -907,8 +907,9 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
     )
     # Both contact-stage sites resolve through the agreed resolver of the
     # contact stage's attempt-stage participant, which applies the resolver
-    # above with the capability row and record name of its context; the
-    # driver fills them from the run's actual integrator.
+    # above with the capability row and record name of its context's run
+    # part; the driver builds that run part from the run's step context, the
+    # run's actual integrator.
     _, collective_resolver = _isolate_production_definition(
         COLLECTIVE_CONTACT_STAGE_TIME_LEVEL_RESOLVER,
         "agreedAttemptTimeLevel",
@@ -918,8 +919,8 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
         collective_resolver,
         (
             "attemptTimeLevel(",
-            "context_.stage_capabilities,",
-            "context_.stage_record_name,",
+            "transient_scheme.stage_capabilities,",
+            "transient_scheme.stage_record_name,",
         ),
         "collective resolution of the actual scheme's contact stage",
     )
@@ -927,8 +928,7 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
         transient,
         (
             "svmp::FE::level_set::stageCaptureContext(",
-            "free_surface_step_context.transient_scheme.stage_capabilities,",
-            "free_surface_step_context.transient_scheme.stage_record_name,",
+            "svmp::FE::timestepping::candidateStageRun(free_surface_step_context),",
         ),
         "contact-stage capture context from the actual scheme",
     )

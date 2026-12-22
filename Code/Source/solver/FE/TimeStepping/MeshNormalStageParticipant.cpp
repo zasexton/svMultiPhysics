@@ -43,7 +43,7 @@ void requireMeshNormalStageSchemeCoverage(
 }
 
 MeshNormalStageParticipant::MeshNormalStageParticipant(
-    const MeshNormalStageContext& context)
+    const CandidateStageContext& context)
     : context_(context)
 {
   const auto fitted_ale_operator_stage_declarations =
@@ -54,7 +54,7 @@ MeshNormalStageParticipant::MeshNormalStageParticipant(
       systems::collectiveMinMaxUint64(
           static_cast<std::uint64_t>(
               fitted_ale_operator_stage_declarations.size()),
-          context_.comm);
+          context_.run.comm);
   if (minimum_fitted_ale_measurement_count !=
       maximum_fitted_ale_measurement_count) {
     throw std::runtime_error(
@@ -63,12 +63,12 @@ MeshNormalStageParticipant::MeshNormalStageParticipant(
         "communicator.");
   }
   const bool local_fitted_ale_operator_stage_scheme_supported =
-      context_.stage_capabilities.observation_available;
+      context_.run.transient_scheme.stage_capabilities.observation_available;
   const auto [minimum_fitted_ale_scheme_supported,
               maximum_fitted_ale_scheme_supported] =
       systems::collectiveMinMaxUint64(
           local_fitted_ale_operator_stage_scheme_supported ? 1u : 0u,
-          context_.comm);
+          context_.run.comm);
   if (minimum_fitted_ale_scheme_supported !=
       maximum_fitted_ale_scheme_supported) {
     throw std::runtime_error(
@@ -86,7 +86,7 @@ MeshNormalStageParticipant::MeshNormalStageParticipant(
   requireMeshNormalStageSchemeCoverage(
       maximum_fitted_ale_measurement_count,
       fitted_ale_operator_stage_scheme_supported,
-      context_.scheme_name,
+      context_.run.transient_scheme.canonical_name,
       context_.system->temporalOrder());
 }
 
@@ -100,22 +100,17 @@ void MeshNormalStageParticipant::onCandidateStage(
     const CandidateStageObservation& observation)
 {
   const auto& level = observation.time_level;
-  const bool local_stage_ready = candidateStageIssuedLevelReady(
-      observation, fitted_ale_operator_stage_state_size,
-      context_.stage_capabilities);
-  if (systems::collectiveAnyTrue(!local_stage_ready, context_.comm)) {
-    if (!local_stage_ready) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Fitted-ALE operator-stage "
-          "measurement requires matching temporal-order-one stage "
-          "state/rate vectors, scheme coordinates, and a complete "
-          "rank-local mesh revision stamp.");
-    }
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Another active FE "
-        "communicator rank rejected fitted-ALE operator-stage "
-        "measurement readiness.");
-  }
+  requireCandidateStageReady(
+      observation, fitted_ale_operator_stage_state_size, context_.run,
+      {.local =
+           "[svMultiPhysics::Application] Fitted-ALE operator-stage "
+           "measurement requires matching temporal-order-one stage "
+           "state/rate vectors, scheme coordinates, and a complete "
+           "rank-local mesh revision stamp.",
+       .remote =
+           "[svMultiPhysics::Application] Another active FE "
+           "communicator rank rejected fitted-ALE operator-stage "
+           "measurement readiness."});
 
   const auto stage_state_revision =
       context_.state_fingerprint(*observation.state_vector);
@@ -144,7 +139,7 @@ void MeshNormalStageParticipant::onCandidateStage(
     local_stage_construction_failure = std::current_exception();
   }
   if (systems::collectiveAnyTrue(
-          local_stage_construction_failure != nullptr, context_.comm)) {
+          local_stage_construction_failure != nullptr, context_.run.comm)) {
     if (local_stage_construction_failure != nullptr) {
       std::rethrow_exception(local_stage_construction_failure);
     }

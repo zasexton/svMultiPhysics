@@ -41,7 +41,7 @@ using svmp::FE::systems::FESystem;
 using svmp::FE::systems::FieldSpec;
 using svmp::FE::systems::MeshNormalConstraintStageMeasurementStore;
 using svmp::FE::systems::meshNormalConstraintStageMeasurements;
-using svmp::FE::timestepping::MeshNormalStageContext;
+using svmp::FE::timestepping::CandidateStageContext;
 using svmp::FE::timestepping::MeshNormalStageParticipant;
 using svmp::FE::timestepping::SchemeKind;
 using svmp::FE::timestepping::StepHook;
@@ -425,10 +425,11 @@ TEST(MeshNormalConstraintStageMeasurements, SchemeCoverageRequiresASupportedSche
 TEST(MeshNormalConstraintStageMeasurements, ParticipantWithoutMeasurementsHasNoHooks)
 {
     TwoVectorFields f;
-    MeshNormalStageContext context;
+    CandidateStageContext context;
     context.system = &f.system;
-    context.stage_capabilities = svmp::FE::timestepping::test::issuedRow(SchemeKind::BackwardEuler).capabilities;
-    context.scheme_name = "BackwardEuler";
+    context.run.transient_scheme.stage_capabilities =
+        svmp::FE::timestepping::test::issuedRow(SchemeKind::BackwardEuler).capabilities;
+    context.run.transient_scheme.canonical_name = "BackwardEuler";
     int fingerprints = 0;
     context.state_fingerprint = [&](const svmp::FE::backends::GenericVector&) {
         ++fingerprints;
@@ -443,8 +444,9 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantWithoutMeasurementsHasNoH
     EXPECT_EQ(fingerprints, 0);
 
     // Without measurements an unsupported scheme is not an error.
-    context.stage_capabilities = svmp::FE::timestepping::test::issuedRow(SchemeKind::BDF2).capabilities;
-    context.scheme_name = "BDF2";
+    context.run.transient_scheme.stage_capabilities =
+        svmp::FE::timestepping::test::issuedRow(SchemeKind::BDF2).capabilities;
+    context.run.transient_scheme.canonical_name = "BDF2";
     MeshNormalStageParticipant bdf2(context);
     EXPECT_EQ(bdf2.hooks(), StepHook::None);
 }
@@ -719,9 +721,9 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantStagesOnlyTheLevelOfTheRu
     const auto rate = factory->createVector(size);
     const std::vector<FieldId> fields{f.velocity, f.displacement};
     const auto stage = [&](SchemeKind run, const ts::CandidateStageObservation& observation) -> std::string {
-        MeshNormalStageContext context;
+        CandidateStageContext context;
         context.system = &f.system;
-        context.stage_capabilities = ts::test::issuedRow(run).capabilities;
+        context.run.transient_scheme.stage_capabilities = ts::test::issuedRow(run).capabilities;
         context.state_fingerprint = [&](const svmp::FE::backends::GenericVector& vector) {
             return &vector == state.get() ? std::uint64_t{0x5151u} : std::uint64_t{0x5252u};
         };

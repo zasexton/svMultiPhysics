@@ -85,7 +85,7 @@ struct StepIntegration {
 
 /**
  * @brief What the integrator of a run issues for each of its attempts, as one value that a participant holds
- *        (StepContext::TransientScheme::integration_source)
+ *        (TransientScheme::integration_source)
  *
  * Built only by stepIntegrationSource from the run's options; a default-constructed source issues nothing.
  *

@@ -1071,10 +1071,10 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
  * @brief The context of the attempt-stage participant that captures the
  *        operator stage of the groups with a boundary evaluated at a stage.
  *
- * The run's FE system @p system and active communicator @p comm, @p declared
- * (the run declares such a group on every rank), the capability row, record
- * name and integration source of the run's integrator (the step context's
- * transient_scheme), @p state_size, the captured fields
+ * The run's FE system @p system, its transient time integration (the
+ * capability row, record name and integration source of the run's
+ * integrator) and active communicator @p run, @p declared (the run declares
+ * such a group on every rank), @p state_size, the captured fields
  * (interfaceStageCapturedFields), the boundary fingerprint
  * (interfaceStageBoundaryFingerprint over @p declarations, which must outlive
  * the context), and the factor and texts of the owner's capture data
@@ -1084,11 +1084,8 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
  */
 [[nodiscard]] timestepping::AttemptStageContext stageCaptureContext(
     const systems::FESystem& system,
-    const systems::CollectiveCommunicator& comm,
+    const timestepping::CandidateStageRun& run,
     bool declared,
-    const systems::OperatorStageCapabilities& stage_capabilities,
-    std::string_view stage_record_name,
-    const timestepping::StepIntegrationSource& integration_source,
     std::span<const FunctionalGroupDeclaration> declarations,
     GlobalIndex state_size);
 
