@@ -34,7 +34,16 @@
  * catalogue's checks read it.
  *
  * The same attachment keeps the owners of the system's residual-work
- * channels and its one external-work coverage.
+ * channels and its one external-work coverage, and the stage blocks of the
+ * current attempt: one stage-only record per declaration (stageOnlyRecords)
+ * as the store's pending group, with the attempt-wide evidence they were
+ * evaluated from (PendingStageEvidence).  They are staged at the attempt's
+ * final candidate, bound to its accepted endpoint, taken into the records the
+ * accepted group appends, and discarded on rejection and after publication.
+ * The capture of the operator stage those blocks are evaluated at is FE's
+ * attempt-stage participant (timestepping::AttemptStageParticipant), whose
+ * context stageCaptureContext builds from the declarations and the owner's
+ * data.
  */
 
 #include "Core/LogRecord.h"
@@ -45,11 +54,15 @@
 #include "Geometry/CutQuadrature.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Interfaces/SnapshotFieldEvaluator.h"
+#include "LevelSet/LevelSetContactCellConstraint.h"
 #include "LevelSet/LevelSetGeometry.h"
 #include "Systems/AcceptedStageRecords.h"
 #include "Systems/EnergyBalanceLedger.h"
 #include "Systems/FieldRegistry.h"
+#include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/OperatorStageMetadata.h"
+#include "Systems/SystemCollectives.h"
+#include "TimeStepping/StepParticipants.h"
 
 #include <array>
 #include <cstddef>
@@ -196,6 +209,10 @@ struct FunctionalGroupRecord {
     std::vector<interfaces::CentroidSecantKinematics> centroid_secants{};
 };
 
+/// The own stage block of @p record (the last of its stage blocks), or
+/// nullptr when it carries none.
+[[nodiscard]] const AcceptedInterfaceStage* ownStage(const FunctionalGroupRecord& record) noexcept;
+
 /// The accepted endpoint a group is recorded for: its accepted step, the
 /// state revisions before and after maintenance and any extension-map
 /// revision.
@@ -221,13 +238,50 @@ struct CentroidSecantChannels {
 };
 
 /**
+ * @brief The owner's texts of the pending stage blocks of an attempt.
+ *
+ * The staging's agreed phase, the refusal of the ranks whose staging passed
+ * when another rank's failed, and the refusal of a history that would
+ * overflow (systems::AcceptedStageRecords::stagePendingCollectively); the
+ * refusal of a finalized endpoint that is not the one the blocks were built
+ * from (systems::requireEndpointUnchanged) and the texts of their binding to
+ * the accepted endpoint (systems::bindAcceptedStagesToEndpointRevision).
+ */
+struct PendingStageTexts {
+    const char* staging_phase{nullptr};
+    const char* staging_remote{nullptr};
+    const char* staging_overflow{nullptr};
+    const char* endpoint_changed{nullptr};
+    systems::EndpointBindingTexts binding{};
+};
+
+/**
+ * @brief The owner's data of the capture of the operator stage at which the
+ *        boundaries of a group evaluated at a stage are evaluated.
+ *
+ * The tag and texts of the incidence fingerprint of those boundaries, the
+ * factor of the capture's time identities and the texts of the capture and of
+ * its field slices.  The fields a capture keeps are the declarations' own
+ * (interfaceStageCapturedFields).
+ */
+struct InterfaceStageCaptureData {
+    std::uint64_t boundary_fingerprint_tag{0};
+    systems::record_support::BoundaryIncidenceTexts boundary_fingerprint_texts{};
+    Real identity_factor{0.0};
+    timestepping::AttemptStageTexts texts{};
+    systems::FieldSliceTexts slice_texts{};
+};
+
+/**
  * @brief The owner's data of a functional group family: the refusal texts of
  *        install and record, in the order of the checks, the names a secant
- *        reads and the two record layouts.
+ *        reads, the two record layouts and the data of the stage blocks of an
+ *        attempt.
  *
- * Every refusal throws InvalidArgumentException with its text; "{}" in a
- * text takes the value the comment names (RecordValues::instanceText, in
- * order).
+ * Every refusal of install and record throws InvalidArgumentException with
+ * its text; "{}" in a text takes the value the comment names
+ * (RecordValues::instanceText, in order).  The stage blocks' texts are those
+ * of the FE services that refuse (PendingStageTexts, InterfaceStageCaptureData).
  */
 struct FunctionalGroupTexts {
     // ---- install ----
@@ -293,6 +347,11 @@ struct FunctionalGroupTexts {
     /// The printed declaration and the printed accepted record.
     RecordLayout declaration_layout{};
     RecordLayout record_layout{};
+    // ---- the stage blocks of an attempt ----
+    /// Their staging, endpoint and binding texts.
+    PendingStageTexts pending_stages{};
+    /// The capture of the operator stage they are evaluated at.
+    InterfaceStageCaptureData stage_capture{};
 };
 
 /// The texts of the residual-work and external-work declarations; "{}" in
@@ -308,6 +367,19 @@ struct WorkChannelTexts {
     std::string duplicate{};
 };
 
+/**
+ * @brief The attempt-wide evidence of the pending stage blocks: the states
+ *        at the evaluation points they were evaluated at, in evaluation
+ *        order (the level's own stage last), the accepted contact-cell
+ *        constraints taken from them, and the revision of the endpoint state
+ *        they were built from.
+ */
+struct PendingStageEvidence {
+    std::vector<timestepping::AttemptStageState> stage_states{};
+    std::vector<LevelSetContactCellConstraint> boundary_constraints{};
+    std::uint64_t endpoint_state_revision{0};
+};
+
 // ---------------------------------------------------------------------------
 // The store and its handle
 // ---------------------------------------------------------------------------
@@ -316,13 +388,16 @@ struct WorkChannelTexts {
 /// and their accepted history, the residual-work and external-work owners,
 /// the owner's texts (set by the first declaration) and, per installed
 /// declaration, the gathered check-step flags of its catalogue and of its
-/// stage catalogue (gatherCheckStepFlags).
+/// stage catalogue (gatherCheckStepFlags).  The pending group of the
+/// declarations' store holds the stage-only records of the current attempt,
+/// and pending_stage_evidence their evidence.
 struct FunctionalGroupStore {
     systems::AcceptedStageRecordStore<FunctionalGroupDeclaration, FunctionalGroupRecord> groups{};
     std::vector<systems::ResidualWorkDeclaration> residual_work{};
     std::optional<systems::ExternalWorkCoverage> external_work{};
     std::optional<FunctionalGroupTexts> texts{};
     std::vector<std::array<std::vector<std::vector<systems::ChannelDeclaration>>, 2>> check_step_flags{};
+    PendingStageEvidence pending_stage_evidence{};
 };
 
 /// A handle on the functional groups of an FE system.
@@ -383,6 +458,47 @@ public:
 
     [[nodiscard]] std::span<const FunctionalGroupRecord> history() const noexcept;
 
+    // ---- The stage blocks of the current attempt ----
+
+    /// The pending stage-only records of the current attempt (empty when none
+    /// is staged).
+    [[nodiscard]] std::span<const FunctionalGroupRecord> pendingStages() const noexcept;
+
+    /**
+     * @brief Stages @p records (stageOnlyRecords, one per declaration) as the
+     *        pending group of the attempt, on every rank of @p comm or on
+     *        none, and keeps @p evidence beside them.
+     *
+     * systems::AcceptedStageRecords::stagePendingCollectively with the
+     * owner's texts.pending_stages (staging_phase, staging_remote,
+     * staging_overflow); the evidence is kept once the group is staged.  A
+     * store without declarations has no owner's texts (std::invalid_argument).
+     */
+    void stagePendingStages(std::vector<FunctionalGroupRecord> records,
+                            PendingStageEvidence evidence,
+                            const systems::CollectiveCommunicator& comm);
+
+    /// Discards the pending stage-only records and their evidence.
+    void discardPendingStages() noexcept;
+
+    /**
+     * @brief Binds the pending stage blocks to the accepted endpoint
+     *        (collective over @p comm), when a declaration has a boundary
+     *        evaluated at a stage; otherwise does nothing.
+     *
+     * systems::requireEndpointUnchanged of the evidence's endpoint revision
+     * and @p endpoint_state (the revision text of the level-set maintenance's
+     * algebraic state revision, then the owner's
+     * texts.pending_stages.endpoint_changed), then
+     * systems::bindAcceptedStagesToEndpointRevision of every pending
+     * record's blocks to @p endpoint_revision, each with the state of the
+     * level's own stage (the evidence's last stage state), with
+     * texts.pending_stages.binding.
+     */
+    void bindPendingStagesToEndpoint(std::span<const Real> endpoint_state,
+                                     std::uint64_t endpoint_revision,
+                                     const systems::CollectiveCommunicator& comm);
+
 private:
     systems::FESystem* system_;
     FunctionalGroupStore* store_;
@@ -407,6 +523,68 @@ private:
 
 /// The functional groups of @p system, read-only.
 [[nodiscard]] ConstFunctionalGroupHistory functionalGroupHistory(const systems::FESystem& system) noexcept;
+
+// ---------------------------------------------------------------------------
+// The stage blocks of an attempt
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief One stage-only record per declaration of @p declarations, in
+ *        declaration order: each record holds only its stage blocks.
+ *
+ * @p stages holds one block per declaration with a boundary evaluated at a
+ * stage (hasStageBoundary), in declaration order; each such record takes its
+ * block, and every other record holds none.  Another count is a defect
+ * (std::invalid_argument).
+ */
+[[nodiscard]] std::vector<FunctionalGroupRecord> stageOnlyRecords(
+    std::span<const FunctionalGroupDeclaration> declarations,
+    std::vector<AcceptedInterfaceStage> stages);
+
+/**
+ * @brief The fields whose operator-stage slices a capture keeps: per
+ *        declaration with a boundary evaluated at a stage, in declaration
+ *        order, its level-set field and the field of each slot its catalogue
+ *        needs for one of those boundaries (FieldSlotNeed::boundary_tags, all
+ *        carried by the boundary), in the catalogue's order.
+ *
+ * A declaration without such a slot is a defect (std::invalid_argument);
+ * install refuses one.
+ */
+[[nodiscard]] std::vector<FieldId> interfaceStageCapturedFields(
+    std::span<const FunctionalGroupDeclaration> declarations);
+
+/// Rank-local incidence fingerprint of the boundaries evaluated at a stage of
+/// @p declarations, in declaration order (systems::record_support::
+/// boundaryFaceIncidenceFingerprint with data.boundary_fingerprint_tag and
+/// data.boundary_fingerprint_texts).
+[[nodiscard]] std::uint64_t interfaceStageBoundaryFingerprint(
+    const assembly::IMeshAccess& mesh,
+    std::span<const FunctionalGroupDeclaration> declarations,
+    const InterfaceStageCaptureData& data);
+
+/**
+ * @brief The context of the attempt-stage participant that captures the
+ *        operator stage of the groups with a boundary evaluated at a stage.
+ *
+ * The run's FE system @p system and active communicator @p comm, @p declared
+ * (the run declares such a group on every rank), the capability row and
+ * record name of the run's integrator, @p state_size, the captured fields
+ * (interfaceStageCapturedFields), the boundary fingerprint
+ * (interfaceStageBoundaryFingerprint over @p declarations, which must outlive
+ * the context), and the factor and texts of the owner's capture data
+ * (FunctionalGroupTexts::stage_capture of @p system's functional groups).  A
+ * declared capture on a system whose functional groups hold no owner's data
+ * is a defect (std::invalid_argument).
+ */
+[[nodiscard]] timestepping::AttemptStageContext stageCaptureContext(
+    const systems::FESystem& system,
+    const systems::CollectiveCommunicator& comm,
+    bool declared,
+    const systems::OperatorStageCapabilities& stage_capabilities,
+    std::string_view stage_record_name,
+    std::span<const FunctionalGroupDeclaration> declarations,
+    GlobalIndex state_size);
 
 // ---------------------------------------------------------------------------
 // Coverage and named values

@@ -25,7 +25,10 @@
  * - an accepted step publishes the pending group to the history on every
  *   rank of the active communicator, or on none (the history is restored
  *   when any rank fails);
- * - records without a pending stage are appended directly.
+ * - records without a pending stage are appended directly.  A family whose
+ *   records are completed at publication may stage only their stage blocks
+ *   as the pending group, take them into the records it appends directly,
+ *   and then discard the group.
  *
  * Collective helpers coordinate a local failure across the system's active
  * communicator (record_support in MeshBoundaryRecordSupport.h).  Collective
@@ -451,8 +454,10 @@ public:
      * Begins the transaction.  Inside one agreed phase
      * (runCollectiveRecordPhase with @p phase and @p remote_failure_message)
      * builds the group, refuses a history that would overflow
-     * (InvalidArgumentException with @p overflow_message) and reserves the
-     * history room for the group, so that its publication never allocates.
+     * (InvalidArgumentException with @p overflow_message) and grows the
+     * history room for the group geometrically (growHistoryFor), so that its
+     * publication never allocates and repeated stagings do not reallocate the
+     * whole history.
      * When any rank failed, every rank ends the transaction and nothing is
      * staged.  Otherwise the group becomes the pending group, the
      * declarations freeze and the transaction ends.
@@ -480,7 +485,7 @@ public:
                         history_records.max_size() - history_records.size(),
                     InvalidArgumentException,
                     overflow_message);
-                reserveHistory(group.size());
+                growHistoryFor(group.size());
             },
             [this] { endTransaction(); });
         stagePending(std::move(group));
@@ -713,11 +718,6 @@ public:
     {
         return store_->history;
     }
-    /// Reserve room for exactly @p additional more records.
-    void reserveHistory(std::size_t additional)
-    {
-        store_->history.reserve(store_->history.size() + additional);
-    }
     /// Reserve room for @p additional more records, growing geometrically.
     void growHistoryFor(std::size_t additional)
     {
@@ -858,20 +858,82 @@ struct EndpointBindingTexts {
 };
 
 /**
- * @brief Bind the accepted stages @p stages to the accepted endpoint
+ * @brief Bind the stage blocks of @p records to the accepted endpoint
  *        revision @p endpoint_state_revision, on every rank of @p comm or
  *        on none.
  *
- * Every rank agrees, in order: that the endpoint revision is nonzero and the
- * same on every rank (texts.endpoint_revision); on the number of stages
+ * stages_of(record) gives a record's stage blocks (a span, possibly empty,
+ * of a type derived from AcceptedStageProvenance); state_of(block) gives the
+ * state that block was evaluated at.  Every rank agrees, in order: that the
+ * endpoint revision is nonzero and the same on every rank
+ * (texts.endpoint_revision); on the number of blocks over all records
  * (requireWordConsensus with texts.coverage); on the storage of the
  * recomputed revisions (runCollectivePreparation with texts.storage_phase);
- * and on each stage's revision recomputed with acceptedStageRevision from
- * the stage's previous revision, @p endpoint_state_revision, its snapshot
- * revision, its level and @p stage_state (requireWordConsensus with
- * texts.stage_revision).  Only then are the endpoint and stage revisions of
- * every stage set, which cannot fail; when a check fails no stage changes.
- * Collective over @p comm.
+ * and on each block's revision, records in order and blocks in order,
+ * recomputed with acceptedStageRevision from the block's previous revision,
+ * @p endpoint_state_revision, its snapshot revision, its level and its state
+ * (requireWordConsensus with texts.stage_revision).  Only then are the
+ * endpoint and stage revisions of every block set, which cannot fail; when a
+ * check fails no block changes.  Collective over @p comm.
+ */
+template <class Record, class StagesOf, class StateOf>
+    requires std::invocable<StagesOf&, Record&>
+void bindAcceptedStagesToEndpointRevision(
+    std::span<Record> records,
+    StagesOf&& stages_of,
+    StateOf&& state_of,
+    std::uint64_t endpoint_state_revision,
+    const CollectiveCommunicator& comm,
+    const EndpointBindingTexts& texts)
+{
+    const auto [minimum_revision, maximum_revision] =
+        collectiveMinMaxUint64(endpoint_state_revision, comm);
+    if (endpoint_state_revision == 0u ||
+        minimum_revision != maximum_revision) {
+        throw std::runtime_error(texts.endpoint_revision);
+    }
+    std::size_t block_count = 0u;
+    for (auto& record : records) {
+        block_count += stages_of(record).size();
+    }
+    const auto stage_count = static_cast<std::uint64_t>(block_count);
+    requireWordConsensus(
+        std::span<const std::uint64_t>(&stage_count, 1u), comm, texts.coverage);
+
+    std::vector<std::uint64_t> bound_stage_revisions;
+    runCollectivePreparation(comm, texts.storage_phase, [&] {
+        bound_stage_revisions.assign(block_count, 0u);
+    });
+    std::size_t index = 0u;
+    for (auto& record : records) {
+        for (const auto& block : stages_of(record)) {
+            const AcceptedStageProvenance& stage = block;
+            bound_stage_revisions[index++] = acceptedStageRevision(
+                stage.previous_state_revision,
+                endpoint_state_revision,
+                stage.geometry_revision.snapshot_revision_key,
+                stage.stage_level,
+                state_of(block));
+        }
+    }
+    requireWordConsensus(bound_stage_revisions, comm, texts.stage_revision);
+
+    index = 0u;
+    for (auto& record : records) {
+        for (auto& block : stages_of(record)) {
+            AcceptedStageProvenance& stage = block;
+            stage.endpoint_state_revision = endpoint_state_revision;
+            stage.stage_state_revision = bound_stage_revisions[index++];
+        }
+    }
+}
+
+/**
+ * @brief Bind the accepted stages @p stages, all evaluated at
+ *        @p stage_state, to the accepted endpoint revision
+ *        @p endpoint_state_revision: the records form of
+ *        bindAcceptedStagesToEndpointRevision with each stage its own record
+ *        of one block.  Collective over @p comm.
  */
 template <class Stage>
     requires std::derived_from<Stage, AcceptedStageProvenance>
@@ -882,36 +944,13 @@ void bindAcceptedStagesToEndpointRevision(
     const CollectiveCommunicator& comm,
     const EndpointBindingTexts& texts)
 {
-    const auto [minimum_revision, maximum_revision] =
-        collectiveMinMaxUint64(endpoint_state_revision, comm);
-    if (endpoint_state_revision == 0u ||
-        minimum_revision != maximum_revision) {
-        throw std::runtime_error(texts.endpoint_revision);
-    }
-    const auto stage_count = static_cast<std::uint64_t>(stages.size());
-    requireWordConsensus(
-        std::span<const std::uint64_t>(&stage_count, 1u), comm, texts.coverage);
-
-    std::vector<std::uint64_t> bound_stage_revisions;
-    runCollectivePreparation(comm, texts.storage_phase, [&] {
-        bound_stage_revisions.assign(stages.size(), 0u);
-    });
-    for (std::size_t index = 0u; index < stages.size(); ++index) {
-        const AcceptedStageProvenance& stage = stages[index];
-        bound_stage_revisions[index] = acceptedStageRevision(
-            stage.previous_state_revision,
-            endpoint_state_revision,
-            stage.geometry_revision.snapshot_revision_key,
-            stage.stage_level,
-            stage_state);
-    }
-    requireWordConsensus(bound_stage_revisions, comm, texts.stage_revision);
-
-    for (std::size_t index = 0u; index < stages.size(); ++index) {
-        AcceptedStageProvenance& stage = stages[index];
-        stage.endpoint_state_revision = endpoint_state_revision;
-        stage.stage_state_revision = bound_stage_revisions[index];
-    }
+    bindAcceptedStagesToEndpointRevision(
+        stages,
+        [](Stage& stage) { return std::span<Stage>(&stage, 1u); },
+        [stage_state](const Stage&) { return stage_state; },
+        endpoint_state_revision,
+        comm,
+        texts);
 }
 
 /**

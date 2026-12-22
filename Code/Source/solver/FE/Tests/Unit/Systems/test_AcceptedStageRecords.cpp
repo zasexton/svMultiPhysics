@@ -195,7 +195,7 @@ TEST(AcceptedStageRecords, HistoryAppendsAndGrowsGeometrically)
 {
     TestStore store;
     AcceptedStageRecords<TestStore> records(store);
-    records.reserveHistory(3u);
+    records.growHistoryFor(3u);
     EXPECT_GE(store.history.capacity(), 3u);
     for (int step = 0; step < 3; ++step) {
         records.appendHistory(TestRecord{.marker = 1, .step = step});
@@ -621,6 +621,38 @@ TEST(AcceptedStageRecords, CommitRequiresTheRoomReservedAtStaging)
     EXPECT_EQ(store.history[2].value, 2.0);
 }
 
+// A staging at full capacity grows the history to at least twice its
+// capacity, so a family that appends its staged group directly afterwards
+// does not reallocate, and repeated stagings do not reallocate the whole
+// history at every attempt.
+TEST(AcceptedStageRecords, StagingGrowsTheHistoryGeometrically)
+{
+    GroupStore store;
+    AcceptedStageRecords<GroupStore> records(store);
+    group_test::declareTwo(records);
+    stageGroup(records, stampOfStep(1u));
+    ASSERT_EQ(commitGroup(records, stampOfStep(1u)), std::optional<std::size_t>(0u));
+    store.history.shrink_to_fit();
+    ASSERT_EQ(store.history.capacity(), store.history.size());
+    const auto full = store.history.capacity();
+
+    stageGroup(records, stampOfStep(2u), 2.0);
+    const auto grown = store.history.capacity();
+    EXPECT_GE(grown, 2u * full);
+    const auto* data = store.history.data();
+    records.growHistoryFor(records.pending().size());
+    for (auto record : records.pending()) {
+        records.appendHistory(std::move(record));
+    }
+    records.discardPending();
+    EXPECT_EQ(store.history.capacity(), grown);
+    EXPECT_EQ(store.history.data(), data);
+    ASSERT_EQ(store.history.size(), 4u);
+
+    stageGroup(records, stampOfStep(3u), 3.0);
+    EXPECT_GE(store.history.capacity(), 2u * grown);
+}
+
 // The commit refuses a busy store and a group that does not cover the
 // declarations; an empty table with an empty group is a no-op.
 TEST(AcceptedStageRecords, BusyAndIncompleteGroupsAreRefused)
@@ -909,6 +941,53 @@ TEST(AcceptedStageRecords, EndpointBindingRecomputesEveryStageOrNone)
                       std::span(none), 0u, state, serialCollective(), kEndpointBindingTexts);
               }),
               runtimeError(kEndpointBindingTexts.endpoint_revision));
+}
+
+// The records form binds the blocks of each record, records in order and
+// blocks in order, each with the state its projection names: a record
+// without blocks is skipped, the coverage word counts the blocks, and the
+// result equals the stage form's for one block per record.
+TEST(AcceptedStageRecords, EndpointBindingReachesTheBlocksOfEachRecord)
+{
+    using svmp::FE::systems::bindAcceptedStagesToEndpointRevision;
+    using group_test::kEndpointBindingTexts;
+    const std::vector<double> state{0.0, 1.5, -2.0, -0.0};
+    const std::vector<double> other_state{1.0, -1.0};
+    const std::vector<svmp::FE::systems::OperatorStageMeasurementMetadata> levels{
+        ts::endpointTimeLevel(fromBits(kEnd11)),
+        parameterStageLevel(kHalfRadius, fromBits(kTenth), fromBits(kStageTime))};
+    struct Holder {
+        std::vector<group_test::ProvenanceStage> blocks{};
+    };
+    std::vector<Holder> records(3u);
+    records[0].blocks = group_test::provenanceStages(levels, state);
+    records[2].blocks = group_test::provenanceStages(std::span(&levels[1], 1u), other_state);
+    auto single = group_test::provenanceStages(levels, state);
+    const auto blocks_of = [](Holder& holder) { return std::span(holder.blocks); };
+    const auto state_of = [&](const group_test::ProvenanceStage& block) {
+        return std::span<const double>(&block == &records[2].blocks[0] ? other_state : state);
+    };
+
+    EXPECT_EQ(thrownBy([&] {
+                  bindAcceptedStagesToEndpointRevision(std::span(records), blocks_of, state_of, 0u,
+                                                       serialCollective(), kEndpointBindingTexts);
+              }),
+              runtimeError(kEndpointBindingTexts.endpoint_revision));
+    EXPECT_EQ(records[0].blocks[0].endpoint_state_revision, 5u);
+
+    bindAcceptedStagesToEndpointRevision(std::span(records), blocks_of, state_of, 11u, serialCollective(),
+                                         kEndpointBindingTexts);
+    bindAcceptedStagesToEndpointRevision(std::span(single), 11u, state, serialCollective(), kEndpointBindingTexts);
+    for (std::size_t index = 0u; index < 2u; ++index) {
+        EXPECT_EQ(records[0].blocks[index].endpoint_state_revision, 11u);
+        EXPECT_EQ(records[0].blocks[index].stage_state_revision, single[index].stage_state_revision);
+        EXPECT_EQ(records[0].blocks[index].stage_state_revision,
+                  acceptedStageRevision(3u, 11u, 7u, levels[index], state));
+    }
+    EXPECT_TRUE(records[1].blocks.empty());
+    EXPECT_EQ(records[2].blocks[0].endpoint_state_revision, 11u);
+    EXPECT_EQ(records[2].blocks[0].stage_state_revision,
+              acceptedStageRevision(3u, 11u, 7u, levels[1], other_state));
 }
 
 // The endpoint check requires the bound revision to be the state revision of

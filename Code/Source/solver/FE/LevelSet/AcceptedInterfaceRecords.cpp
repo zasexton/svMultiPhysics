@@ -9,6 +9,7 @@
 
 #include "Core/FEException.h"
 #include "Interfaces/LevelSetInterfaceDomain.h"
+#include "LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
 #include "Spaces/FunctionSpace.h"
 #include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
@@ -19,6 +20,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -135,6 +137,21 @@ bool stageBoundary(const RecordCatalogue& catalogue, const GroupBoundaryDeclarat
     return (boundary.tags & catalogue.stage_boundary_tags) != 0u;
 }
 
+/// The field slot of @p declaration named @p name, or nullptr.
+const FieldSlot* namedSlot(const FunctionalGroupDeclaration& declaration, std::string_view name) noexcept
+{
+    const auto slot = std::find_if(declaration.fields.begin(), declaration.fields.end(),
+                                   [&](const FieldSlot& candidate) { return candidate.name == name; });
+    return slot == declaration.fields.end() ? nullptr : &*slot;
+}
+
+/// Whether @p boundary needs the slot of @p need: the need names boundary
+/// tags and the boundary carries all of them.
+bool boundaryNeedsSlot(const systems::FieldSlotNeed& need, const GroupBoundaryDeclaration& boundary) noexcept
+{
+    return need.boundary_tags != 0u && (boundary.tags & need.boundary_tags) == need.boundary_tags;
+}
+
 /// The declared stage boundaries, in declaration order (ascending once installed).
 std::vector<const GroupBoundaryDeclaration*> stageBoundaries(const FunctionalGroupDeclaration& declaration)
 {
@@ -215,14 +232,8 @@ void enterDeclarationIdentity(RecordValues& values, const FunctionalGroupDeclara
     values.set("interface_marker", declaration.interface.interface_marker)
         .set("level_set_field", declaration.interface.level_set_field);
     for (const auto& need : catalogue.slot_needs) {
-        FieldId field = INVALID_FIELD_ID;
-        for (const auto& slot : declaration.fields) {
-            if (slot.name == need.slot) {
-                field = slot.requirement.field;
-                break;
-            }
-        }
-        values.set(need.slot, field);
+        const auto* slot = namedSlot(declaration, need.slot);
+        values.set(need.slot, slot == nullptr ? INVALID_FIELD_ID : slot->requirement.field);
     }
     values.set("active_side", static_cast<std::uint64_t>(declaration.active_side));
     for (const auto& selector : declaration.selectors) {
@@ -278,11 +289,6 @@ void enterBoundaryRows(RecordValues& values, std::span<const GroupBoundaryRow> r
     values.set("boundary_row_count", static_cast<std::uint64_t>(rows.size()))
         .set("declared_boundary_count", static_cast<std::uint64_t>(declared.size()))
         .set("listed_declared_boundary_count", listed);
-}
-
-const AcceptedInterfaceStage* ownStage(const FunctionalGroupRecord& record) noexcept
-{
-    return record.stages.empty() ? nullptr : &record.stages.back();
 }
 
 const RecordCatalogue& stageCatalogueOf(const FunctionalGroupDeclaration& declaration)
@@ -470,6 +476,11 @@ constexpr Real kRecordedStageTimeFactor = 512.0;
 constexpr Real kSecantFactor = 512.0;
 
 } // namespace
+
+const AcceptedInterfaceStage* ownStage(const FunctionalGroupRecord& record) noexcept
+{
+    return record.stages.empty() ? nullptr : &record.stages.back();
+}
 
 // ---------------------------------------------------------------------------
 // Words, equality and the content key
@@ -871,17 +882,13 @@ void FunctionalGroupHistory::declare(FunctionalGroupDeclaration declaration, con
     for (const auto& need : catalogue.slot_needs) {
         const bool needed =
             (declaration.switches & need.switches) != 0u ||
-            (need.boundary_tags != 0u &&
-             std::any_of(boundaries.begin(), boundaries.end(), [&](const GroupBoundaryDeclaration& boundary) {
-                 return (boundary.tags & need.boundary_tags) == need.boundary_tags;
-             }));
+            std::any_of(boundaries.begin(), boundaries.end(),
+                        [&](const GroupBoundaryDeclaration& boundary) { return boundaryNeedsSlot(need, boundary); });
         if (!needed) {
             continue;
         }
-        const auto slot = std::find_if(declaration.fields.begin(), declaration.fields.end(),
-                                       [&](const FieldSlot& candidate) { return candidate.name == need.slot; });
-        refuseIf(slot == declaration.fields.end() || !system_->hasField(slot->requirement.field),
-                 texts.slot_unregistered);
+        const auto* slot = namedSlot(declaration, need.slot);
+        refuseIf(slot == nullptr || !system_->hasField(slot->requirement.field), texts.slot_unregistered);
         const auto& field = system_->fieldRecord(slot->requirement.field);
         bool shape_holds = false;
         if (field.space != nullptr) {
@@ -1144,6 +1151,154 @@ void FunctionalGroupHistory::record(const FunctionalGroupEndpoint& endpoint,
 // ---------------------------------------------------------------------------
 // The read-only view
 // ---------------------------------------------------------------------------
+
+std::span<const FunctionalGroupRecord> FunctionalGroupHistory::pendingStages() const noexcept
+{
+    return store_->groups.pending;
+}
+
+void FunctionalGroupHistory::stagePendingStages(std::vector<FunctionalGroupRecord> records,
+                                                PendingStageEvidence evidence,
+                                                const systems::CollectiveCommunicator& comm)
+{
+    if (!store_->texts.has_value()) {
+        throw std::invalid_argument("FunctionalGroupHistory::stagePendingStages: no declaration has given the owner's texts.");
+    }
+    const auto& texts = store_->texts->pending_stages;
+    systems::AcceptedStageRecords groups(store_->groups);
+    groups.stagePendingCollectively(
+        comm, [&records] { return std::move(records); }, texts.staging_phase, texts.staging_remote,
+        texts.staging_overflow);
+    static_assert(std::is_nothrow_move_assignable_v<PendingStageEvidence>);
+    store_->pending_stage_evidence = std::move(evidence);
+}
+
+void FunctionalGroupHistory::discardPendingStages() noexcept
+{
+    systems::AcceptedStageRecords groups(store_->groups);
+    groups.discardPending();
+    store_->pending_stage_evidence = PendingStageEvidence{};
+}
+
+void FunctionalGroupHistory::bindPendingStagesToEndpoint(std::span<const Real> endpoint_state,
+                                                         std::uint64_t endpoint_revision,
+                                                         const systems::CollectiveCommunicator& comm)
+{
+    const auto& declarations = store_->groups.declarations;
+    if (std::none_of(declarations.begin(), declarations.end(),
+                     [](const FunctionalGroupDeclaration& declaration) { return hasStageBoundary(declaration); })) {
+        return;
+    }
+    // The first declaration gave the owner's texts.
+    const auto& texts = store_->texts.value().pending_stages;
+    auto& evidence = store_->pending_stage_evidence;
+    systems::requireEndpointUnchanged(evidence.endpoint_state_revision, endpoint_state, comm,
+                                      kMaintenanceAlgebraicRevisionDivergenceText, texts.endpoint_changed);
+    // Every block was evaluated at the level's own stage, the last state.
+    const std::span<const Real> own_stage_state =
+        evidence.stage_states.empty() ? std::span<const Real>{} : std::span<const Real>(evidence.stage_states.back().state);
+    systems::bindAcceptedStagesToEndpointRevision(
+        std::span<FunctionalGroupRecord>(store_->groups.pending),
+        [](FunctionalGroupRecord& record) { return std::span<AcceptedInterfaceStage>(record.stages); },
+        [own_stage_state](const AcceptedInterfaceStage&) { return own_stage_state; }, endpoint_revision, comm,
+        texts.binding);
+}
+
+// ---------------------------------------------------------------------------
+// The stage blocks of an attempt
+// ---------------------------------------------------------------------------
+
+std::vector<FunctionalGroupRecord> stageOnlyRecords(std::span<const FunctionalGroupDeclaration> declarations,
+                                                    std::vector<AcceptedInterfaceStage> stages)
+{
+    const auto stage_groups = static_cast<std::size_t>(std::count_if(
+        declarations.begin(), declarations.end(),
+        [](const FunctionalGroupDeclaration& declaration) { return hasStageBoundary(declaration); }));
+    if (stage_groups != stages.size()) {
+        throw std::invalid_argument("stageOnlyRecords: one stage block per declaration with a stage boundary is required.");
+    }
+    std::vector<FunctionalGroupRecord> records(declarations.size());
+    auto next = stages.begin();
+    for (std::size_t i = 0; i < declarations.size(); ++i) {
+        if (hasStageBoundary(declarations[i])) {
+            records[i].stages.push_back(std::move(*next));
+            ++next;
+        }
+    }
+    return records;
+}
+
+std::vector<FieldId> interfaceStageCapturedFields(std::span<const FunctionalGroupDeclaration> declarations)
+{
+    std::vector<FieldId> fields;
+    for (const auto& declaration : declarations) {
+        const auto boundaries = stageBoundaries(declaration);
+        if (boundaries.empty()) {
+            continue;
+        }
+        fields.push_back(declaration.interface.level_set_field);
+        for (const auto& need : catalogueOf(declaration).slot_needs) {
+            if (std::none_of(boundaries.begin(), boundaries.end(), [&](const GroupBoundaryDeclaration* boundary) {
+                    return boundaryNeedsSlot(need, *boundary);
+                })) {
+                continue;
+            }
+            const auto* slot = namedSlot(declaration, need.slot);
+            if (slot == nullptr) {
+                throw std::invalid_argument("interfaceStageCapturedFields: a declaration lacks a field slot its "
+                                            "catalogue needs for a boundary evaluated at a stage.");
+            }
+            fields.push_back(slot->requirement.field);
+        }
+    }
+    return fields;
+}
+
+std::uint64_t interfaceStageBoundaryFingerprint(const assembly::IMeshAccess& mesh,
+                                                std::span<const FunctionalGroupDeclaration> declarations,
+                                                const InterfaceStageCaptureData& data)
+{
+    std::vector<int> markers;
+    for (const auto& declaration : declarations) {
+        for (const auto* boundary : stageBoundaries(declaration)) {
+            markers.push_back(boundary->marker);
+        }
+    }
+    return systems::record_support::boundaryFaceIncidenceFingerprint(mesh, markers, data.boundary_fingerprint_tag,
+                                                                    data.boundary_fingerprint_texts);
+}
+
+timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& system,
+                                                      const systems::CollectiveCommunicator& comm, bool declared,
+                                                      const systems::OperatorStageCapabilities& stage_capabilities,
+                                                      std::string_view stage_record_name,
+                                                      std::span<const FunctionalGroupDeclaration> declarations,
+                                                      GlobalIndex state_size)
+{
+    const auto* store = system.findAttachment<FunctionalGroupStore>();
+    const bool owner_data = store != nullptr && store->texts.has_value();
+    if (declared && !owner_data) {
+        throw std::invalid_argument("stageCaptureContext: a declared capture needs the owner's data of the system's "
+                                    "functional groups.");
+    }
+    const InterfaceStageCaptureData data = owner_data ? store->texts->stage_capture : InterfaceStageCaptureData{};
+    return timestepping::AttemptStageContext{
+        .system = &system,
+        .comm = comm,
+        .declared = declared,
+        .stage_capabilities = stage_capabilities,
+        .stage_record_name = stage_record_name,
+        .state_size = state_size,
+        .captured_fields = interfaceStageCapturedFields(declarations),
+        .boundary_fingerprint =
+            [declarations, data](const assembly::IMeshAccess& mesh) {
+                return interfaceStageBoundaryFingerprint(mesh, declarations, data);
+            },
+        .identity_factor = data.identity_factor,
+        .texts = data.texts,
+        .slice_texts = data.slice_texts,
+    };
+}
 
 ConstFunctionalGroupHistory::ConstFunctionalGroupHistory(const systems::FESystem& system) noexcept
     : store_(system.findAttachment<FunctionalGroupStore>())

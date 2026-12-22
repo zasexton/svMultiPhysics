@@ -19,11 +19,13 @@
 #include "TimeStepping/StepIntegration.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -215,7 +217,22 @@ FunctionalGroupTexts groupTexts()
                             .mean_position = "mean_position",
                             .mean_direction = "mean_direction",
                             .mean_field_speed = "mean_speed"},
+        .pending_stages = {.staging_phase = "staging",
+                           .staging_remote = "staging remote",
+                           .staging_overflow = "staging overflow",
+                           .endpoint_changed = "endpoint changed",
+                           .binding = {.endpoint_revision = "endpoint revision",
+                                       .coverage = "coverage",
+                                       .storage_phase = "binding storage",
+                                       .stage_revision = "stage revision"}},
+        .stage_capture = {.boundary_fingerprint_tag = 0x5354414745u,
+                          .boundary_fingerprint_texts = {.invalid_marker = "invalid marker",
+                                                         .empty_set = "empty set",
+                                                         .invalid_incidence = "invalid incidence"},
+                          .identity_factor = 512.0},
     };
+    texts.stage_capture.texts.unsupported_order = "unsupported order";
+    texts.stage_capture.slice_texts.state_layout = "state layout";
     texts.declaration_layout = RecordLayout{
         .owner = "TestOwner",
         .message = "declared group",
@@ -993,6 +1010,106 @@ TEST(AcceptedInterfaceRecords, CoverageNamesTheGroupsAndTheStageGroupsOnOneRank)
     const auto unstaged = requireFunctionalGroupCoverage(groups, serial, texts);
     EXPECT_TRUE(unstaged.has_group);
     EXPECT_FALSE(unstaged.has_stage_group);
+}
+
+// The stage blocks of an attempt: one stage-only record per declaration, the
+// block of each declaration with a stage boundary in order; the captured
+// fields (the level set and each slot the catalogue needs for a stage
+// boundary) and the boundary fingerprint of those declarations only; the
+// capture context with the owner's data the first declaration gave.  Staged
+// with their evidence, the blocks are bound to the accepted endpoint with the
+// own stage's state after the endpoint check, with the owner's texts, and
+// discarded with it; a store without a declaration with a stage boundary
+// binds nothing, and one without declarations stages nothing.
+TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscarded)
+{
+    GroupSystem s;
+    auto without_stage = declaration(s, 30);
+    without_stage.boundaries[0].tags = 0u;
+    const std::vector<FunctionalGroupDeclaration> declarations{declaration(s, 21), without_stage};
+    const auto records = stageOnlyRecords(declarations, {stageAt(s, 0.5, 0.2, 0.3, 7u)});
+    ASSERT_EQ(records.size(), 2u);
+    ASSERT_EQ(records[0].stages.size(), 1u);
+    EXPECT_EQ(records[0].stages[0].stage_level, timestepping::endpointTimeLevel(0.5));
+    EXPECT_TRUE(records[1].stages.empty());
+    EXPECT_TRUE(records[0].values.empty());
+    EXPECT_THROW((void)stageOnlyRecords(declarations, {}), std::invalid_argument);
+    EXPECT_THROW((void)stageOnlyRecords(declarations, {stageAt(s, 0.5, 0.2, 0.3, 7u), stageAt(s, 0.5, 0.2, 0.3, 7u)}),
+                 std::invalid_argument);
+
+    EXPECT_EQ(interfaceStageCapturedFields(declarations), (std::vector<FieldId>{s.phi, s.w}));
+    {
+        // A slot needed only where a boundary carries a tag the stage boundary lacks is not captured.
+        auto catalogue = *groupCatalogue();
+        catalogue.slot_needs[0].boundary_tags = kEvaluated | kConstrained;
+        auto evaluated_only = declaration(s, 21);
+        evaluated_only.boundaries[0].tags = kEvaluated;
+        evaluated_only.catalogue = std::make_shared<const RecordCatalogue>(catalogue);
+        const std::array<FunctionalGroupDeclaration, 1> one{evaluated_only};
+        EXPECT_EQ(interfaceStageCapturedFields(one), (std::vector<FieldId>{s.phi}));
+        auto without_slot = declaration(s, 21);
+        without_slot.fields.clear();
+        const std::array<FunctionalGroupDeclaration, 1> lacking{without_slot};
+        EXPECT_THROW((void)interfaceStageCapturedFields(lacking), std::invalid_argument);
+    }
+    const auto data = groupTexts().stage_capture;
+    const std::array<int, 1> stage_markers{9};
+    EXPECT_EQ(interfaceStageBoundaryFingerprint(*s.mesh, declarations, data),
+              systems::record_support::boundaryFaceIncidenceFingerprint(*s.mesh, stage_markers, data.boundary_fingerprint_tag,
+                                                                       data.boundary_fingerprint_texts));
+    EXPECT_THROW((void)interfaceStageBoundaryFingerprint(*s.mesh, std::span(declarations).subspan(1u), data),
+                 std::invalid_argument)
+        << "no boundary evaluated at a stage";
+
+    RecordedSystem r;
+    const systems::CollectiveCommunicator serial{};
+    const systems::OperatorStageCapabilities row{};
+    const auto context = stageCaptureContext(*r.s.system, serial, true, row, "row", r.history.declarations(), 3);
+    EXPECT_EQ(context.captured_fields, (std::vector<FieldId>{r.s.phi, r.s.w}));
+    EXPECT_EQ(context.boundary_fingerprint(*r.s.mesh), interfaceStageBoundaryFingerprint(*r.s.mesh, r.history.declarations(), data));
+    EXPECT_EQ(context.identity_factor, 512.0);
+    EXPECT_EQ(context.texts.unsupported_order, "unsupported order");
+    EXPECT_EQ(context.slice_texts.state_layout, std::string_view("state layout"));
+    EXPECT_EQ(context.stage_record_name, "row");
+    EXPECT_EQ(context.state_size, 3);
+
+    const std::vector<Real> endpoint{1.0, -2.0, 0.5};
+    std::vector<timestepping::AttemptStageState> states(1u);
+    states[0].state = {0.25, -0.0, 4.0};
+    r.history.stagePendingStages(stageOnlyRecords(r.history.declarations(), {stageAt(r.s, 0.5, 0.2, 0.3, 7u)}),
+                                 PendingStageEvidence{.stage_states = states,
+                                                      .boundary_constraints = {{.interface_marker = 21}},
+                                                      .endpoint_state_revision = systems::stateRevision(endpoint)},
+                                 serial);
+    ASSERT_EQ(r.history.pendingStages().size(), 1u);
+    const auto bind_refusal = [&](std::span<const Real> state) {
+        try {
+            r.history.bindPendingStagesToEndpoint(state, 11u, serial);
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+        return std::string("bound");
+    };
+    auto changed = endpoint;
+    changed[1] = 2.0;
+    EXPECT_EQ(bind_refusal(changed), "endpoint changed");
+    EXPECT_EQ(r.history.pendingStages()[0].stages[0].endpoint_state_revision, 7u);
+    EXPECT_EQ(bind_refusal(endpoint), "bound");
+    const auto& bound = r.history.pendingStages()[0].stages[0];
+    EXPECT_EQ(bound.endpoint_state_revision, 11u);
+    EXPECT_EQ(bound.stage_state_revision,
+              systems::acceptedStageRevision(11u, 11u, 99u, bound.stage_level, states[0].state));
+    r.history.discardPendingStages();
+    EXPECT_TRUE(r.history.pendingStages().empty());
+    EXPECT_EQ(bind_refusal(endpoint), "endpoint changed") << "the discarded evidence names no endpoint";
+
+    GroupSystem plain;
+    EXPECT_NO_THROW(functionalGroupHistory(*plain.system).bindPendingStagesToEndpoint(endpoint, 11u, serial));
+    EXPECT_THROW(functionalGroupHistory(*plain.system).stagePendingStages({}, {}, serial), std::invalid_argument);
+    EXPECT_THROW((void)stageCaptureContext(*plain.system, serial, true, row, "row", {}, 3), std::invalid_argument);
+    const auto undeclared = stageCaptureContext(*plain.system, serial, false, row, "row", {}, 3);
+    EXPECT_TRUE(undeclared.captured_fields.empty());
+    EXPECT_FALSE(undeclared.declared);
 }
 
 TEST(AcceptedInterfaceRecords, WorkDeclarationsKeepOneOwnerEach)
