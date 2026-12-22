@@ -10,6 +10,7 @@
 #include "Assembly/CutIntegrationContext.h"
 #include "LevelSet/Maintenance/LevelSetWallAwareMaintenance.h"
 #include "Systems/FESystem.h"
+#include "Systems/SystemCollectives.h"
 #include "Tests/Support/QuadCutSnapshotFixture.h"
 
 #include <array>
@@ -151,6 +152,57 @@ TEST(LevelSetWallAwareMaintenance, EndpointSnapshotWallsTakeTheOwnedContactRules
                   "[svMultiPhysics::Application] Wall-aware level-set maintenance rejected a stale geometry snapshot "
                   "for interface marker " +
                       std::to_string(s.interface_marker) + ".");
+    };
+    {
+        SCOPED_TRACE("Quad4");
+        check(quadSystem());
+    }
+    {
+        SCOPED_TRACE("Triangle3");
+        check(triangleSystem());
+    }
+}
+
+constexpr ContactRuleConstraintTexts kRuleTexts{
+    .parent_identity = "a rule has no parent identity",
+    .stale_rule = "a rule is stale",
+    .canonical_source = "Test rules",
+};
+
+// The shared rule loop: the owned retained contact rules of a snapshot on the
+// selected boundaries, one canonical constraint per parent cell, interface and
+// boundary; boundaries the interface does not meet select nothing, and the
+// selection comes before the revision check.  A revision key other than the
+// snapshot's refuses each selected rule with the loop's text and the rule's
+// own refusal.  The endpoint-snapshot boundaries of maintenance are this loop
+// on one boundary.  On a simplex and on a quadrilateral parent.
+TEST(LevelSetWallAwareMaintenance, SnapshotContactRulesOfSelectedBoundariesBecomeCanonicalConstraints)
+{
+    const systems::CollectiveCommunicator serial;
+    const auto check = [&](const SnapshotSystem& s) {
+        ASSERT_TRUE(s.system);
+        const auto& snapshot = *s.snapshot;
+        const int b = s.boundary_marker;
+        const auto rules = [&](std::vector<int> boundaries, std::uint64_t revision) {
+            return snapshotContactRuleConstraints(snapshot, s.interface_marker, boundaries, revision, serial,
+                                                  kRuleTexts);
+        };
+        const std::vector<ConstraintTuple> expected{{s.interface_marker, b, GlobalIndex{0}, s.revision()}};
+        EXPECT_EQ(tuples(rules({b}, s.revision())), expected);
+        EXPECT_EQ(tuples(rules({b - 1, b, b + 5}, s.revision())), expected);
+        EXPECT_TRUE(rules({}, s.revision()).empty());
+        EXPECT_TRUE(rules({b - 1, b + 5}, s.revision()).empty());
+        EXPECT_TRUE(rules({b + 5}, s.revision() + 1u).empty());
+
+        EXPECT_EQ(runtimeErrorText([&] { (void)rules({b}, s.revision() + 1u); }),
+                  "a rule is stale: [svMultiPhysics::Application] Accepted contact geometry cannot provide a "
+                  "wall-contact constraint for interface marker " +
+                      std::to_string(s.interface_marker) + ", boundary marker " + std::to_string(b) +
+                      ": the retained rule has incomplete or stale provenance.");
+        EXPECT_EQ(runtimeErrorText([&] { (void)rules({b}, 0u); }).rfind("a rule is stale: ", 0), 0u);
+
+        EXPECT_EQ(tuples(resolveLevelSetWallContactConstraints(*s.system, endpointInput(s.interface_marker, {b}), {})),
+                  tuples(rules({b}, s.revision())));
     };
     {
         SCOPED_TRACE("Quad4");

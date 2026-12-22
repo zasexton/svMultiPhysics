@@ -10,7 +10,9 @@
 /**
  * @file LevelSetContactCellConstraint.h
  * @ingroup fe_level_set
- * @brief Identity of one accepted contact cell of a level-set interface.
+ * @brief Identity of one accepted contact cell of a level-set interface, and
+ *        the texts of the refusals of the constraints of a snapshot's
+ *        contact rules.
  */
 
 #include "Core/Types.h"
@@ -36,6 +38,20 @@ struct LevelSetContactCellConstraint {
     int boundary_marker{-1};
     GlobalIndex parent_cell_global_id{INVALID_GLOBAL_INDEX};
     std::uint64_t geometry_revision{0u};
+};
+
+/// The texts of the constraints of a snapshot's owned contact rules
+/// (snapshotContactRuleConstraints), each thrown as std::runtime_error on
+/// every rank of its communicator.
+struct ContactRuleConstraintTexts {
+    /// A selected rule has no partition-independent parent cell on some rank.
+    const char* parent_identity{nullptr};
+    /// A selected rule gives no constraint on some rank
+    /// (makeAcceptedSnapshotContactConstraint); "." or ": " and that rank's
+    /// last refusal follow it.
+    const char* stale_rule{nullptr};
+    /// The source canonicalizeAcceptedContactConstraints names.
+    const char* canonical_source{nullptr};
 };
 
 } // namespace level_set

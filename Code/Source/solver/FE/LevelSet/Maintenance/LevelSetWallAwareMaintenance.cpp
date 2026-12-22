@@ -153,6 +153,64 @@ canonicalizeAcceptedContactConstraints(
 }
 
 std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
+snapshotContactRuleConstraints(
+    const svmp::FE::interfaces::LevelSetGeometrySnapshot& snapshot,
+    int interface_marker,
+    std::span<const int> boundary_markers,
+    std::uint64_t snapshot_revision,
+    const svmp::FE::systems::CollectiveCommunicator& comm,
+    const ContactRuleConstraintTexts& texts)
+{
+  std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
+      constraints;
+  bool local_parent_ids_valid = true;
+  bool local_rules_valid = true;
+  std::string local_rule_diagnostic;
+  svmp::FE::interfaces::forEachOwnedRetainedRule(
+      snapshot,
+      [&](const svmp::FE::interfaces::LevelSetGeometryRuleRecord& record) {
+    if (record.role != svmp::FE::interfaces::
+                           LevelSetGeometryRuleRole::Contact ||
+        !std::binary_search(boundary_markers.begin(),
+                            boundary_markers.end(),
+                            record.physical_boundary_marker)) {
+      return;
+    }
+    const auto parent =
+        record.reference_rule.provenance.parent_entity_global_id;
+    local_parent_ids_valid =
+        parent != svmp::FE::INVALID_GLOBAL_INDEX &&
+        local_parent_ids_valid;
+    if (parent == svmp::FE::INVALID_GLOBAL_INDEX) {
+      return;
+    }
+    try {
+      constraints.push_back(makeAcceptedSnapshotContactConstraint(
+          record,
+          interface_marker,
+          snapshot_revision));
+    } catch (const std::exception& error) {
+      local_rules_valid = false;
+      local_rule_diagnostic = error.what();
+    }
+  });
+  if (svmp::FE::systems::collectiveMinDouble(
+          local_parent_ids_valid ? 1.0 : 0.0, comm) != 1.0) {
+    throw std::runtime_error(texts.parent_identity);
+  }
+  if (svmp::FE::systems::collectiveMinDouble(
+          local_rules_valid ? 1.0 : 0.0, comm) != 1.0) {
+    throw std::runtime_error(
+        texts.stale_rule +
+        (local_rule_diagnostic.empty()
+             ? std::string{"."}
+             : std::string{": "} + local_rule_diagnostic));
+  }
+  return canonicalizeAcceptedContactConstraints(
+      std::move(constraints), comm, texts.canonical_source);
+}
+
+std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
 resolveLevelSetWallContactConstraints(
     const svmp::FE::systems::FESystem& system,
     const LevelSetWallAwareMaintenanceInput& input,
@@ -311,52 +369,18 @@ resolveLevelSetWallContactConstraints(
         continue;
       }
       const int boundary_marker = wall.boundary_marker;
-      std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
-          snapshot_constraints;
-      bool local_parent_ids_valid = true;
-      bool local_rules_valid = true;
-      std::string local_rule_diagnostic;
-      svmp::FE::interfaces::forEachOwnedRetainedRule(
+      const auto snapshot_constraints = snapshotContactRuleConstraints(
           snapshot,
-          [&](const svmp::FE::interfaces::LevelSetGeometryRuleRecord& record) {
-        if (record.role != svmp::FE::interfaces::
-                               LevelSetGeometryRuleRole::Contact ||
-            record.physical_boundary_marker != boundary_marker) {
-          return;
-        }
-        const auto parent =
-            record.reference_rule.provenance.parent_entity_global_id;
-        local_parent_ids_valid =
-            parent != svmp::FE::INVALID_GLOBAL_INDEX &&
-            local_parent_ids_valid;
-        if (parent == svmp::FE::INVALID_GLOBAL_INDEX) {
-          return;
-        }
-        try {
-          snapshot_constraints.push_back(makeAcceptedSnapshotContactConstraint(
-              record,
-              field_interface.interface_marker,
-              snapshot_revision));
-        } catch (const std::exception& error) {
-          local_rules_valid = false;
-          local_rule_diagnostic = error.what();
-        }
-      });
-      if (globalMinDouble(local_parent_ids_valid ? 1.0 : 0.0, comm) != 1.0) {
-        throw std::runtime_error(
-            "[svMultiPhysics::Application] Wall-aware level-set maintenance found a contact rule without a partition-independent parent identity.");
-      }
-      if (globalMinDouble(local_rules_valid ? 1.0 : 0.0, comm) != 1.0) {
-        throw std::runtime_error(
-            "[svMultiPhysics::Application] Wall-aware level-set maintenance rejected a prescribed-angle contact rule with incomplete or stale provenance" +
-            (local_rule_diagnostic.empty()
-                 ? std::string{"."}
-                 : std::string{": "} + local_rule_diagnostic));
-      }
-      snapshot_constraints = canonicalizeAcceptedContactConstraints(
-          std::move(snapshot_constraints),
+          field_interface.interface_marker,
+          std::span<const int>(&boundary_marker, 1u),
+          snapshot_revision,
           comm,
-          "Prescribed wall-aware level-set maintenance");
+          {.parent_identity =
+               "[svMultiPhysics::Application] Wall-aware level-set maintenance found a contact rule without a partition-independent parent identity.",
+           .stale_rule =
+               "[svMultiPhysics::Application] Wall-aware level-set maintenance rejected a prescribed-angle contact rule with incomplete or stale provenance",
+           .canonical_source =
+               "Prescribed wall-aware level-set maintenance"});
       local_constraints.insert(
           local_constraints.end(),
           snapshot_constraints.begin(),

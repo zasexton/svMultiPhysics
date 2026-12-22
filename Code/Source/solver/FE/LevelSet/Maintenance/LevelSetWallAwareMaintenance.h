@@ -35,6 +35,7 @@ namespace svmp {
 namespace FE {
 
 namespace interfaces {
+class LevelSetGeometrySnapshot;
 struct LevelSetGeometryRuleRecord;
 } // namespace interfaces
 
@@ -137,6 +138,30 @@ canonicalizeAcceptedContactConstraints(
     std::vector<LevelSetContactCellConstraint> constraints,
     const systems::CollectiveCommunicator& comm,
     std::string_view source);
+
+/**
+ * @brief The canonical contact-cell constraints of the owned, retained
+ *        contact rules of @p snapshot on the boundaries @p boundary_markers
+ *        (ascending), for the interface @p interface_marker and the snapshot
+ *        revision key @p snapshot_revision.
+ *
+ * Every owned retained rule of the contact role on one of the boundaries is
+ * visited in rule order: it needs a partition-independent parent cell
+ * (texts.parent_identity) and must give a constraint
+ * (makeAcceptedSnapshotContactConstraint, texts.stale_rule).  Both checks
+ * agree on the collective minimum of a flag after the visit, in that order.
+ * Returns the rank-local constraints in canonical order
+ * (canonicalizeAcceptedContactConstraints, naming texts.canonical_source).
+ * Collective over @p comm.
+ */
+[[nodiscard]] std::vector<LevelSetContactCellConstraint>
+snapshotContactRuleConstraints(
+    const interfaces::LevelSetGeometrySnapshot& snapshot,
+    int interface_marker,
+    std::span<const int> boundary_markers,
+    std::uint64_t snapshot_revision,
+    const systems::CollectiveCommunicator& comm,
+    const ContactRuleConstraintTexts& texts);
 
 } // namespace level_set
 } // namespace FE
