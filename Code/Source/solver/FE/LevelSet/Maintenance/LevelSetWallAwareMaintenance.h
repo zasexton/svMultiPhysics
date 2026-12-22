@@ -163,6 +163,40 @@ snapshotContactRuleConstraints(
     const systems::CollectiveCommunicator& comm,
     const ContactRuleConstraintTexts& texts);
 
+struct FunctionalGroupDeclaration;
+struct FunctionalGroupRecord;
+
+/**
+ * @brief The contact-cell constraints of the own stage blocks of a system's
+ *        functional groups: the accepted-stage counterpart of the
+ *        endpoint-snapshot boundaries above, through the same rule loop
+ *        (snapshotContactRuleConstraints).
+ *
+ * @p stage_records are stage-only records, one per declaration of
+ * @p declarations (stageOnlyRecords).  For each declaration with a
+ * constrained boundary (a tag word holding a bit of the owner's
+ * boundary_tags), in declaration order: the owned, retained contact rules of
+ * the snapshot of its own stage block (ownStage) on its constrained
+ * boundaries, with the block's snapshot revision key.  The owner's data are
+ * FunctionalGroupTexts::stage_constraints of @p system's functional groups
+ * (StageBoundaryConstraintData); a system whose functional groups hold none
+ * is a defect (std::invalid_argument, before any collective).
+ *
+ * In order, each agreed on the collective minimum of a flag: a cut
+ * integration context on every rank; every snapshot current for the
+ * system's mesh; unique, nonnegative interface markers of the own stage
+ * blocks; then, per declaration with a constrained boundary, its own stage
+ * block, the stored snapshot of the block's revision key, and the block's
+ * complete revision of that snapshot and of the declaration's interface.
+ * Returns the rank-local constraints, each group's in canonical order.
+ * Collective over the active communicator of @p system.
+ */
+[[nodiscard]] std::vector<LevelSetContactCellConstraint>
+captureAcceptedStageBoundaryConstraints(
+    const systems::FESystem& system,
+    std::span<const FunctionalGroupDeclaration> declarations,
+    std::span<const FunctionalGroupRecord> stage_records);
+
 } // namespace level_set
 } // namespace FE
 } // namespace svmp

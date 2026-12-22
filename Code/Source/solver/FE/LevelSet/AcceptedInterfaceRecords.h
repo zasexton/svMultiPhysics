@@ -273,6 +273,38 @@ struct InterfaceStageCaptureData {
 };
 
 /**
+ * @brief The owner's data of the contact-cell constraints taken from the
+ *        own stage blocks of an attempt
+ *        (captureAcceptedStageBoundaryConstraints, FE/LevelSet/Maintenance).
+ *
+ * The tag bits of a constrained boundary and the texts of the capture's
+ * refusals, each thrown as std::runtime_error on every rank; "{}" takes the
+ * interface marker (RecordValues::instanceText).
+ */
+struct StageBoundaryConstraintData {
+    /// A boundary whose tag word holds any of these bits is constrained.
+    std::uint32_t boundary_tags{0};
+    /// Some rank has no cut integration context.
+    const char* context_missing{nullptr};
+    /// Some snapshot of the context is not current on some rank.
+    const char* snapshot_stale{nullptr};
+    /// The own stage blocks' interface markers are not unique and
+    /// nonnegative on some rank.
+    const char* stage_markers{nullptr};
+    /// A group with a constrained boundary has no own stage block on some
+    /// rank ("{}").
+    const char* stage_missing{nullptr};
+    /// The snapshot of the stage block's revision key is not stored on some
+    /// rank ("{}").
+    const char* stage_snapshot_missing{nullptr};
+    /// The stage block's geometry revision is incomplete, or not that
+    /// snapshot's revision of the group's interface, on some rank.
+    const char* stage_snapshot_provenance{nullptr};
+    /// The texts of the rule loop (snapshotContactRuleConstraints).
+    ContactRuleConstraintTexts rules{};
+};
+
+/**
  * @brief The owner's data of a functional group family: the refusal texts of
  *        install and record, in the order of the checks, the names a secant
  *        reads, the two record layouts and the data of the stage blocks of an
@@ -281,7 +313,8 @@ struct InterfaceStageCaptureData {
  * Every refusal of install and record throws InvalidArgumentException with
  * its text; "{}" in a text takes the value the comment names
  * (RecordValues::instanceText, in order).  The stage blocks' texts are those
- * of the FE services that refuse (PendingStageTexts, InterfaceStageCaptureData).
+ * of the FE services that refuse (PendingStageTexts, InterfaceStageCaptureData,
+ * StageBoundaryConstraintData).
  */
 struct FunctionalGroupTexts {
     // ---- install ----
@@ -352,6 +385,9 @@ struct FunctionalGroupTexts {
     PendingStageTexts pending_stages{};
     /// The capture of the operator stage they are evaluated at.
     InterfaceStageCaptureData stage_capture{};
+    /// The contact-cell constraints taken from them
+    /// (captureAcceptedStageBoundaryConstraints).
+    StageBoundaryConstraintData stage_constraints{};
 };
 
 /// The texts of the residual-work and external-work declarations; "{}" in

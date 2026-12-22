@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "Assembly/CutIntegrationContext.h"
+#include "LevelSet/AcceptedInterfaceRecords.h"
 #include "LevelSet/Maintenance/LevelSetWallAwareMaintenance.h"
 #include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
@@ -18,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace svmp::FE::level_set::test {
@@ -203,6 +205,125 @@ TEST(LevelSetWallAwareMaintenance, SnapshotContactRulesOfSelectedBoundariesBecom
 
         EXPECT_EQ(tuples(resolveLevelSetWallContactConstraints(*s.system, endpointInput(s.interface_marker, {b}), {})),
                   tuples(rules({b}, s.revision())));
+    };
+    {
+        SCOPED_TRACE("Quad4");
+        check(quadSystem());
+    }
+    {
+        SCOPED_TRACE("Triangle3");
+        check(triangleSystem());
+    }
+}
+
+constexpr std::uint32_t kEvaluated = 1u << 0;
+constexpr std::uint32_t kConstrained = 1u << 1;
+
+constexpr StageBoundaryConstraintData kStageData{
+    .boundary_tags = kConstrained,
+    .context_missing = "no context",
+    .snapshot_stale = "a stale snapshot",
+    .stage_markers = "stage markers",
+    .stage_missing = "no stage for {}",
+    .stage_snapshot_missing = "no stage snapshot for {}",
+    .stage_snapshot_provenance = "stage provenance",
+    .rules = kRuleTexts,
+};
+
+void giveOwnerData(systems::FESystem& system)
+{
+    FunctionalGroupTexts texts;
+    texts.stage_constraints = kStageData;
+    system.attachment<FunctionalGroupStore>().texts = std::move(texts);
+}
+
+FunctionalGroupDeclaration group(int interface_marker, std::vector<std::pair<int, std::uint32_t>> boundaries)
+{
+    FunctionalGroupDeclaration declaration;
+    declaration.interface.interface_marker = interface_marker;
+    for (const auto& [marker, tags] : boundaries) {
+        declaration.boundaries.push_back(GroupBoundaryDeclaration{.marker = marker, .tags = tags});
+    }
+    return declaration;
+}
+
+FunctionalGroupRecord stageRecord(const interfaces::LevelSetGeometryRevision& revision)
+{
+    FunctionalGroupRecord record;
+    record.stages.emplace_back().geometry_revision = revision;
+    return record;
+}
+
+// The accepted-stage boundaries: per group with a constrained boundary (a
+// tag word holding an owner's bit), the owned retained contact rules of its
+// own stage block's snapshot on those boundaries, through the shared rule
+// loop.  A group without a constrained boundary needs no stage block, and the
+// own stage is a record's last block.  Each refusal comes with the owner's
+// text, in the documented order; without the owner's data the call is a
+// defect.  On a simplex and on a quadrilateral parent.
+TEST(LevelSetWallAwareMaintenance, AcceptedStageBoundariesTakeTheOwnedContactRulesOfTheirOwnStageSnapshot)
+{
+    const systems::CollectiveCommunicator serial;
+    const auto check = [&](SnapshotSystem s) {
+        ASSERT_TRUE(s.system);
+        const auto& system = *s.system;
+        const int i = s.interface_marker;
+        const int b = s.boundary_marker;
+        const auto revision = s.snapshot->revision();
+        const auto capture = [&](const std::vector<FunctionalGroupDeclaration>& declarations,
+                                 const std::vector<FunctionalGroupRecord>& records) {
+            return captureAcceptedStageBoundaryConstraints(system, declarations, records);
+        };
+        const std::vector<FunctionalGroupDeclaration> constrained{group(i, {{b, kEvaluated | kConstrained}})};
+        const std::vector<FunctionalGroupRecord> own{stageRecord(revision)};
+        EXPECT_THROW((void)capture(constrained, own), std::invalid_argument);
+        giveOwnerData(*s.system);
+
+        // Boundary 99 has no face on the mesh; interface 500 has no
+        // constrained boundary and no stage block.
+        const std::vector<FunctionalGroupDeclaration> groups{
+            group(i, {{b, kEvaluated | kConstrained}, {99, kEvaluated | kConstrained}}), group(500, {{b, kEvaluated}})};
+        const std::vector<FunctionalGroupRecord> records{stageRecord(revision), FunctionalGroupRecord{}};
+        const std::vector<ConstraintTuple> expected{{i, b, GlobalIndex{0}, s.revision()}};
+        EXPECT_EQ(tuples(capture(groups, records)), expected);
+        EXPECT_EQ(tuples(capture(groups, records)),
+                  tuples(snapshotContactRuleConstraints(*s.snapshot, i, std::vector<int>{b, 99}, s.revision(), serial,
+                                                        kRuleTexts)));
+        EXPECT_EQ(tuples(capture(constrained, own)),
+                  tuples(resolveLevelSetWallContactConstraints(system, endpointInput(i, {b}), {})));
+        EXPECT_EQ(tuples(capture({group(i, {{b, kConstrained}})}, own)), expected);
+        EXPECT_TRUE(capture({group(i, {{b, kEvaluated}})}, own).empty());
+        auto two_blocks = stageRecord(revision);
+        two_blocks.stages.insert(two_blocks.stages.begin(), two_blocks.stages.front());
+        two_blocks.stages.front().geometry_revision.snapshot_revision_key += 1u;
+        EXPECT_EQ(tuples(capture(constrained, {two_blocks})), expected);
+
+        const auto marker = std::to_string(i);
+        EXPECT_EQ(runtimeErrorText([&] { (void)capture(constrained, {FunctionalGroupRecord{}}); }),
+                  "no stage for " + marker);
+        auto other_key = revision;
+        other_key.snapshot_revision_key += 1u;
+        EXPECT_EQ(runtimeErrorText([&] { (void)capture(constrained, {stageRecord(other_key)}); }),
+                  "no stage snapshot for " + marker);
+        auto incomplete = revision;
+        incomplete.source_id.clear();
+        EXPECT_EQ(runtimeErrorText([&] { (void)capture(constrained, {stageRecord(incomplete)}); }),
+                  "stage provenance");
+        EXPECT_EQ(runtimeErrorText([&] {
+                      (void)capture({constrained.front(), group(500, {{b, kEvaluated}})}, {own.front(), own.front()});
+                  }),
+                  "stage markers");
+        auto negative = revision;
+        negative.interface_marker = -1;
+        EXPECT_EQ(runtimeErrorText([&] { (void)capture(constrained, {stageRecord(negative)}); }), "stage markers");
+
+        systems::FESystem bare(s.mesh);
+        giveOwnerData(bare);
+        EXPECT_EQ(runtimeErrorText([&] { (void)captureAcceptedStageBoundaryConstraints(bare, constrained, own); }),
+                  "no context");
+        // The mesh moved after the snapshot was built.
+        s.mesh->enableRevisionTracking(99u, 98u, 97u, 96u);
+        EXPECT_EQ(runtimeErrorText([&] { (void)capture(constrained, own); }), "a stale snapshot");
     };
     {
         SCOPED_TRACE("Quad4");

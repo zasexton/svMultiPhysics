@@ -28,7 +28,6 @@
  */
 
 #include "FE/Core/Types.h"
-#include "FE/LevelSet/LevelSetContactCellConstraint.h"
 #include "FE/Forms/FormExpr.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
@@ -80,23 +79,5 @@ evaluateAcceptedFreeSurfaceContactStages(
     FE::Real step_length,
     std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
     std::span<const FE::Real> stage_solution);
-
-/**
- * @brief The accepted wall-contact cells of the accepted contact stages:
- *        for every declaration with a dynamic Ren-E contact law, the
- *        retained, owned contact rules of its stage's geometry snapshot on
- *        the dynamic-contact walls, canonicalized across the FE
- *        communicator.  Collective.
- *
- * Moved from the Navier-Stokes FreeSurfaceContactStages with body and
- * messages unchanged.
- */
-[[nodiscard]] std::vector<FE::level_set::LevelSetContactCellConstraint>
-captureAcceptedContactStageWallConstraints(
-    const FE::systems::FESystem& system,
-    std::span<const FE::level_set::FunctionalGroupDeclaration>
-        declarations,
-    std::span<const FE::level_set::AcceptedInterfaceStage>
-        accepted_contact_stages);
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

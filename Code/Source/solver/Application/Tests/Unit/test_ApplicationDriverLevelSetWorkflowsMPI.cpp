@@ -5297,10 +5297,10 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       std::span<const svmp::FE::Real>(solution.data(), solution.size()));
   ASSERT_EQ(contact_stages.size(), 1u);
   const auto contact_stage_constraints =
-      captureAcceptedContactStageWallConstraints(
+      svmp::FE::level_set::captureAcceptedStageBoundaryConstraints(
           *sim.fe_system,
-          svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
-          contact_stages);
+          declarations,
+          svmp::FE::level_set::stageOnlyRecords(declarations, contact_stages));
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration contact_protection_request_configuration;
   contact_protection_request_configuration.transport.conservative_phase.phase_indicator.field_name =
       "phi";

@@ -2700,7 +2700,6 @@ void requireCollectivePhasePreparation(
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateAcceptedFreeSurfaceContactStages;
 using svmp::FE::level_set::makeAcceptedSnapshotContactConstraint;
 using svmp::FE::level_set::canonicalizeAcceptedContactConstraints;
-using svmp::Physics::formulations::navier_stokes::free_surface::captureAcceptedContactStageWallConstraints;
 
 std::shared_ptr<svmp::FE::geometry::GeometryMapping>
 createCellGeometryMapping(
@@ -4337,11 +4336,11 @@ buildAcceptedFreeSurfaceContactStageCandidate(
         previous_state_revision,
         endpoint_state_revision,
         stage_solution);
-    contact_stage.evidence.boundary_constraints =
-        captureAcceptedContactStageWallConstraints(
-            *sim.fe_system, declarations, stages);
     contact_stage.records = svmp::FE::level_set::stageOnlyRecords(
         declarations, std::move(stages));
+    contact_stage.evidence.boundary_constraints =
+        svmp::FE::level_set::captureAcceptedStageBoundaryConstraints(
+            *sim.fe_system, declarations, contact_stage.records);
     contact_stage.evidence.endpoint_state_revision = endpoint_state_revision;
   } catch (...) {
     local_stage_failure = std::current_exception();

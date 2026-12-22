@@ -2562,6 +2562,29 @@ inline constexpr FE::level_set::PendingStageTexts acceptedContactStageTexts{
         },
 };
 
+/// The tag bit of the walls whose accepted contact cells come from the accepted contact stage, and the texts of their
+/// capture ("{}": the interface marker).
+inline constexpr FE::level_set::StageBoundaryConstraintData acceptedContactStageConstraintData{
+    .boundary_tags = StageConstrained,
+    .context_missing = "[svMultiPhysics::Application] Accepted contact-stage constraint capture requires an "
+                       "authoritative geometry snapshot on every rank.",
+    .snapshot_stale = "[svMultiPhysics::Application] Accepted contact-stage constraint capture rejected a stale "
+                      "authoritative geometry snapshot.",
+    .stage_markers = "[svMultiPhysics::Application] Accepted contact-stage constraint capture requires unique "
+                     "nonnegative interface markers.",
+    .stage_missing = "[svMultiPhysics::Application] Accepted contact-stage constraint capture is missing interface "
+                     "marker {}.",
+    .stage_snapshot_missing = "[svMultiPhysics::Application] Accepted contact-stage constraint capture cannot retain "
+                              "the stage geometry for interface marker {}.",
+    .stage_snapshot_provenance = "[svMultiPhysics::Application] Accepted contact-stage constraint capture found "
+                                 "mismatched stage geometry provenance.",
+    .rules = {.parent_identity = "[svMultiPhysics::Application] Accepted contact-stage constraint capture found a rule "
+                                 "without a partition-independent parent identity.",
+              .stale_rule = "[svMultiPhysics::Application] Accepted contact-stage constraint capture rejected a "
+                            "contact rule with incomplete or stale provenance",
+              .canonical_source = "Accepted contact-stage constraint capture"},
+};
+
 // ---------------------------------------------------------------------------
 // The texts of the declared free-surface functional groups (FE level_set
 // FunctionalGroupHistory): install, record, the work-channel declarations and
@@ -2569,7 +2592,7 @@ inline constexpr FE::level_set::PendingStageTexts acceptedContactStageTexts{
 // ---------------------------------------------------------------------------
 
 /// The install and record texts, the stage channels a centroid secant reads, the R2.11/R2.6 layouts and the
-/// contact stages' staging, binding and capture data.
+/// contact stages' staging, binding, capture and constraint data.
 [[nodiscard]] inline const FE::level_set::FunctionalGroupTexts& freeSurfaceFunctionalGroupTexts()
 {
     static const FE::level_set::FunctionalGroupTexts texts{
@@ -2692,6 +2715,7 @@ inline constexpr FE::level_set::PendingStageTexts acceptedContactStageTexts{
                           .identity_factor = 512.0,
                           .texts = contactAttemptStageTexts,
                           .slice_texts = contactStageSliceTexts},
+        .stage_constraints = acceptedContactStageConstraintData,
     };
     return texts;
 }

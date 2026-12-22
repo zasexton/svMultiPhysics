@@ -8,7 +8,9 @@
 #include "LevelSet/Maintenance/LevelSetWallAwareMaintenance.h"
 
 #include "Assembly/CutIntegrationContext.h"
+#include "Core/LogRecord.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
+#include "LevelSet/AcceptedInterfaceRecords.h"
 #include "LevelSet/LevelSetGeometry.h"
 #include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
@@ -373,6 +375,112 @@ resolveLevelSetWallContactConstraints(
       std::move(local_constraints),
       comm,
       "Wall-aware level-set maintenance");
+}
+
+std::vector<svmp::FE::level_set::LevelSetContactCellConstraint>
+captureAcceptedStageBoundaryConstraints(
+    const svmp::FE::systems::FESystem& system,
+    std::span<const FunctionalGroupDeclaration> declarations,
+    std::span<const FunctionalGroupRecord> stage_records)
+{
+  const auto* store = system.findAttachment<FunctionalGroupStore>();
+  if (store == nullptr || !store->texts.has_value()) {
+    throw std::invalid_argument(
+        "captureAcceptedStageBoundaryConstraints: the system's functional "
+        "groups hold no owner's data.");
+  }
+  const auto& data = store->texts->stage_constraints;
+  const auto constrained = [&data](const GroupBoundaryDeclaration& boundary) {
+    return (boundary.tags & data.boundary_tags) != 0u;
+  };
+  std::vector<svmp::FE::level_set::LevelSetContactCellConstraint> captured;
+  const auto comm = systems::activeCollectiveCommunicator(system);
+  const auto* context = system.cutIntegrationContext();
+  if (systems::collectiveMinDouble(context != nullptr ? 1.0 : 0.0, comm) !=
+      1.0) {
+    throw std::runtime_error(data.context_missing);
+  }
+  bool local_snapshots_current = true;
+  try {
+    context->assertAllLevelSetGeometrySnapshotsCurrent(system.meshAccess());
+  } catch (const std::exception&) {
+    local_snapshots_current = false;
+  }
+  if (systems::collectiveMinDouble(local_snapshots_current ? 1.0 : 0.0,
+                                   comm) != 1.0) {
+    throw std::runtime_error(data.snapshot_stale);
+  }
+  // The own stage block of each stage-only record that carries one, by its
+  // interface marker.
+  std::map<int, const AcceptedInterfaceStage*> stage_by_interface;
+  bool local_stage_map_valid = true;
+  for (const auto& record : stage_records) {
+    const auto* stage = ownStage(record);
+    if (stage == nullptr) {
+      continue;
+    }
+    const int marker = stage->geometry_revision.interface_marker;
+    local_stage_map_valid =
+        marker >= 0 && stage_by_interface.emplace(marker, stage).second &&
+        local_stage_map_valid;
+  }
+  if (systems::collectiveMinDouble(local_stage_map_valid ? 1.0 : 0.0,
+                                   comm) != 1.0) {
+    throw std::runtime_error(data.stage_markers);
+  }
+
+  for (const auto& declaration : declarations) {
+    if (std::none_of(declaration.boundaries.begin(),
+                     declaration.boundaries.end(),
+                     constrained)) {
+      continue;
+    }
+    const int interface_marker = declaration.interface.interface_marker;
+    const auto stage_it = stage_by_interface.find(interface_marker);
+    const bool local_stage_available = stage_it != stage_by_interface.end();
+    if (systems::collectiveMinDouble(local_stage_available ? 1.0 : 0.0,
+                                     comm) != 1.0) {
+      throw std::runtime_error(RecordValues::instanceText(
+          data.stage_missing, std::to_string(interface_marker)));
+    }
+    const auto& stage = *stage_it->second;
+    const auto snapshot_revision =
+        stage.geometry_revision.snapshot_revision_key;
+    const auto found =
+        context->levelSetGeometrySnapshotForRevision(snapshot_revision);
+    if (systems::collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) !=
+        1.0) {
+      throw std::runtime_error(RecordValues::instanceText(
+          data.stage_snapshot_missing, std::to_string(interface_marker)));
+    }
+    const auto& snapshot = *found;
+    const bool local_revision_valid =
+        stage.geometry_revision.complete() &&
+        snapshot.revision().snapshot_revision_key == snapshot_revision &&
+        snapshot.revision().interface_marker == interface_marker;
+    if (systems::collectiveMinDouble(local_revision_valid ? 1.0 : 0.0,
+                                     comm) != 1.0) {
+      throw std::runtime_error(data.stage_snapshot_provenance);
+    }
+
+    std::vector<int> boundary_markers;
+    for (const auto& boundary : declaration.boundaries) {
+      if (constrained(boundary)) {
+        boundary_markers.push_back(boundary.marker);
+      }
+    }
+    std::sort(boundary_markers.begin(), boundary_markers.end());
+    boundary_markers.erase(
+        std::unique(boundary_markers.begin(), boundary_markers.end()),
+        boundary_markers.end());
+    const auto group_constraints = snapshotContactRuleConstraints(
+        snapshot, interface_marker, boundary_markers, snapshot_revision, comm,
+        data.rules);
+    captured.insert(captured.end(),
+                    group_constraints.begin(),
+                    group_constraints.end());
+  }
+  return captured;
 }
 
 } // namespace level_set
