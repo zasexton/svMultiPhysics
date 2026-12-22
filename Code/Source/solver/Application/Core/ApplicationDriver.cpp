@@ -4447,6 +4447,46 @@ buildCurrentTwoFluidMomentumReconciliations(
       comm);
 }
 
+/// The two-fluid momentum reconciliation at the candidate gate: prints the
+/// record of every declared interface (map entry R1.180) and, when one is not
+/// satisfied, rejects the candidate through @p reject_candidate with the
+/// reason "momentum_reconciliation_rejection".  Returns whether every
+/// reconciliation is satisfied.
+[[nodiscard]] bool reportTwoFluidMomentumReconciliations(
+    const TwoFluidMomentumReconciliationBatch& reconciliation,
+    const std::function<void(std::string_view)>& reject_candidate)
+{
+  for (const auto& record : reconciliation.records) {
+    // The streamed line this record replaces set stdout to 17 digits; the
+    // unconverted stdout lines (TimeLoop, Transient solve) print with it.
+    application::core::oopCout() << std::setprecision(17);
+    // Map entry R1.180 (tests/cases/fluid/free_surface_log_record_map.json).
+    svmp::FE::logRecord(
+        svmp::FE::LogRecord("TwoFluidAcceptedStage", "momentum reconciliation")
+            .diagnostic("two_fluid_momentum_reconciliation")
+            .rootOnly()
+            .value("marker", record.interface_marker)
+            .value("raw_snapshot", record.raw_geometry_revision.snapshot_revision_key)
+            .value("corrected_snapshot", record.corrected_geometry_revision.snapshot_revision_key)
+            .value("raw_algebraic_revision", record.raw_algebraic_revision)
+            .value("corrected_algebraic_revision", record.corrected_algebraic_revision)
+            .real("tolerance", record.relative_tolerance)
+            .real("negative_delta_norm", record.negative_phase.momentum_delta_norm)
+            .real("negative_momentum_scale", record.negative_phase.momentum_scale)
+            .real("negative_allowed_delta", record.negative_phase.allowed_momentum_delta)
+            .real("positive_delta_norm", record.positive_phase.momentum_delta_norm)
+            .real("positive_momentum_scale", record.positive_phase.momentum_scale)
+            .real("positive_allowed_delta", record.positive_phase.allowed_momentum_delta)
+            .boolean("velocity_update_applied", false)
+            .text("status", record.satisfied ? "satisfied" : "rejected"));
+  }
+  if (!reconciliation.satisfied) {
+    reject_candidate("momentum_reconciliation_rejection");
+    return false;
+  }
+  return true;
+}
+
 /// The driver transaction behind a workflow transaction (null for null).
 LevelSetMaintenanceGeometryTransaction* driverGeometryTransaction(
     svmp::FE::level_set::ConservativePhaseGeometryTransaction* transaction)
@@ -8453,35 +8493,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     corrected_algebraic_revision,
                     static_cast<svmp::FE::Real>(h.dt()),
                     velocity_extension_artifact_comm);
-            for (const auto& record : reconciliation.records) {
-              // The streamed line this record replaces set stdout to 17 digits; the
-              // unconverted stdout lines (TimeLoop, Transient solve) print with it.
-              oopCout() << std::setprecision(17);
-              // Map entry R1.180 (tests/cases/fluid/free_surface_log_record_map.json).
-              svmp::FE::logRecord(
-                  svmp::FE::LogRecord("TwoFluidAcceptedStage", "momentum reconciliation")
-                      .diagnostic("two_fluid_momentum_reconciliation")
-                      .rootOnly()
-                      .value("marker", record.interface_marker)
-                      .value("raw_snapshot", record.raw_geometry_revision.snapshot_revision_key)
-                      .value("corrected_snapshot", record.corrected_geometry_revision.snapshot_revision_key)
-                      .value("raw_algebraic_revision", record.raw_algebraic_revision)
-                      .value("corrected_algebraic_revision", record.corrected_algebraic_revision)
-                      .real("tolerance", record.relative_tolerance)
-                      .real("negative_delta_norm", record.negative_phase.momentum_delta_norm)
-                      .real("negative_momentum_scale", record.negative_phase.momentum_scale)
-                      .real("negative_allowed_delta", record.negative_phase.allowed_momentum_delta)
-                      .real("positive_delta_norm", record.positive_phase.momentum_delta_norm)
-                      .real("positive_momentum_scale", record.positive_phase.momentum_scale)
-                      .real("positive_allowed_delta", record.positive_phase.allowed_momentum_delta)
-                      .boolean("velocity_update_applied", false)
-                      .text("status", record.satisfied ? "satisfied" : "rejected"));
-            }
-            if (!reconciliation.satisfied) {
-              clear_pending_contact_provenance();
-              contact_stage.clearPendingCapture();
-              rollback_and_reject_pending_phase(
-                  h, "momentum_reconciliation_rejection");
+            if (!reportTwoFluidMomentumReconciliations(
+                    reconciliation, [&](std::string_view reason) {
+                      clear_pending_contact_provenance();
+                      contact_stage.clearPendingCapture();
+                      rollback_and_reject_pending_phase(h, reason);
+                    })) {
               return false;
             }
             svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(*sim.fe_system)
