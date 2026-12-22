@@ -23,6 +23,7 @@
 #include "Tests/Support/RecordingStepParticipant.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -497,6 +498,15 @@ constexpr ts::AttemptStageTexts kCaptureTexts{
     .unexpected_capture = "unexpected capture",
     .stale_capture = "stale capture",
     .missing_capture = "missing capture",
+    .unsupported_order = "unsupported order",
+    .stale_provenance = "stale provenance",
+    .level_unavailable = "level unavailable",
+    .level_differs = "level differs",
+    .state_sizes = "state sizes",
+    .capture_presence = "capture presence",
+    .stale_level_capture = "stale level capture",
+    .capture_presence_differs = "capture presence differs",
+    .unconsumed_capture = "unconsumed capture",
 };
 
 constexpr svmp::FE::systems::FieldSliceTexts kCaptureSliceTexts{
@@ -552,10 +562,9 @@ QuadScalarSystem quadScalarSystem()
     out.mesh = std::make_shared<svmp::FE::testing::quad_cut::SingleQuadBoundaryMesh>();
     out.mesh->enableRevisionTracking();
     out.system = std::make_unique<svmp::FE::systems::FESystem>(out.mesh);
-    out.field = out.system->addField(svmp::FE::systems::FieldSpec{
-        .name = "s",
-        .space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Quad4, 1),
-        .components = 1});
+    const auto space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Quad4, 1);
+    out.field = out.system->addField(svmp::FE::systems::FieldSpec{.name = "s", .space = space, .components = 1});
+    ts::test::addFirstOrderOperator(*out.system, out.field, space);
     out.system->setup();
     return out;
 }
@@ -673,15 +682,14 @@ TEST(StepParticipants, AttemptStageParticipantRefusesEachLevelWithItsText)
         SCOPED_TRACE(on_quad ? "quadrilateral" : "tetrahedron");
         const auto& stamp = on_quad ? quad_stamp : tetra_stamp;
         const auto make = [&] {
-            return ts::AttemptStageParticipant(
+            return ts::AttemptStageParticipant(ts::test::exactCaptureContext(
                 {.system = on_quad ? quad.system.get() : tetra.system.get(),
-                 .armed = true,
                  .state_size = 4,
                  .captured_fields = {on_quad ? quad.field : tetra.field},
                  .boundary_fingerprint = [](const svmp::FE::assembly::IMeshAccess&) { return std::uint64_t{9u}; },
                  .identity_factor = 512.0,
                  .texts = kCaptureTexts,
-                 .slice_texts = kCaptureSliceTexts});
+                 .slice_texts = kCaptureSliceTexts}));
         };
         const auto capture = [&](ts::CandidateStageObservation observation) {
             auto participant = make();
@@ -768,18 +776,17 @@ TEST(StepParticipants, AttemptStageProvenanceTakesTheLiveFingerprintLast)
     auto run = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts);
     int calls = 0;
     std::uint64_t live = 5u;
-    ts::AttemptStageParticipant participant({.system = run.system.get(),
-                                             .armed = true,
-                                             .state_size = 4,
-                                             .captured_fields = {run.field},
-                                             .boundary_fingerprint =
-                                                 [&](const svmp::FE::assembly::IMeshAccess&) {
-                                                     ++calls;
-                                                     return live;
-                                                 },
-                                             .identity_factor = 512.0,
-                                             .texts = kCaptureTexts,
-                                             .slice_texts = kCaptureSliceTexts});
+    ts::AttemptStageParticipant participant(ts::test::exactCaptureContext({.system = run.system.get(),
+                                                                           .state_size = 4,
+                                                                           .captured_fields = {run.field},
+                                                                           .boundary_fingerprint =
+                                                                               [&](const svmp::FE::assembly::IMeshAccess&) {
+                                                                                   ++calls;
+                                                                                   return live;
+                                                                               },
+                                                                           .identity_factor = 512.0,
+                                                                           .texts = kCaptureTexts,
+                                                                           .slice_texts = kCaptureSliceTexts}));
     const auto& mesh = run.system->meshAccess();
     EXPECT_FALSE(participant.captureProvenanceMatches(mesh));
     EXPECT_EQ(calls, 0);
@@ -808,4 +815,209 @@ TEST(StepParticipants, AttemptStageProvenanceTakesTheLiveFingerprintLast)
         return std::uint64_t{0u};
     }));
     EXPECT_EQ(calls, 3);
+}
+
+// The participant arms when the run declares a captured stage, the run's row
+// requires exact capture and the system is of temporal order one: on such a
+// system only generalized-alpha arms, and nothing arms without a declared
+// stage.  On a system of temporal order zero no integrator's row arms it; a
+// row that requires exact capture there is refused at construction.
+TEST(StepParticipants, AttemptStageParticipantArmsOnADeclaredExactCaptureStageOfAnOrderOneSystem)
+{
+    auto run = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts);
+    ASSERT_EQ(run.system->temporalOrder(), 1);
+    const auto context = [&](const svmp::FE::systems::FESystem& system, bool declared, ts::SchemeKind scheme,
+                             int order) {
+        const auto row = ts::test::issuedRow(scheme, order);
+        return ts::AttemptStageContext{.system = &system,
+                                       .declared = declared,
+                                       .stage_capabilities = row.capabilities,
+                                       .stage_record_name = row.record_name,
+                                       .state_size = 4,
+                                       .captured_fields = {run.field},
+                                       .identity_factor = 512.0,
+                                       .texts = kCaptureTexts,
+                                       .slice_texts = kCaptureSliceTexts};
+    };
+    for (const auto scheme : ts::test::kSchemeKinds) {
+        SCOPED_TRACE(std::string(ts::test::issuedRow(scheme).record_name));
+        const bool exact = scheme == ts::SchemeKind::GeneralizedAlpha;
+        const ts::AttemptStageParticipant declared(context(*run.system, true, scheme, 1));
+        EXPECT_EQ(declared.armed(), exact);
+        EXPECT_EQ(declared.hooks(), exact ? ts::StepHook::CandidateStage : ts::StepHook::None);
+        const ts::AttemptStageParticipant undeclared(context(*run.system, false, scheme, 1));
+        EXPECT_FALSE(undeclared.armed());
+        EXPECT_EQ(undeclared.hooks(), ts::StepHook::None);
+    }
+
+    svmp::FE::systems::FESystem stationary(run.mesh);
+    (void)stationary.addField(svmp::FE::systems::FieldSpec{
+        .name = "s", .space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Tetra4, 1), .components = 1});
+    stationary.setup();
+    ASSERT_EQ(stationary.temporalOrder(), 0);
+    for (const auto scheme : ts::test::kSchemeKinds) {
+        SCOPED_TRACE(std::string(ts::test::issuedRow(scheme).record_name));
+        const ts::AttemptStageParticipant declared(context(stationary, true, scheme, 0));
+        EXPECT_FALSE(declared.armed());
+    }
+    try {
+        const ts::AttemptStageParticipant refused(context(stationary, true, ts::SchemeKind::GeneralizedAlpha, 1));
+        ADD_FAILURE() << "an exact-capture row on a system of order zero was accepted";
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(std::string(error.what()), "unsupported order");
+    }
+    EXPECT_NO_THROW((void)ts::AttemptStageParticipant(context(stationary, false, ts::SchemeKind::GeneralizedAlpha, 1)));
+}
+
+// The agreed level of an attempt: with the run's exact-capture row, the
+// captured level of the attempt, refused without a capture, for another
+// attempt, or when the capture no longer belongs to the mesh (the provenance
+// is checked first); with an endpoint row, the attempt's endpoint level,
+// refused with a capture.  The value agreement passes on one rank.
+TEST(StepParticipants, AttemptStageParticipantAgreesTheAttemptLevelOrRefusesWithItsText)
+{
+    const auto factory = ts::test::createTestFactory();
+    if (!factory) {
+        GTEST_SKIP() << "Requires a serial backend.";
+    }
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    const auto history = attemptHistory(0.2, 0.1, 0.3, 1);
+    const auto level =
+        ts::test::issuedParameterLevel(0.5, {.step = 2u, .attempt = 0u, .start = 0.2, .end = 0.3, .dt = 0.1});
+    auto run = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts);
+    const auto& participant = *run.participant;
+    const auto agreed = [&](const ts::AttemptStageParticipant& p, int attempt) {
+        return thrownText([&] { (void)p.agreedAttemptTimeLevel(history, attempt, "agreed_level_test"); });
+    };
+    EXPECT_EQ(agreed(participant, 0), "missing capture");
+    (void)ts::test::attemptStageSnapshotOf(run, ts::test::issuedObservation(level, {}, state.get(), rate.get()));
+    const auto resolved = participant.agreedAttemptTimeLevel(history, 0, "agreed_level_test");
+    EXPECT_EQ(resolved, participant.pendingCapture()->time_level);
+    EXPECT_EQ(ts::test::realWords(resolved), ts::test::realWords(participant.pendingCapture()->time_level));
+    EXPECT_EQ(agreed(participant, 1), "stale capture");
+    run.mesh->setGeometryRevision(5u);
+    EXPECT_EQ(agreed(participant, 0), "stale provenance") << "the provenance is checked before the level";
+    EXPECT_EQ(agreed(participant, 1), "stale provenance");
+    run.mesh->setGeometryRevision(0u);
+    EXPECT_EQ(agreed(participant, 0), "none");
+
+    const auto endpoint_row = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
+    auto endpoint_context = participant.context();
+    endpoint_context.declared = false;
+    endpoint_context.stage_capabilities = endpoint_row.capabilities;
+    endpoint_context.stage_record_name = endpoint_row.record_name;
+    const ts::AttemptStageParticipant endpoint(endpoint_context);
+    EXPECT_EQ(endpoint.agreedAttemptTimeLevel(history, 0, "agreed_level_test"),
+              ts::endpointTimeLevel(endpoint_row.capabilities, endpoint_row.record_name, 1, history, 0));
+}
+
+// The states at an attempt's level, in the function's order of refusals:
+// start and end of one size; the level's parameters and the capture present
+// together; a capture of the level (its parameters, its times within the
+// context's factor, its mesh).  The one point of every issued endpoint level
+// is the blend of start and end, bit for bit, with no sample index; a
+// parameter level's point holds the captured slices bit for bit.
+TEST(StepParticipants, AttemptStageStatesAtLevelBlendChecksAndOverlayTheCapture)
+{
+    const auto factory = ts::test::createTestFactory();
+    if (!factory) {
+        GTEST_SKIP() << "Requires a serial backend.";
+    }
+    auto run = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts);
+    const auto& context = run.participant->context();
+    const std::vector<svmp::FE::Real> start{1.0, -2.0, 0.5, 4.0};
+    const std::vector<svmp::FE::Real> end{2.0, -0.0, 1.5, -4.0};
+    const std::vector<svmp::FE::Real> shorter{1.0, 2.0, 3.0};
+    const ts::test::IssuedAttempt attempt{.step = 2u, .attempt = 0u, .start = 0.2, .end = 0.3, .dt = 0.1};
+    const auto level = ts::test::issuedParameterLevel(0.5, attempt);
+    const std::optional<ts::AttemptStageSnapshot> none;
+    const auto states = [&](const svmp::FE::systems::OperatorStageMeasurementMetadata& at,
+                            const std::optional<ts::AttemptStageSnapshot>& capture, std::span<const svmp::FE::Real> s,
+                            std::span<const svmp::FE::Real> e) {
+        try {
+            (void)ts::attemptStageStatesAtLevel(at, capture, s, e, context);
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+        return std::string("none");
+    };
+    for (const auto scheme : ts::test::kSchemeKinds) {
+        SCOPED_TRACE(std::string(ts::test::issuedRow(scheme).record_name));
+        const auto endpoint = ts::test::issuedEndpointLevel(scheme, attempt);
+        const auto points = ts::attemptStageStatesAtLevel(endpoint, none, start, end, context);
+        ASSERT_EQ(points.size(), 1u);
+        EXPECT_EQ(points[0].level, endpoint);
+        EXPECT_FALSE(points[0].sample_index.has_value());
+        std::vector<svmp::FE::Real> blend(start.size());
+        ts::operatorStageStateAtStage(endpoint, start, end, blend);
+        EXPECT_EQ(bits(points[0].state), bits(blend));
+    }
+    EXPECT_EQ(states(level, none, shorter, end), "state sizes");
+    EXPECT_EQ(states(level, none, start, end), "capture presence");
+
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    const std::vector<svmp::FE::Real> captured_values{0.25, -0.0, 1.5, -3.0};
+    ts::test::setVectorByDof(*state, captured_values);
+    const auto capture = std::optional<ts::AttemptStageSnapshot>(ts::test::attemptStageSnapshotOf(
+        run, ts::test::issuedObservation(level, {}, state.get(), rate.get())));
+    EXPECT_EQ(states(ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt), capture, start, end),
+              "capture presence");
+    EXPECT_EQ(states(level, capture, shorter, end), "state sizes") << "the sizes are checked first";
+    const auto points = ts::attemptStageStatesAtLevel(level, capture, start, end, context);
+    ASSERT_EQ(points.size(), 1u);
+    EXPECT_EQ(points[0].level, level);
+    EXPECT_EQ(bits(points[0].state), bits(captured_values));
+
+    auto other_parameters = level;
+    other_parameters.integrator_parameters.back().second += 1.0e-3;
+    EXPECT_EQ(states(other_parameters, capture, start, end), "stale level capture");
+    auto within_factor = level;
+    within_factor.state_time = std::nextafter(level.state_time, 1.0);
+    EXPECT_EQ(states(within_factor, capture, start, end), "none");
+    auto moved_time = level;
+    moved_time.state_time += 1.0e-3;
+    EXPECT_EQ(states(moved_time, capture, start, end), "stale level capture");
+    auto moved_fraction = level;
+    moved_fraction.stage_fraction += 1.0e-3;
+    EXPECT_EQ(states(moved_fraction, capture, start, end), "stale level capture");
+    run.mesh->setGeometryRevision(5u);
+    EXPECT_EQ(states(level, capture, start, end), "stale level capture");
+}
+
+// The capture's rank agreement and the one-shot check at commit, on one rank:
+// a capture or none agrees; an armed participant refuses a pending capture at
+// commit and passes once it is cleared; an unarmed one checks nothing.
+TEST(StepParticipants, AttemptStageCaptureIsAgreedAndConsumedBeforeTheCommit)
+{
+    const auto factory = ts::test::createTestFactory();
+    if (!factory) {
+        GTEST_SKIP() << "Requires a serial backend.";
+    }
+    auto run = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts);
+    auto& participant = *run.participant;
+    EXPECT_NO_THROW(ts::requireAttemptStageCaptureConsensus(std::nullopt, participant.context()));
+    EXPECT_NO_THROW(participant.requireCaptureConsumed());
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    (void)ts::test::attemptStageSnapshotOf(
+        run, ts::test::issuedObservation(
+                 ts::test::issuedParameterLevel(0.5, {.step = 2u, .attempt = 0u, .start = 0.2, .end = 0.3, .dt = 0.1}),
+                 {}, state.get(), rate.get()));
+    EXPECT_NO_THROW(ts::requireAttemptStageCaptureConsensus(participant.pendingCapture(), participant.context()));
+    try {
+        participant.requireCaptureConsumed();
+        ADD_FAILURE() << "a pending capture reached the commit";
+    } catch (const std::logic_error& error) {
+        EXPECT_EQ(std::string(error.what()), "unconsumed capture");
+    }
+    participant.clearPendingCapture();
+    EXPECT_NO_THROW(participant.requireCaptureConsumed());
+
+    auto idle_context = participant.context();
+    idle_context.declared = false;
+    const ts::AttemptStageParticipant idle(idle_context);
+    EXPECT_FALSE(idle.armed());
+    EXPECT_NO_THROW(idle.requireCaptureConsumed());
 }

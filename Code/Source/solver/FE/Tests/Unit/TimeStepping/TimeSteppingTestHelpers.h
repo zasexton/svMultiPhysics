@@ -11,6 +11,8 @@
 
 #include "Core/Types.h"
 #include "Dofs/DofHandler.h"
+#include "Forms/FormCompiler.h"
+#include "Forms/FormKernels.h"
 #include "Spaces/H1Space.h"
 #include "Systems/FESystem.h"
 #include "Systems/OperatorStageMetadata.h"
@@ -373,9 +375,36 @@ private:
     std::array<std::uint64_t, 8> revisions_{};
 };
 
+/// Installs on @p system, before its setup, an operator "first_order" whose
+/// residual holds the first time derivative of @p field (dt(s) v), so that the
+/// system is of temporal order one.
+inline void addFirstOrderOperator(systems::FESystem& system, FieldId field,
+                                  const std::shared_ptr<spaces::FunctionSpace>& space)
+{
+    system.addOperator("first_order");
+    const auto s = forms::FormExpr::trialFunction(*space, "s");
+    const auto v = forms::FormExpr::testFunction(*space, "v");
+    auto ir = forms::FormCompiler{}.compileResidual((forms::dt(s) * v).dx());
+    system.addCellKernel("first_order", field, field,
+                         std::make_shared<forms::NonlinearFormKernel>(std::move(ir), forms::ADMode::Forward));
+}
+
+/// @p context of a run that declares a captured stage, with the row and record
+/// name of an integrator that captures every stage exactly
+/// (issuedRow(GeneralizedAlpha) at temporal order one).
+[[nodiscard]] inline AttemptStageContext exactCaptureContext(AttemptStageContext context)
+{
+    const auto row = issuedRow(SchemeKind::GeneralizedAlpha);
+    context.declared = true;
+    context.stage_capabilities = row.capabilities;
+    context.stage_record_name = row.record_name;
+    return context;
+}
+
 /// The mesh, FE system and participant of an attempt-stage test: one
 /// tetrahedron whose revisions are those of a stage stamp, one scalar field
-/// (4 DOFs), and an armed AttemptStageParticipant of that field with the
+/// (4 DOFs) of a system of temporal order one (addFirstOrderOperator), and an
+/// armed AttemptStageParticipant of that field (exactCaptureContext) with the
 /// caller's texts, the identity factor 512 and a boundary fingerprint of 1.
 struct AttemptStageRun {
     std::shared_ptr<RevisionTrackingSingleTetraMeshAccess> mesh{};
@@ -394,21 +423,20 @@ struct AttemptStageRun {
         stamp.field_layout_revision, stamp.label_revision, stamp.active_configuration_epoch,
         stamp.coordinate_configuration_key});
     run.system = std::make_unique<systems::FESystem>(run.mesh);
-    run.field = run.system->addField(
-        systems::FieldSpec{.name = "s", .space = std::make_shared<spaces::H1Space>(ElementType::Tetra4, 1),
-                           .components = 1});
+    const auto space = std::make_shared<spaces::H1Space>(ElementType::Tetra4, 1);
+    run.field = run.system->addField(systems::FieldSpec{.name = "s", .space = space, .components = 1});
+    addFirstOrderOperator(*run.system, run.field, space);
     run.system->setup();
-    run.participant = std::make_shared<AttemptStageParticipant>(AttemptStageContext{
+    run.participant = std::make_shared<AttemptStageParticipant>(exactCaptureContext(AttemptStageContext{
         .system = run.system.get(),
         .comm = {},
-        .armed = true,
         .state_size = run.system->dofHandler().getNumDofs(),
         .captured_fields = {run.field},
         .boundary_fingerprint = [](const assembly::IMeshAccess&) { return std::uint64_t{1u}; },
         .identity_factor = 512.0,
         .texts = texts,
         .slice_texts = slice_texts,
-    });
+    }));
     return run;
 }
 

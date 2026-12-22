@@ -45,6 +45,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -222,6 +223,32 @@ struct AttemptStageTexts {
     std::string_view unexpected_capture;  ///< std::logic_error: attemptTimeLevel, a capture for an endpoint stage
     std::string_view stale_capture;       ///< std::logic_error: attemptTimeLevel, a capture of another attempt
     std::string_view missing_capture;     ///< std::logic_error: attemptTimeLevel, no capture where one is required
+    /// std::runtime_error: a declared stage that requires exact capture, on a
+    /// system of another temporal order (the constructor).
+    std::string_view unsupported_order;
+    /// std::logic_error: agreedAttemptTimeLevel, the pending capture no
+    /// longer belongs to the live mesh.
+    std::string_view stale_provenance;
+    /// std::logic_error: agreedAttemptTimeLevel, no level after the agreed
+    /// checks.
+    std::string_view level_unavailable;
+    /// std::runtime_error: agreedAttemptTimeLevel, the level differs across
+    /// ranks.
+    std::string_view level_differs;
+    /// std::runtime_error: attemptStageStatesAtLevel, the start and end states
+    /// differ in size.
+    std::string_view state_sizes;
+    /// std::runtime_error: attemptStageStatesAtLevel, a level with integrator
+    /// parameters without a capture, or one without them with a capture.
+    std::string_view capture_presence;
+    /// std::runtime_error: attemptStageStatesAtLevel, the capture is not the
+    /// level's or no longer belongs to the live mesh.
+    std::string_view stale_level_capture;
+    /// std::runtime_error: requireAttemptStageCaptureConsensus, the ranks
+    /// differ on holding a capture.
+    std::string_view capture_presence_differs;
+    /// std::logic_error: requireCaptureConsumed, a capture is still pending.
+    std::string_view unconsumed_capture;
 };
 
 /// What AttemptStageParticipant reads of the run.
@@ -230,8 +257,13 @@ struct AttemptStageContext {
     const systems::FESystem* system{nullptr};
     /// The active FE communicator of the run.
     systems::CollectiveCommunicator comm{};
-    /// Whether the run captures the operator stage of every attempt.
-    bool armed{false};
+    /// Whether the run declares a stage whose operator stage is captured.
+    bool declared{false};
+    /// What the run's integrator certifies about every attempt
+    /// (operatorStageCapabilities of the run's options and the system's
+    /// temporal order) and the record name of the levels it issues.
+    systems::OperatorStageCapabilities stage_capabilities{};
+    std::string_view stage_record_name{};
     /// The size of the state and rate vectors of a ready observation.
     GlobalIndex state_size{0};
     /// The fields whose slices are captured (captureFieldSlicesCollectively).
@@ -240,16 +272,72 @@ struct AttemptStageContext {
     /// covers, on a mesh (for example record_support::boundaryFaceIncidenceFingerprint
     /// of the caller's markers).  Called inside the capture's rank-local phase.
     std::function<std::uint64_t(const assembly::IMeshAccess&)> boundary_fingerprint{};
-    /// The factor of operatorStageTimeIdentities for the level's times.
+    /// The factor of operatorStageTimeIdentities for the level's times, and
+    /// of the agreement of a capture's times with the level it is used for.
     Real identity_factor;
     AttemptStageTexts texts{};
     systems::FieldSliceTexts slice_texts{};
 };
 
+/// The state at one evaluation point of an attempt's level: the level's own
+/// stage, the one point of a level without evaluation samples.
+struct AttemptStageState {
+    systems::OperatorStageMeasurementMetadata level{};
+    std::optional<std::uint32_t> sample_index{};
+    std::vector<Real> state{};
+};
+
+/**
+ * @brief The states at the evaluation points of @p level, between the start
+ *        state @p start and the end state @p end of its attempt, with
+ *        @p capture of its operator stage laid over them (rank-local).
+ *
+ * In order, each refusal throwing with its text from context.texts: @p start
+ * and @p end of one size (state_sizes, std::runtime_error); one point, the
+ * level's own stage, whose state is operatorStageStateAtStage(@p level,
+ * @p start, @p end); a level with integrator parameters comes with a capture
+ * and a level without them comes without one (capture_presence,
+ * std::runtime_error).  With a capture: its level's parameters equal the
+ * level's, its state time and stage fraction agree with the level's
+ * (systems::finiteValuesAgree with context.identity_factor), and it still
+ * belongs to the system's mesh (attemptStageProvenanceMatches with
+ * context.boundary_fingerprint) (stale_level_capture, std::runtime_error);
+ * then its slices replace the values of the captured fields in the point's
+ * state (systems::overlayFieldSlices with context.captured_fields and
+ * context.slice_texts).
+ *
+ * The capture is an argument, not the participant's, so that a caller may
+ * pass any capture it holds.
+ */
+[[nodiscard]] std::vector<AttemptStageState> attemptStageStatesAtLevel(
+    const systems::OperatorStageMeasurementMetadata& level,
+    const std::optional<AttemptStageSnapshot>& capture,
+    std::span<const Real> start,
+    std::span<const Real> end,
+    const AttemptStageContext& context);
+
+/**
+ * @brief Every rank holds a capture or none, and the same one (collective
+ *        over context.comm).
+ *
+ * systems::requireWordConsensus of the one word "a capture is held"
+ * (context.texts.capture_presence_differs, std::runtime_error); then, with a
+ * capture, systems::requireFieldSliceSnapshotConsensus of its level and
+ * slices with context.slice_texts.
+ */
+void requireAttemptStageCaptureConsensus(const std::optional<AttemptStageSnapshot>& capture,
+                                         const AttemptStageContext& context);
+
 /**
  * @brief Takes the snapshot of the operator stage of every solve attempt of
  *        an integrator that requires its stages to be captured exactly, once
  *        per attempt.
+ *
+ * The participant is armed when the run declares a captured stage, the run's
+ * capability row requires exact capture and the system is of temporal order
+ * one; a declared stage whose row requires exact capture on a system of
+ * another temporal order is refused at construction
+ * (texts.unsupported_order).
  *
  * At the candidate stage of an armed run it checks, rank-locally, that no
  * capture is pending, that the issued level requires exact capture, is of
@@ -267,6 +355,9 @@ struct AttemptStageContext {
  */
 class AttemptStageParticipant : public IStepParticipant {
 public:
+    /// Computes the arming; throws std::runtime_error(texts.unsupported_order)
+    /// for a declared exact-capture stage of a system of another temporal
+    /// order.
     explicit AttemptStageParticipant(AttemptStageContext context);
 
     /// CandidateStage when the run is armed.
@@ -289,6 +380,14 @@ public:
     /// Whether the run captures the operator stage of every attempt.
     [[nodiscard]] bool armed() const noexcept;
 
+    /// What the participant reads of the run.
+    [[nodiscard]] const AttemptStageContext& context() const noexcept;
+
+    /// When armed, requires on every rank that no capture is pending
+    /// (collective); otherwise does nothing.  Throws
+    /// std::logic_error(texts.unconsumed_capture).
+    void requireCaptureConsumed() const;
+
     /// The index of the current attempt within its step; -1 before the first.
     [[nodiscard]] const int& attemptIndex() const noexcept;
 
@@ -308,8 +407,31 @@ public:
         const TimeHistory& history,
         int attempt) const;
 
+    /**
+     * @brief The time level of attempt @p attempt of @p history, checked on
+     *        every rank and the same on every rank (collective).
+     *
+     * In one rank-local phase (systems::requireCollectivePhasePreparation
+     * with @p phase): a pending capture still belongs to the system's mesh
+     * (captureProvenanceMatches; std::logic_error(texts.stale_provenance)),
+     * then attemptTimeLevel with the context's capability row and record
+     * name and the system's temporal order.  Then
+     * std::logic_error(texts.level_unavailable) if no level resulted, and
+     * systems::requireTimeLevelValueConsensus of the level with
+     * texts.level_differs for each part.
+     */
+    [[nodiscard]] systems::OperatorStageMeasurementMetadata agreedAttemptTimeLevel(
+        const TimeHistory& history,
+        int attempt,
+        std::string_view phase) const;
+
 private:
+    /// Every rank holds no pending capture; throws std::logic_error(@p text)
+    /// otherwise (collective).
+    void requireNoPendingCapture(std::string_view text) const;
+
     AttemptStageContext context_;
+    bool armed_{false};
     std::optional<AttemptStageSnapshot> pending_{};
     std::optional<int> attempt_step_{};
     int attempt_index_{-1};

@@ -48,9 +48,9 @@ svmp::FE::timestepping::AttemptStageContext dynamicContactAttemptStageContext(
   return svmp::FE::timestepping::AttemptStageContext{
       .system = context.sim.fe_system.get(),
       .comm = context.active_comm,
-      .armed = has_dynamic_contact_stage &&
-               context.transient_scheme.stage_capabilities.exact_capture_required &&
-               context.sim.fe_system->temporalOrder() == 1,
+      .declared = has_dynamic_contact_stage,
+      .stage_capabilities = context.transient_scheme.stage_capabilities,
+      .stage_record_name = context.transient_scheme.stage_record_name,
       .state_size = state_size,
       .captured_fields = dynamicContactStageFields(declarations),
       .boundary_fingerprint =
@@ -78,13 +78,6 @@ ContactStageParticipant::ContactStageParticipant(
       svmp::FE::timestepping::StepContext(context),
       has_dynamic_contact_stage(has_dynamic_contact_stage)
 {
-  if (has_dynamic_contact_stage &&
-      transient_scheme.stage_capabilities.exact_capture_required &&
-      !armed()) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Dynamic-contact generalized-alpha "
-        "provenance currently requires a temporal-order-one FE system.");
-  }
 }
 
 svmp::FE::systems::OperatorStageMeasurementMetadata
@@ -93,40 +86,7 @@ ContactStageParticipant::resolveTimeLevelCollectively(
     int expected_attempt_index,
     std::string_view phase)
 {
-  std::optional<svmp::FE::systems::OperatorStageMeasurementMetadata> resolved;
-  std::exception_ptr local_failure;
-  try {
-    if (pendingCapture().has_value() &&
-        !captureProvenanceMatches(sim.fe_system->meshAccess())) {
-      throw std::logic_error(
-          "Dynamic-contact generalized-alpha candidate-stage "
-          "base-mesh or contact-wall provenance is stale for the "
-          "live FE mesh.");
-    }
-    resolved = attemptTimeLevel(
-        transient_scheme.stage_capabilities,
-        transient_scheme.stage_record_name,
-        sim.fe_system->temporalOrder(),
-        history,
-        expected_attempt_index);
-  } catch (...) {
-    local_failure = std::current_exception();
-  }
-  requireCollectivePhasePreparation(
-      local_failure, active_comm, phase);
-  if (!resolved.has_value()) {
-    throw std::logic_error(
-        "[svMultiPhysics::Application] Contact-stage temporal "
-        "coordinates remained unavailable after collective validation.");
-  }
-  // Every rank holds the same level.
-  constexpr std::string_view provenance_text =
-      "[svMultiPhysics::Application] Contact-stage temporal "
-      "provenance differs across the active FE communicator.";
-  svmp::FE::systems::requireTimeLevelValueConsensus(
-      *resolved, {}, active_comm,
-      {.words = provenance_text, .clock = provenance_text, .parameters = provenance_text});
-  return *resolved;
+  return agreedAttemptTimeLevel(history, expected_attempt_index, phase);
 }
 
 void ContactStageParticipant::clearPendingProvenance() noexcept
