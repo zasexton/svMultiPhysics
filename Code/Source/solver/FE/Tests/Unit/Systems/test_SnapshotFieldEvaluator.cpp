@@ -13,15 +13,19 @@
 #include "Spaces/AdaptiveSpace.h"
 #include "Spaces/H1Space.h"
 #include "Spaces/ProductSpace.h"
+#include "Assembly/CutIntegrationContext.h"
 #include "Systems/FESystem.h"
 #include "Systems/SnapshotFieldAccess.h"
 
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
+#include "Tests/Support/QuadCutSnapshotFixture.h"
 
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -295,3 +299,465 @@ TEST(SnapshotFieldEvaluator, RejectsIncompatibleFieldsAndShortSolutions)
                   "small for the vector field.");
     }
 }
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// The field-slot group: the volume and two-sided trace frames, their moments
+// and the group's reduction
+// ---------------------------------------------------------------------------
+
+namespace quad_cut = svmp::FE::testing::quad_cut;
+namespace interfaces = svmp::FE::interfaces;
+using Side = svmp::FE::geometry::CutIntegrationSide;
+using interfaces::SampleMoment;
+using interfaces::SampleMomentKind;
+using interfaces::SnapshotFrameKind;
+using interfaces::SnapshotJumpPart;
+using interfaces::SnapshotSlotData;
+
+std::uint64_t groupBits(Real value)
+{
+    return std::bit_cast<std::uint64_t>(value);
+}
+
+// Synthetic slot fields of the reference point: a vector field per side and a
+// scalar field per side, each a different affine function, with constant
+// gradients.
+std::array<Real, 3> vectorField(Side side, const std::array<Real, 3>& xi)
+{
+    const Real s = side == Side::Negative ? 1.0 : -0.5;
+    return {0.25 + s * xi[0] - 0.75 * xi[1], -1.5 + 0.5 * xi[0] + s * xi[1], 0.0};
+}
+
+svmp::FE::interfaces::SnapshotVectorGradient vectorGradient(Side side)
+{
+    const Real s = side == Side::Negative ? 1.0 : -0.5;
+    return {{{s, -0.75, 0.0}, {0.5, s, 0.0}, {0.0, 0.0, 0.0}}};
+}
+
+Real scalarField(Side side, const std::array<Real, 3>& xi)
+{
+    return side == Side::Negative ? 2.0 - 0.3 * xi[0] + 0.7 * xi[1] : -1.0 + 0.9 * xi[0] - 0.2 * xi[1];
+}
+
+std::array<Real, 3> scalarReferenceGradient(Side side)
+{
+    return side == Side::Negative ? std::array<Real, 3>{-0.3, 0.7, 0.0} : std::array<Real, 3>{0.9, -0.2, 0.0};
+}
+
+struct GroupEvaluators {
+    std::array<interfaces::SnapshotVectorEvaluator, 2> vectors{};
+    std::array<interfaces::LevelSetGeometryScalarEvaluator, 2> scalars{};
+};
+
+GroupEvaluators groupEvaluators()
+{
+    GroupEvaluators e;
+    for (const Side side : {Side::Negative, Side::Positive}) {
+        const auto i = side == Side::Negative ? 0u : 1u;
+        e.vectors[i].value = [side](GlobalIndex, const std::array<Real, 3>& xi,
+                                    const svmp::FE::geometry::CutQuadratureProvenance&) {
+            return vectorField(side, xi);
+        };
+        e.vectors[i].physical_gradient = [side](GlobalIndex, const std::array<Real, 3>&,
+                                                const svmp::FE::geometry::CutQuadratureProvenance&) {
+            return vectorGradient(side);
+        };
+        e.scalars[i].value = [side](GlobalIndex, const std::array<Real, 3>& xi,
+                                    const svmp::FE::geometry::CutQuadratureProvenance&) {
+            return scalarField(side, xi);
+        };
+        e.scalars[i].reference_gradient = [side](GlobalIndex, const std::array<Real, 3>&,
+                                                 const svmp::FE::geometry::CutQuadratureProvenance&) {
+            return scalarReferenceGradient(side);
+        };
+    }
+    return e;
+}
+
+// The test law: outputs 0-2 the first row of the frame's slot-0 gradient times
+// coefficient 0 on the trace (zero on a volume); output 3 coefficient 1 times
+// the squared jump of pair 0 times h_n on the trace; outputs 4-6 the mapped
+// gradient of the side's scalar slot minus coefficient 0 times the side's
+// vector value on a volume.  Output 7 is 1 when coefficient 2 is present.
+void testGroupLaw(const interfaces::SnapshotPointFrame& frame, const interfaces::SnapshotLawInputs& inputs,
+                  std::span<Real> outputs)
+{
+    outputs[7] = !inputs.present.empty() && inputs.present[2] != 0u ? 1.0 : 0.0;
+    if (frame.kind == SnapshotFrameKind::TwoSidedTrace) {
+        const auto& trace = *frame.two_sided_trace;
+        for (std::size_t k = 0; k < 3; ++k) {
+            outputs[k] = trace.slots[0].gradient[0][k] * inputs.coefficients[0];
+        }
+        outputs[3] = (inputs.coefficients[1] * trace.jumps[0].squared_norm) * trace.normal_length;
+        return;
+    }
+    const auto& volume = *frame.volume;
+    const std::size_t vector_slot = volume.side == Side::Negative ? 0u : 2u;
+    const std::size_t scalar_slot = vector_slot + 1u;
+    for (std::size_t k = 0; k < 3; ++k) {
+        outputs[4 + k] = volume.slots[scalar_slot].gradient[0][k] -
+                         inputs.coefficients[0] * volume.slots[vector_slot].value[k];
+    }
+}
+
+// Slots u- (vector, minus), p- (scalar, minus), u+ (vector, plus), p+ (scalar,
+// plus); jump pairs (u-, u+) and (p-, p+).
+interfaces::SnapshotSampleSpec groupSpec(const GroupEvaluators& e, std::vector<SampleMoment> moments)
+{
+    interfaces::SnapshotSampleSpec spec;
+    spec.slots = {{.vector = &e.vectors[0], .side = Side::Negative},
+                  {.scalar = &e.scalars[0], .side = Side::Negative},
+                  {.vector = &e.vectors[1], .side = Side::Positive},
+                  {.scalar = &e.scalars[1], .side = Side::Positive}};
+    spec.volume_reads = {{0, SnapshotSlotData::Value}, {1, SnapshotSlotData::Value}, {1, SnapshotSlotData::Gradient},
+                         {2, SnapshotSlotData::Value}, {3, SnapshotSlotData::Value}, {3, SnapshotSlotData::Gradient}};
+    spec.trace_reads = {{0, SnapshotSlotData::Value},    {2, SnapshotSlotData::Value},
+                        {0, SnapshotSlotData::Gradient}, {2, SnapshotSlotData::Gradient},
+                        {1, SnapshotSlotData::Value},    {3, SnapshotSlotData::Value}};
+    spec.jump_pairs = {{0, 2}, {1, 3}};
+    spec.parent_measure = [](GlobalIndex) { return Real{4.0}; };
+    spec.group_coefficients = {0.5, 3.0, 0.0};
+    spec.group_coefficient_present = {1u, 1u, 0u};
+    spec.law = &testGroupLaw;
+    spec.law_output_count = 8;
+    spec.moments = std::move(moments);
+    spec.texts = {.missing_slot_data = "missing slot data",
+                  .invalid_volume_rule = "invalid volume rule",
+                  .classification_only_volume = "classification only",
+                  .invalid_volume_point = "invalid volume point",
+                  .nonfinite_volume_point = "nonfinite volume point",
+                  .invalid_trace_rule = "invalid trace rule",
+                  .invalid_normal_length = "invalid normal length",
+                  .invalid_trace_point = "invalid trace point",
+                  .nonfinite_trace_slot = "nonfinite trace slot",
+                  .trace_projection = "trace projection"};
+    return spec;
+}
+
+// Every moment kind on both group frames, the volume moments of each side.
+std::vector<SampleMoment> everyGroupMoment()
+{
+    using interfaces::frameQuantity;
+    using interfaces::jumpPart;
+    using interfaces::lawOutput;
+    using interfaces::slotGradient;
+    using interfaces::slotValue;
+    using Q = interfaces::SnapshotFrameQuantity;
+    const auto trace = [](interfaces::SampleQuantity q, SampleMomentKind kind) {
+        return SampleMoment{.frame = SnapshotFrameKind::TwoSidedTrace, .quantity = q, .kind = kind};
+    };
+    std::vector<SampleMoment> moments{
+        trace(frameQuantity(Q::Normal), SampleMomentKind::Integral),
+        trace(jumpPart(0, SnapshotJumpPart::SquaredNorm), SampleMomentKind::Integral),
+        trace(jumpPart(0, SnapshotJumpPart::NormalPartSquared), SampleMomentKind::Integral),
+        trace(jumpPart(0, SnapshotJumpPart::TangentialRemainder), SampleMomentKind::Integral),
+        trace(slotValue(0, 3), SampleMomentKind::NormalComponent),
+        trace(slotValue(2, 3), SampleMomentKind::NormalComponent),
+        trace(lawOutput(0, 3), SampleMomentKind::Integral),
+        trace(lawOutput(0, 3), SampleMomentKind::SquaredNorm),
+        trace(lawOutput(0, 3), SampleMomentKind::NormalComponent),
+        trace(jumpPart(1, SnapshotJumpPart::Jump, 1), SampleMomentKind::Integral),
+        trace(jumpPart(1, SnapshotJumpPart::Jump, 1), SampleMomentKind::SquaredNorm),
+        trace(lawOutput(3), SampleMomentKind::Integral),
+        trace(frameQuantity(Q::NormalLength), SampleMomentKind::Integral),
+        trace(slotValue(0, 3), SampleMomentKind::MaximumSquaredNorm),
+    };
+    for (const Side side : {Side::Negative, Side::Positive}) {
+        const std::uint16_t vector_slot = side == Side::Negative ? 0u : 2u;
+        const std::uint16_t scalar_slot = static_cast<std::uint16_t>(vector_slot + 1u);
+        const auto volume = [side](interfaces::SampleQuantity q, SampleMomentKind kind) {
+            return SampleMoment{.frame = SnapshotFrameKind::Volume, .quantity = q, .kind = kind, .side = side};
+        };
+        moments.push_back(volume(slotValue(vector_slot, 3), SampleMomentKind::Integral));
+        moments.push_back(volume(slotValue(vector_slot, 3), SampleMomentKind::SquaredNorm));
+        moments.push_back(volume(slotValue(vector_slot, 3), SampleMomentKind::MaximumSquaredNorm));
+        moments.push_back(volume(slotValue(scalar_slot, 1), SampleMomentKind::Integral));
+        moments.push_back(volume(slotValue(scalar_slot, 1), SampleMomentKind::SquaredNorm));
+        moments.push_back(volume(slotGradient(scalar_slot), SampleMomentKind::Integral));
+        moments.push_back(volume(lawOutput(4, 3), SampleMomentKind::Integral));
+        moments.push_back(volume(lawOutput(4, 3), SampleMomentKind::SquaredNorm));
+        moments.push_back(volume(lawOutput(7), SampleMomentKind::Integral));
+    }
+    return moments;
+}
+
+// Today's arithmetic, written out: a dot product summed from +0.0, a gradient
+// mapped by the inverse Jacobian row by row from zero.
+Real dotFromZero(const std::array<Real, 3>& a, const std::array<Real, 3>& b)
+{
+    Real value{0.0};
+    for (std::size_t k = 0; k < 3; ++k) {
+        value += a[k] * b[k];
+    }
+    return value;
+}
+
+std::array<Real, 3> mappedGradient(const svmp::FE::geometry::CutGeometryJacobian& inverse,
+                                   const std::array<Real, 3>& gradient)
+{
+    std::array<Real, 3> value{};
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t column = 0; column < 3; ++column) {
+            value[row] += inverse[column][row] * gradient[column];
+        }
+    }
+    return value;
+}
+
+// The hand sums of everyGroupMoment in rule order, as the inline loops of the
+// two-sided evaluation accumulated them.
+interfaces::SnapshotSampleAccumulators::Group handGroupSums(const interfaces::LevelSetGeometrySnapshot& snapshot,
+                                                            const interfaces::SnapshotSampleSpec& spec)
+{
+    using Role = interfaces::LevelSetGeometryRuleRole;
+    interfaces::SnapshotSampleAccumulators::Group group;
+    std::size_t width = 0;
+    for (const auto& moment : spec.moments) {
+        width += interfaces::sampleMomentWidth(moment);
+    }
+    group.sums.assign(width, 0.0);
+    // Offsets of the moments: 14 trace moments, then 9 per side.
+    struct Volume {
+        std::array<Real, 3> u{}, h{};
+        Real p{0.0}, uu{0.0}, hh{0.0}, presence{0.0};
+        std::array<Real, 3> dp{};
+    };
+    const Real c0 = spec.group_coefficients[0];
+    const Real c1 = spec.group_coefficients[1];
+    interfaces::forEachOwnedRetainedRule(snapshot, [&](const interfaces::LevelSetGeometryRuleRecord& record) {
+        if (record.role == Role::NegativeVolume || record.role == Role::PositiveVolume) {
+            const Side side = record.role == Role::NegativeVolume ? Side::Negative : Side::Positive;
+            const std::size_t part = side == Side::Negative ? 0u : 1u;
+            std::size_t offset = 3 + 1 + 1 + 1 + 1 + 1 + 3 + 1 + 1 + 1 + 1 + 1 + 1 + 1;
+            if (side == Side::Positive) {
+                offset += 3 + 1 + 1 + 1 + 1 + 3 + 3 + 1 + 1;
+            }
+            for (std::size_t i = 0; i < record.physical_rule.points.size(); ++i) {
+                const auto& physical = record.physical_rule.points[i];
+                const auto& xi = record.reference_rule.points[i].parent_coordinate;
+                const Real w = physical.physical_weight;
+                Volume v;
+                v.u = vectorField(side, xi);
+                v.p = scalarField(side, xi);
+                v.dp = mappedGradient(physical.inverse_jacobian, scalarReferenceGradient(side));
+                for (std::size_t k = 0; k < 3; ++k) {
+                    v.h[k] = v.dp[k] - c0 * v.u[k];
+                }
+                ++group.point_counts[part];
+                group.measures[part] += w;
+                auto* sums = group.sums.data() + offset;
+                for (std::size_t k = 0; k < 3; ++k) sums[k] += v.u[k] * w;
+                const Real uu = dotFromZero(v.u, v.u);
+                sums[3] += uu * w;
+                sums[4] = std::max(sums[4], uu);
+                sums[5] += v.p * w;
+                sums[6] += v.p * v.p * w;
+                for (std::size_t k = 0; k < 3; ++k) sums[7 + k] += v.dp[k] * w;
+                for (std::size_t k = 0; k < 3; ++k) sums[10 + k] += v.h[k] * w;
+                sums[13] += dotFromZero(v.h, v.h) * w;
+                sums[14] += 0.0 * w;
+            }
+            return;
+        }
+        if (record.role != Role::Interface) {
+            return;
+        }
+        const Real h_n = interfaces::interfaceNormalLength(4.0, record);
+        for (std::size_t i = 0; i < record.physical_rule.points.size(); ++i) {
+            const auto& physical = record.physical_rule.points[i];
+            const auto& xi = record.reference_rule.points[i].parent_coordinate;
+            const auto& n = physical.normal;
+            const Real w = physical.physical_weight;
+            const auto um = vectorField(Side::Negative, xi);
+            const auto up = vectorField(Side::Positive, xi);
+            const auto gm = vectorGradient(Side::Negative);
+            std::array<Real, 3> jump{};
+            for (std::size_t k = 0; k < 3; ++k) jump[k] = um[k] - up[k];
+            const Real normal_jump = dotFromZero(jump, n);
+            const Real jump_squared = dotFromZero(jump, jump);
+            const Real normal_jump_squared = normal_jump * normal_jump;
+            const Real tangential = std::max(0.0, jump_squared - normal_jump_squared);
+            const Real pressure_jump = scalarField(Side::Negative, xi) - scalarField(Side::Positive, xi);
+            std::array<Real, 3> t{};
+            for (std::size_t k = 0; k < 3; ++k) t[k] = gm[0][k] * c0;
+            ++group.point_counts[2];
+            group.measures[2] += w;
+            auto* sums = group.sums.data();
+            for (std::size_t k = 0; k < 3; ++k) sums[k] += n[k] * w;
+            sums[3] += jump_squared * w;
+            sums[4] += normal_jump_squared * w;
+            sums[5] += tangential * w;
+            sums[6] += dotFromZero(um, n) * w;
+            sums[7] += dotFromZero(up, n) * w;
+            for (std::size_t k = 0; k < 3; ++k) sums[8 + k] += t[k] * w;
+            sums[11] += dotFromZero(t, t) * w;
+            sums[12] += dotFromZero(t, n) * w;
+            sums[13] += pressure_jump * w;
+            sums[14] += pressure_jump * pressure_jump * w;
+            sums[15] += ((c1 * jump_squared) * h_n) * w;
+            sums[16] += h_n * w;
+            sums[17] = std::max(sums[17], dotFromZero(um, um));
+        }
+    });
+    return group;
+}
+
+void expectSameGroup(const interfaces::SnapshotSampleAccumulators::Group& actual,
+                     const interfaces::SnapshotSampleAccumulators::Group& expected)
+{
+    EXPECT_EQ(actual.point_counts, expected.point_counts);
+    for (std::size_t part = 0; part < 3; ++part) {
+        EXPECT_EQ(groupBits(actual.measures[part]), groupBits(expected.measures[part])) << part;
+    }
+    ASSERT_EQ(actual.sums.size(), expected.sums.size());
+    for (std::size_t i = 0; i < actual.sums.size(); ++i) {
+        EXPECT_EQ(groupBits(actual.sums[i]), groupBits(expected.sums[i]))
+            << "accumulator " << i << ": " << actual.sums[i] << " vs " << expected.sums[i];
+    }
+}
+
+// Each group moment is the inline sum of today's two-sided evaluation, bit for
+// bit, in rule order, on a tensor-product cell and on a simplex.
+TEST(SnapshotGroupFrames, VolumeAndTraceMomentsAreTheInlineSumsOnBothCellKinds)
+{
+    const auto evaluators = groupEvaluators();
+    const quad_cut::SingleQuadBoundaryMesh quad;
+    const quad_cut::SingleQuadBoundaryMesh triangle(
+        7, 0, 1, 0, true, svmp::FE::ElementType::Triangle3,
+        std::vector<std::array<Real, 3>>{{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}},
+        /*expose_opposite_face=*/true);
+    const std::vector<std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>> snapshots{
+        quad_cut::verticalCutSnapshot(quad, 3, 7),
+        quad_cut::triangleCutSnapshot(triangle, 3, 7, {{-0.4, 0.6, 0.3}})};
+    for (const auto& snapshot : snapshots) {
+        const auto spec = groupSpec(evaluators, everyGroupMoment());
+        const auto samples = interfaces::sampleSnapshot(*snapshot, spec);
+        ASSERT_TRUE(samples.group.has_value());
+        EXPECT_TRUE(samples.markers.empty());
+        EXPECT_GT(samples.group->point_counts[0], 0u);
+        EXPECT_GT(samples.group->point_counts[1], 0u);
+        EXPECT_GT(samples.group->point_counts[2], 0u);
+        expectSameGroup(*samples.group, handGroupSums(*snapshot, spec));
+        // The law read coefficient 2 as absent at every volume point: the
+        // last accumulator of each side (offsets 18 and 33, 15 wide).
+        ASSERT_EQ(samples.group->sums.size(), 48u);
+        EXPECT_EQ(groupBits(samples.group->sums[18 + 14]), groupBits(0.0));
+        EXPECT_EQ(groupBits(samples.group->sums[33 + 14]), groupBits(0.0));
+        // With coefficient 2 present the law's indicator integrates to each side's measure.
+        auto present = spec;
+        present.group_coefficient_present = {1u, 1u, 1u};
+        const auto with_presence = interfaces::sampleSnapshot(*snapshot, present);
+        EXPECT_EQ(groupBits(with_presence.group->sums[18 + 14]), groupBits(with_presence.group->measures[0]));
+        EXPECT_EQ(groupBits(with_presence.group->sums[33 + 14]), groupBits(with_presence.group->measures[1]));
+        // The boundary means are not the group's: finalisation leaves it out.
+        EXPECT_TRUE(interfaces::finalizeSnapshotSamples(samples).markers.empty());
+    }
+}
+
+// A side without points (its volume pruned below the retention fraction): a
+// zero count, a zero measure, every sum +0.0 and the maximum +0.0 as well
+// (its accumulator starts at +0.0).
+TEST(SnapshotGroupFrames, ASideWithoutPointsHasZeroSumsAndAZeroMaximum)
+{
+    const auto evaluators = groupEvaluators();
+    const Real delta = std::ldexp(Real{1.0}, -29);
+    const quad_cut::SingleQuadBoundaryMesh mesh(
+        7, 0, 1, 0, true, svmp::FE::ElementType::Triangle3,
+        std::vector<std::array<Real, 3>>{{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}},
+        /*expose_opposite_face=*/true);
+    interfaces::LevelSetGeometrySnapshotPolicy policy;
+    policy.minimum_retained_volume_fraction =
+        svmp::FE::assembly::CutIntegrationContext::minGeneratedCutVolumeFraction();
+    const auto snapshot = quad_cut::triangleCutSnapshot(mesh, 3, 7, {{-delta, -delta, 1.0 - delta}}, policy);
+    const auto samples = interfaces::sampleSnapshot(*snapshot, groupSpec(evaluators, everyGroupMoment()));
+    ASSERT_TRUE(samples.group.has_value());
+    EXPECT_EQ(samples.group->point_counts[0], 0u);
+    EXPECT_GT(samples.group->point_counts[1], 0u);
+    EXPECT_EQ(groupBits(samples.group->measures[0]), groupBits(0.0));
+    ASSERT_EQ(samples.group->sums.size(), 48u);
+    for (std::size_t i = 18; i < 33; ++i) {
+        EXPECT_EQ(groupBits(samples.group->sums[i]), groupBits(0.0)) << i;
+    }
+    // The other side's maximum is its largest squared value.
+    EXPECT_GT(samples.group->sums[33 + 4], 0.0);
+}
+
+// A spec of boundary frames only samples no group: the contact frames keep
+// their accumulators exactly.
+TEST(SnapshotGroupFrames, WithoutSlotsNoGroupIsSampled)
+{
+    const quad_cut::SingleQuadBoundaryMesh mesh;
+    const auto snapshot = quad_cut::verticalCutSnapshot(mesh, 3, 7);
+    interfaces::SnapshotSampleSpec spec;
+    const auto samples = interfaces::sampleSnapshot(*snapshot, spec);
+    EXPECT_FALSE(samples.group.has_value());
+}
+
+// Each frame's checks refuse with the spec's text; a spec that asks for a
+// quantity its frame cannot give is a defect.
+TEST(SnapshotGroupFrames, FramesRefuseWithTheirTextsAndSpecsTheirDefects)
+{
+    const quad_cut::SingleQuadBoundaryMesh mesh;
+    const auto snapshot = quad_cut::verticalCutSnapshot(mesh, 3, 7);
+    const auto refusal = [&](const interfaces::SnapshotSampleSpec& spec) -> std::string {
+        try {
+            (void)interfaces::sampleSnapshot(*snapshot, spec);
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+        return "accepted";
+    };
+    auto evaluators = groupEvaluators();
+    EXPECT_EQ(refusal(groupSpec(evaluators, everyGroupMoment())), "accepted");
+    // A non-finite gradient read on the volume only, then a non-finite value
+    // read on the trace.
+    auto broken_gradient = groupEvaluators();
+    broken_gradient.scalars[0].reference_gradient = [](GlobalIndex, const std::array<Real, 3>&,
+                                                       const svmp::FE::geometry::CutQuadratureProvenance&) {
+        return std::array<Real, 3>{std::numeric_limits<Real>::infinity(), 0.0, 0.0};
+    };
+    EXPECT_EQ(refusal(groupSpec(broken_gradient, everyGroupMoment())), "nonfinite volume point");
+    auto broken = groupEvaluators();
+    broken.scalars[0].value = [](GlobalIndex, const std::array<Real, 3>&,
+                                 const svmp::FE::geometry::CutQuadratureProvenance&) {
+        return std::numeric_limits<Real>::quiet_NaN();
+    };
+    auto trace_only = groupSpec(broken, everyGroupMoment());
+    trace_only.volume_reads = {{0, SnapshotSlotData::Value}, {2, SnapshotSlotData::Value}};
+    trace_only.moments.resize(14);
+    EXPECT_EQ(refusal(trace_only), "nonfinite trace slot");
+    // A non-positive parent measure.
+    auto measure = groupSpec(evaluators, everyGroupMoment());
+    measure.parent_measure = [](GlobalIndex) { return Real{0.0}; };
+    EXPECT_EQ(refusal(measure), "invalid normal length");
+    // A read of data the evaluator does not give.
+    auto missing = groupEvaluators();
+    missing.scalars[1].reference_gradient = nullptr;
+    EXPECT_EQ(refusal(groupSpec(missing, everyGroupMoment())), "missing slot data");
+    // Defects: a volume moment of a slot of the other side; a normal component
+    // off the trace; a jump of a pair of two minus slots; a group moment
+    // without slots; a law output past the count.
+    const auto defect = [&](interfaces::SnapshotSampleSpec spec) {
+        EXPECT_NE(refusal(spec).find("snapshot sample specification"), std::string::npos);
+    };
+    auto other_side = groupSpec(evaluators, {SampleMoment{.frame = SnapshotFrameKind::Volume,
+                                                          .quantity = interfaces::slotValue(2, 3),
+                                                          .side = Side::Negative}});
+    defect(other_side);
+    defect(groupSpec(evaluators, {SampleMoment{.frame = SnapshotFrameKind::Volume,
+                                               .quantity = interfaces::slotValue(0, 3),
+                                               .kind = SampleMomentKind::NormalComponent}}));
+    auto pairs = groupSpec(evaluators, {});
+    pairs.jump_pairs = {{0, 1}};
+    defect(pairs);
+    interfaces::SnapshotSampleSpec no_slots;
+    no_slots.moments = {SampleMoment{.frame = SnapshotFrameKind::TwoSidedTrace,
+                                     .quantity = interfaces::frameQuantity(interfaces::SnapshotFrameQuantity::Point)}};
+    defect(no_slots);
+    defect(groupSpec(evaluators, {SampleMoment{.frame = SnapshotFrameKind::TwoSidedTrace,
+                                               .quantity = interfaces::lawOutput(6, 3)}}));
+}
+
+} // namespace

@@ -561,8 +561,8 @@ ExteriorBoundaryPointFrame exteriorBoundaryFrame(
   return frame;
 }
 
-// The frame kinds a frame quantity belongs to (bit 0: BoundarySubset, bit 1:
-// ExteriorBoundary) and its component count.
+// The frame kinds a frame quantity belongs to (bit k: the frame kind of
+// value k) and its component count.
 struct FrameQuantityShape {
   std::uint8_t frames{0};
   std::uint8_t components{1};
@@ -572,12 +572,16 @@ struct FrameQuantityShape {
 {
   constexpr std::uint8_t kSubset = 1u;
   constexpr std::uint8_t kExterior = 2u;
+  constexpr std::uint8_t kVolume = 4u;
+  constexpr std::uint8_t kTrace = 8u;
   switch (static_cast<SnapshotFrameQuantity>(index)) {
   case SnapshotFrameQuantity::Point:
+    return FrameQuantityShape{kSubset | kExterior | kVolume | kTrace, 3u};
   case SnapshotFrameQuantity::BoundaryNormal:
   case SnapshotFrameQuantity::FieldValue:
     return FrameQuantityShape{kSubset | kExterior, 3u};
   case SnapshotFrameQuantity::Normal:
+    return FrameQuantityShape{kSubset | kTrace, 3u};
   case SnapshotFrameQuantity::Conormal:
   case SnapshotFrameQuantity::Tangent:
     return FrameQuantityShape{kSubset, 3u};
@@ -592,6 +596,8 @@ struct FrameQuantityShape {
   case SnapshotFrameQuantity::TangentialSquared:
   case SnapshotFrameQuantity::TangentialMagnitude:
     return FrameQuantityShape{kExterior, 1u};
+  case SnapshotFrameQuantity::NormalLength:
+    return FrameQuantityShape{kTrace, 1u};
   }
   return std::nullopt;
 }
@@ -599,6 +605,20 @@ struct FrameQuantityShape {
 [[nodiscard]] std::size_t frameIndex(SnapshotFrameKind kind) noexcept
 {
   return static_cast<std::size_t>(kind);
+}
+
+// The values of a jump pair's part.
+[[nodiscard]] std::span<const svmp::FE::Real> jumpValues(const SnapshotJumpValues& jump,
+                                                         const SampleQuantity& quantity) noexcept
+{
+  switch (quantity.part) {
+  case SnapshotJumpPart::Jump: return std::span<const svmp::FE::Real>(jump.jump).first(quantity.components);
+  case SnapshotJumpPart::NormalPart: return {&jump.normal_part, 1u};
+  case SnapshotJumpPart::SquaredNorm: return {&jump.squared_norm, 1u};
+  case SnapshotJumpPart::NormalPartSquared: return {&jump.normal_part_squared, 1u};
+  case SnapshotJumpPart::TangentialRemainder: return {&jump.tangential_remainder, 1u};
+  }
+  return {};
 }
 
 // The values of @p quantity at a point of @p frame (law outputs in
@@ -609,8 +629,31 @@ struct FrameQuantityShape {
     std::span<const svmp::FE::Real> law_outputs) noexcept
 {
   using Q = SnapshotFrameQuantity;
-  if (quantity.source == SampleQuantity::Source::Law) {
-    return law_outputs.subspan(quantity.index, 1u);
+  using Source = SampleQuantity::Source;
+  if (quantity.source == Source::Law) {
+    return law_outputs.subspan(quantity.index, quantity.components);
+  }
+  if (frame.kind == SnapshotFrameKind::Volume || frame.kind == SnapshotFrameKind::TwoSidedTrace) {
+    const bool volume = frame.kind == SnapshotFrameKind::Volume;
+    const auto slots = volume ? frame.volume->slots : frame.two_sided_trace->slots;
+    switch (quantity.source) {
+    case Source::SlotValue:
+      return std::span<const svmp::FE::Real>(slots[quantity.index].value).first(quantity.components);
+    case Source::SlotGradient:
+      return std::span<const svmp::FE::Real>(slots[quantity.index].gradient[0]);
+    case Source::Jump:
+      return jumpValues(frame.two_sided_trace->jumps[quantity.index], quantity);
+    case Source::Frame:
+    case Source::Law:
+      break;
+    }
+    switch (static_cast<Q>(quantity.index)) {
+    case Q::Point: return volume ? std::span<const svmp::FE::Real>(frame.volume->point)
+                                 : std::span<const svmp::FE::Real>(frame.two_sided_trace->point);
+    case Q::Normal: return frame.two_sided_trace->normal;
+    case Q::NormalLength: return {&frame.two_sided_trace->normal_length, 1u};
+    default: return {};
+    }
   }
   const auto q = static_cast<Q>(quantity.index);
   if (frame.kind == SnapshotFrameKind::BoundarySubset) {
@@ -642,18 +685,58 @@ struct FrameQuantityShape {
   }
 }
 
+// Whether a slot of @p spec is read with @p data by the reads @p reads.
+[[nodiscard]] bool slotRead(std::span<const SnapshotSlotRead> reads, std::size_t slot,
+                            SnapshotSlotData data) noexcept
+{
+  return std::any_of(reads.begin(), reads.end(), [&](const SnapshotSlotRead& read) {
+    return read.slot == slot && read.data == data;
+  });
+}
+
+// Whether @p quantity is provided at a point of @p frame (of side @p side for
+// a Volume moment) under @p spec.
 [[nodiscard]] bool quantityInFrame(const SampleQuantity& quantity,
                                    SnapshotFrameKind frame,
-                                   std::size_t law_output_count,
-                                   bool has_law) noexcept
+                                   geometry::CutIntegrationSide side,
+                                   const SnapshotSampleSpec& spec) noexcept
 {
-  if (quantity.source == SampleQuantity::Source::Law) {
-    return has_law && quantity.components == 1u &&
-           quantity.index < law_output_count;
+  using Source = SampleQuantity::Source;
+  if (quantity.source == Source::Law) {
+    return spec.law != nullptr && quantity.components >= 1u &&
+           static_cast<std::size_t>(quantity.index) + quantity.components <= spec.law_output_count;
   }
-  const auto shape = frameQuantityShape(quantity.index);
-  return shape.has_value() && shape->components == quantity.components &&
-         (shape->frames & (1u << frameIndex(frame))) != 0u;
+  if (quantity.source == Source::Frame) {
+    const auto shape = frameQuantityShape(quantity.index);
+    return shape.has_value() && shape->components == quantity.components &&
+           (shape->frames & (1u << frameIndex(frame))) != 0u;
+  }
+  if (quantity.source == Source::Jump) {
+    if (frame != SnapshotFrameKind::TwoSidedTrace || quantity.index >= spec.jump_pairs.size()) {
+      return false;
+    }
+    const auto& pair = spec.jump_pairs[quantity.index];
+    const bool vector = spec.slots[pair.minus].vector != nullptr;
+    if (quantity.part == SnapshotJumpPart::Jump) {
+      return quantity.components == (vector ? 3u : 1u);
+    }
+    return vector && quantity.components == 1u;
+  }
+  // A slot's value or gradient, on a group frame that reads it.
+  if (!isGroupFrame(frame) || quantity.index >= spec.slots.size()) {
+    return false;
+  }
+  const auto& slot = spec.slots[quantity.index];
+  const bool vector = slot.vector != nullptr;
+  const auto data = quantity.source == Source::SlotValue ? SnapshotSlotData::Value : SnapshotSlotData::Gradient;
+  if (quantity.source == Source::SlotValue ? quantity.components != (vector ? 3u : 1u)
+                                           : (vector || quantity.components != 3u)) {
+    return false;
+  }
+  if (frame == SnapshotFrameKind::Volume) {
+    return slot.side == side && slotRead(spec.volume_reads, quantity.index, data);
+  }
+  return slotRead(spec.trace_reads, quantity.index, data);
 }
 
 // Structural checks of a sample specification (a caller's programming error).
@@ -665,21 +748,135 @@ void requireWellFormed(const SnapshotSampleSpec& spec)
           "snapshot sample specification requires strictly ascending boundary markers");
     }
   }
-  const bool has_law = spec.law != nullptr;
+  const bool group = !spec.slots.empty();
+  for (const auto& slot : spec.slots) {
+    if ((slot.vector == nullptr) == (slot.scalar == nullptr) ||
+        (slot.side != geometry::CutIntegrationSide::Negative &&
+         slot.side != geometry::CutIntegrationSide::Positive)) {
+      throw std::invalid_argument(
+          "snapshot sample specification has a field slot without exactly one evaluator of one side");
+    }
+  }
+  for (const auto* reads : {&spec.volume_reads, &spec.trace_reads}) {
+    for (const auto& read : *reads) {
+      if (read.slot >= spec.slots.size()) {
+        throw std::invalid_argument("snapshot sample specification reads a field slot it does not declare");
+      }
+    }
+  }
+  for (const auto& pair : spec.jump_pairs) {
+    if (pair.minus >= spec.slots.size() || pair.plus >= spec.slots.size() ||
+        spec.slots[pair.minus].side != geometry::CutIntegrationSide::Negative ||
+        spec.slots[pair.plus].side != geometry::CutIntegrationSide::Positive ||
+        (spec.slots[pair.minus].vector == nullptr) != (spec.slots[pair.plus].vector == nullptr) ||
+        !slotRead(spec.trace_reads, pair.minus, SnapshotSlotData::Value) ||
+        !slotRead(spec.trace_reads, pair.plus, SnapshotSlotData::Value)) {
+      throw std::invalid_argument(
+          "snapshot sample specification has a jump pair that is not two read slots of one shape, one per side");
+    }
+  }
+  if (group && !spec.parent_measure) {
+    throw std::invalid_argument("snapshot sample specification samples field slots without a parent measure");
+  }
+  if (!spec.group_coefficient_present.empty() &&
+      spec.group_coefficient_present.size() != spec.group_coefficients.size()) {
+    throw std::invalid_argument(
+        "snapshot sample specification states the presence of another number of group coefficients");
+  }
   for (const auto& moment : spec.moments) {
-    if (!quantityInFrame(moment.quantity, moment.frame, spec.law_output_count, has_law) ||
-        (moment.kind == SampleMomentKind::AbsoluteIntegral &&
-         moment.quantity.components != 1u)) {
+    const bool kind_holds =
+        moment.kind == SampleMomentKind::AbsoluteIntegral   ? moment.quantity.components == 1u
+        : moment.kind == SampleMomentKind::NormalComponent  ? moment.frame == SnapshotFrameKind::TwoSidedTrace &&
+                                                                  moment.quantity.components == 3u
+        : moment.kind == SampleMomentKind::MaximumSquaredNorm ? isGroupFrame(moment.frame)
+                                                                : true;
+    if ((isGroupFrame(moment.frame) && !group) ||
+        !quantityInFrame(moment.quantity, moment.frame, moment.side, spec) || !kind_holds) {
       throw std::invalid_argument(
           "snapshot sample specification has a moment whose quantity its frame or law does not provide");
     }
   }
   if (spec.census_quantity.has_value() &&
-      (!quantityInFrame(*spec.census_quantity, spec.census_frame, spec.law_output_count, has_law) ||
+      (isGroupFrame(spec.census_frame) ||
+       !quantityInFrame(*spec.census_quantity, spec.census_frame, spec.active_side, spec) ||
        spec.census_quantity->components != 1u)) {
     throw std::invalid_argument(
         "snapshot sample specification has a census quantity that is not one component of its frame or law");
   }
+}
+
+[[nodiscard]] bool finiteValues(std::span<const svmp::FE::Real> values) noexcept
+{
+  return std::all_of(values.begin(), values.end(), [](svmp::FE::Real x) { return std::isfinite(x); });
+}
+
+// Reads @p read of a group frame at point @p point_index of @p record into
+// @p data; a scalar slot's gradient is its reference gradient, kept in
+// @p reference, mapped by the inverse Jacobian of the point in the order
+// value[row] += inverse[column][row] * gradient[column].
+void readSlot(const SnapshotSampleSpec& spec,
+              const SnapshotSlotRead& read,
+              const LevelSetGeometryRuleRecord& record,
+              std::size_t point_index,
+              std::vector<SnapshotSlotValues>& data,
+              std::vector<std::array<svmp::FE::Real, 3>>& reference)
+{
+  const auto& slot = spec.slots[read.slot];
+  const auto& provenance = record.reference_rule.provenance;
+  const auto parent = provenance.parent_entity;
+  const auto& coordinate = record.reference_rule.points[point_index].parent_coordinate;
+  auto& values = data[read.slot];
+  if (read.data == SnapshotSlotData::Value) {
+    if (slot.vector != nullptr) {
+      values.value = slot.vector->value(parent, coordinate, provenance);
+    } else {
+      values.value = {slot.scalar->value(parent, coordinate, provenance), 0.0, 0.0};
+    }
+    return;
+  }
+  if (slot.vector != nullptr) {
+    values.gradient = slot.vector->physical_gradient(parent, coordinate, provenance);
+    return;
+  }
+  reference[read.slot] = slot.scalar->reference_gradient(parent, coordinate, provenance);
+  const auto& inverse = record.physical_rule.points[point_index].inverse_jacobian;
+  std::array<svmp::FE::Real, 3> mapped{};
+  for (std::size_t row = 0u; row < 3u; ++row) {
+    for (std::size_t column = 0u; column < 3u; ++column) {
+      mapped[row] += inverse[column][row] * reference[read.slot][column];
+    }
+  }
+  values.gradient = {};
+  values.gradient[0] = mapped;
+}
+
+// Whether the slot data the reads @p reads put in @p data, the reference
+// gradients among them, are finite.
+[[nodiscard]] bool readsFinite(const SnapshotSampleSpec& spec,
+                               std::span<const SnapshotSlotRead> reads,
+                               const std::vector<SnapshotSlotValues>& data,
+                               const std::vector<std::array<svmp::FE::Real, 3>>& reference,
+                               std::optional<geometry::CutIntegrationSide> side) noexcept
+{
+  for (const auto& read : reads) {
+    const auto& slot = spec.slots[read.slot];
+    if (side.has_value() && slot.side != *side) {
+      continue;
+    }
+    const auto& values = data[read.slot];
+    if (read.data == SnapshotSlotData::Value) {
+      if (!finiteValues(values.value)) return false;
+      continue;
+    }
+    if (slot.vector != nullptr) {
+      for (const auto& row : values.gradient) {
+        if (!finiteValues(row)) return false;
+      }
+      continue;
+    }
+    if (!finiteValues(reference[read.slot]) || !finiteValues(values.gradient[0])) return false;
+  }
+  return true;
 }
 
 } // namespace
@@ -697,6 +894,7 @@ SnapshotSampleAccumulators sampleSnapshot(
     const SnapshotSampleSpec& spec)
 {
   using svmp::FE::Real;
+  using Side = svmp::FE::geometry::CutIntegrationSide;
   const auto& texts = spec.texts;
   if (!snapshot.revision().complete()) {
     throwText(texts.incomplete_revision);
@@ -710,10 +908,27 @@ SnapshotSampleAccumulators sampleSnapshot(
     throwText(texts.missing_field);
   }
   requireWellFormed(spec);
+  // Every read slot's evaluator provides what is read of it.
+  for (const auto* reads : {&spec.volume_reads, &spec.trace_reads}) {
+    for (const auto& read : *reads) {
+      const auto& slot = spec.slots[read.slot];
+      const bool provided =
+          read.data == SnapshotSlotData::Value
+              ? (slot.vector != nullptr ? slot.vector->canEvaluateValue() : slot.scalar->canEvaluateValue())
+              : (slot.vector != nullptr ? slot.vector->canEvaluatePhysicalGradient()
+                                        : static_cast<bool>(slot.scalar->reference_gradient));
+      if (!provided) {
+        throwText(texts.missing_slot_data);
+      }
+    }
+  }
 
+  // The boundary frames' moments feed each marker's sums, the group frames'
+  // the group's sums, each in declared order.
   std::size_t width = 0u;
+  std::size_t group_width = 0u;
   for (const auto& moment : spec.moments) {
-    width += sampleMomentWidth(moment);
+    (isGroupFrame(moment.frame) ? group_width : width) += sampleMomentWidth(moment);
   }
   SnapshotSampleAccumulators samples;
   samples.moments = spec.moments;
@@ -726,6 +941,11 @@ SnapshotSampleAccumulators sampleSnapshot(
     entry.marker = marker.marker;
     entry.sums.assign(width, Real{0.0});
     samples.markers.push_back(std::move(entry));
+  }
+  const bool group = !spec.slots.empty();
+  if (group) {
+    samples.group.emplace();
+    samples.group->sums.assign(group_width, Real{0.0});
   }
 
   // The census counts are threshold counts of the census quantity at zero
@@ -740,6 +960,160 @@ SnapshotSampleAccumulators sampleSnapshot(
   std::vector<post::ThresholdReductionResult> below(spec.markers.size());
 
   std::vector<Real> law_outputs(spec.law_output_count, Real{0.0});
+  // The group's points: the law, then the frame's counts, measure and moments.
+  const auto add_group_point = [&](const SnapshotPointFrame& frame, Side side, Real weight) {
+    auto& entry = *samples.group;
+    const auto part = groupFramePart(frame.kind, side);
+    ++entry.point_counts[part];
+    entry.measures[part] += weight;
+    std::size_t offset = 0u;
+    for (const auto& moment : spec.moments) {
+      if (!isGroupFrame(moment.frame)) {
+        continue;
+      }
+      const auto moment_width = sampleMomentWidth(moment);
+      if (moment.frame == frame.kind &&
+          (frame.kind != SnapshotFrameKind::Volume || moment.side == side)) {
+        const auto values = quantityValues(frame, moment.quantity, law_outputs);
+        switch (moment.kind) {
+        case SampleMomentKind::Integral:
+          for (std::size_t component = 0u; component < values.size(); ++component) {
+            entry.sums[offset + component] += values[component] * weight;
+          }
+          break;
+        case SampleMomentKind::SquaredNorm: {
+          Real squared = values[0] * values[0];
+          for (std::size_t component = 1u; component < values.size(); ++component) {
+            squared += values[component] * values[component];
+          }
+          entry.sums[offset] += squared * weight;
+          break;
+        }
+        case SampleMomentKind::AbsoluteIntegral:
+          entry.sums[offset] += std::abs(values[0]) * weight;
+          break;
+        case SampleMomentKind::NormalComponent: {
+          entry.sums[offset] += dot({values[0], values[1], values[2]}, frame.two_sided_trace->normal) * weight;
+          break;
+        }
+        case SampleMomentKind::MaximumSquaredNorm: {
+          Real squared = values[0] * values[0];
+          for (std::size_t component = 1u; component < values.size(); ++component) {
+            squared += values[component] * values[component];
+          }
+          entry.sums[offset] = std::max(entry.sums[offset], squared);
+          break;
+        }
+        }
+      }
+      offset += moment_width;
+    }
+  };
+  const auto call_group_law = [&](const SnapshotPointFrame& frame) {
+    if (spec.law == nullptr) {
+      return;
+    }
+    std::fill(law_outputs.begin(), law_outputs.end(), Real{0.0});
+    spec.law(frame,
+             SnapshotLawInputs{.tags = 0u, .fields = {}, .coefficients = spec.group_coefficients,
+                               .present = spec.group_coefficient_present},
+             law_outputs);
+  };
+  std::vector<SnapshotSlotValues> slot_data(spec.slots.size());
+  std::vector<std::array<Real, 3>> reference_gradients(spec.slots.size());
+  std::vector<SnapshotJumpValues> jumps(spec.jump_pairs.size());
+  const auto sample_volume = [&](const LevelSetGeometryRuleRecord& record, Side side) {
+    if (record.reference_rule.kind != svmp::FE::geometry::CutQuadratureKind::Volume ||
+        record.physical_rule.kind != svmp::FE::geometry::CutQuadratureKind::Volume ||
+        record.reference_rule.side != side || record.physical_rule.side != side ||
+        record.reference_rule.points.size() != record.physical_rule.points.size()) {
+      throwText(texts.invalid_volume_rule);
+    }
+    if (record.classification_only) {
+      throwText(texts.classification_only_volume);
+    }
+    for (std::size_t point_index = 0u; point_index < record.physical_rule.points.size(); ++point_index) {
+      const auto& physical = record.physical_rule.points[point_index];
+      const Real weight = physical.physical_weight;
+      if (!std::isfinite(weight) || !(weight > Real{0.0}) || !finitePoint(physical.physical_point)) {
+        throwText(texts.invalid_volume_point);
+      }
+      std::fill(slot_data.begin(), slot_data.end(), SnapshotSlotValues{});
+      for (const auto& read : spec.volume_reads) {
+        if (spec.slots[read.slot].side == side) {
+          readSlot(spec, read, record, point_index, slot_data, reference_gradients);
+        }
+      }
+      const VolumePointFrame point{.weight = weight, .point = physical.physical_point, .side = side,
+                                   .slots = slot_data};
+      const SnapshotPointFrame frame{.kind = SnapshotFrameKind::Volume, .volume = &point};
+      call_group_law(frame);
+      if (!readsFinite(spec, spec.volume_reads, slot_data, reference_gradients, side) ||
+          !finiteValues(law_outputs)) {
+        throwText(texts.nonfinite_volume_point);
+      }
+      add_group_point(frame, side, weight);
+    }
+  };
+  const auto sample_trace = [&](const LevelSetGeometryRuleRecord& record) {
+    if (record.reference_rule.kind != svmp::FE::geometry::CutQuadratureKind::Interface ||
+        record.physical_rule.kind != svmp::FE::geometry::CutQuadratureKind::Interface ||
+        record.reference_rule.points.size() != record.physical_rule.points.size() ||
+        !std::isfinite(record.physical_rule.physical_measure) ||
+        !(record.physical_rule.physical_measure > Real{0.0})) {
+      throwText(texts.invalid_trace_rule);
+    }
+    const Real parent_measure = spec.parent_measure(record.reference_rule.provenance.parent_entity);
+    const Real normal_length = interfaceNormalLength(parent_measure, record);
+    if (!std::isfinite(parent_measure) || !(parent_measure > Real{0.0}) || !std::isfinite(normal_length) ||
+        !(normal_length > Real{0.0})) {
+      throwText(texts.invalid_normal_length);
+    }
+    for (std::size_t point_index = 0u; point_index < record.physical_rule.points.size(); ++point_index) {
+      const auto& physical = record.physical_rule.points[point_index];
+      const auto& reference = record.reference_rule.points[point_index];
+      const Real weight = physical.physical_weight;
+      if (!std::isfinite(weight) || !(weight > Real{0.0}) || !finitePoint(physical.physical_point) ||
+          !finitePoint(physical.normal) || !finitePoint(reference.parent_coordinate)) {
+        throwText(texts.invalid_trace_point);
+      }
+      std::fill(slot_data.begin(), slot_data.end(), SnapshotSlotValues{});
+      for (const auto& read : spec.trace_reads) {
+        readSlot(spec, read, record, point_index, slot_data, reference_gradients);
+      }
+      if (!readsFinite(spec, spec.trace_reads, slot_data, reference_gradients, std::nullopt)) {
+        throwText(texts.nonfinite_trace_slot);
+      }
+      for (std::size_t pair_index = 0u; pair_index < spec.jump_pairs.size(); ++pair_index) {
+        const auto& pair = spec.jump_pairs[pair_index];
+        auto& jump = jumps[pair_index];
+        jump = SnapshotJumpValues{};
+        for (std::size_t component = 0u; component < 3u; ++component) {
+          jump.jump[component] = slot_data[pair.minus].value[component] - slot_data[pair.plus].value[component];
+        }
+        if (spec.slots[pair.minus].vector == nullptr) {
+          continue;
+        }
+        jump.normal_part = dot(jump.jump, physical.normal);
+        jump.squared_norm = dot(jump.jump, jump.jump);
+        jump.normal_part_squared = jump.normal_part * jump.normal_part;
+        Real tangential = jump.squared_norm - jump.normal_part_squared;
+        const Real projection_tolerance =
+            Real{128.0} * std::numeric_limits<Real>::epsilon() * std::max(Real{1.0}, jump.squared_norm);
+        if (tangential < -projection_tolerance) {
+          throwText(texts.trace_projection);
+        }
+        jump.tangential_remainder = std::max(Real{0.0}, tangential);
+      }
+      const TwoSidedTracePointFrame point{.weight = weight, .point = physical.physical_point,
+                                          .normal = physical.normal, .normal_length = normal_length,
+                                          .slots = slot_data, .jumps = jumps};
+      const SnapshotPointFrame frame{.kind = SnapshotFrameKind::TwoSidedTrace, .two_sided_trace = &point};
+      call_group_law(frame);
+      add_group_point(frame, Side::Negative, weight);
+    }
+  };
+
   const auto add_point = [&](std::size_t marker_index,
                              const SnapshotPointFrame& frame,
                              Real weight) {
@@ -760,6 +1134,9 @@ SnapshotSampleAccumulators sampleSnapshot(
     entry.measures[kind] += weight;
     std::size_t offset = 0u;
     for (const auto& moment : spec.moments) {
+      if (isGroupFrame(moment.frame)) {
+        continue;
+      }
       if (moment.frame == frame.kind) {
         const auto values = quantityValues(frame, moment.quantity, law_outputs);
         switch (moment.kind) {
@@ -779,6 +1156,9 @@ SnapshotSampleAccumulators sampleSnapshot(
         case SampleMomentKind::AbsoluteIntegral:
           entry.sums[offset] += std::abs(values[0]) * weight;
           break;
+        case SampleMomentKind::NormalComponent:
+        case SampleMomentKind::MaximumSquaredNorm:
+          break;   // group frames only (requireWellFormed)
         }
       }
       offset += sampleMomentWidth(moment);
@@ -794,6 +1174,20 @@ SnapshotSampleAccumulators sampleSnapshot(
 
   const auto exterior_role = activeExteriorBoundaryRole(spec.active_side);
   forEachOwnedRetainedRule(snapshot, [&](const LevelSetGeometryRuleRecord& record) {
+    if (group) {
+      if (record.role == LevelSetGeometryRuleRole::NegativeVolume) {
+        sample_volume(record, Side::Negative);
+        return;
+      }
+      if (record.role == LevelSetGeometryRuleRole::PositiveVolume) {
+        sample_volume(record, Side::Positive);
+        return;
+      }
+      if (record.role == LevelSetGeometryRuleRole::Interface) {
+        sample_trace(record);
+        return;
+      }
+    }
     if (record.role != LevelSetGeometryRuleRole::Contact &&
         record.role != exterior_role) {
       return;
@@ -860,6 +1254,29 @@ void reduceSnapshotSamples(SnapshotSampleAccumulators& samples,
     marker.census_above = sum_count(marker.census_above);
     marker.census_below = sum_count(marker.census_below);
   }
+  if (!samples.group.has_value()) {
+    return;
+  }
+  auto& group = *samples.group;
+  for (auto& count : group.point_counts) {
+    count = sum_count(count);
+  }
+  for (auto& measure : group.measures) {
+    measure = sum_real(measure);
+  }
+  std::size_t offset = 0u;
+  for (const auto& moment : samples.moments) {
+    if (!isGroupFrame(moment.frame)) {
+      continue;
+    }
+    for (std::size_t accumulator = 0u; accumulator < sampleMomentWidth(moment); ++accumulator) {
+      auto& sum = group.sums[offset + accumulator];
+      sum = moment.kind == SampleMomentKind::MaximumSquaredNorm
+                ? static_cast<svmp::FE::Real>(systems::collectiveMaxDouble(static_cast<double>(sum), comm))
+                : sum_real(sum);
+    }
+    offset += sampleMomentWidth(moment);
+  }
 }
 
 SignCensus signCensusOf(svmp::FE::Real measure, std::uint64_t above, std::uint64_t below) noexcept
@@ -893,6 +1310,9 @@ SnapshotSampleSummary finalizeSnapshotSamples(
     entry.means.reserve(marker.sums.size());
     std::size_t offset = 0u;
     for (const auto& moment : samples.moments) {
+      if (isGroupFrame(moment.frame)) {
+        continue;
+      }
       const Real measure = marker.measures[frameIndex(moment.frame)];
       const auto width = sampleMomentWidth(moment);
       if (measure > Real{0.0}) {

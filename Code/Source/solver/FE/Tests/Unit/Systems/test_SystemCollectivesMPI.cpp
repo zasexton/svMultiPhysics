@@ -19,6 +19,7 @@
 #include "TimeStepping/StepIntegration.h"
 
 #include "Interfaces/LevelSetGeometrySnapshot.h"
+#include "Interfaces/SnapshotFieldEvaluator.h"
 #include "Tests/Support/QuadCutSnapshotFixture.h"
 #include "Mesh/Core/MeshComm.h"
 
@@ -1580,3 +1581,63 @@ TEST(SystemCollectivesMPI, FieldSliceSnapshotRevisionKeepsItsValue)
     EXPECT_NE(systems::fieldSliceSnapshotRevision(fixedParameterLevel(), moved),
               systems::fieldSliceSnapshotRevision(fixedParameterLevel(), snapshot));
 }
+
+namespace {
+
+// The field-slot group of a sample is reduced one collective per value: its
+// counts and measures summed, each sum summed, each MaximumSquaredNorm
+// accumulator the largest over the ranks (+0.0 where no rank holds more).
+TEST(SnapshotSampleReductionMPI, TheGroupIsSummedPerValueAndItsMaximaAreTheLargest)
+{
+    namespace interfaces = svmp::FE::interfaces;
+    using svmp::FE::Real;
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    using Kind = interfaces::SampleMomentKind;
+    using Frame = interfaces::SnapshotFrameKind;
+    interfaces::SnapshotSampleAccumulators samples;
+    samples.moments = {
+        {.frame = Frame::TwoSidedTrace, .quantity = interfaces::slotValue(0, 3), .kind = Kind::Integral},
+        {.frame = Frame::Volume, .quantity = interfaces::slotValue(0, 3), .kind = Kind::MaximumSquaredNorm},
+        {.frame = Frame::BoundarySubset, .quantity = interfaces::lawOutput(0), .kind = Kind::Integral},
+        {.frame = Frame::Volume, .quantity = interfaces::slotValue(1, 1), .kind = Kind::SquaredNorm,
+         .side = svmp::FE::geometry::CutIntegrationSide::Positive},
+    };
+    samples.markers.push_back({.marker = 5, .point_counts = {1u, 0u}, .measures = {0.5, 0.0}, .sums = {0.25}});
+    const Real r = static_cast<Real>(rank);
+    samples.group = interfaces::SnapshotSampleAccumulators::Group{
+        .point_counts = {static_cast<std::uint64_t>(rank), 1u, 2u},
+        .measures = {0.5 * r, 1.0, 0.125},
+        .sums = {r, -r, 1.0, rank == size - 1 ? 9.0 : 0.0, 0.0625 * r},
+    };
+    interfaces::reduceSnapshotSamples(samples, world());
+    Real triangle = 0.0;
+    Real minus = 0.0;
+    Real eighths = 0.0;
+    Real sixteenths = 0.0;
+    std::uint64_t ranks = 0;
+    for (int k = 0; k < size; ++k) {
+        triangle += 0.5 * static_cast<Real>(k);
+        minus += -static_cast<Real>(k);
+        eighths += 0.125;
+        sixteenths += 0.0625 * static_cast<Real>(k);
+        ranks += static_cast<std::uint64_t>(k);
+    }
+    ASSERT_TRUE(samples.group.has_value());
+    const auto& group = *samples.group;
+    EXPECT_EQ(group.point_counts, (std::array<std::uint64_t, 3>{ranks, static_cast<std::uint64_t>(size),
+                                                                2u * static_cast<std::uint64_t>(size)}));
+    EXPECT_EQ(group.measures[0], triangle);
+    EXPECT_EQ(group.measures[1], static_cast<Real>(size));
+    EXPECT_EQ(group.measures[2], eighths);
+    EXPECT_EQ(group.sums[0], -minus);
+    EXPECT_EQ(group.sums[1], minus);
+    EXPECT_EQ(group.sums[2], static_cast<Real>(size));
+    EXPECT_EQ(group.sums[3], 9.0) << "the largest, not the sum";
+    EXPECT_EQ(group.sums[4], sixteenths);
+    EXPECT_EQ(samples.markers.front().sums.front(), 0.25 * static_cast<Real>(size));
+}
+
+} // namespace
