@@ -1118,9 +1118,13 @@ TEST(TimeLevel, EndpointWorkLevelIsTheEligibleEndpointOfAFinitePositiveStep)
 }
 
 // Resolution of the current attempt's level from the capabilities: an
-// endpoint stage resolves to the attempt interval's endpoint level and refuses
-// a captured level; exact capture resolves to the captured level when it
-// belongs to the attempt; anything else is missing.
+// endpoint stage resolves to the attempt interval's endpoint level without a
+// captured level, and to the captured level when that level belongs to the
+// attempt and its row issued it (another row's level is unexpected, another
+// attempt's stale); exact capture resolves to the captured level when it
+// belongs to the attempt; anything else is missing.  Over every integrator,
+// the level the run's row issues for the attempt and captures resolves to
+// itself exactly when the row certifies a stage.
 TEST(TimeLevel, ResolutionMapsEveryCase)
 {
     using Status = ts::AttemptTimeLevelStatus;
@@ -1165,6 +1169,60 @@ TEST(TimeLevel, ResolutionMapsEveryCase)
                                               &captured)
                       .status,
                   Status::MissingCapture);
+    }
+
+    // The level each integrator's row issues for the attempt (the endpoint level of a row without exact capture,
+    // the captured parameter level otherwise), handed back as the captured level of the attempt.
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        SCOPED_TRACE(std::string(ts::operatorStageRecordName(schemeOptions(scheme))));
+        const auto options = schemeOptions(scheme, 0.5);
+        const auto capabilities = ts::operatorStageCapabilities(options, 1);
+        const auto row_name = ts::operatorStageRecordName(options);
+        const auto issued = capabilities.exact_capture_required
+                                ? captured
+                                : ts::endpointTimeLevel(capabilities, row_name, 1, history, 1);
+        const auto own = ts::resolveAttemptTimeLevel(capabilities, row_name, 1, history, 1, &issued);
+        const bool certified = capabilities.endpoint_stage || capabilities.exact_capture_required;
+        EXPECT_EQ(own.status, certified ? Status::Resolved : Status::MissingCapture);
+        if (certified) {
+            EXPECT_EQ(own.level, issued);
+            EXPECT_EQ(realWords(own.level), realWords(issued));
+            EXPECT_EQ(ts::resolveAttemptTimeLevel(capabilities, row_name, 1, history, 2, &issued).status,
+                      Status::Stale)
+                << "another attempt";
+            EXPECT_EQ(ts::resolveAttemptTimeLevel(capabilities, row_name, 1, history, 0, &issued).status,
+                      Status::Stale)
+                << "an earlier attempt";
+        }
+        if (!capabilities.endpoint_stage) {
+            continue;
+        }
+        // The captured level of an endpoint row also carries the observation's own members (its rate stencil),
+        // which the endpoint level the row would build lacks: it resolves to the captured level as it is.
+        auto observed = issued;
+        observed.rate_stencil = svmp::FE::assembly::TimeDerivativeStencil{.order = 1, .a = {10.0, -10.0}};
+        EXPECT_EQ(ts::resolveAttemptTimeLevel(capabilities, row_name, 1, history, 1, &observed).level, observed);
+        // A level of the attempt that another row, record name or order issued, or one of another attempt's clock.
+        auto other_name = issued;
+        other_name.scheme_name += "_other";
+        auto other_order = issued;
+        other_order.temporal_order = 2;
+        auto other_row = issued;
+        other_row.capabilities.endpoint_work_eligible = !other_row.capabilities.endpoint_work_eligible;
+        for (const Level* foreign : std::initializer_list<const Level*>{&captured, &other_name, &other_order,
+                                                                         &other_row}) {
+            EXPECT_EQ(ts::resolveAttemptTimeLevel(capabilities, row_name, 1, history, 1, foreign).status,
+                      Status::UnexpectedCapture);
+        }
+        auto other_end = issued;
+        other_end.step_end_time += 1.0e-3;
+        EXPECT_EQ(ts::resolveAttemptTimeLevel(capabilities, row_name, 1, history, 1, &other_end).status,
+                  Status::Stale)
+            << "the attempt's clock is checked before the issuer";
+        auto foreign_of_other_attempt = captured;
+        foreign_of_other_attempt.prospective_attempt = 2u;
+        EXPECT_EQ(ts::resolveAttemptTimeLevel(capabilities, row_name, 1, history, 1, &foreign_of_other_attempt).status,
+                  Status::Stale);
     }
 }
 

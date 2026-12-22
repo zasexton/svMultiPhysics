@@ -215,7 +215,7 @@ struct StagePath {
 /// The outcome of resolveAttemptTimeLevel.
 enum class AttemptTimeLevelStatus : std::uint8_t {
     Resolved,           ///< level holds the attempt's level
-    UnexpectedCapture,  ///< an endpoint stage received a captured level
+    UnexpectedCapture,  ///< an endpoint stage received a captured level that another row, name or order issued
     MissingCapture,     ///< the integrator certifies no endpoint stage and no captured level was supplied
     Stale,              ///< the captured level belongs to another attempt
 };
@@ -228,9 +228,12 @@ struct AttemptTimeLevel {
 /**
  * @brief The time level of the current attempt of @p history
  *
- * With an endpoint stage: the endpoint level of the attempt interval, or UnexpectedCapture when @p captured is
- * given.  With exact capture: the captured level when it belongs to the attempt (timeLevelBelongsToAttempt),
- * Stale when it does not, MissingCapture when none is given.  Otherwise MissingCapture.
+ * With an endpoint stage: the endpoint level of the attempt interval when @p captured is not given; otherwise Stale
+ * when the captured level does not belong to the attempt (timeLevelBelongsToAttempt), UnexpectedCapture when it
+ * carries another capability row, record name or temporal order than @p capabilities, @p record_name and
+ * @p temporal_order, and else the captured level, the state the attempt's converged operator was observed at.  With
+ * exact capture: the captured level when it belongs to the attempt, Stale when it does not, MissingCapture when none
+ * is given.  Otherwise MissingCapture.
  */
 [[nodiscard]] AttemptTimeLevel resolveAttemptTimeLevel(const systems::OperatorStageCapabilities& capabilities,
                                                        std::string_view record_name, int temporal_order,

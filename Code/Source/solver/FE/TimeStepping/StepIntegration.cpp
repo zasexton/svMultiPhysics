@@ -273,11 +273,19 @@ AttemptTimeLevel resolveAttemptTimeLevel(const systems::OperatorStageCapabilitie
                                          int attempt, const systems::OperatorStageMeasurementMetadata* captured)
 {
     if (capabilities.endpoint_stage) {
-        if (captured != nullptr) {
+        if (captured == nullptr) {
+            return {.status = AttemptTimeLevelStatus::Resolved,
+                    .level = endpointTimeLevel(capabilities, record_name, temporal_order, history, attempt)};
+        }
+        if (!timeLevelBelongsToAttempt(*captured, history, attempt)) {
+            return {.status = AttemptTimeLevelStatus::Stale};
+        }
+        // A captured level resolves the attempt only if this row issued it, under this record name and order.
+        if (captured->capabilities != capabilities || captured->scheme_name != record_name ||
+            captured->temporal_order != temporal_order) {
             return {.status = AttemptTimeLevelStatus::UnexpectedCapture};
         }
-        return {.status = AttemptTimeLevelStatus::Resolved,
-                .level = endpointTimeLevel(capabilities, record_name, temporal_order, history, attempt)};
+        return {.status = AttemptTimeLevelStatus::Resolved, .level = *captured};
     }
     if (!capabilities.exact_capture_required || captured == nullptr) {
         return {.status = AttemptTimeLevelStatus::MissingCapture};

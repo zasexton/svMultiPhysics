@@ -821,9 +821,11 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
             "contact-stage scheme diagnostic"
         )
 
-    # Authentic capture: an endpoint integrator's contact stage is the
-    # attempt's endpoint level; an exact-capture integrator's is the level it
-    # issued and the participant captured, never a nominal one.
+    # Authentic capture: an endpoint integrator's contact stage is the level
+    # the participant captured for the attempt when the run's own row issued
+    # it, and the attempt's endpoint level when nothing was captured; an
+    # exact-capture integrator's is the level it issued and the participant
+    # captured, never a nominal one.
     _, attempt_resolver = _isolate_production_definition(
         ATTEMPT_TIME_LEVEL_RESOLVER,
         "resolveAttemptTimeLevel",
@@ -833,10 +835,16 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
         attempt_resolver,
         (
             "if (capabilities.endpoint_stage)",
-            "if (captured != nullptr)",
-            "AttemptTimeLevelStatus::UnexpectedCapture",
+            "if (captured == nullptr)",
             "endpointTimeLevel(capabilities, record_name, temporal_order, "
             "history, attempt)",
+            "if (!timeLevelBelongsToAttempt(*captured, history, attempt))",
+            "AttemptTimeLevelStatus::Stale",
+            "captured->capabilities != capabilities",
+            "captured->scheme_name != record_name",
+            "captured->temporal_order != temporal_order",
+            "AttemptTimeLevelStatus::UnexpectedCapture",
+            ".level = *captured",
             "if (!capabilities.exact_capture_required || captured == nullptr)",
             "AttemptTimeLevelStatus::MissingCapture",
             "if (!timeLevelBelongsToAttempt(*captured, history, attempt))",

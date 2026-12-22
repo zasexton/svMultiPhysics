@@ -356,8 +356,9 @@ def test_wp8_production_source_contract_is_fail_closed(tmp_path):
     # table, the attempt resolution and its membership test) and the contact
     # resolver are found by symbol wherever they are defined; mutate them
     # where they are: an unsupported scheme that certifies a stage, a
-    # nominal stage in place of the captured one, a membership that ignores
-    # the attempt's own end.
+    # nominal stage in place of the captured one (of an endpoint row and of
+    # an exact-capture row), an endpoint row that takes another row's
+    # captured level, a membership that ignores the attempt's own end.
     runner = load_runner()
     fe_mutations = {
         "capability-table": (
@@ -379,6 +380,19 @@ def test_wp8_production_source_contract_is_fail_closed(tmp_path):
             ".level = *captured",
             ".level = endpointTimeLevel(capabilities, record_name, "
             "temporal_order, history, attempt)",
+        ),
+        "nominal-exact-captured-stage": (
+            runner.ATTEMPT_TIME_LEVEL_RESOLVER,
+            "resolveAttemptTimeLevel",
+            ".level = *captured};\n}",
+            ".level = endpointTimeLevel(capabilities, record_name, "
+            "temporal_order, history, attempt)};\n}",
+        ),
+        "foreign-endpoint-capture": (
+            runner.ATTEMPT_TIME_LEVEL_RESOLVER,
+            "resolveAttemptTimeLevel",
+            "captured->capabilities != capabilities || ",
+            "",
         ),
         "membership-end": (
             runner.ATTEMPT_TIME_LEVEL_MEMBERSHIP,
