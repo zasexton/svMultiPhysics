@@ -3217,4 +3217,348 @@ TEST(RecordCatalogueRows, ARowOfRealsRoundTripsByNameAndRefusesOtherTypes)
     }
 }
 
+// ---------------------------------------------------------------------------
+// A readout's kept rows (ChannelReadout::rows_with)
+// ---------------------------------------------------------------------------
+
+/// owner_rate reads maybe in the rows that hold owned; present_sum sums also_maybe in the rows that hold it; owned_sum
+/// sums always in the rows that hold owned.
+RecordCatalogue keptRowsReader()
+{
+    auto owner_rate = reduces("maybe", Reduction::OwnerValue, "two owner rows");
+    owner_rate.rows_with = "owned";
+    auto present_sum = reduces("also_maybe", Reduction::SumIfComplete, {}, "present sum is not finite");
+    present_sum.rows_with = "also_maybe";
+    auto owned_sum = reduces("always", Reduction::SumOverRows, "an owner row lacks always", "owned sum is not finite");
+    owned_sum.rows_with = "owned";
+    return RecordCatalogue{.subject = "kept rows reader",
+                           .channels = {{.name = "owner_rate", .readout = owner_rate},
+                                        {.name = "present_sum", .readout = present_sum},
+                                        {.name = "owned_sum", .readout = owned_sum}}};
+}
+
+TEST(ChannelReadout, RowsWithReadsOnlyTheRowsThatHoldItsChannel)
+{
+    // Row 1 alone holds owned: its maybe is the owner value though rows 0 and 2 hold maybe too; also_maybe is the sum
+    // of the rows that hold it, complete though row 1 lacks it; always is summed over the owner row only.
+    const auto read = reduceRows(keptRowsReader(), {Row{1.0, 7.0, 0.5, {}, {}}, Row{2.0, 3.0, {}, 4.0, {}},
+                                                    Row{4.0, 9.0, 0.25, {}, {}}});
+    ASSERT_TRUE(read[0].has_value());
+    EXPECT_TRUE(sameBits(*read[0], 3.0));
+    ASSERT_TRUE(read[1].has_value());
+    EXPECT_TRUE(sameBits(*read[1], 0.5 + 0.25));
+    ASSERT_TRUE(read[2].has_value());
+    EXPECT_TRUE(sameBits(*read[2], 2.0));
+    // No kept row: the owner value is absent and each sum is +0.0, complete.
+    const auto none = reduceRows(keptRowsReader(), {Row{1.0, 7.0, {}, {}, {}}});
+    EXPECT_FALSE(none[0].has_value());
+    ASSERT_TRUE(none[1].has_value());
+    EXPECT_TRUE(sameBits(*none[1], +0.0));
+    ASSERT_TRUE(none[2].has_value());
+    EXPECT_TRUE(sameBits(*none[2], +0.0));
+    // A second kept row with the value is refused with the readout's text; a kept row without a value every kept row
+    // must hold, with its own.
+    EXPECT_EQ(refusal(keptRowsReader(), rowsRecord(), {Row{1.0, 7.0, {}, 4.0, {}}, Row{1.0, 3.0, {}, 5.0, {}}}),
+              "two owner rows");
+    EXPECT_EQ(refusal(keptRowsReader(), rowsRecord(), {Row{std::nullopt, {}, {}, 4.0, {}}}),
+              "an owner row lacks always");
+}
+
+TEST(ChannelReadout, RowsWithIsRefusedOnASingleReadoutOrAnUndeclaredChannel)
+{
+    auto owner_of_optional = reduces("maybe", Reduction::OwnerValue);
+    owner_of_optional.rows_with = "also_maybe";
+    EXPECT_EQ(refusal(RecordCatalogue{.subject = "kept rows reader", .channels = {{.name = "x", .readout = owner_of_optional}}},
+                      rowsRecord(), {}),
+              "Kept rows reader channel 'x' reads 'maybe' of 'rows record' by a reduction its presence does not take.")
+        << "an owner value of a channel that is not SingleOwner keeps the rows of a SingleOwner channel";
+    auto undeclared = reduces("maybe", Reduction::SumIfComplete, {}, "nf");
+    undeclared.rows_with = "absent";
+    EXPECT_EQ(refusal(RecordCatalogue{.subject = "kept rows reader", .channels = {{.name = "x", .readout = undeclared}}},
+                      rowsRecord(), {}),
+              "Kept rows reader channel 'x' reads 'maybe' in the rows that hold 'absent', which 'rows record' does not "
+              "declare.");
+    auto single = reduces("maybe", Reduction::Single);
+    single.rows_with = "owned";
+    EXPECT_EQ(refusal(RecordCatalogue{.subject = "kept rows reader", .channels = {{.name = "x", .readout = single}}},
+                      rowsRecord(), {Row{1.0, 1.0, {}, 1.0, {}}}),
+              "Kept rows reader channel 'x' reads 'maybe' of the one row of 'rows record' and names the rows it keeps.");
+}
+
+// ---------------------------------------------------------------------------
+// A balance between two accepted endpoints (EnergyBalanceCandidateBuilder::endpointBalance)
+// ---------------------------------------------------------------------------
+
+using systems::DeclaredChannelSource;
+using systems::EndpointBalanceFacts;
+using systems::EndpointBalanceRequirements;
+using systems::EndpointRecordRead;
+using systems::EnergyBalanceEndpoint;
+
+DeclaredChannelSource declaredSource(std::string owner, std::string fact = {}, std::string otherwise = {})
+{
+    return DeclaredChannelSource{
+        .source = {.applicability = EnergyChannelApplicability::Produced, .owner = std::move(owner)},
+        .fact = std::move(fact),
+        .source_otherwise = {.applicability = EnergyChannelApplicability::NotApplicable, .owner = std::move(otherwise)}};
+}
+
+DeclaredChannelSource inapplicableSource(std::string owner)
+{
+    return DeclaredChannelSource{
+        .source = {.applicability = EnergyChannelApplicability::NotApplicable, .owner = std::move(owner)}};
+}
+
+/// readCatalogue() with declared sources (viscous keyed by the fact "keyed", aggregation by "aggregated"), body and
+/// stabilization read from the residual record, and traction and aggregation without readouts.
+EnergyBalanceCatalogue sourcedCatalogue()
+{
+    const auto endpoint = [](std::string channel) { return readsFrom("endpoint record", std::move(channel)); };
+    const auto work = [](std::string channel) { return readsFrom("work record", std::move(channel)); };
+    const auto residual = [](std::string channel) { return readsFrom("residual record", std::move(channel)); };
+    return EnergyBalanceCatalogue(
+        "test energy",
+        {{
+            {{.name = "kinetic", .nonnegative = true, .readout = endpoint("k"), .source = declaredSource("o.k")},
+             {.name = "potential", .readout = endpoint("p"), .source = declaredSource("o.p")},
+             {.name = "reserve", .source = inapplicableSource("o.reserve")}},
+            {{.name = "viscous", .readout = endpoint("rate"), .source = declaredSource("o.rate", "keyed", "o.none")}},
+            {{.name = "body", .readout = residual("body")},
+             {.name = "pressure",
+              .identity = stepWork("pressure_power"),
+              .readout = endpoint("pressure_power"),
+              .source = declaredSource("o.pressure")},
+             {.name = "traction"}},
+            {{.name = "transport",
+              .identity = storedTransport({"kinetic", "potential"}, "transport_power"),
+              .readout = endpoint("transport_power"),
+              .source = declaredSource("o.transport")},
+             {.name = "domain",
+              .identity = domainTransport("kinetic", "kinetic_on_endpoint_domain"),
+              .readout = work("kinetic_on_endpoint_domain"),
+              .source = declaredSource("o.domain")},
+             {.name = "stabilization", .readout = residual("stabilization")},
+             {.name = "aggregation", .source = declaredSource("o.neutral", "aggregated", "o.projection")}},
+        }});
+}
+
+RecordCatalogue residualRecord()
+{
+    return RecordCatalogue{.subject = "residual record", .channels = {{.name = "body"}, {.name = "stabilization"}}};
+}
+
+EndpointBalanceRequirements balanceRequirements()
+{
+    return EndpointBalanceRequirements{
+        .labels = {.transaction = "transaction", .attempt = "attempt", .preceding_history = "preceding",
+                   .consecutive_steps = "steps", .positive_step = "positive", .consecutive_times = "times",
+                   .nonzero_revisions = "revisions", .residual_stage = "stage", .common_endpoint = "common",
+                   .fixed_topology = "topology", .extension_map = "extension", .pruning = "pruning",
+                   .numerical_maintenance = "maintenance", .rootless_aggregation = "rootless",
+                   .aggregation_neutrality = "neutrality", .coverage_owner = "coverage", .residual_count = "count",
+                   .residual_work_suffix = "_work", .residual_owner_prefix = "owner_"},
+        .after_channels = {{.record = "endpoint record", .channel = "rate", .label = "rate_available"},
+                           {.record = "work record", .channel = "kinetic_on_endpoint_domain",
+                            .label = "work_available"}},
+        .inapplicable_coverage = {{"traction", "traction_inapplicable"}},
+        .coverage_facts = {{"closed", "closed_holds"}},
+        .aggregation_fact = "aggregated",
+    };
+}
+
+/// The inputs of one balance, every requirement holding: steps 4 and 5 at times 1 and 1.25.
+struct BalanceInputs {
+    EndpointBalanceFacts facts{
+        .transaction_id = 71u, .attempt = 1u, .preceding_history_complete = true,
+        .residual_work_state_revision = 502u,
+        .residual_work_level = {.stage_fraction = 1.0,
+                                .capabilities = ts::test::issuedRow(ts::SchemeKind::BackwardEuler).capabilities},
+        .numerical_maintenance_absent = true, .aggregation_neutral = true, .aggregation_rootless = false};
+    EnergyBalanceEndpoint before{.accepted_step = 4u, .accepted_time = 1.0, .dt = 0.25,
+                                 .pre_maintenance_endpoint_state_revision = 501u, .state_revision = 501u,
+                                 .snapshot_set_revision = 601u, .mesh_topology_set_revision = 701u,
+                                 .cut_topology_set_revision = 801u};
+    EnergyBalanceEndpoint after{.accepted_step = 5u, .accepted_time = 1.25, .dt = 0.25,
+                                .pre_maintenance_endpoint_state_revision = 502u, .state_revision = 502u,
+                                .snapshot_set_revision = 602u, .mesh_topology_set_revision = 701u,
+                                .cut_topology_set_revision = 801u};
+    std::vector<Row> before_rows{Row{2.0, 3.0, 99.0, 98.0, 97.0}};
+    std::vector<Row> after_rows{Row{2.5, 3.5, 0.5, 0.3, 1.7}};
+    std::vector<Row> work_rows{Row{0.125, 2.25, 55.0}};
+    std::vector<Row> residual_rows{Row{0.125, -0.0625}};
+    std::vector<systems::ResidualWorkDeclaration> declarations{
+        {.channel = "body", .source = {.applicability = EnergyChannelApplicability::Produced, .owner = "r.body"}},
+        {.channel = "stabilization",
+         .source = {.applicability = EnergyChannelApplicability::Unspecified, .owner = "r.stabilization"}}};
+    std::optional<systems::ExternalWorkCoverage> coverage{systems::ExternalWorkCoverage{
+        .channels = {{"traction", EnergyChannelApplicability::NotApplicable}},
+        .facts = {{"closed", true}},
+        .owner = "boundary"}};
+    RecordValues facts_table = RecordValues{}.set("keyed", true).set("aggregated", true);
+
+    std::optional<systems::EnergyBalanceCandidate> build(EnergyBalanceCandidateBuilder& builder) const
+    {
+        const auto endpoint = endpointRecord();
+        const auto work = workRecord();
+        const auto residual = residualRecord();
+        const std::array<EndpointRecordRead, 5> reads{{
+            {EnergyBalanceRecordState::Before, &endpoint, before_rows},
+            {EnergyBalanceRecordState::PhysicalEndpoint, &endpoint, after_rows},
+            {EnergyBalanceRecordState::After, &endpoint, after_rows},
+            {EnergyBalanceRecordState::PhysicalEndpoint, &work, work_rows},
+            {EnergyBalanceRecordState::PhysicalEndpoint, &residual, residual_rows},
+        }};
+        return builder.endpointBalance(balanceRequirements(), facts, before, after, reads, residual, declarations,
+                                       coverage, facts_table);
+    }
+    std::vector<std::string> missing() const
+    {
+        const auto declared = sourcedCatalogue();
+        EnergyBalanceCandidateBuilder builder(declared);
+        const auto built = build(builder);
+        EXPECT_EQ(built.has_value(), builder.complete());
+        return builder.missingRequirements();
+    }
+};
+
+std::vector<std::string> sourceWords(const systems::EnergyBalanceCandidate& candidate)
+{
+    std::vector<std::string> words;
+    for (const auto& kind : candidate.sources) {
+        for (const auto& source : kind) {
+            words.push_back(std::string(systems::energyChannelApplicabilityName(source.applicability)) + " " +
+                            source.owner);
+        }
+    }
+    return words;
+}
+
+TEST(EnergyBalanceCandidateBuilder, EndpointBalanceReadsTheRecordsAndGivesEachChannelOneSource)
+{
+    const BalanceInputs inputs;
+    const auto declared = sourcedCatalogue();
+    EnergyBalanceCandidateBuilder builder(declared);
+    const auto built = inputs.build(builder);
+    ASSERT_TRUE(built.has_value());
+    EXPECT_TRUE(builder.missingRequirements().empty());
+    EXPECT_EQ(sourceWords(*built),
+              (std::vector<std::string>{"produced o.k", "produced o.p", "not_applicable o.reserve", "produced o.rate",
+                                        "produced r.body", "produced o.pressure", "not_applicable boundary.traction",
+                                        "produced o.transport", "produced o.domain",
+                                        "not_applicable r.stabilization", "produced o.neutral"}));
+    const auto& values = built->values;
+    EXPECT_EQ(values.stored_before, (std::vector<double>{2.0, 3.0, 0.0}));
+    EXPECT_EQ(values.stored_physical_endpoint, (std::vector<double>{2.5, 3.5, 0.0}));
+    EXPECT_EQ(values.dissipation_rate, (std::vector<double>{0.5}));
+    ASSERT_EQ(values.external_work.size(), 3u);
+    EXPECT_TRUE(sameBits(values.external_work[0], 0.125));
+    EXPECT_TRUE(std::isnan(values.external_work[1]));
+    EXPECT_TRUE(sameBits(values.external_work[2], 0.0));
+    ASSERT_EQ(values.numerical_work.size(), 4u);
+    EXPECT_TRUE(std::isnan(values.numerical_work[0]));
+    EXPECT_TRUE(std::isnan(values.numerical_work[1]));
+    EXPECT_TRUE(sameBits(values.numerical_work[2], -0.0625));
+    EXPECT_TRUE(sameBits(values.numerical_work[3], 0.0));
+    const auto& metadata = built->metadata;
+    EXPECT_EQ(metadata.transaction_id, 71u);
+    EXPECT_EQ(metadata.step, 5u);
+    EXPECT_EQ(metadata.attempt, 1u);
+    EXPECT_TRUE(sameBits(metadata.time_before, 1.0));
+    EXPECT_TRUE(sameBits(metadata.time_after, 1.25));
+    EXPECT_TRUE(sameBits(metadata.physical_evaluation_time, 1.25));
+    EXPECT_TRUE(sameBits(metadata.physical_evaluation_stage_fraction, 1.0));
+    EXPECT_EQ(metadata.stage_capabilities, inputs.facts.residual_work_level.capabilities);
+    EXPECT_EQ(metadata.algebraic_state_revision_before, 501u);
+    EXPECT_EQ(metadata.physical_endpoint_algebraic_state_revision, 502u);
+    EXPECT_EQ(metadata.snapshot_set_revision_before, 601u);
+    EXPECT_EQ(metadata.snapshot_set_revision_after, 602u);
+    EXPECT_EQ(metadata.cut_topology_set_revision_after, 801u);
+    EXPECT_FALSE(metadata.extension_map_revision_after.has_value());
+
+    // The keyed sources follow their facts.
+    BalanceInputs off;
+    off.facts_table.set("keyed", false).set("aggregated", false);
+    EnergyBalanceCandidateBuilder off_builder(declared);
+    const auto off_built = off.build(off_builder);
+    ASSERT_TRUE(off_built.has_value());
+    const auto words = sourceWords(*off_built);
+    EXPECT_EQ(words[3], "not_applicable o.none");
+    EXPECT_EQ(words.back(), "not_applicable o.projection");
+}
+
+TEST(EnergyBalanceCandidateBuilder, EndpointBalanceReportsEachMissingRequirementAlone)
+{
+    EXPECT_TRUE(BalanceInputs{}.missing().empty());
+    std::vector<std::pair<std::string, std::function<void(BalanceInputs&)>>> cases{
+        {"transaction", [](BalanceInputs& in) { in.facts.transaction_id = 0u; }},
+        {"attempt", [](BalanceInputs& in) { in.facts.attempt = 0u; }},
+        {"preceding", [](BalanceInputs& in) { in.facts.preceding_history_complete = false; }},
+        {"steps", [](BalanceInputs& in) { in.after.accepted_step = 6u; }},
+        {"positive", [](BalanceInputs& in) {
+             in.after.dt = -0.25;
+             in.before.accepted_time = 1.5;
+         }},
+        {"times", [](BalanceInputs& in) { in.before.accepted_time = 1.0 + 1e-12; }},
+        {"revisions", [](BalanceInputs& in) { in.before.state_revision = 0u; }},
+        {"common", [](BalanceInputs& in) { in.after.pre_maintenance_endpoint_state_revision = 503u; }},
+        {"topology", [](BalanceInputs& in) { in.after.cut_topology_set_revision = 802u; }},
+        {"extension", [](BalanceInputs& in) { in.before.extension_map_revision = 9u; }},
+        {"pruning", [](BalanceInputs& in) { in.after.pruning_occurred = true; }},
+        {"maintenance", [](BalanceInputs& in) { in.facts.numerical_maintenance_absent = false; }},
+        {"rootless", [](BalanceInputs& in) { in.facts.aggregation_rootless = true; }},
+        {"neutrality", [](BalanceInputs& in) { in.facts.aggregation_neutral = false; }},
+        {"rate_available", [](BalanceInputs& in) { in.after_rows.front()[2].reset(); }},
+        {"work_available", [](BalanceInputs& in) { in.work_rows.front()[1].reset(); }},
+        {"coverage", [](BalanceInputs& in) { in.coverage.reset(); }},
+        {"traction_inapplicable",
+         [](BalanceInputs& in) { in.coverage->channels.front().second = EnergyChannelApplicability::Produced; }},
+        {"closed_holds", [](BalanceInputs& in) { in.coverage->facts.clear(); }},
+        {"body_work", [](BalanceInputs& in) {
+             in.residual_rows.front()[0] = std::numeric_limits<double>::infinity();
+         }},
+        {"stabilization_work", [](BalanceInputs& in) { in.residual_rows.front()[1].reset(); }},
+    };
+    for (const auto& [label, change] : cases) {
+        BalanceInputs inputs;
+        change(inputs);
+        EXPECT_EQ(inputs.missing(), std::vector<std::string>{label}) << label;
+    }
+    // One declaration fewer than the record's channels: the count and the channel without one.
+    BalanceInputs undeclared;
+    undeclared.declarations.pop_back();
+    EXPECT_EQ(undeclared.missing(), (std::vector<std::string>{"count", "owner_stabilization"}));
+    // The neutrality rule keys on the aggregation fact: off, a projection that is not neutral is no requirement.
+    BalanceInputs off;
+    off.facts.aggregation_neutral = false;
+    off.facts_table.set("aggregated", false);
+    EXPECT_TRUE(off.missing().empty());
+}
+
+TEST(EnergyBalanceCandidateBuilder, EndpointBalanceRefusesAMissingFactBeforeAnyRuleAndAChannelWithoutASource)
+{
+    const auto declared = sourcedCatalogue();
+    BalanceInputs missing_fact;
+    missing_fact.facts.transaction_id = 0u;
+    missing_fact.facts_table = RecordValues{}.set("keyed", true);
+    EnergyBalanceCandidateBuilder builder(declared);
+    try {
+        (void)missing_fact.build(builder);
+        FAIL() << "a fact the table does not hold is a defect";
+    } catch (const std::logic_error& error) {
+        EXPECT_STREQ(error.what(), "The channel value 'aggregated' is not in the table.");
+    }
+    EXPECT_TRUE(builder.complete()) << "no rule ran before the facts were looked up";
+
+    auto channels = declarationsOf(declared);
+    channels[1][0].source.reset();
+    const EnergyBalanceCatalogue unsourced("test energy", channels);
+    EnergyBalanceCandidateBuilder unsourced_builder(unsourced);
+    try {
+        (void)BalanceInputs{}.build(unsourced_builder);
+        FAIL() << "a channel without a source is a declaration defect";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_STREQ(error.what(), "Test energy channel 'dissipation.viscous' has no source.");
+    }
+}
+
 } // namespace

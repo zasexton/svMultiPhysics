@@ -1057,6 +1057,7 @@ void readChannels(const RecordCatalogue& reader,
         std::size_t reader_position;
         std::size_t source_position;
         const ChannelDeclaration* channel;
+        std::optional<std::size_t> kept_position;
     };
     // The declarations, before any row is read.
     std::vector<Read> named_reads;
@@ -1077,6 +1078,18 @@ void readChannels(const RecordCatalogue& reader,
             throw std::invalid_argument(reads() + " of '" + source.subject +
                                         "', and one of the two has more than one component.");
         }
+        const ChannelDeclaration* kept = nullptr;
+        if (!readout.rows_with.empty()) {
+            kept = declarationNamed(source.channels, readout.rows_with);
+            if (kept == nullptr) {
+                throw std::invalid_argument(reads() + " in the rows that hold '" + readout.rows_with + "', which '" +
+                                            source.subject + "' does not declare.");
+            }
+            if (readout.reduction == ChannelReadout::Reduction::Single) {
+                throw std::invalid_argument(reads() + " of the one row of '" + source.subject +
+                                            "' and names the rows it keeps.");
+            }
+        }
         const bool sums = readout.reduction == ChannelReadout::Reduction::SumOverRows ||
                           readout.reduction == ChannelReadout::Reduction::SumIfComplete;
         const bool presence_taken =
@@ -1086,7 +1099,8 @@ void readChannels(const RecordCatalogue& reader,
             (readout.reduction == ChannelReadout::Reduction::SumIfComplete &&
              named->presence == ChannelPresence::Optional) ||
             (readout.reduction == ChannelReadout::Reduction::OwnerValue &&
-             named->presence == ChannelPresence::SingleOwner);
+             (named->presence == ChannelPresence::SingleOwner ||
+              (kept != nullptr && kept->presence == ChannelPresence::SingleOwner)));
         if (!presence_taken) {
             throw std::invalid_argument(reads() + " of '" + source.subject +
                                         "' by a reduction its presence does not take.");
@@ -1096,7 +1110,10 @@ void readChannels(const RecordCatalogue& reader,
                                         (sums ? "by a sum without its non-finite text."
                                               : "with a non-finite text, which only a sum takes."));
         }
-        named_reads.push_back(Read{i, static_cast<std::size_t>(named - source.channels.data()), &channel});
+        named_reads.push_back(Read{i, static_cast<std::size_t>(named - source.channels.data()), &channel,
+                                   kept == nullptr ? std::nullopt
+                                                   : std::optional<std::size_t>(static_cast<std::size_t>(
+                                                         kept - source.channels.data()))});
     }
     if (named_reads.empty()) {
         throw std::invalid_argument(sentence(reader.subject) + " reads no channel of '" + source.subject + "'.");
@@ -1140,6 +1157,9 @@ void readChannels(const RecordCatalogue& reader,
         for (std::size_t k = 0; k < named_reads.size(); ++k) {
             const auto& read = named_reads[k];
             const auto& readout = *read.channel->readout;
+            if (read.kept_position.has_value() && !rows[r][*read.kept_position].has_value()) {
+                continue;
+            }
             const std::optional<Real>& value = rows[r][read.source_position];
             auto& state = reduced[k];
             switch (readout.reduction) {
@@ -1987,6 +2007,204 @@ EnergyBalanceCandidate EnergyBalanceCandidateBuilder::candidate(EnergyBalanceAtt
         }
     }
     return built;
+}
+
+namespace {
+
+/// The metadata of a balance from @p before to @p after: the step and times
+/// of the endpoints, the capability row and stage fraction of the issued
+/// level, the physical evaluation at the time after, and both endpoints'
+/// revisions without extension maps.
+EnergyBalanceAttemptMetadata endpointBalanceMetadata(const EndpointBalanceFacts& facts,
+                                                     const EnergyBalanceEndpoint& before,
+                                                     const EnergyBalanceEndpoint& after)
+{
+    return EnergyBalanceAttemptMetadata{
+        .transaction_id = facts.transaction_id,
+        .step = after.accepted_step,
+        .attempt = facts.attempt,
+        .time_before = before.accepted_time,
+        .time_after = after.accepted_time,
+        .dt = after.dt,
+        .stage_capabilities = facts.residual_work_level.capabilities,
+        .physical_evaluation_time = after.accepted_time,
+        .physical_evaluation_stage_fraction = facts.residual_work_level.stage_fraction,
+        .algebraic_state_revision_before = before.state_revision,
+        .physical_endpoint_algebraic_state_revision = after.state_revision,
+        .algebraic_state_revision_after = after.state_revision,
+        .snapshot_set_revision_before = before.snapshot_set_revision,
+        .physical_endpoint_snapshot_set_revision = after.snapshot_set_revision,
+        .snapshot_set_revision_after = after.snapshot_set_revision,
+        .mesh_topology_set_revision_before = before.mesh_topology_set_revision,
+        .physical_endpoint_mesh_topology_set_revision = after.mesh_topology_set_revision,
+        .mesh_topology_set_revision_after = after.mesh_topology_set_revision,
+        .cut_topology_set_revision_before = before.cut_topology_set_revision,
+        .physical_endpoint_cut_topology_set_revision = after.cut_topology_set_revision,
+        .cut_topology_set_revision_after = after.cut_topology_set_revision,
+        .extension_map_revision_before = std::nullopt,
+        .physical_endpoint_extension_map_revision = std::nullopt,
+        .extension_map_revision_after = std::nullopt,
+    };
+}
+
+} // namespace
+
+std::optional<EnergyBalanceCandidate> EnergyBalanceCandidateBuilder::endpointBalance(
+    const EndpointBalanceRequirements& requirements,
+    const EndpointBalanceFacts& facts,
+    const EnergyBalanceEndpoint& before,
+    const EnergyBalanceEndpoint& after,
+    std::span<const EndpointRecordRead> reads,
+    const RecordCatalogue& residual_work_record,
+    std::span<const ResidualWorkDeclaration> residual_declarations,
+    const std::optional<ExternalWorkCoverage>& coverage,
+    const RecordValues& source_facts)
+{
+    const auto& subject = catalogue_->subject();
+    const auto& labels = requirements.labels;
+    // The facts, before any rule.
+    const ReadScope fact_scope{.values = &source_facts};
+    const auto fact_on = [&](const std::string& name) { return conditionOf(name, fact_scope).second; };
+    for (const auto kind : kEnergyChannelKinds) {
+        for (const auto& channel : catalogue_->channels(kind)) {
+            if (channel.source.has_value() && !channel.source->fact.empty()) {
+                (void)fact_on(channel.source->fact);
+            }
+        }
+    }
+    const bool aggregation_present = fact_on(requirements.aggregation_fact);
+
+    // The row of record @p record read for the physical endpoint, and the
+    // position of its channel @p channel.
+    const auto physical_entry = [&](std::string_view record,
+                                    std::string_view channel) -> const std::optional<Real>& {
+        for (const auto& read : reads) {
+            if (read.state != EnergyBalanceRecordState::PhysicalEndpoint || read.record == nullptr ||
+                read.record->subject != record) {
+                continue;
+            }
+            const ChannelDeclaration* named = declarationNamed(read.record->channels, channel);
+            if (named == nullptr || read.rows.size() != 1u) {
+                throw std::invalid_argument(sentence(subject) + " requires channel '" + std::string(channel) +
+                                            "' of one row of '" + std::string(record) +
+                                            "' read for the physical endpoint.");
+            }
+            const auto& row = read.rows.front();
+            if (row.size() != read.record->channels.size()) {
+                rowSizeDefect(read.record->subject, row.size(), read.record->channels.size());
+            }
+            return row[static_cast<std::size_t>(named - read.record->channels.data())];
+        }
+        throw std::invalid_argument(sentence(subject) + " reads no row of '" + std::string(record) +
+                                    "' for the physical endpoint.");
+    };
+
+    // The fixed rules over the two endpoints and the attempt.
+    const double expected_time_before = after.accepted_time - after.dt;
+    const double time_scale = std::max({1.0,
+                                        std::abs(expected_time_before),
+                                        std::abs(before.accepted_time),
+                                        std::abs(after.accepted_time),
+                                        std::abs(after.dt)});
+    require(facts.transaction_id != 0u, labels.transaction)
+        .require(facts.attempt != 0u, labels.attempt)
+        .require(facts.preceding_history_complete, labels.preceding_history)
+        .require(after.accepted_step == before.accepted_step + 1u, labels.consecutive_steps)
+        .require(std::isfinite(after.dt) && after.dt > 0.0, labels.positive_step)
+        .require(std::abs(before.accepted_time - expected_time_before) <=
+                     64.0 * std::numeric_limits<double>::epsilon() * time_scale,
+                 labels.consecutive_times)
+        .require(before.state_revision != 0u && after.state_revision != 0u, labels.nonzero_revisions)
+        .require(facts.residual_work_state_revision != 0u, labels.residual_stage)
+        .require(after.pre_maintenance_endpoint_state_revision == after.state_revision &&
+                     facts.residual_work_state_revision == after.state_revision,
+                 labels.common_endpoint)
+        .require(before.mesh_topology_set_revision == after.mesh_topology_set_revision &&
+                     before.cut_topology_set_revision == after.cut_topology_set_revision,
+                 labels.fixed_topology)
+        .require(!before.extension_map_revision.has_value() && !after.extension_map_revision.has_value(),
+                 labels.extension_map)
+        .require(!before.pruning_occurred && !after.pruning_occurred, labels.pruning)
+        .require(facts.numerical_maintenance_absent, labels.numerical_maintenance)
+        .require(!facts.aggregation_rootless, labels.rootless_aggregation)
+        .require(!aggregation_present || facts.aggregation_neutral, labels.aggregation_neutrality);
+    // The record channels the physical endpoint holds.
+    for (const auto& required : requirements.after_channels) {
+        require(physical_entry(required.record, required.channel).has_value(), required.label);
+    }
+    // The coverage.
+    require(coverage.has_value(), labels.coverage_owner);
+    if (coverage.has_value()) {
+        for (const auto& [name, label] : requirements.inapplicable_coverage) {
+            require(coverage->applicability(name) == EnergyChannelApplicability::NotApplicable, label);
+        }
+        for (const auto& [name, label] : requirements.coverage_facts) {
+            require(coverage->fact(name), label);
+        }
+    }
+    // The residual work: one declaration per channel, each channel's work
+    // present and finite, and each channel declared.
+    require(residual_declarations.size() == residual_work_record.channels.size(), labels.residual_count);
+    for (const auto& channel : residual_work_record.channels) {
+        const auto& work = physical_entry(residual_work_record.subject, channel.name);
+        require(work.has_value() && std::isfinite(*work), channel.name + labels.residual_work_suffix);
+    }
+    const auto declaration_of = [&](std::string_view channel) {
+        return std::find_if(residual_declarations.begin(), residual_declarations.end(),
+                            [&](const ResidualWorkDeclaration& declaration) { return declaration.channel == channel; });
+    };
+    for (const auto& channel : residual_work_record.channels) {
+        require(declaration_of(channel.name) != residual_declarations.end(),
+                labels.residual_owner_prefix + channel.name);
+    }
+    if (!complete()) {
+        return std::nullopt;
+    }
+
+    // The reads, in the given order.
+    for (const auto& read : reads) {
+        if (read.record == nullptr) {
+            throw std::invalid_argument(sentence(subject) + " reads a record it is not given.");
+        }
+        this->read(read.state, *read.record, read.rows);
+    }
+    // The sources, and exact zero for each channel without a readout.
+    for (const auto kind : kEnergyChannelKinds) {
+        const auto declared = catalogue_->channels(kind);
+        for (std::size_t i = 0; i < declared.size(); ++i) {
+            const auto& channel = declared[i];
+            EnergyChannelSource source;
+            if (channel.source.has_value()) {
+                source = channel.source->fact.empty() || fact_on(channel.source->fact) ? channel.source->source
+                                                                                       : channel.source->source_otherwise;
+            } else if (channel.readout.has_value() && channel.readout->record == residual_work_record.subject) {
+                const auto declaration = declaration_of(channel.readout->channel);
+                if (declaration == residual_declarations.end()) {
+                    throw std::invalid_argument(sentence(subject) + " channel '" +
+                                                catalogue_->qualifiedName(kind, i) +
+                                                "' reads a residual-work channel without a declaration.");
+                }
+                source = EnergyChannelSource{
+                    .applicability = declaration->source.applicability == EnergyChannelApplicability::Produced
+                                         ? EnergyChannelApplicability::Produced
+                                         : EnergyChannelApplicability::NotApplicable,
+                    .owner = declaration->source.owner,
+                };
+            } else if (coverage.has_value() &&
+                       std::any_of(requirements.inapplicable_coverage.begin(),
+                                   requirements.inapplicable_coverage.end(),
+                                   [&](const auto& listed) { return listed.first == channel.name; })) {
+                source = EnergyChannelSource{.applicability = EnergyChannelApplicability::NotApplicable,
+                                             .owner = coverage->owner + "." + channel.name};
+            } else {
+                throw std::invalid_argument(sentence(subject) + " channel '" + catalogue_->qualifiedName(kind, i) +
+                                            "' has no source.");
+            }
+            set(kind, channel.name, std::move(source),
+                channel.readout.has_value() ? std::nullopt : std::optional<double>(0.0));
+        }
+    }
+    return candidate(endpointBalanceMetadata(facts, before, after));
 }
 
 // ---------------------------------------------------------------------------

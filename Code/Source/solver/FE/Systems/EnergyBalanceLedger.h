@@ -122,6 +122,22 @@ struct EnergyChannelSource {
     bool operator==(const EnergyChannelSource&) const = default;
 };
 
+/**
+ * @brief The declared source of a channel (ChannelDeclaration::source):
+ *        @p source, or, keyed by the named fact @p fact, @p source when the
+ *        fact is on and @p source_otherwise when it is off.
+ *
+ * EnergyBalanceCandidateBuilder::endpointBalance reads the fact from its
+ * table of named facts.
+ */
+struct DeclaredChannelSource {
+    EnergyChannelSource source{};
+    std::string fact{};  ///< empty: unconditional
+    EnergyChannelSource source_otherwise{};
+
+    bool operator==(const DeclaredChannelSource&) const = default;
+};
+
 /// Whether a channel's value may be absent: an absent value fails the flags
 /// of an Always channel and holds those of an Optional or a SingleOwner one.
 /// A SingleOwner value is held by at most one row of a record, the row an
@@ -293,8 +309,10 @@ struct ChannelIdentity {
  *   row holds it).
  * - SumIfComplete sums as SumOverRows over the rows that hold the value; the
  *   result is absent when some row lacks it (no rows: +0.0).
- * @p negate then turns a present value v into -v (an exact sign flip: +0.0
- * becomes -0.0).  When the rows violate the reduction (Single: the row count;
+ * With @p rows_with a reduction other than Single reads only the rows that
+ * hold the source channel of that name.  @p negate then turns a present value
+ * v into -v (an exact sign flip: +0.0 becomes -0.0).  When the rows violate
+ * the reduction (Single: the row count;
  * SumOverRows: a row without the value; OwnerValue: a second row with it),
  * readChannels throws std::invalid_argument with @p failure (empty: a text
  * naming the reader, the channel and the record).  When the accumulated sum of
@@ -317,6 +335,16 @@ struct ChannelReadout {
     /// The summing reductions' text for a sum that is not finite; empty for
     /// the others.
     std::string non_finite{};
+    /// The rows read: those that hold the source channel of this name
+    /// (empty: every row; not for Single).  The other rows are skipped, so
+    /// only kept rows count for completeness and with none a sum is +0.0 and
+    /// complete; SumIfComplete keeping the rows that hold its own channel is
+    /// the sum of the present values, always complete.  OwnerValue may read a
+    /// channel that is not SingleOwner when this one is.  It tests presence,
+    /// which selects rows of a source record; a row condition
+    /// (ChannelIdentity::when) is on only for the boolean true or a number
+    /// above zero and selects rows of one table.
+    std::string rows_with{};
 
     bool operator==(const ChannelReadout&) const = default;
 };
@@ -329,8 +357,8 @@ struct ChannelReadout {
  * finite when @p finite, not negative when @p nonnegative and greater than
  * zero when @p positive.  With a @p readout the value is read from another
  * record (readChannels).  The energy ledger evaluates name, nonnegative and
- * identity only, and the candidate builder the readout; its catalogue refuses
- * the other members.
+ * identity only, and the candidate builder the readout and the declared
+ * @p source; its catalogue refuses the other members.
  */
 struct ChannelDeclaration {
     std::string name{};
@@ -342,6 +370,7 @@ struct ChannelDeclaration {
     bool finite{true};
     ChannelPresence presence{ChannelPresence::Always};
     std::optional<ChannelReadout> readout{};
+    std::optional<DeclaredChannelSource> source{};
 
     bool operator==(const ChannelDeclaration&) const = default;
 };
@@ -597,13 +626,15 @@ template <class Entry>
  * record does not declare (the first of that name is read), either channel
  * has more than one component, the reduction does not take the source
  * channel's presence (SumOverRows an Always channel, SumIfComplete an
- * Optional one, OwnerValue a SingleOwner one, Single any), or a summing
- * reduction has no non_finite text or another reduction has one.  Then, in
- * reader order, a Single readout throws its failure text
- * (std::invalid_argument) unless the record has exactly one row.  Then the
- * rows, in record order, and within a row the readouts, in reader order: a
- * SumOverRows readout throws its failure at the first row without the value
- * and an OwnerValue readout at the second row with it.  Then each summing
+ * Optional one, OwnerValue a SingleOwner one, or any one when its rows_with
+ * channel is SingleOwner, Single any), a summing reduction has no non_finite
+ * text or another reduction has one, or rows_with names a channel the record
+ * does not declare or is set on a Single readout.  Then, in reader order, a
+ * Single readout throws its failure text (std::invalid_argument) unless the
+ * record has exactly one row.  Then the rows, in record order, and within a
+ * row the readouts, in reader order, each skipping a row its rows_with
+ * excludes: a SumOverRows readout throws its failure at the first row without
+ * the value and an OwnerValue readout at the second row with it.  Then each summing
  * readout, in reader order, throws its non_finite text (std::overflow_error)
  * when its sum is not finite, complete or not.  Last, each value is written,
  * negated when the readout says so.  Throws std::logic_error when
@@ -861,8 +892,9 @@ struct EnergyBalanceAttemptMetadata {
  *
  * The accepted step, its time and length; the algebraic state revision at
  * the physical endpoint before maintenance and after it (the state the next
- * attempt starts from); and the snapshot, mesh topology and cut topology set
- * revisions and the optional extension map revision after maintenance.
+ * attempt starts from); the snapshot, mesh topology and cut topology set
+ * revisions and the optional extension map revision after maintenance; and
+ * whether a geometry was pruned there.
  */
 struct EnergyBalanceEndpoint {
     std::uint64_t accepted_step{0u};
@@ -874,6 +906,7 @@ struct EnergyBalanceEndpoint {
     std::uint64_t mesh_topology_set_revision{0u};
     std::uint64_t cut_topology_set_revision{0u};
     std::optional<std::uint64_t> extension_map_revision{};
+    bool pruning_occurred{false};
 };
 
 /**
@@ -950,6 +983,72 @@ enum class EnergyBalanceRecordState : std::uint8_t {
     After             ///< the resulting accepted endpoint: the stored values after
 };
 
+/// The label of each fixed rule of a balance between two accepted endpoints
+/// (EnergyBalanceCandidateBuilder::endpointBalance; data).
+struct EndpointBalanceRequirementLabels {
+    std::string transaction{};
+    std::string attempt{};
+    std::string preceding_history{};
+    std::string consecutive_steps{};
+    std::string positive_step{};
+    std::string consecutive_times{};
+    std::string nonzero_revisions{};
+    std::string residual_stage{};
+    std::string common_endpoint{};
+    std::string fixed_topology{};
+    std::string extension_map{};
+    std::string pruning{};
+    std::string numerical_maintenance{};
+    std::string rootless_aggregation{};
+    std::string aggregation_neutrality{};
+    std::string coverage_owner{};
+    std::string residual_count{};
+    std::string residual_work_suffix{};   ///< label "<channel><suffix>": the channel's work is finite
+    std::string residual_owner_prefix{};  ///< label "<prefix><channel>": the channel has a declaration
+};
+
+/// Channel @p channel of the record whose catalogue has the subject @p record
+/// is present in the row read for the physical endpoint (label @p label).
+struct RequiredRecordChannel {
+    std::string record{};
+    std::string channel{};
+    std::string label{};
+};
+
+/// The requirements of a balance between two accepted endpoints (data): the
+/// labels of its fixed rules, the record channels the physical endpoint must
+/// hold, the coverage channels that must be inapplicable and the coverage
+/// facts that must hold, each (name, label), and the fact of the source table
+/// on which the aggregation-neutrality rule applies.
+struct EndpointBalanceRequirements {
+    EndpointBalanceRequirementLabels labels{};
+    std::vector<RequiredRecordChannel> after_channels{};
+    std::vector<std::pair<std::string, std::string>> inapplicable_coverage{};
+    std::vector<std::pair<std::string, std::string>> coverage_facts{};
+    std::string aggregation_fact{};
+};
+
+/// One read of the builder: the attempt state, the source record and its rows
+/// (EnergyBalanceCandidateBuilder::read).
+struct EndpointRecordRead {
+    EnergyBalanceRecordState state{EnergyBalanceRecordState::Before};
+    const RecordCatalogue* record{nullptr};
+    std::span<const std::vector<std::optional<Real>>> rows{};
+};
+
+/// The facts of one attempt that the fixed rules of a balance between two
+/// accepted endpoints read.
+struct EndpointBalanceFacts {
+    std::uint64_t transaction_id{0};
+    std::uint64_t attempt{0};
+    bool preceding_history_complete{false};
+    std::uint64_t residual_work_state_revision{0};
+    OperatorStageMeasurementMetadata residual_work_level{};
+    bool numerical_maintenance_absent{false};
+    bool aggregation_neutral{false};
+    bool aggregation_rootless{false};
+};
+
 /**
  * @brief Builds one balance of a catalogue from named requirements and the
  *        source records its channels' readouts name.
@@ -996,6 +1095,54 @@ public:
     /// The balance built so far with @p metadata, its inputs in catalogue
     /// order; throws std::logic_error while a requirement is missing.
     [[nodiscard]] EnergyBalanceCandidate candidate(EnergyBalanceAttemptMetadata metadata) const;
+
+    /**
+     * @brief The balance from the accepted endpoint @p before to @p after, or
+     *        std::nullopt with its missing requirements recorded.
+     *
+     * Every fact named by a declared source or by
+     * @p requirements.aggregation_fact is looked up in @p source_facts first
+     * (a name the table does not hold throws std::logic_error); a fact is on
+     * when it is present and not the boolean false.  Then the requirements:
+     * nonzero transaction and attempt numbers, a complete preceding history,
+     * consecutive steps, a finite positive step, consecutive times (the
+     * time before within 64 epsilons of the end less the step, scaled by the
+     * largest of one and the four magnitudes), nonzero state revisions, a
+     * nonzero residual-work state revision that is the endpoint's, which is
+     * unchanged by maintenance, fixed mesh and cut topology, no extension
+     * map, no pruning, no numerical maintenance, no rootless aggregation and
+     * a neutral one when the aggregation fact is on; each channel of
+     * @p requirements.after_channels present in the row of its record read
+     * for the physical endpoint; the coverage present, its listed channels
+     * inapplicable and its listed facts true; one residual-work declaration
+     * per channel of @p residual_work_record, each channel's value in the
+     * row read for the physical endpoint present and finite, and each
+     * channel declared.  Unless every requirement of the builder holds, it
+     * returns std::nullopt.  Then it reads @p reads in order and gives each
+     * channel of the catalogue one source, by the first rule that applies: a
+     * declared source (keyed by its fact when it names one); the declaration
+     * of the residual-work channel its readout reads, Produced staying
+     * Produced and any other applicability becoming NotApplicable; for a
+     * channel @p requirements.inapplicable_coverage names, NotApplicable with
+     * the owner "<coverage owner>.<channel>"; otherwise it throws
+     * std::invalid_argument naming the channel.  A channel without a readout
+     * is staged as exact zero.  The metadata are the attempt's: its step and
+     * times from the endpoints, the capability row and stage fraction of
+     * @p facts.residual_work_level, the physical evaluation at the time after,
+     * and the revisions of both endpoints without extension maps.  A record
+     * a requirement reads must be read for the physical endpoint, with one
+     * row, and declare the channel; otherwise std::invalid_argument.
+     */
+    [[nodiscard]] std::optional<EnergyBalanceCandidate> endpointBalance(
+        const EndpointBalanceRequirements& requirements,
+        const EndpointBalanceFacts& facts,
+        const EnergyBalanceEndpoint& before,
+        const EnergyBalanceEndpoint& after,
+        std::span<const EndpointRecordRead> reads,
+        const RecordCatalogue& residual_work_record,
+        std::span<const ResidualWorkDeclaration> residual_declarations,
+        const std::optional<ExternalWorkCoverage>& coverage,
+        const RecordValues& source_facts);
 
 private:
     const EnergyBalanceCatalogue* catalogue_;
