@@ -8,13 +8,18 @@
 #include <gtest/gtest.h>
 
 #include "Core/FEException.h"
+#include "Forms/FormExpr.h"
 #include "LevelSet/AcceptedInterfaceRecords.h"
 #include "Spaces/H1Space.h"
 #include "Spaces/ProductSpace.h"
 #include "Systems/FESystem.h"
+#include "Systems/FunctionalFormEvaluator.h"
+#include "Systems/FunctionalForms.h"
+#include "Systems/SnapshotFieldAccess.h"
 #include "Systems/SystemCollectives.h"
 #include "Tests/Support/CapturedLogLines.h"
 #include "Tests/Support/QuadCutSnapshotFixture.h"
+#include "Tests/Support/SnapshotSystemFixture.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "TimeStepping/StepIntegration.h"
@@ -27,8 +32,10 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1133,6 +1140,7 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
 // ---------------------------------------------------------------------------
 
 namespace quad_cut = svmp::FE::testing::quad_cut;
+using svmp::FE::test::CountingTransaction;
 
 /// A stage catalogue for the sampling tests: two table totals and the instance
 /// channels of the samples, means and census of one boundary.
@@ -1509,6 +1517,187 @@ TEST(AcceptedInterfaceRecords, TheStageEvaluationAgreesItsInputsBeforeAnyGeometr
     no_fraction.stage_fraction = 0.0;
     EXPECT_EQ(run(staged, no_fraction, 3u), "provenance incomplete");
     EXPECT_EQ(run(staged, endpoint, 3u), "context missing");
+}
+
+/// The bits of every real of @p row in order (each component of a real
+/// array), for comparing rows bit for bit beside ==.
+std::vector<std::uint64_t> realBits(const std::vector<RecordValue>& row)
+{
+    std::vector<std::uint64_t> words;
+    for (const auto& value : row) {
+        if (const auto* real = std::get_if<Real>(&value)) {
+            words.push_back(bitsOf(*real));
+        } else if (const auto* reals = std::get_if<std::vector<Real>>(&value)) {
+            for (const Real component : *reals) {
+                words.push_back(bitsOf(component));
+            }
+        }
+    }
+    return words;
+}
+
+/// Adds to @p system the vector field "w" of the stage data's slot (P1 on
+/// @p type, two components) and the declared per-boundary functional "clock"
+/// of prefix "t." (the state time times w.w on the boundary's active part),
+/// then sets the system up.  Returns the field.
+FieldId addStageFieldAndFunctional(systems::FESystem& system, ElementType type)
+{
+    const auto scalar = std::make_shared<spaces::H1Space>(type, 1);
+    const auto vector = std::make_shared<spaces::ProductSpace>(scalar, 2);
+    const FieldId w = system.addField(systems::FieldSpec{.name = "w", .space = vector, .components = 2});
+    const auto field = forms::FormExpr::discreteField(w, *vector, "w");
+    systems::declareWallFunctionalForm(system, {.prefix = "t.",
+                                                .quantity = "clock",
+                                                .kind = systems::FunctionalKind::Integral,
+                                                .measure = systems::WallMeasure::ActiveBoundarySubset,
+                                                .integrand = forms::FormExpr::time() * forms::inner(field, field),
+                                                .owner = "test"});
+    system.setup();
+    return w;
+}
+
+// The collective stage evaluation through to its blocks at one rank, on a
+// quadrilateral and on a triangle, for a group with two stage boundaries
+// beside a group without one.  On the installed geometry at one point, the
+// group's block is its rank-local step (sampleInterfaceStage on the slot's
+// values of the point's state) reduced bit for bit, with the point's
+// provenance: its level, the two state revisions, the stage revision of the
+// snapshot, the level and the state (systems::acceptedStageRevision) and the
+// snapshot's revision.  The declared per-boundary functional replaces its
+// channel on the boundary the snapshot holds by its value at the point's
+// level and state (systems::evaluateFunctionalFormsAtLevel), the totals are
+// derived again from +0.0 in row order, and its absolute mass is kept under
+// its name.  At two points with a transaction, each point's geometry is
+// installed through the transaction before the point is evaluated (the
+// system starts without a context): two refreshes with the two states in
+// order, and two blocks in the group's list, each at its own level.  The
+// group without a stage boundary has an empty list.
+TEST(AcceptedInterfaceRecords, TheStageEvaluationReducesStampsAndReplacesItsFunctionalsAtEachPoint)
+{
+    constexpr Real step_length = 0.25;
+    constexpr std::uint64_t previous = 3u;
+    constexpr std::uint64_t endpoint = 5u;
+    const auto check = [&](ElementType type, const auto& make_system) {
+        FieldId w{};
+        quad_cut::SnapshotSystem s =
+            make_system([&](systems::FESystem& system) { w = addStageFieldAndFunctional(system, type); });
+        ASSERT_TRUE(s.system);
+        auto& system = *s.system;
+        const int other = s.boundary_marker + 10;
+        auto group = samplingDeclaration(s.interface_marker, s.boundary_marker, other);
+        group.prefix = "t.";
+        group.fields[0].requirement.field = w;
+        auto data = *group.stage_evaluation;
+        data.boundary_functionals = {{"clock", "{}law_integral"}};
+        data.texts.snapshot = {.missing = "snapshot missing",
+                               .revision_differs = "snapshot revisions differ",
+                               .storage_incomplete = "snapshot not stored",
+                               .stale = "snapshot stale"};
+        group.stage_evaluation = std::make_shared<const InterfaceStageData>(std::move(data));
+        auto unstaged = group;
+        unstaged.interface.interface_marker = s.interface_marker + 1;
+        for (auto& boundary : unstaged.boundaries) {
+            boundary.tags = 0u;
+        }
+        const std::array<FunctionalGroupDeclaration, 2> declarations{group, unstaged};
+
+        const auto dofs = static_cast<std::size_t>(system.dofHandler().getNumDofs());
+        std::vector<timestepping::AttemptStageState> points(2u);
+        points[0].level = timestepping::endpointTimeLevel(Real{0.25});
+        points[1].level = timestepping::endpointTimeLevel(Real{0.5});
+        for (std::size_t i = 0; i < dofs; ++i) {
+            points[0].state.push_back(static_cast<Real>(i + 1u) / 8.0);
+            points[1].state.push_back(-static_cast<Real>(i + 2u) / 16.0);
+        }
+
+        // Each point's declared functional: on the boundary the snapshot holds only.
+        const auto comm = systems::activeCollectiveCommunicator(system);
+        const std::vector<int> markers{s.boundary_marker, other};
+        const std::array<std::string_view, 1> quantities{"clock"};
+        const auto declared =
+            systems::declaredBoundaryFunctionalForms(system, "t.", *s.snapshot, markers, Side::Negative, quantities);
+        ASSERT_EQ(declared.size(), 1u);
+        EXPECT_EQ(declared[0].boundary, s.boundary_marker);
+        EXPECT_EQ(declared[0].name, "t.wall." + std::to_string(s.boundary_marker) + ".clock");
+        const std::vector<forms::FormExpr> functional{declared[0].form};
+
+        enum : std::size_t { measure = 4, law_integral = 11 };
+        const auto expect_block = [&](const AcceptedInterfaceStage& block,
+                                      const timestepping::AttemptStageState& point) {
+            const auto field = interfaces::makeSnapshotVectorFieldEvaluator(systems::snapshotFieldAccess(system, w),
+                                                                            point.state, "test");
+            const auto local = sampleInterfaceStage(*s.snapshot, group, field);
+            const auto value = systems::evaluateFunctionalFormsAtLevel(system, functional, point.state, point.level,
+                                                                       step_length, comm, "unused")
+                                   .at(0);
+            EXPECT_GT(value.absolute_mass, 0.0);
+            // The rows: the local step's, reduced bit for bit, with the functional's value in the channel it replaces.
+            ASSERT_EQ(local.boundaries.size(), 2u);
+            ASSERT_EQ(block.boundaries.size(), 2u);
+            auto rows = local.boundaries;
+            EXPECT_NE(bitsOf(held<Real>(rows[0].values, law_integral)), bitsOf(value.value));
+            rows[0].values[law_integral] = RecordValue{value.value};
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                SCOPED_TRACE(i);
+                EXPECT_EQ(block.boundaries[i].marker, rows[i].marker);
+                EXPECT_EQ(block.boundaries[i].values, rows[i].values);
+                EXPECT_EQ(realBits(block.boundaries[i].values), realBits(rows[i].values));
+            }
+            // The totals from +0.0 in row order, the second one from the replaced value.
+            ASSERT_EQ(block.values.size(), 2u);
+            EXPECT_EQ(bitsOf(held<Real>(block.values, 0)),
+                      bitsOf((0.0 + held<Real>(rows[0].values, measure)) + held<Real>(rows[1].values, measure)));
+            EXPECT_EQ(bitsOf(held<Real>(block.values, 0)), bitsOf(held<Real>(local.values, 0)));
+            EXPECT_EQ(bitsOf(held<Real>(block.values, 1)),
+                      bitsOf((0.0 + value.value) + held<Real>(rows[1].values, law_integral)));
+            ASSERT_EQ(block.declared_functional_masses.size(), 1u);
+            EXPECT_EQ(block.declared_functional_masses[0].first, declared[0].name);
+            EXPECT_EQ(bitsOf(block.declared_functional_masses[0].second), bitsOf(value.absolute_mass));
+            // The provenance.
+            EXPECT_EQ(block.stage_level, point.level);
+            EXPECT_EQ(ts_test::realWords(block.stage_level), ts_test::realWords(point.level));
+            EXPECT_EQ(block.previous_state_revision, previous);
+            EXPECT_EQ(block.endpoint_state_revision, endpoint);
+            EXPECT_EQ(block.stage_state_revision,
+                      systems::acceptedStageRevision(previous, endpoint, s.revision(), point.level, point.state));
+            EXPECT_EQ(block.geometry_revision.snapshot_revision_key, s.revision());
+            EXPECT_TRUE(block.geometry_revision.sameSourceState(s.snapshot->revision()));
+        };
+
+        // One point on the installed geometry, without a transaction.
+        const auto one = evaluateAcceptedInterfaceStages(
+            system, declarations, std::span<const timestepping::AttemptStageState>(points.data(), 1u), nullptr,
+            step_length, previous, endpoint);
+        ASSERT_EQ(one.size(), 2u);
+        ASSERT_EQ(one[0].size(), 1u);
+        EXPECT_TRUE(one[1].empty());
+        expect_block(one[0][0], points[0]);
+
+        // Two points, each installed through the transaction before it is evaluated.
+        system.clearCutIntegrationContext();
+        CountingTransaction transaction;
+        transaction.on_refresh = [&s] { s.installContext(); };
+        const auto two = evaluateAcceptedInterfaceStages(system, declarations, points, &transaction, step_length,
+                                                         previous, endpoint);
+        EXPECT_EQ(transaction.refreshes, 2);
+        ASSERT_EQ(transaction.candidates.size(), 2u);
+        EXPECT_EQ(ts_test::bits(transaction.candidates[0]), ts_test::bits(points[0].state));
+        EXPECT_EQ(ts_test::bits(transaction.candidates[1]), ts_test::bits(points[1].state));
+        ASSERT_EQ(two.size(), 2u);
+        ASSERT_EQ(two[0].size(), 2u);
+        EXPECT_TRUE(two[1].empty());
+        expect_block(two[0][0], points[0]);
+        expect_block(two[0][1], points[1]);
+        EXPECT_NE(two[0][0].stage_state_revision, two[0][1].stage_state_revision);
+    };
+    {
+        SCOPED_TRACE("Quad4");
+        check(ElementType::Quad4, quad_cut::quadSystem);
+    }
+    {
+        SCOPED_TRACE("Triangle3");
+        check(ElementType::Triangle3, quad_cut::triangleSystem);
+    }
 }
 
 TEST(AcceptedInterfaceRecords, WorkDeclarationsKeepOneOwnerEach)
