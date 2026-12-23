@@ -9,7 +9,7 @@
 // Free-surface record tests that were FE system tests before the records
 // moved to the Navier-Stokes free-surface physics.
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include <gtest/gtest.h>
 
@@ -253,34 +253,21 @@ TEST(FunctionalRecords,
     };
     const Real liquid_gas_area = 0.4;
     const auto make_states = [&](Real energy_volume) {
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalState state{
-            .snapshot_revision_key = 101u,
-            .active_side = CutIntegrationSide::Negative,
-            .surface_tension = 1.0,
-            .volume_multiplier = 0.0,
-            .owned_liquid_volume = rulewise_volume,
-            .owned_liquid_gas_area = liquid_gas_area,
-            .liquid_gas_surface_energy = Real{1.0} * liquid_gas_area,
-            .volume_constraint_potential = Real{0.0} * rulewise_volume,
-        };
-        state.total_potential = state.liquid_gas_surface_energy +
-                                state.young_wall_energy +
-                                state.volume_constraint_potential;
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeEnergyState energy{
-            .snapshot_revision_key = 101u,
-            .active_side = CutIntegrationSide::Negative,
-            .density = 1.0,
-            .owned_quadrature_point_count = point_count,
-            .owned_liquid_volume = energy_volume,
-        };
-        return std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>{
-            svmp::Physics::test::AcceptedFunctionalGroupStates{
-                {.interface_marker = 91,
-                 .geometry_revision = revision,
-                 .state = state,
-                 .active_volume_energy = energy},
-                /*cut_topology_revision=*/102u,
-            }};
+        const Real liquid_gas_surface_energy = Real{1.0} * liquid_gas_area;
+        const Real young_wall_energy = 0.0;
+        const Real volume_constraint_potential = Real{0.0} * rulewise_volume;
+        return std::vector<svmp::FE::level_set::FunctionalGroupRecord>{
+            svmp::Physics::test::FunctionalGroupRecordBuilder(groupDeclarations(system).front(), revision,
+                                                              /*cut_topology_revision=*/102u)
+                .set("liquid_volume", rulewise_volume)
+                .set("liquid_gas_area", liquid_gas_area)
+                .set("liquid_gas_surface_energy", liquid_gas_surface_energy)
+                .set("volume_constraint_potential", volume_constraint_potential)
+                .set("total_potential", liquid_gas_surface_energy + young_wall_energy + volume_constraint_potential)
+                .group("active_volume_energy")
+                .set("active_volume_qpoints", point_count)
+                .set("active_volume_liquid_measure", energy_volume)
+                .build()};
     };
 
     EXPECT_NO_THROW(recordFunctionalGroups(system,
@@ -392,139 +379,128 @@ struct GoldenFunctionalSystem {
     }
 };
 
-/// The functional state of the owner interface; the per-wall and total
-/// identities hold with the operands in the recorder's order.
-fs::FreeSurfaceDiscreteFunctionalState ownerState(std::uint64_t snapshot, Real liquid_gas_area)
+/// The functional values of the owner interface on @p record, with its walls
+/// 3 and 7; the per-wall and total identities hold with the operands in the
+/// recorder's order.
+void ownerValues(svmp::Physics::test::FunctionalGroupRecordBuilder& record, Real liquid_gas_area)
 {
-    fs::FreeSurfaceDiscreteFunctionalState state{
-        .snapshot_revision_key = snapshot,
-        .active_side = CutIntegrationSide::Negative,
-        .surface_tension = kOwnerTension,
-        .volume_multiplier = kOwnerMultiplier,
-        .walls = {{.boundary_marker = 3,
-                   .equilibrium_contact_angle_radians = kAngleA,
-                   .owned_wetted_wall_area = 0.3,
-                   .owned_contact_measure = 0.1,
-                   .young_wall_energy = -kOwnerTension * std::cos(kAngleA) * 0.3},
-                  {.boundary_marker = 7,
-                   .equilibrium_contact_angle_radians = kAngleB,
-                   .owned_wetted_wall_area = 0.2,
-                   .owned_contact_measure = 0.05,
-                   .young_wall_energy = -kOwnerTension * std::cos(kAngleB) * 0.2}},
-        .owned_liquid_volume = 0.25,
-        .owned_liquid_gas_area = liquid_gas_area,
-    };
-    state.owned_wetted_wall_area = state.walls[0].owned_wetted_wall_area + state.walls[1].owned_wetted_wall_area;
-    state.owned_contact_measure = state.walls[0].owned_contact_measure + state.walls[1].owned_contact_measure;
-    state.liquid_gas_surface_energy = state.surface_tension * state.owned_liquid_gas_area;
-    state.young_wall_energy = state.walls[0].young_wall_energy + state.walls[1].young_wall_energy;
-    state.volume_constraint_potential = state.volume_multiplier * state.owned_liquid_volume;
-    state.total_potential =
-        state.liquid_gas_surface_energy + state.young_wall_energy + state.volume_constraint_potential;
-    return state;
+    const std::array<Real, 2> wetted_wall_area{0.3, 0.2};
+    const std::array<Real, 2> contact_measure{0.1, 0.05};
+    const std::array<Real, 2> young_wall_energy{-kOwnerTension * std::cos(kAngleA) * 0.3,
+                                                -kOwnerTension * std::cos(kAngleB) * 0.2};
+    record.boundary(3)
+        .set("wall_wetted_area", wetted_wall_area[0])
+        .set("wall_contact_measure", contact_measure[0])
+        .set("wall_young_energy", young_wall_energy[0]);
+    record.boundary(7)
+        .set("wall_wetted_area", wetted_wall_area[1])
+        .set("wall_contact_measure", contact_measure[1])
+        .set("wall_young_energy", young_wall_energy[1]);
+    const Real liquid_volume = 0.25;
+    const Real liquid_gas_surface_energy = kOwnerTension * liquid_gas_area;
+    const Real young_total = young_wall_energy[0] + young_wall_energy[1];
+    const Real volume_constraint_potential = kOwnerMultiplier * liquid_volume;
+    record.set("liquid_volume", liquid_volume)
+        .set("liquid_gas_area", liquid_gas_area)
+        .set("wetted_wall_area", wetted_wall_area[0] + wetted_wall_area[1])
+        .set("contact_measure", contact_measure[0] + contact_measure[1])
+        .set("liquid_gas_surface_energy", liquid_gas_surface_energy)
+        .set("young_wall_energy", young_total)
+        .set("volume_constraint_potential", volume_constraint_potential)
+        .set("total_potential", liquid_gas_surface_energy + young_total + volume_constraint_potential);
 }
 
-fs::FreeSurfaceDiscreteFunctionalState plainState(std::uint64_t snapshot, Real liquid_gas_area)
+/// The functional values of the plain interface on @p record.
+void plainValues(svmp::Physics::test::FunctionalGroupRecordBuilder& record, Real liquid_gas_area)
 {
-    return fs::FreeSurfaceDiscreteFunctionalState{
-        .snapshot_revision_key = snapshot,
-        .active_side = CutIntegrationSide::Positive,
-        .surface_tension = 1.0,
-        .owned_liquid_volume = 0.6,
-        .owned_liquid_gas_area = liquid_gas_area,
-        .liquid_gas_surface_energy = 1.0 * liquid_gas_area,
-        .total_potential = 1.0 * liquid_gas_area,
-    };
+    record.set("liquid_volume", Real{0.6})
+        .set("liquid_gas_area", liquid_gas_area)
+        .set("liquid_gas_surface_energy", 1.0 * liquid_gas_area)
+        .set("total_potential", 1.0 * liquid_gas_area);
 }
 
 /// The two contact walls of the owner interface at one stage, finalised as
-/// a stage block of @p owner.  Wall 3 (Ren-E) is wetted and stationary at the
+/// a stage block of @p owner with @p provenance.  Wall 3 (Ren-E; mobility
+/// 0.5, slip length 0.2, viscosity 0.01) is wetted and stationary at the
 /// first stage and recedes at the second; wall 7 (prescribed angle) advances
 /// at the first stage and has no contact at the second, so its means are
 /// absent.
-svmp::Physics::test::FreeSurfaceDynamicContactState contactState(
-    const svmp::FE::level_set::FunctionalGroupDeclaration& owner, std::uint64_t snapshot, bool second_stage)
+svmp::FE::level_set::AcceptedInterfaceStage contactStage(const svmp::FE::level_set::FunctionalGroupDeclaration& owner,
+                                                         svmp::FE::systems::AcceptedStageProvenance provenance,
+                                                         bool second_stage)
 {
-    svmp::Physics::test::FreeSurfaceDynamicContactState state;
-    state.snapshot_revision_key = snapshot;
-    state.active_side = CutIntegrationSide::Negative;
-    state.surface_tension = kOwnerTension;
-    svmp::Physics::test::FreeSurfaceDynamicContactWallState ren_e{
-        .boundary_marker = 3,
-        .equilibrium_contact_angle_radians = kAngleA,
-        .law = fs::FreeSurfaceContactLaw::DynamicRenE,
-        .mobility = 0.5,
-        .slip_length = 0.2,
-        .dynamic_viscosity = 0.01,
-        .owned_quadrature_point_count = 1u,
-        .owned_contact_measure = 0.1,
-        .owned_wetted_wall_quadrature_point_count = 1u,
-        .owned_wetted_wall_measure = 0.3,
-        .wall_normal_integral = {{0.0, -0.1, 0.0}},
-        .footprint_direction_integral = {{0.1, 0.0, 0.0}},
-        .contact_line_tangent_integral = {{0.0, 0.0, 0.1}},
-    };
+    svmp::Physics::test::InterfaceStageBuilder stage(std::move(provenance));
+    const Real mobility = 0.5;
+    const Real slip_length = 0.2;
+    const Real dynamic_viscosity = 0.01;
+    const Real contact_measure = 0.1;
     const Real ren_e_angle = second_stage ? kAngleA + 0.05 : kAngleA;
-    ren_e.dynamic_angle_integral = ren_e_angle * 0.1;
-    ren_e.dynamic_cosine_integral = std::cos(ren_e_angle) * 0.1;
+    const Real dynamic_cosine_integral = std::cos(ren_e_angle) * 0.1;
+    const Real contact_speed_integral = second_stage ? -0.001 : 0.0;
+    const Real contact_speed_squared_integral = second_stage ? 0.00001 : 0.0;
+    const Real wall_slip_speed_squared_integral = second_stage ? 0.003 : 0.012;
+    const Real constitutive_residual_integral =
+        contact_speed_integral / mobility -
+        kOwnerTension * (std::cos(kAngleA) * contact_measure - dynamic_cosine_integral);
+    auto& ren_e = stage.boundary(3);
+    ren_e.set("contact_qpoints", 1u)
+        .set("contact_measure", contact_measure)
+        .set("contact_wetted_wall_qpoints", 1u)
+        .set("contact_wetted_wall_measure", 0.3)
+        .set("contact_wall_normal_integral", std::array<Real, 3>{{0.0, -0.1, 0.0}})
+        .set("contact_footprint_direction_integral", std::array<Real, 3>{{0.1, 0.0, 0.0}})
+        .set("contact_line_tangent_integral", std::array<Real, 3>{{0.0, 0.0, 0.1}})
+        .set("contact_dynamic_angle_integral", ren_e_angle * 0.1)
+        .set("contact_dynamic_cosine_integral", dynamic_cosine_integral)
+        .set("contact_speed_integral", contact_speed_integral)
+        .set("contact_speed_squared_integral", contact_speed_squared_integral)
+        .set("contact_wall_slip_speed_squared_integral", wall_slip_speed_squared_integral);
     if (second_stage) {
-        ren_e.owned_receding_point_count = 1u;
-        ren_e.contact_speed_integral = -0.001;
-        ren_e.contact_speed_squared_integral = 0.00001;
-        ren_e.wall_slip_speed_integral = 0.03;
-        ren_e.wall_slip_speed_squared_integral = 0.003;
-        ren_e.wall_tangential_velocity_integral = {{0.03, 0.0, 0.0}};
-        ren_e.contact_position_integral = {{0.025, 0.03, 0.0}};
+        ren_e.set("contact_receding_qpoints", 1u)
+            .set("contact_wall_slip_speed_integral", 0.03)
+            .set("contact_wall_tangential_velocity_integral", std::array<Real, 3>{{0.03, 0.0, 0.0}})
+            .set("contact_position_integral", std::array<Real, 3>{{0.025, 0.03, 0.0}});
     } else {
-        ren_e.owned_stationary_point_count = 1u;
-        ren_e.wall_slip_speed_integral = 0.06;
-        ren_e.wall_slip_speed_squared_integral = 0.012;
-        ren_e.wall_tangential_velocity_integral = {{0.06, 0.0, 0.0}};
-        ren_e.contact_position_integral = {{0.02, 0.03, 0.0}};
+        ren_e.set("contact_stationary_qpoints", 1u)
+            .set("contact_wall_slip_speed_integral", 0.06)
+            .set("contact_wall_tangential_velocity_integral", std::array<Real, 3>{{0.06, 0.0, 0.0}})
+            .set("contact_position_integral", std::array<Real, 3>{{0.02, 0.03, 0.0}});
     }
-    ren_e.constitutive_residual_integral =
-        ren_e.contact_speed_integral / ren_e.mobility -
-        kOwnerTension * (std::cos(kAngleA) * ren_e.owned_contact_measure - ren_e.dynamic_cosine_integral);
-    ren_e.absolute_constitutive_residual_integral = std::abs(ren_e.constitutive_residual_integral);
-    ren_e.line_friction_dissipation = ren_e.contact_speed_squared_integral / ren_e.mobility;
-    ren_e.wall_slip_dissipation =
-        ren_e.dynamic_viscosity / ren_e.slip_length * ren_e.wall_slip_speed_squared_integral;
+    ren_e.set("contact_constitutive_residual_integral", constitutive_residual_integral)
+        .set("contact_absolute_constitutive_residual_integral", std::abs(constitutive_residual_integral))
+        .set("contact_line_friction_dissipation", contact_speed_squared_integral / mobility)
+        .set("contact_wall_slip_dissipation", dynamic_viscosity / slip_length * wall_slip_speed_squared_integral);
 
-    svmp::Physics::test::FreeSurfaceDynamicContactWallState prescribed{
-        .boundary_marker = 7,
-        .equilibrium_contact_angle_radians = kAngleB,
-        .law = fs::FreeSurfaceContactLaw::PrescribedAngle,
-        .mobility = 0.0,
-        .slip_length = 0.1,
-        .dynamic_viscosity = 0.02,
-    };
+    auto& prescribed = stage.boundary(7);
     if (!second_stage) {
-        prescribed.owned_quadrature_point_count = 1u;
-        prescribed.owned_advancing_point_count = 1u;
-        prescribed.owned_contact_measure = 0.05;
-        prescribed.dynamic_angle_integral = (kAngleB - 0.1) * 0.05;
-        prescribed.dynamic_cosine_integral = std::cos(kAngleB - 0.1) * 0.05;
-        prescribed.contact_speed_integral = 0.002;
-        prescribed.contact_speed_squared_integral = 0.00008;
-        prescribed.constitutive_residual_integral =
-            -kOwnerTension * (std::cos(kAngleB) * 0.05 - prescribed.dynamic_cosine_integral);
-        prescribed.absolute_constitutive_residual_integral = std::abs(prescribed.constitutive_residual_integral);
-        prescribed.contact_position_integral = {{0.04, 0.01, 0.0}};
-        prescribed.wall_normal_integral = {{0.0, -0.05, 0.0}};
-        prescribed.footprint_direction_integral = {{-0.05, 0.0, 0.0}};
-        prescribed.contact_line_tangent_integral = {{0.0, 0.0, -0.05}};
+        const Real prescribed_cosine_integral = std::cos(kAngleB - 0.1) * 0.05;
+        const Real prescribed_residual_integral =
+            -kOwnerTension * (std::cos(kAngleB) * 0.05 - prescribed_cosine_integral);
+        prescribed.set("contact_qpoints", 1u)
+            .set("contact_advancing_qpoints", 1u)
+            .set("contact_measure", 0.05)
+            .set("contact_dynamic_angle_integral", (kAngleB - 0.1) * 0.05)
+            .set("contact_dynamic_cosine_integral", prescribed_cosine_integral)
+            .set("contact_speed_integral", 0.002)
+            .set("contact_speed_squared_integral", 0.00008)
+            .set("contact_constitutive_residual_integral", prescribed_residual_integral)
+            .set("contact_absolute_constitutive_residual_integral", std::abs(prescribed_residual_integral))
+            .set("contact_position_integral", std::array<Real, 3>{{0.04, 0.01, 0.0}})
+            .set("contact_wall_normal_integral", std::array<Real, 3>{{0.0, -0.05, 0.0}})
+            .set("contact_footprint_direction_integral", std::array<Real, 3>{{-0.05, 0.0, 0.0}})
+            .set("contact_line_tangent_integral", std::array<Real, 3>{{0.0, 0.0, -0.05}});
     }
-    state.walls = {ren_e, prescribed};
-    svmp::Physics::test::finalizeContactState(state, owner);
-    return state;
+    auto block = stage.build();
+    svmp::FE::level_set::finalizeInterfaceStage(block, owner);
+    return block;
 }
 
-/// The accepted states of one step: the owner interface with every channel
+/// The accepted records of one step: the owner interface with every channel
 /// it declares, and the plain interface.  The first step has a
 /// generalized-alpha contact stage and no backward-Euler work; the second an
 /// endpoint contact stage, the backward-Euler work and the contact-line
 /// kinematics bound to the first step.
-std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> goldenStates(
+std::vector<svmp::FE::level_set::FunctionalGroupRecord> goldenStates(
     const GoldenFunctionalSystem& golden,
     bool second_step,
     const svmp::FE::level_set::FunctionalGroupRecord* previous_owner_record)
@@ -532,121 +508,96 @@ std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> goldenStates(
     const std::uint64_t snapshot = second_step ? 102u : 101u;
     const Real accepted_time = second_step ? 0.4 : 0.35;
     const Real dt = 0.05;
-    svmp::Physics::test::AcceptedFunctionalGroupStates owner{
-        {.interface_marker = kOwnerMarker,
-         .geometry_revision = golden.revision(kOwnerMarker, second_step ? 10u : 9u, snapshot),
-         .geometry_pruning_occurred = !second_step,
-         .state = ownerState(snapshot, 0.4)},
-        /*cut_topology_revision=*/second_step ? 103u : 102u,
-    };
-    fs::FreeSurfaceDiscreteFunctionalVariationState power{
-        .snapshot_revision_key = snapshot,
-        .active_side = CutIntegrationSide::Negative,
-        .surface_tension = kOwnerTension,
-        .volume_multiplier = kOwnerMultiplier,
-        .walls = {{.boundary_marker = 3,
-                   .equilibrium_contact_angle_radians = kAngleA,
-                   .owned_wetted_wall_area_variation = 0.01,
-                   .young_wall_energy_variation = -kOwnerTension * std::cos(kAngleA) * 0.01},
-                  {.boundary_marker = 7,
-                   .equilibrium_contact_angle_radians = kAngleB,
-                   .owned_wetted_wall_area_variation = -0.02,
-                   .young_wall_energy_variation = -kOwnerTension * std::cos(kAngleB) * -0.02}},
-        .owned_liquid_volume_variation = 0.02,
-        .owned_liquid_gas_area_variation = 0.03,
-    };
-    power.owned_wetted_wall_area_variation =
-        power.walls[0].owned_wetted_wall_area_variation + power.walls[1].owned_wetted_wall_area_variation;
-    power.liquid_gas_surface_energy_variation = power.surface_tension * power.owned_liquid_gas_area_variation;
-    power.young_wall_energy_variation =
-        power.walls[0].young_wall_energy_variation + power.walls[1].young_wall_energy_variation;
-    power.volume_constraint_potential_variation = power.volume_multiplier * power.owned_liquid_volume_variation;
-    power.total_potential_variation = power.liquid_gas_surface_energy_variation + power.young_wall_energy_variation +
-                                      power.volume_constraint_potential_variation;
-    owner.endpoint_functional_power = power;
-    owner.active_volume_energy = fs::FreeSurfaceActiveVolumeEnergyState{
-        .snapshot_revision_key = snapshot,
-        .active_side = CutIntegrationSide::Negative,
-        .density = 2.0,
-        .gravitational_acceleration = {{0.0, -9.81, 0.0}},
-        .gravitational_reference_point = {{0.0, 0.25, 0.0}},
-        .owned_quadrature_point_count = 4u,
-        .owned_liquid_volume = 0.25,
-        .kinetic_energy = 0.5,
-        .gravitational_energy = -1.2,
-        .gravitational_potential_power = 0.3,
-        .total_energy = 0.5 + -1.2,
-    };
-    owner.active_volume_dissipation = fs::FreeSurfaceActiveVolumeDissipationState{
-        .snapshot_revision_key = snapshot,
-        .active_side = CutIntegrationSide::Negative,
-        .dynamic_viscosity = 0.5,
-        .owned_quadrature_point_count = 4u,
-        .owned_liquid_volume = 0.25,
-        .bulk_viscous_dissipation_rate = 0.04,
-    };
-    owner.external_pressure_power = fs::FreeSurfaceExternalPressurePowerState{
-        .snapshot_revision_key = snapshot,
-        .active_side = CutIntegrationSide::Negative,
-        .external_pressure = 2.5,
-        .owned_quadrature_point_count = 2u,
-        .owned_liquid_gas_area = 0.4,
-        .outward_liquid_volume_flux_rate = 0.1,
-        .external_pressure_power = -2.5 * 0.1,
-    };
-    svmp::Physics::test::AcceptedContactStageStates stage{
-        {
-            .previous_state_revision = second_step ? 13u : 12u,
-            .endpoint_state_revision = second_step ? 14u : 13u,
-            .stage_state_revision = second_step ? 202u : 201u,
-            .geometry_revision = owner.geometry_revision,
-        },
-        contactState(golden.ownerDeclaration(), snapshot, second_step),
+    const auto owner_revision = golden.revision(kOwnerMarker, second_step ? 10u : 9u, snapshot);
+    svmp::Physics::test::FunctionalGroupRecordBuilder owner(golden.ownerDeclaration(), owner_revision,
+                                                            /*cut_topology_revision=*/second_step ? 103u : 102u);
+    owner.pruned(!second_step);
+    ownerValues(owner, 0.4);
+    const std::array<Real, 2> wetted_wall_area_power{0.01, -0.02};
+    const std::array<Real, 2> young_wall_energy_power{-kOwnerTension * std::cos(kAngleA) * 0.01,
+                                                      -kOwnerTension * std::cos(kAngleB) * -0.02};
+    owner.boundary(3)
+        .set("wall_wetted_area_power", wetted_wall_area_power[0])
+        .set("wall_young_energy_power", young_wall_energy_power[0]);
+    owner.boundary(7)
+        .set("wall_wetted_area_power", wetted_wall_area_power[1])
+        .set("wall_young_energy_power", young_wall_energy_power[1]);
+    const Real liquid_volume_power = 0.02;
+    const Real liquid_gas_area_power = 0.03;
+    const Real liquid_gas_surface_energy_power = kOwnerTension * liquid_gas_area_power;
+    const Real young_power = young_wall_energy_power[0] + young_wall_energy_power[1];
+    const Real volume_constraint_power = kOwnerMultiplier * liquid_volume_power;
+    owner.group("endpoint_functional_power")
+        .set("endpoint_liquid_volume_power", liquid_volume_power)
+        .set("endpoint_liquid_gas_area_power", liquid_gas_area_power)
+        .set("endpoint_wetted_wall_area_power", wetted_wall_area_power[0] + wetted_wall_area_power[1])
+        .set("endpoint_liquid_gas_surface_energy_power", liquid_gas_surface_energy_power)
+        .set("endpoint_young_wall_energy_power", young_power)
+        .set("endpoint_volume_constraint_power", volume_constraint_power)
+        .set("endpoint_total_functional_power",
+             liquid_gas_surface_energy_power + young_power + volume_constraint_power);
+    owner.group("active_volume_energy")
+        .set("active_volume_qpoints", 4u)
+        .set("active_volume_liquid_measure", 0.25)
+        .set("kinetic_energy", 0.5)
+        .set("gravitational_energy", -1.2)
+        .set("gravitational_potential_power", 0.3)
+        .set("active_volume_total_energy", 0.5 + -1.2);
+    owner.group("active_volume_dissipation")
+        .set("active_volume_dissipation_qpoints", 4u)
+        .set("active_volume_dissipation_liquid_measure", 0.25)
+        .set("bulk_viscous_dissipation_rate", 0.04);
+    owner.group("external_pressure_power")
+        .set("exterior_pressure_surface_qpoints", 2u)
+        .set("exterior_pressure_surface_area", 0.4)
+        .set("exterior_pressure_outward_liquid_flux_rate", 0.1)
+        .set("exterior_pressure_power", -2.5 * 0.1);
+    svmp::FE::systems::AcceptedStageProvenance provenance{
+        .previous_state_revision = second_step ? 13u : 12u,
+        .endpoint_state_revision = second_step ? 14u : 13u,
+        .stage_state_revision = second_step ? 202u : 201u,
+        .geometry_revision = owner_revision,
     };
     if (second_step) {
-        fs::FreeSurfaceBackwardEulerKineticWorkState work{
-            .snapshot_revision_key = snapshot,
-            .previous_velocity_revision = 501u,
-            .endpoint_velocity_revision = 502u,
-            .active_side = CutIntegrationSide::Negative,
-            .density = 2.0,
-            .owned_quadrature_point_count = 4u,
-            .owned_liquid_volume = 0.25,
-            .kinetic_energy_before_on_endpoint_domain = 0.3,
-            .kinetic_energy_after = 0.5,
-            .time_discretization_loss = 0.05,
-        };
-        work.kinetic_energy_change_on_endpoint_domain =
-            work.kinetic_energy_after - work.kinetic_energy_before_on_endpoint_domain;
-        work.step_integrated_inertia_work =
-            work.kinetic_energy_change_on_endpoint_domain + work.time_discretization_loss;
-        work.identity_residual = work.step_integrated_inertia_work - work.kinetic_energy_change_on_endpoint_domain -
-                                 work.time_discretization_loss;
-        owner.endpoint_difference_work = work;
+        const Real kinetic_before = 0.3;
+        const Real kinetic_after = 0.5;
+        const Real time_discretization_loss = 0.05;
+        const Real kinetic_change = kinetic_after - kinetic_before;
+        const Real inertia_work = kinetic_change + time_discretization_loss;
+        owner.group("endpoint_difference")
+            .set("backward_euler_previous_velocity_revision", 501u)
+            .set("backward_euler_endpoint_velocity_revision", 502u)
+            .set("endpoint_difference_qpoints", 4u)
+            .set("endpoint_difference_liquid_measure", 0.25)
+            .set("backward_euler_kinetic_before_on_endpoint_domain", kinetic_before)
+            .set("backward_euler_kinetic_after", kinetic_after)
+            .set("backward_euler_kinetic_change_on_endpoint_domain", kinetic_change)
+            .set("backward_euler_step_integrated_inertia_work", inertia_work)
+            .set("backward_euler_time_discretization_loss", time_discretization_loss)
+            .set("backward_euler_kinetic_identity_residual", inertia_work - kinetic_change - time_discretization_loss);
         // An endpoint stage: the stage is the accepted endpoint, the level the
         // backward-Euler integrator issues for the step.
-        stage.stage_level = svmp::FE::timestepping::test::issuedEndpointLevel(
+        provenance.stage_level = svmp::FE::timestepping::test::issuedEndpointLevel(
             svmp::FE::timestepping::SchemeKind::BackwardEuler,
             {.step = 2u, .attempt = 0u, .start = accepted_time - dt, .end = accepted_time - (1.0 - 1.0) * dt, .dt = dt});
     } else {
         // A first-order generalized-alpha stage, rho_inf = 0.5.
         const auto alpha = svmp::FE::timestepping::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
-        stage.stage_level = svmp::FE::timestepping::test::issuedParameterLevel(
+        provenance.stage_level = svmp::FE::timestepping::test::issuedParameterLevel(
             alpha, {.step = 1u, .attempt = 0u, .start = accepted_time - dt, .end = accepted_time, .dt = dt},
             accepted_time - (1.0 - alpha.alpha_f) * dt, accepted_time - (1.0 - alpha.alpha_m) * dt);
     }
-    owner.contact_stage = stage;
+    const auto stage = contactStage(golden.ownerDeclaration(), std::move(provenance), second_step);
+    owner.stage(stage);
     if (previous_owner_record != nullptr) {
-        owner.contact_line_kinematics =
-            svmp::Physics::test::centroidSecants(*previous_owner_record, second_step ? 2u : 1u, stage);
+        owner.secants(svmp::Physics::test::centroidSecants(*previous_owner_record, second_step ? 2u : 1u, stage));
     }
-    svmp::Physics::test::AcceptedFunctionalGroupStates plain{
-        {.interface_marker = kPlainMarker,
-         .geometry_revision = golden.revision(kPlainMarker, second_step ? 10u : 9u, second_step ? 112u : 111u),
-         .state = plainState(second_step ? 112u : 111u, second_step ? 0.81 : 0.8)},
-        /*cut_topology_revision=*/second_step ? 113u : 112u,
-    };
-    return {owner, plain};
+    svmp::Physics::test::FunctionalGroupRecordBuilder plain(
+        golden.plainDeclaration(),
+        golden.revision(kPlainMarker, second_step ? 10u : 9u, second_step ? 112u : 111u),
+        /*cut_topology_revision=*/second_step ? 113u : 112u);
+    plainValues(plain, second_step ? 0.81 : 0.8);
+    return {owner.build(), plain.build()};
 }
 
 /// The declaration lines (map entry R2.11) of the owner interface 41, with
@@ -943,7 +894,7 @@ TEST(FunctionalRecords, HistoryRecordKeepsItsBytes)
     declareFunctionalGroup(golden.system, golden.plainDeclaration());
     ASSERT_NO_THROW(golden.system.setup({}));
     const auto first = goldenStates(golden, false, nullptr);
-    std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> second;
+    std::vector<svmp::FE::level_set::FunctionalGroupRecord> second;
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
         ASSERT_NO_THROW(recordFunctionalGroups(golden.system, 1u, 0.35, 0.05, 13u, 13u, first));
         const auto history = acceptedGroupHistory(golden.system);
@@ -958,7 +909,7 @@ TEST(FunctionalRecords, HistoryRecordKeepsItsBytes)
     });
     ASSERT_EQ(acceptedGroupHistory(golden.system).size(), 4u);
     ASSERT_EQ(second.size(), 2u);
-    ASSERT_EQ(second.front().contact_line_kinematics.size(), 1u);
+    ASSERT_EQ(second.front().centroid_secants.size(), 1u);
     auto expected = historyStepOneGoldenLines();
     for (auto& line : historyStepTwoGoldenLines()) {
         expected.push_back(std::move(line));
@@ -991,9 +942,14 @@ TEST(FunctionalRecords, MaintenanceRecordSourceDerivesNameNoRecordedValue)
     ASSERT_EQ(history.history().size(), 4u);
     const auto& record = history.history()[2];
     const auto& declaration = history.declarations()[0];
-    const auto& owner = second.front();
-    ASSERT_TRUE(owner.active_volume_energy && owner.endpoint_functional_power && owner.active_volume_dissipation &&
-                owner.external_pressure_power && owner.endpoint_difference_work);
+    using Group = post::FreeSurfaceFunctionalChannel;
+    using svmp::Physics::test::rowHolds;
+    using svmp::Physics::test::rowValue;
+    const auto& owner = second.front().values;
+    ASSERT_TRUE(rowHolds(owner, Group::active_volume_qpoints) && rowHolds(owner, Group::endpoint_liquid_volume_power) &&
+                rowHolds(owner, Group::active_volume_dissipation_qpoints) &&
+                rowHolds(owner, Group::exterior_pressure_surface_qpoints) &&
+                rowHolds(owner, Group::endpoint_difference_previous_velocity_revision));
 
     const auto& schema = *post::maintenanceLedgerSchema();
     auto named = svmp::FE::level_set::functionalGroupRecordValues(record, declaration, *declaration.catalogue);
@@ -1012,26 +968,27 @@ TEST(FunctionalRecords, MaintenanceRecordSourceDerivesNameNoRecordedValue)
     systems::readChannels(schema.interface_channels, schema.record_source, rows, values);
 
     using C = post::MaintenanceLedgerInterfaceChannel;
-    const auto& power = *owner.endpoint_functional_power;
-    const auto& energy = *owner.active_volume_energy;
+    const auto value = [&owner](std::size_t position) { return rowValue<Real>(owner, position); };
     const std::vector<std::optional<Real>> expected{
-        owner.state.owned_liquid_volume,
-        owner.state.owned_liquid_gas_area,
-        owner.state.owned_wetted_wall_area,
-        owner.state.owned_contact_measure,
-        owner.state.liquid_gas_surface_energy,
-        owner.state.young_wall_energy,
-        owner.state.volume_constraint_potential,
-        owner.state.total_potential,
-        static_cast<double>(energy.kinetic_energy),
-        static_cast<double>(energy.gravitational_energy),
-        static_cast<double>(energy.gravitational_potential_power),
-        static_cast<double>(power.liquid_gas_surface_energy_variation + power.young_wall_energy_variation),
-        static_cast<double>(power.volume_constraint_potential_variation),
-        static_cast<double>(owner.active_volume_dissipation->bulk_viscous_dissipation_rate),
-        static_cast<double>(owner.external_pressure_power->external_pressure_power),
-        static_cast<double>(energy.total_energy) + static_cast<double>(owner.state.liquid_gas_surface_energy) +
-            static_cast<double>(owner.state.young_wall_energy),
+        value(Group::liquid_volume),
+        value(Group::liquid_gas_area),
+        value(Group::wetted_wall_area),
+        value(Group::contact_measure),
+        value(Group::liquid_gas_surface_energy),
+        value(Group::young_wall_energy),
+        value(Group::volume_constraint_potential),
+        value(Group::total_potential),
+        static_cast<double>(value(Group::kinetic_energy)),
+        static_cast<double>(value(Group::gravitational_energy)),
+        static_cast<double>(value(Group::gravitational_potential_power)),
+        static_cast<double>(value(Group::endpoint_liquid_gas_surface_energy_power) +
+                            value(Group::endpoint_young_wall_energy_power)),
+        static_cast<double>(value(Group::endpoint_volume_constraint_power)),
+        static_cast<double>(value(Group::bulk_viscous_dissipation_rate)),
+        static_cast<double>(value(Group::exterior_pressure_power)),
+        static_cast<double>(value(Group::active_volume_total_energy)) +
+            static_cast<double>(value(Group::liquid_gas_surface_energy)) +
+            static_cast<double>(value(Group::young_wall_energy)),
     };
     ASSERT_EQ(values.size(), expected.size());
     EXPECT_EQ(values.size(), std::size_t{C::count});
@@ -1040,6 +997,39 @@ TEST(FunctionalRecords, MaintenanceRecordSourceDerivesNameNoRecordedValue)
         EXPECT_EQ(std::bit_cast<std::uint64_t>(*values[i]), std::bit_cast<std::uint64_t>(*expected[i]))
             << schema.interface_channels.channels[i].name;
     }
+}
+
+// The coefficient defects that the deleted layout function re-checked on every
+// record (a negative surface tension, an equilibrium angle of zero, a
+// duplicated wall) are refused where a declaration is installed, each with its
+// text, and leave no declaration.
+TEST(FunctionalRecords, DeclarationRefusesANegativeTensionAZeroAngleAndADuplicateWall)
+{
+    using Coefficient = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceFunctionalCoefficient;
+    GoldenFunctionalSystem golden;
+    const auto refusal = [&](svmp::FE::level_set::FunctionalGroupDeclaration declaration) -> std::string {
+        try {
+            declareFunctionalGroup(golden.system, std::move(declaration));
+        } catch (const svmp::FE::InvalidArgumentException& e) {
+            return e.message();
+        }
+        return "accepted";
+    };
+    auto negative_tension = golden.plainDeclaration();
+    negative_tension.coefficients[Coefficient::surface_tension] = Real{-1.0};
+    EXPECT_EQ(refusal(negative_tension),
+              "FESystem::declareFreeSurfaceDiscreteFunctional: surface tension must be finite and nonnegative");
+    EXPECT_EQ(refusal(svmp::Physics::test::FunctionalGroupDeclarationBuilder(golden.plainDeclaration())
+                          .wall(5, Real{0.0})
+                          .build()),
+              "FESystem::declareFreeSurfaceDiscreteFunctional: every Young wall coefficient requires a nonnegative "
+              "marker and a finite angle strictly in (0, pi)");
+    auto duplicate_wall =
+        svmp::Physics::test::FunctionalGroupDeclarationBuilder(golden.plainDeclaration()).wall(5, kAngleA).build();
+    duplicate_wall.boundaries.push_back(duplicate_wall.boundaries.front());
+    EXPECT_EQ(refusal(duplicate_wall),
+              "FESystem::declareFreeSurfaceDiscreteFunctional: duplicate Young wall coefficient marker");
+    EXPECT_TRUE(groupDeclarations(golden.system).empty());
 }
 
 // A non-finite identity operand (F0.4; PRINCIPLE_MAP G10 notes), flipped by
@@ -1057,19 +1047,17 @@ TEST(FunctionalRecords, HistoryRecordRefusesAnOverflowedIdentityOperand)
     declareFunctionalGroup(golden.system, declaration);
     ASSERT_NO_THROW(golden.system.setup({}));
     constexpr Real largest = std::numeric_limits<Real>::max();
-    auto state = plainState(111u, 0.8);
-    state.volume_multiplier = 2.0;
-    state.owned_liquid_volume = largest;
-    state.volume_constraint_potential = largest;
-    state.total_potential = state.liquid_gas_surface_energy + state.young_wall_energy + largest;
-    ASSERT_TRUE(std::isinf(state.volume_multiplier * state.owned_liquid_volume));
-    const std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> states{
-        svmp::Physics::test::AcceptedFunctionalGroupStates{
-            {.interface_marker = kPlainMarker,
-             .geometry_revision = golden.revision(kPlainMarker, 9u, 111u),
-             .state = state},
-            /*cut_topology_revision=*/112u,
-        }};
+    svmp::Physics::test::FunctionalGroupRecordBuilder record(declaration, golden.revision(kPlainMarker, 9u, 111u),
+                                                             /*cut_topology_revision=*/112u);
+    plainValues(record, 0.8);
+    const Real liquid_gas_surface_energy = 1.0 * Real{0.8};
+    const Real young_wall_energy = 0.0;
+    record.set("liquid_volume", largest)
+        .set("volume_constraint_potential", largest)
+        .set("total_potential", liquid_gas_surface_energy + young_wall_energy + largest);
+    using Coefficient = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceFunctionalCoefficient;
+    ASSERT_TRUE(std::isinf(svmp::Physics::test::declaredReal(declaration, Coefficient::volume_multiplier) * largest));
+    const std::vector<svmp::FE::level_set::FunctionalGroupRecord> states{record.build()};
     std::string refusal;
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
         try {
@@ -1220,6 +1208,23 @@ TEST(FunctionalRecords, PositionsNameTheirCatalogueEntries)
                 {W::contact_mean_contact_line_tangent, "contact_mean_contact_line_tangent"},
                 {W::contact_motion, "contact_motion"}},
                W::count);
+    // The rates a record holds as step means under the attempt's energy law: exactly these ten channels of the two
+    // catalogues, by name.
+    std::vector<std::string> step_means;
+    for (const auto* catalogue : {&group, &stage}) {
+        for (const auto& channel : catalogue->channels) {
+            if (channel.step_mean) {
+                step_means.push_back(channel.name);
+            }
+        }
+    }
+    EXPECT_EQ(step_means, (std::vector<std::string>{"endpoint_liquid_volume_power", "endpoint_liquid_gas_area_power",
+                                                    "gravitational_potential_power", "bulk_viscous_dissipation_rate",
+                                                    "exterior_pressure_outward_liquid_flux_rate",
+                                                    "exterior_pressure_power", "{}wall_wetted_area_power",
+                                                    "{}wall_young_energy_power",
+                                                    "contact_stage_line_friction_dissipation",
+                                                    "contact_stage_wall_slip_dissipation"}));
     const auto expect_keys = [](const std::vector<svmp::FE::params::Spec>& specs,
                                 const std::vector<std::pair<std::size_t, std::string>>& entries, std::size_t count) {
         EXPECT_EQ(specs.size(), count);
@@ -1276,15 +1281,11 @@ TEST(FunctionalRecords, HistoryRecordRefusesYoungEnergyOnAWallWithoutAnAngle)
     declareFunctionalGroup(golden.system, golden.plainDeclaration());
     ASSERT_NO_THROW(golden.system.setup({}));
     const auto states_with = [&](Real young_energy) {
-        auto state = plainState(111u, 0.8);
-        state.walls = {{.boundary_marker = 5, .young_wall_energy = young_energy}};
-        return std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>{
-            svmp::Physics::test::AcceptedFunctionalGroupStates{
-                {.interface_marker = kPlainMarker,
-                 .geometry_revision = golden.revision(kPlainMarker, 9u, 111u),
-                 .state = state},
-                /*cut_topology_revision=*/112u,
-            }};
+        svmp::Physics::test::FunctionalGroupRecordBuilder record(
+            golden.plainDeclaration(), golden.revision(kPlainMarker, 9u, 111u), /*cut_topology_revision=*/112u);
+        plainValues(record, 0.8);
+        record.boundary(5).set("wall_young_energy", young_energy);
+        return std::vector<svmp::FE::level_set::FunctionalGroupRecord>{record.build()};
     };
     const auto refused = states_with(1.0);
     try {
@@ -1338,7 +1339,7 @@ std::string outcome(bool second_step, const std::function<void(Records&)>& edit,
         declareFunctionalGroup(golden.system, golden.ownerDeclaration());
         declareFunctionalGroup(golden.system, golden.plainDeclaration());
         golden.system.setup({});
-        auto records = svmp::Physics::test::acceptedRecords(golden.system, goldenStates(golden, second_step, nullptr));
+        auto records = goldenStates(golden, second_step, nullptr);
         edit(records);
         try {
             svmp::FE::level_set::functionalGroupHistory(golden.system)
@@ -1808,8 +1809,8 @@ TEST(FunctionalRecords, ContactStageRecordCheckRaisesEachTextInOrder)
         rho_half, attempt, accepted_time - (1.0 - rho_half.alpha_f) * dt, accepted_time - (1.0 - rho_half.alpha_m) * dt);
     const auto endpoint_level = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt);
     // The owner interface's contact stage at @p level.
-    const auto with_level = [](svmp::Physics::test::AcceptedFunctionalGroupStates& owner, const Level& level) {
-        owner.contact_stage->stage_level = level;
+    const auto with_level = [](svmp::FE::level_set::FunctionalGroupRecord& owner, const Level& level) {
+        owner.stages.back().stage_level = level;
     };
     // The text the record raises for the golden states with the owner's stage
     // at @p level, then edited by @p edit_stage, on a fresh system; "accepted"
@@ -1821,7 +1822,7 @@ TEST(FunctionalRecords, ContactStageRecordCheckRaisesEachTextInOrder)
         EXPECT_NO_THROW(golden.system.setup({}));
         auto states = goldenStates(golden, false, nullptr);
         with_level(states.front(), level);
-        edit_stage(*states.front().contact_stage);
+        edit_stage(states.front().stages.back());
         try {
             recordFunctionalGroups(golden.system, 1u, accepted_time, dt, 13u, 13u, states);
         } catch (const svmp::FE::InvalidArgumentException& e) {
@@ -1829,7 +1830,7 @@ TEST(FunctionalRecords, ContactStageRecordCheckRaisesEachTextInOrder)
         }
         return "accepted";
     };
-    const auto keep = [](svmp::Physics::test::AcceptedContactStageStates&) {};
+    const auto keep = [](svmp::FE::level_set::AcceptedInterfaceStage&) {};
     const auto at = [&](Level level, const auto& edit_level) {
         edit_level(level);
         return outcome(level, keep);
@@ -2066,40 +2067,37 @@ struct PinContactWall {
     std::array<Real, 3> tangent{};
 };
 
-svmp::Physics::test::FreeSurfaceDynamicContactWallState pinContactWall(const PinContactWall& w)
+/// The row of contact wall @p w in @p stage (its law, angle, mobility, slip length and viscosity are the
+/// declaration's).
+void pinContactWall(svmp::Physics::test::InterfaceStageBuilder& stage, const PinContactWall& w)
 {
-    svmp::Physics::test::FreeSurfaceDynamicContactWallState wall{
-        .boundary_marker = w.marker,
-        .equilibrium_contact_angle_radians = w.angle,
-        .law = fs::FreeSurfaceContactLaw::DynamicRenE,
-        .mobility = w.mobility,
-        .slip_length = w.slip_length,
-        .dynamic_viscosity = w.viscosity,
-        .owned_quadrature_point_count = w.advancing + w.receding + w.stationary,
-        .owned_advancing_point_count = w.advancing,
-        .owned_receding_point_count = w.receding,
-        .owned_stationary_point_count = w.stationary,
-        .owned_contact_measure = w.measure,
-        .dynamic_angle_integral = w.mean_angle * w.measure,
-        .dynamic_cosine_integral = w.mean_cosine * w.measure,
-        .contact_speed_integral = w.mean_speed * w.measure,
-        .contact_speed_squared_integral = w.speed_squared,
-        .owned_wetted_wall_quadrature_point_count = w.wetted_points,
-        .owned_wetted_wall_measure = w.wetted,
-        .wall_slip_speed_integral = w.slip_speed,
-        .wall_slip_speed_squared_integral = w.slip_speed_squared,
-        .wall_tangential_velocity_integral = w.tangential,
-        .contact_position_integral = w.position,
-        .wall_normal_integral = w.normal,
-        .footprint_direction_integral = w.footprint,
-        .contact_line_tangent_integral = w.tangent,
-    };
-    wall.constitutive_residual_integral =
-        wall.contact_speed_integral / wall.mobility -
-        kPinTension * (std::cos(wall.equilibrium_contact_angle_radians) * wall.owned_contact_measure -
-                       wall.dynamic_cosine_integral);
-    wall.absolute_constitutive_residual_integral = std::abs(wall.constitutive_residual_integral) + w.residual_excess;
-    return wall;
+    const Real contact_speed_integral = w.mean_speed * w.measure;
+    const Real dynamic_cosine_integral = w.mean_cosine * w.measure;
+    const Real constitutive_residual_integral =
+        contact_speed_integral / w.mobility -
+        kPinTension * (std::cos(w.angle) * w.measure - dynamic_cosine_integral);
+    stage.boundary(w.marker)
+        .set("contact_qpoints", w.advancing + w.receding + w.stationary)
+        .set("contact_advancing_qpoints", w.advancing)
+        .set("contact_receding_qpoints", w.receding)
+        .set("contact_stationary_qpoints", w.stationary)
+        .set("contact_measure", w.measure)
+        .set("contact_dynamic_angle_integral", w.mean_angle * w.measure)
+        .set("contact_dynamic_cosine_integral", dynamic_cosine_integral)
+        .set("contact_speed_integral", contact_speed_integral)
+        .set("contact_speed_squared_integral", w.speed_squared)
+        .set("contact_wetted_wall_qpoints", w.wetted_points)
+        .set("contact_wetted_wall_measure", w.wetted)
+        .set("contact_wall_slip_speed_integral", w.slip_speed)
+        .set("contact_wall_slip_speed_squared_integral", w.slip_speed_squared)
+        .set("contact_wall_tangential_velocity_integral", w.tangential)
+        .set("contact_position_integral", w.position)
+        .set("contact_wall_normal_integral", w.normal)
+        .set("contact_footprint_direction_integral", w.footprint)
+        .set("contact_line_tangent_integral", w.tangent)
+        .set("contact_constitutive_residual_integral", constitutive_residual_integral)
+        .set("contact_absolute_constitutive_residual_integral",
+             std::abs(constitutive_residual_integral) + w.residual_excess);
 }
 
 /// The two contact walls of the history pin at step 7 or 8: both mixed, with
@@ -2144,15 +2142,15 @@ std::array<PinContactWall, 2> pinContactWalls(bool second_step)
                            .footprint = {{-8 * u, 85 * u, 2 * u}}, .tangent = {{18 * u, -2 * u, 83 * u}}}};
 }
 
-/// The accepted state of the history pin's interface at step 7 (accepted at
+/// The accepted record of the history pin's interface at step 7 (accepted at
 /// 0.8125, a generalized-alpha stage with rho_inf = 0.5) or step 8 (0.875,
 /// rho_inf = 0.4, the backward-Euler work and the kinematics of both contact
 /// walls against @p previous).  Every channel the declaration names is
 /// present; the walls are the two configured Young walls and wall 17, which
 /// has no Young coefficient.  The active-volume, dissipation and
-/// exterior-pressure measures lie one or two ulps from the state's, and the
+/// exterior-pressure measures lie one or two ulps from the record's, and the
 /// backward-Euler endpoint kinetic energy one ulp from the energy's.
-svmp::Physics::test::AcceptedFunctionalGroupStates pinHistoryState(
+svmp::FE::level_set::FunctionalGroupRecord pinHistoryState(
     const DistinctValueFunctionalSystem& pin,
     bool second_step,
     const svmp::FE::level_set::FunctionalGroupRecord* previous)
@@ -2162,154 +2160,125 @@ svmp::Physics::test::AcceptedFunctionalGroupStates pinHistoryState(
     const Real accepted_time = second_step ? 0.875 : 0.8125;
     const Real dt = 0.0625;
     const std::uint64_t snapshot = second_step ? 102u : 101u;
-    fs::FreeSurfaceDiscreteFunctionalState state{
-        .snapshot_revision_key = snapshot,
-        .active_side = CutIntegrationSide::Positive,
-        .surface_tension = kPinTension,
-        .volume_multiplier = kPinMultiplier,
-        .walls = {{.boundary_marker = 11,
-                   .equilibrium_contact_angle_radians = kPinAngle11,
-                   .owned_wetted_wall_area = 112 * u,
-                   .owned_contact_measure = 56 * u},
-                  {.boundary_marker = 13,
-                   .equilibrium_contact_angle_radians = kPinAngle13,
-                   .owned_wetted_wall_area = 144 * u,
-                   .owned_contact_measure = 72 * u},
-                  {.boundary_marker = 17, .owned_wetted_wall_area = 48 * u, .owned_contact_measure = 24 * u}},
-        .owned_liquid_volume = 0.3125,
-        .owned_liquid_gas_area = 0.4375,
+    svmp::Physics::test::FunctionalGroupRecordBuilder accepted(pinOwnerDeclaration(pin),
+                                                               pin.revision(second_step ? 73u : 72u, snapshot),
+                                                               /*cut_topology_revision=*/second_step ? 112u : 111u);
+    accepted.pruned(!second_step);
+    // The walls: marker, declared angle (none for wall 17), wetted area, contact measure and their variations.
+    struct PinWall {
+        int marker;
+        std::optional<Real> angle;
+        Real wetted_wall_area;
+        Real contact_measure;
+        Real wetted_wall_area_power;
     };
-    for (auto& wall : state.walls) {
-        if (wall.equilibrium_contact_angle_radians.has_value()) {
-            wall.young_wall_energy = -state.surface_tension * std::cos(*wall.equilibrium_contact_angle_radians) *
-                                     wall.owned_wetted_wall_area;
-        }
-        state.owned_wetted_wall_area += wall.owned_wetted_wall_area;
-        state.owned_contact_measure += wall.owned_contact_measure;
-        state.young_wall_energy += wall.young_wall_energy;
-    }
-    state.liquid_gas_surface_energy = state.surface_tension * state.owned_liquid_gas_area;
-    state.volume_constraint_potential = state.volume_multiplier * state.owned_liquid_volume;
-    state.total_potential =
-        state.liquid_gas_surface_energy + state.young_wall_energy + state.volume_constraint_potential;
-
-    fs::FreeSurfaceDiscreteFunctionalVariationState power{
-        .snapshot_revision_key = snapshot,
-        .active_side = CutIntegrationSide::Positive,
-        .surface_tension = kPinTension,
-        .volume_multiplier = kPinMultiplier,
-        .walls = {{.boundary_marker = 11,
-                   .equilibrium_contact_angle_radians = kPinAngle11,
-                   .owned_wetted_wall_area_variation = 8 * u},
-                  {.boundary_marker = 13,
-                   .equilibrium_contact_angle_radians = kPinAngle13,
-                   .owned_wetted_wall_area_variation = -12 * u},
-                  {.boundary_marker = 17, .owned_wetted_wall_area_variation = 7 * u}},
-        .owned_liquid_volume_variation = 24 * u,
-        .owned_liquid_gas_area_variation = 34 * u,
-    };
-    for (auto& wall : power.walls) {
-        if (wall.equilibrium_contact_angle_radians.has_value()) {
-            wall.young_wall_energy_variation = -power.surface_tension *
-                                               std::cos(*wall.equilibrium_contact_angle_radians) *
-                                               wall.owned_wetted_wall_area_variation;
-        }
-        power.owned_wetted_wall_area_variation += wall.owned_wetted_wall_area_variation;
-        power.young_wall_energy_variation += wall.young_wall_energy_variation;
-    }
-    power.liquid_gas_surface_energy_variation = power.surface_tension * power.owned_liquid_gas_area_variation;
-    power.volume_constraint_potential_variation = power.volume_multiplier * power.owned_liquid_volume_variation;
-    power.total_potential_variation = power.liquid_gas_surface_energy_variation + power.young_wall_energy_variation +
-                                      power.volume_constraint_potential_variation;
-
-    svmp::Physics::test::AcceptedFunctionalGroupStates accepted{
-        {.interface_marker = kPinMarker,
-         .geometry_revision = pin.revision(second_step ? 73u : 72u, snapshot),
-         .geometry_pruning_occurred = !second_step,
-         .state = state,
-         .endpoint_functional_power = power,
-         .active_volume_energy =
-             fs::FreeSurfaceActiveVolumeEnergyState{
-                 .snapshot_revision_key = snapshot,
-                 .active_side = CutIntegrationSide::Positive,
-                 .density = 1.25,
-                 .gravitational_acceleration = {{0.375, -9.625, 0.0}},
-                 .gravitational_reference_point = {{0.0, 0.5625, 0.0}},
-                 .owned_quadrature_point_count = 6u,
-                 .owned_liquid_volume = std::nextafter(Real{0.3125}, Real{1.0}),
-                 .kinetic_energy = 0.40625,
-                 .gravitational_energy = -1.15625,
-                 .gravitational_potential_power = 0.28125,
-                 .total_energy = 0.40625 + -1.15625,
-             },
-         .active_volume_dissipation =
-             fs::FreeSurfaceActiveVolumeDissipationState{
-                 .snapshot_revision_key = snapshot,
-                 .active_side = CutIntegrationSide::Positive,
-                 .dynamic_viscosity = 0.046875,
-                 .owned_quadrature_point_count = 6u,
-                 .owned_liquid_volume = std::nextafter(std::nextafter(Real{0.3125}, Real{1.0}), Real{1.0}),
-                 .bulk_viscous_dissipation_rate = 53 * u,
-             },
-         .external_pressure_power =
-             fs::FreeSurfaceExternalPressurePowerState{
-                 .snapshot_revision_key = snapshot,
-                 .active_side = CutIntegrationSide::Positive,
-                 .external_pressure = 1.625,
-                 .owned_quadrature_point_count = 12u,
-                 .owned_liquid_gas_area = std::nextafter(Real{0.4375}, Real{1.0}),
-                 .outward_liquid_volume_flux_rate = 0.09375,
-                 .external_pressure_power = -1.625 * 0.09375,
-             }},
-        /*cut_topology_revision=*/second_step ? 112u : 111u,
-    };
-    if (second_step) {
-        fs::FreeSurfaceBackwardEulerKineticWorkState work{
-            .snapshot_revision_key = snapshot,
-            .previous_velocity_revision = 91u,
-            .endpoint_velocity_revision = 92u,
-            .active_side = CutIntegrationSide::Positive,
-            .density = 1.25,
-            .owned_quadrature_point_count = 6u,
-            .owned_liquid_volume = 0.3125,
-            .kinetic_energy_before_on_endpoint_domain = 0.21875,
-            .kinetic_energy_after = std::nextafter(Real{0.40625}, Real{1.0}),
-            .time_discretization_loss = 28 * u,
-        };
-        work.kinetic_energy_change_on_endpoint_domain =
-            work.kinetic_energy_after - work.kinetic_energy_before_on_endpoint_domain;
-        work.step_integrated_inertia_work =
-            work.kinetic_energy_change_on_endpoint_domain + work.time_discretization_loss;
-        work.identity_residual = work.step_integrated_inertia_work - work.kinetic_energy_change_on_endpoint_domain -
-                                 work.time_discretization_loss;
-        accepted.endpoint_difference_work = work;
-    }
-    const auto walls = pinContactWalls(second_step);
-    svmp::Physics::test::FreeSurfaceDynamicContactState contact;
-    contact.snapshot_revision_key = second_step ? 142u : 141u;
-    contact.active_side = CutIntegrationSide::Positive;
-    contact.surface_tension = kPinTension;
+    const std::array<PinWall, 3> walls{{{11, kPinAngle11, 112 * u, 56 * u, 8 * u},
+                                        {13, kPinAngle13, 144 * u, 72 * u, -12 * u},
+                                        {17, std::nullopt, 48 * u, 24 * u, 7 * u}}};
+    const Real liquid_volume = 0.3125;
+    const Real liquid_gas_area = 0.4375;
+    Real wetted_wall_area = 0.0;
+    Real contact_measure = 0.0;
+    Real young_wall_energy = 0.0;
+    Real wetted_wall_area_power = 0.0;
+    Real young_wall_energy_power = 0.0;
     for (const auto& wall : walls) {
-        contact.walls.push_back(pinContactWall(wall));
+        const Real young = wall.angle.has_value()
+                               ? -kPinTension * std::cos(*wall.angle) * wall.wetted_wall_area
+                               : Real{0.0};
+        const Real young_power = wall.angle.has_value()
+                                     ? -kPinTension * std::cos(*wall.angle) * wall.wetted_wall_area_power
+                                     : Real{0.0};
+        accepted.boundary(wall.marker)
+            .set("wall_wetted_area", wall.wetted_wall_area)
+            .set("wall_contact_measure", wall.contact_measure)
+            .set("wall_young_energy", young)
+            .set("wall_wetted_area_power", wall.wetted_wall_area_power)
+            .set("wall_young_energy_power", young_power);
+        wetted_wall_area += wall.wetted_wall_area;
+        contact_measure += wall.contact_measure;
+        young_wall_energy += young;
+        wetted_wall_area_power += wall.wetted_wall_area_power;
+        young_wall_energy_power += young_power;
     }
-    svmp::Physics::test::finalizeContactState(contact, pinOwnerDeclaration(pin));
-    svmp::Physics::test::AcceptedContactStageStates stage{
-        {
-            .stage_level = svmp::FE::timestepping::test::issuedParameterLevel(
-                second_step ? 0.4 : 0.5,
-                {.step = step, .attempt = 0u, .start = accepted_time - dt, .end = accepted_time, .dt = dt}),
-            .previous_state_revision = second_step ? 123u : 121u,
-            .endpoint_state_revision = second_step ? 63u : 61u,
-            .stage_state_revision = second_step ? 132u : 131u,
-            .geometry_revision = pin.revision(second_step ? 152u : 151u, contact.snapshot_revision_key),
-        },
-        contact,
-    };
+    const Real liquid_gas_surface_energy = kPinTension * liquid_gas_area;
+    const Real volume_constraint_potential = kPinMultiplier * liquid_volume;
+    accepted.set("liquid_volume", liquid_volume)
+        .set("liquid_gas_area", liquid_gas_area)
+        .set("wetted_wall_area", wetted_wall_area)
+        .set("contact_measure", contact_measure)
+        .set("liquid_gas_surface_energy", liquid_gas_surface_energy)
+        .set("young_wall_energy", young_wall_energy)
+        .set("volume_constraint_potential", volume_constraint_potential)
+        .set("total_potential", liquid_gas_surface_energy + young_wall_energy + volume_constraint_potential);
+
+    const Real liquid_volume_power = 24 * u;
+    const Real liquid_gas_area_power = 34 * u;
+    const Real liquid_gas_surface_energy_power = kPinTension * liquid_gas_area_power;
+    const Real volume_constraint_power = kPinMultiplier * liquid_volume_power;
+    accepted.group("endpoint_functional_power")
+        .set("endpoint_liquid_volume_power", liquid_volume_power)
+        .set("endpoint_liquid_gas_area_power", liquid_gas_area_power)
+        .set("endpoint_wetted_wall_area_power", wetted_wall_area_power)
+        .set("endpoint_liquid_gas_surface_energy_power", liquid_gas_surface_energy_power)
+        .set("endpoint_young_wall_energy_power", young_wall_energy_power)
+        .set("endpoint_volume_constraint_power", volume_constraint_power)
+        .set("endpoint_total_functional_power",
+             liquid_gas_surface_energy_power + young_wall_energy_power + volume_constraint_power);
+    accepted.group("active_volume_energy")
+        .set("active_volume_qpoints", 6u)
+        .set("active_volume_liquid_measure", std::nextafter(Real{0.3125}, Real{1.0}))
+        .set("kinetic_energy", 0.40625)
+        .set("gravitational_energy", -1.15625)
+        .set("gravitational_potential_power", 0.28125)
+        .set("active_volume_total_energy", 0.40625 + -1.15625);
+    accepted.group("active_volume_dissipation")
+        .set("active_volume_dissipation_qpoints", 6u)
+        .set("active_volume_dissipation_liquid_measure",
+             std::nextafter(std::nextafter(Real{0.3125}, Real{1.0}), Real{1.0}))
+        .set("bulk_viscous_dissipation_rate", 53 * u);
+    accepted.group("external_pressure_power")
+        .set("exterior_pressure_surface_qpoints", 12u)
+        .set("exterior_pressure_surface_area", std::nextafter(Real{0.4375}, Real{1.0}))
+        .set("exterior_pressure_outward_liquid_flux_rate", 0.09375)
+        .set("exterior_pressure_power", -1.625 * 0.09375);
+    if (second_step) {
+        const Real kinetic_before = 0.21875;
+        const Real kinetic_after = std::nextafter(Real{0.40625}, Real{1.0});
+        const Real time_discretization_loss = 28 * u;
+        const Real kinetic_change = kinetic_after - kinetic_before;
+        const Real inertia_work = kinetic_change + time_discretization_loss;
+        accepted.group("endpoint_difference")
+            .set("backward_euler_previous_velocity_revision", 91u)
+            .set("backward_euler_endpoint_velocity_revision", 92u)
+            .set("endpoint_difference_qpoints", 6u)
+            .set("endpoint_difference_liquid_measure", 0.3125)
+            .set("backward_euler_kinetic_before_on_endpoint_domain", kinetic_before)
+            .set("backward_euler_kinetic_after", kinetic_after)
+            .set("backward_euler_kinetic_change_on_endpoint_domain", kinetic_change)
+            .set("backward_euler_step_integrated_inertia_work", inertia_work)
+            .set("backward_euler_time_discretization_loss", time_discretization_loss)
+            .set("backward_euler_kinetic_identity_residual", inertia_work - kinetic_change - time_discretization_loss);
+    }
+    svmp::Physics::test::InterfaceStageBuilder contact({
+        .stage_level = svmp::FE::timestepping::test::issuedParameterLevel(
+            second_step ? 0.4 : 0.5,
+            {.step = step, .attempt = 0u, .start = accepted_time - dt, .end = accepted_time, .dt = dt}),
+        .previous_state_revision = second_step ? 123u : 121u,
+        .endpoint_state_revision = second_step ? 63u : 61u,
+        .stage_state_revision = second_step ? 132u : 131u,
+        .geometry_revision = pin.revision(second_step ? 152u : 151u, second_step ? 142u : 141u),
+    });
+    for (const auto& wall : pinContactWalls(second_step)) {
+        pinContactWall(contact, wall);
+    }
+    auto stage = contact.build();
+    svmp::FE::level_set::finalizeInterfaceStage(stage, pinOwnerDeclaration(pin));
     if (previous != nullptr) {
-        accepted.contact_line_kinematics = svmp::Physics::test::centroidSecants(*previous, step, stage);
+        accepted.secants(svmp::Physics::test::centroidSecants(*previous, step, stage));
     }
-    accepted.contact_stage = stage;
-    return accepted;
+    accepted.stage(std::move(stage));
+    return accepted.build();
 }
 
 } // namespace
@@ -2427,8 +2396,8 @@ TEST(FunctionalRecords, HistoryRecordPrintsEachFieldFromItsOwnValue)
     DistinctValueFunctionalSystem pin;
     declareFunctionalGroup(pin.system, pinOwnerDeclaration(pin));
     ASSERT_NO_THROW(pin.system.setup({}));
-    const std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> first{pinHistoryState(pin, false, nullptr)};
-    std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> second;
+    const std::vector<svmp::FE::level_set::FunctionalGroupRecord> first{pinHistoryState(pin, false, nullptr)};
+    std::vector<svmp::FE::level_set::FunctionalGroupRecord> second;
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
         ASSERT_NO_THROW(recordFunctionalGroups(pin.system, 7u, 0.8125, 0.0625, 61u, 62u, first));
         const auto history = acceptedGroupHistory(pin.system);
@@ -2438,7 +2407,7 @@ TEST(FunctionalRecords, HistoryRecordPrintsEachFieldFromItsOwnValue)
             recordFunctionalGroups(pin.system, 8u, 0.875, 0.0625, 63u, 64u, second, 65u));
     });
     ASSERT_EQ(second.size(), 1u);
-    ASSERT_EQ(second.front().contact_line_kinematics.size(), 2u);
+    ASSERT_EQ(second.front().centroid_secants.size(), 2u);
     std::vector<std::string> expected{
         "[INFO] FunctionalRecords: accepted free-surface functionals "
             "diagnostic=free_surface_discrete_functional_history accepted_step=7 accepted_time=0.8125 dt=0.0625 "

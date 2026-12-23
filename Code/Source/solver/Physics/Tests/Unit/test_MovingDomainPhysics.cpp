@@ -5,7 +5,7 @@
  * See Copyright-SimVascular.txt for additional details.
  */
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include <gtest/gtest.h>
 
@@ -5339,36 +5339,21 @@ TEST(MovingDomainPhysics,
         .quadrature_policy_key = 8u,
         .snapshot_revision_key = 101u,
     };
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalState functional_state{
-        .snapshot_revision_key = 101u,
-        .active_side = FE::geometry::CutIntegrationSide::Negative,
-        .surface_tension = gamma,
-        .volume_multiplier = FE::Real{0.0},
-        .walls = {
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteWallFunctionalState{
-                .boundary_marker = wall_marker,
-                .equilibrium_contact_angle_radians = theta,
-                .owned_wetted_wall_area = wetted_wall_area,
-                .owned_contact_measure = contact_measure,
-                .young_wall_energy = wall_energy,
-            }},
-        .owned_liquid_volume = active_measure,
-        .owned_liquid_gas_area = liquid_gas_area,
-        .owned_wetted_wall_area = wetted_wall_area,
-        .owned_contact_measure = contact_measure,
-        .liquid_gas_surface_energy = liquid_gas_energy,
-        .young_wall_energy = wall_energy,
-        .volume_constraint_potential = FE::Real{0.0},
-        .total_potential = total_potential,
-    };
-    std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>
-        accepted_states{
-            svmp::Physics::test::AcceptedFunctionalGroupStates{
-                {.interface_marker = interface_marker,
-                 .geometry_revision = geometry_revision,
-                 .state = functional_state},
-                /*cut_topology_revision=*/102u,
-            }};
+    svmp::Physics::test::FunctionalGroupRecordBuilder functional_record(declaration, geometry_revision,
+                                                                        /*cut_topology_revision=*/102u);
+    functional_record.boundary(wall_marker)
+        .set("wall_wetted_area", wetted_wall_area)
+        .set("wall_contact_measure", contact_measure)
+        .set("wall_young_energy", wall_energy);
+    functional_record.set("liquid_volume", active_measure)
+        .set("liquid_gas_area", liquid_gas_area)
+        .set("wetted_wall_area", wetted_wall_area)
+        .set("contact_measure", contact_measure)
+        .set("liquid_gas_surface_energy", liquid_gas_energy)
+        .set("young_wall_energy", wall_energy)
+        .set("volume_constraint_potential", FE::Real{0.0})
+        .set("total_potential", total_potential);
+    std::vector<svmp::FE::level_set::FunctionalGroupRecord> accepted_states{functional_record.build()};
 
     ASSERT_NO_THROW(svmp::Physics::test::recordFunctionalGroups(system, 7u,
         FE::Real{0.35},
@@ -5549,69 +5534,21 @@ TEST(MovingDomainPhysics,
         .quadrature_policy_key = 8u,
         .snapshot_revision_key = 102u,
     };
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalState functional_state{
-        .snapshot_revision_key = 102u,
-        .active_side = FE::geometry::CutIntegrationSide::Negative,
-        .surface_tension = gamma,
-        .volume_multiplier = FE::Real{0.0},
-        .walls = {svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteWallFunctionalState{
-            .boundary_marker = wall_marker,
-            .equilibrium_contact_angle_radians = theta,
-            .owned_wetted_wall_area = FE::Real{0.3},
-            .owned_contact_measure = FE::Real{0.1},
-            .young_wall_energy =
-                -gamma * std::cos(theta) * FE::Real{0.3},
-        }},
-        .owned_liquid_volume = FE::Real{0.25},
-        .owned_liquid_gas_area = FE::Real{0.4},
-        .owned_wetted_wall_area = FE::Real{0.3},
-        .owned_contact_measure = FE::Real{0.1},
-        .liquid_gas_surface_energy = gamma * FE::Real{0.4},
-        .young_wall_energy =
-            -gamma * std::cos(theta) * FE::Real{0.3},
-        .volume_constraint_potential = FE::Real{0.0},
-        .total_potential = gamma * FE::Real{0.4} -
-                           gamma * std::cos(theta) * FE::Real{0.3},
-    };
-    svmp::Physics::test::FreeSurfaceDynamicContactState contact_state;
-    contact_state.snapshot_revision_key = 102u;
-    contact_state.active_side =
-        FE::geometry::CutIntegrationSide::Negative;
-    contact_state.surface_tension = gamma;
-    contact_state.walls.push_back(
-        svmp::Physics::test::FreeSurfaceDynamicContactWallState{
-            .boundary_marker = wall_marker,
-            .equilibrium_contact_angle_radians = theta,
-            .mobility = mobility,
-            .slip_length = slip_length,
-            .dynamic_viscosity = dynamic_viscosity,
-            .owned_quadrature_point_count = 1u,
-            .owned_advancing_point_count = 0u,
-            .owned_receding_point_count = 0u,
-            .owned_stationary_point_count = 1u,
-            .owned_contact_measure = FE::Real{0.1},
-            .dynamic_angle_integral = theta * FE::Real{0.1},
-            .dynamic_cosine_integral =
-                std::cos(theta) * FE::Real{0.1},
-            .contact_speed_integral = FE::Real{0.0},
-            .contact_speed_squared_integral = FE::Real{0.0},
-            .constitutive_residual_integral = FE::Real{0.0},
-            .absolute_constitutive_residual_integral = FE::Real{0.0},
-            .line_friction_dissipation = FE::Real{0.0},
-            .owned_wetted_wall_quadrature_point_count = 1u,
-            .owned_wetted_wall_measure = FE::Real{0.3},
-            .wall_slip_speed_integral = FE::Real{0.06},
-            .wall_slip_speed_squared_integral = FE::Real{0.012},
-            .wall_slip_dissipation = FE::Real{0.0006},
-            .wall_tangential_velocity_integral =
-                {{0.06, 0.0, 0.0}},
-            .contact_position_integral = {{0.02, 0.03, 0.04}},
-            .wall_normal_integral = {{0.0, 0.0, -0.1}},
-            .footprint_direction_integral = {{0.1, 0.0, 0.0}},
-            .contact_line_tangent_integral = {{0.0, -0.1, 0.0}},
-        });
-    svmp::Physics::test::finalizeContactState(
-        contact_state, svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().front());
+    const auto& installed = svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().front();
+    svmp::Physics::test::FunctionalGroupRecordBuilder functional_record(installed, geometry_revision,
+                                                                        /*cut_topology_revision=*/102u);
+    functional_record.boundary(wall_marker)
+        .set("wall_wetted_area", FE::Real{0.3})
+        .set("wall_contact_measure", FE::Real{0.1})
+        .set("wall_young_energy", -gamma * std::cos(theta) * FE::Real{0.3});
+    functional_record.set("liquid_volume", FE::Real{0.25})
+        .set("liquid_gas_area", FE::Real{0.4})
+        .set("wetted_wall_area", FE::Real{0.3})
+        .set("contact_measure", FE::Real{0.1})
+        .set("liquid_gas_surface_energy", gamma * FE::Real{0.4})
+        .set("young_wall_energy", -gamma * std::cos(theta) * FE::Real{0.3})
+        .set("volume_constraint_potential", FE::Real{0.0})
+        .set("total_potential", gamma * FE::Real{0.4} - gamma * std::cos(theta) * FE::Real{0.3});
 
     // The level a generalized-alpha integrator issues at alpha_f = 1/2 for
     // the step from 0.30 to 0.35, with the stage time 0.325.
@@ -5621,24 +5558,41 @@ TEST(MovingDomainPhysics,
             {.step = 7u, .attempt = 0u, .start = FE::Real{0.30}, .end = FE::Real{0.35}, .dt = dt},
             FE::Real{0.325}, FE::Real{0.325});
     };
-    std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>
-        accepted_states{
-            svmp::Physics::test::AcceptedFunctionalGroupStates{
-                {.interface_marker = interface_marker,
-                 .geometry_revision = geometry_revision,
-                 .state = functional_state},
-                /*cut_topology_revision=*/102u,
-                /*contact_stage=*/svmp::Physics::test::AcceptedContactStageStates{
-                    {
-                        .stage_level = stage_level_of_step(FE::Real{0.05}),
-                        .previous_state_revision = 12u,
-                        .endpoint_state_revision = 13u,
-                        .stage_state_revision = 201u,
-                        .geometry_revision = geometry_revision,
-                    },
-                    contact_state,
-                },
-            }};
+    // The contact wall's samples (its angle, mobility, slip length and viscosity are the declaration's).
+    svmp::Physics::test::InterfaceStageBuilder contact_stage({
+        .stage_level = stage_level_of_step(FE::Real{0.05}),
+        .previous_state_revision = 12u,
+        .endpoint_state_revision = 13u,
+        .stage_state_revision = 201u,
+        .geometry_revision = geometry_revision,
+    });
+    contact_stage.boundary(wall_marker)
+        .set("contact_qpoints", 1u)
+        .set("contact_advancing_qpoints", 0u)
+        .set("contact_receding_qpoints", 0u)
+        .set("contact_stationary_qpoints", 1u)
+        .set("contact_measure", FE::Real{0.1})
+        .set("contact_dynamic_angle_integral", theta * FE::Real{0.1})
+        .set("contact_dynamic_cosine_integral", std::cos(theta) * FE::Real{0.1})
+        .set("contact_speed_integral", FE::Real{0.0})
+        .set("contact_speed_squared_integral", FE::Real{0.0})
+        .set("contact_constitutive_residual_integral", FE::Real{0.0})
+        .set("contact_absolute_constitutive_residual_integral", FE::Real{0.0})
+        .set("contact_line_friction_dissipation", FE::Real{0.0})
+        .set("contact_wetted_wall_qpoints", 1u)
+        .set("contact_wetted_wall_measure", FE::Real{0.3})
+        .set("contact_wall_slip_speed_integral", FE::Real{0.06})
+        .set("contact_wall_slip_speed_squared_integral", FE::Real{0.012})
+        .set("contact_wall_slip_dissipation", FE::Real{0.0006})
+        .set("contact_wall_tangential_velocity_integral", std::array<FE::Real, 3>{{0.06, 0.0, 0.0}})
+        .set("contact_position_integral", std::array<FE::Real, 3>{{0.02, 0.03, 0.04}})
+        .set("contact_wall_normal_integral", std::array<FE::Real, 3>{{0.0, 0.0, -0.1}})
+        .set("contact_footprint_direction_integral", std::array<FE::Real, 3>{{0.1, 0.0, 0.0}})
+        .set("contact_line_tangent_integral", std::array<FE::Real, 3>{{0.0, -0.1, 0.0}});
+    auto contact_block = contact_stage.build();
+    svmp::FE::level_set::finalizeInterfaceStage(contact_block, installed);
+    functional_record.stage(std::move(contact_block));
+    std::vector<svmp::FE::level_set::FunctionalGroupRecord> accepted_states{functional_record.build()};
     ASSERT_NO_THROW(svmp::Physics::test::recordFunctionalGroups(system, 7u,
         FE::Real{0.35},
         FE::Real{0.05},
@@ -5703,7 +5657,7 @@ TEST(MovingDomainPhysics,
 
     auto generalized_alpha_replay_mismatch = accepted_states;
     generalized_alpha_replay_mismatch.front()
-        .contact_stage->stage_level = stage_level_of_step(std::nextafter(
+        .stages.back().stage_level = stage_level_of_step(std::nextafter(
             FE::Real{0.05}, FE::Real{0.10}));
     EXPECT_THROW(
         svmp::Physics::test::recordFunctionalGroups(system, 7u,
@@ -5717,7 +5671,7 @@ TEST(MovingDomainPhysics,
 
     auto generalized_alpha_replay_drop = accepted_states;
     generalized_alpha_replay_drop.front()
-        .contact_stage->stage_level.integrator_parameters.clear();
+        .stages.back().stage_level.integrator_parameters.clear();
     EXPECT_THROW(
         svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
@@ -5739,7 +5693,7 @@ TEST(MovingDomainPhysics,
     EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
 
     auto endpoint_mismatch = accepted_states;
-    endpoint_mismatch.front().contact_stage->endpoint_state_revision = 14u;
+    endpoint_mismatch.front().stages.back().endpoint_state_revision = 14u;
     EXPECT_THROW(
         svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
@@ -5751,7 +5705,7 @@ TEST(MovingDomainPhysics,
     EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
 
     auto conflicting_replay = accepted_states;
-    conflicting_replay.front().contact_stage->endpoint_state_revision =
+    conflicting_replay.front().stages.back().endpoint_state_revision =
         14u;
     EXPECT_THROW(
         svmp::Physics::test::recordFunctionalGroups(system, 7u,
@@ -5764,7 +5718,7 @@ TEST(MovingDomainPhysics,
     EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
 
     auto invalid = accepted_states;
-    invalid.front().contact_stage->geometry_revision.snapshot_revision_key = 103u;
+    invalid.front().stages.back().geometry_revision.snapshot_revision_key = 103u;
     EXPECT_THROW(
         svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
@@ -5776,7 +5730,7 @@ TEST(MovingDomainPhysics,
     EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
     RecordProperty("contact_snapshot_mismatch_rejected", 1);
     invalid = accepted_states;
-    invalid.front().contact_stage.reset();
+    invalid.front().stages.clear();
     EXPECT_THROW(
         svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
@@ -5787,8 +5741,8 @@ TEST(MovingDomainPhysics,
         FE::InvalidArgumentException);
     invalid = accepted_states;
     invalid.front()
-        .contact_stage->state.walls.front()
-        .constitutive_residual_integral = FE::Real{0.01};
+        .stages.back().boundaries.front()
+        .values[StageWall::contact_constitutive_residual_integral] = FE::Real{0.01};
     EXPECT_THROW(
         svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
@@ -5799,8 +5753,8 @@ TEST(MovingDomainPhysics,
         FE::InvalidArgumentException);
     invalid = accepted_states;
     invalid.front()
-        .contact_stage->state.walls.front()
-        .mean_contact_speed.reset();
+        .stages.back().boundaries.front()
+        .values[StageWall::contact_mean_speed] = FE::RecordValue{};
     EXPECT_THROW(
         svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
@@ -5811,9 +5765,9 @@ TEST(MovingDomainPhysics,
         FE::InvalidArgumentException);
     invalid = accepted_states;
     invalid.front()
-        .contact_stage->state.walls.front()
-        .line_friction_dissipation = FE::Real{0.01};
-    invalid.front().contact_stage->state.line_friction_dissipation =
+        .stages.back().boundaries.front()
+        .values[StageWall::contact_line_friction_dissipation] = FE::Real{0.01};
+    invalid.front().stages.back().values[StageTotal::contact_stage_line_friction_dissipation] =
         FE::Real{0.01};
     EXPECT_THROW(
         svmp::Physics::test::recordFunctionalGroups(system, 7u,
@@ -5825,11 +5779,11 @@ TEST(MovingDomainPhysics,
         FE::InvalidArgumentException);
     invalid = accepted_states;
     invalid.front()
-        .contact_stage->state.walls.front()
-        .wall_slip_dissipation = FE::Real{0.01};
-    invalid.front().contact_stage->state.wall_slip_dissipation =
+        .stages.back().boundaries.front()
+        .values[StageWall::contact_wall_slip_dissipation] = FE::Real{0.01};
+    invalid.front().stages.back().values[StageTotal::contact_stage_wall_slip_dissipation] =
         FE::Real{0.01};
-    invalid.front().contact_stage->state.total_dissipation =
+    invalid.front().stages.back().values[StageTotal::contact_stage_total_dissipation] =
         FE::Real{0.01};
     EXPECT_THROW(
         svmp::Physics::test::recordFunctionalGroups(system, 7u,

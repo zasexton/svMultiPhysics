@@ -52,6 +52,7 @@
 #include "FE/LevelSet/ConservativePhaseRecordSchema.h"
 #include "FE/LevelSet/LevelSetPhaseGeometryReconciliation.h"
 #include "FE/LevelSet/LevelSetRecordLabels.h"
+#include "FE/LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
@@ -2707,8 +2708,288 @@ inline constexpr FE::level_set::InterfaceStageEvaluationTexts contactStageEvalua
 // the communicator coverage, each in the order of its checks
 // ---------------------------------------------------------------------------
 
-/// The install and record texts, the stage channels a centroid secant reads, the R2.11/R2.6 layouts and the
-/// contact stages' staging, binding, capture and constraint data.
+/// How the records of a free-surface functional group are evaluated (FE level_set FunctionalGroupEvaluation): the
+/// four optional channel groups in attach order (endpoint power, active-volume energy, dissipation, exterior-pressure
+/// power) and the endpoint-difference work, the channels each declared quantity fills, the wall measures and then the
+/// wall rates, the quantities a record needs, the two dissipations the contact stage evaluates, the totals as derive
+/// rows, the refusal texts, the binding reasons and the R2.12/R2.113 layouts.
+[[nodiscard]] inline const FE::level_set::FunctionalGroupEvaluation& freeSurfaceFunctionalGroupEvaluation()
+{
+    using FE::systems::ChannelDeclaration;
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    static const FE::level_set::FunctionalGroupEvaluation evaluation{
+        .channel_groups = {
+            {.switch_name = "endpoint_functional_power",
+             .channels = {"endpoint_liquid_volume_power", "endpoint_liquid_gas_area_power",
+                          "endpoint_wetted_wall_area_power", "endpoint_liquid_gas_surface_energy_power",
+                          "endpoint_young_wall_energy_power", "endpoint_volume_constraint_power",
+                          "endpoint_total_functional_power"},
+             .boundary_channels = {"{}wall_wetted_area_power", "{}wall_young_energy_power"},
+             .derives = {
+                 ChannelDeclaration{.name = "endpoint_wetted_wall_area_power",
+                                    .identity = {.rule = Rule::SumOverInstances, .input = "boundary_rows",
+                                                 .terms = {{.factors = {{"{}wall_wetted_area_power"}}}},
+                                                 .replaces = true}},
+                 ChannelDeclaration{.name = "endpoint_young_wall_energy_power",
+                                    .identity = {.rule = Rule::SumOverInstances, .input = "boundary_rows",
+                                                 .terms = {{.factors = {{"{}wall_young_energy_power"}}}},
+                                                 .replaces = true}},
+                 ChannelDeclaration{.name = "endpoint_liquid_gas_surface_energy_power",
+                                    .identity = {.rule = Rule::LinearCombination,
+                                                 .terms = {{.factors = {{"declared.surface_tension"},
+                                                                        {"endpoint_liquid_gas_area_power"}}}},
+                                                 .replaces = true}},
+                 ChannelDeclaration{.name = "endpoint_volume_constraint_power",
+                                    .identity = {.rule = Rule::LinearCombination,
+                                                 .terms = {{.factors = {{"declared.volume_multiplier"},
+                                                                        {"endpoint_liquid_volume_power"}}}},
+                                                 .replaces = true}},
+                 ChannelDeclaration{.name = "endpoint_total_functional_power",
+                                    .identity = {.rule = Rule::LinearCombination,
+                                                 .terms = {{.factors = {{"endpoint_liquid_gas_surface_energy_power"}}},
+                                                           {.factors = {{"endpoint_young_wall_energy_power"}}},
+                                                           {.factors = {{"endpoint_volume_constraint_power"}}}},
+                                                 .replaces = true}}},
+             .texts = {.state_incomplete = "[svMultiPhysics::Application] Endpoint functional power requires a "
+                                           "communicator-consistent endpoint solution and complete accepted-state "
+                                           "coverage.",
+                       .context_missing = "[svMultiPhysics::Application] Endpoint functional power requires an "
+                                          "authoritative geometry snapshot on every rank.",
+                       .snapshot_storage = "[svMultiPhysics::Application] Endpoint functional-power snapshot storage "
+                                           "is incomplete across the FE communicator for marker {}.",
+                       .evaluation_failed = "[svMultiPhysics::Application] Endpoint functional-power evaluation failed "
+                                            "on another FE communicator rank for marker {}."}},
+            {.switch_name = "active_volume_energy",
+             .channels = {"active_volume_liquid_measure", "kinetic_energy", "gravitational_energy",
+                          "gravitational_potential_power", "active_volume_total_energy"},
+             .point_count = "active_volume_qpoints",
+             .point_rule = FE::level_set::GroupPointRule::ActiveVolume,
+             .derives = {
+                 ChannelDeclaration{.name = "active_volume_total_energy",
+                                    .identity = {.rule = Rule::LinearCombination,
+                                                 .terms = {{.factors = {{"kinetic_energy"}}},
+                                                           {.factors = {{"gravitational_energy"}}}},
+                                                 .replaces = true}}},
+             .texts = {.state_incomplete = "[svMultiPhysics::Application] Active-volume energy evaluation requires a "
+                                           "nonempty communicator-consistent accepted solution.",
+                       .context_missing = "[svMultiPhysics::Application] Active-volume energy evaluation requires an "
+                                          "authoritative geometry snapshot on every rank.",
+                       .snapshot_storage = "[svMultiPhysics::Application] Active-volume energy snapshot storage is "
+                                           "incomplete across the FE communicator for marker {}.",
+                       .evaluation_failed = "[svMultiPhysics::Application] Active-volume energy evaluation failed on "
+                                            "another FE communicator rank for marker {}."}},
+            {.switch_name = "active_volume_dissipation",
+             .channels = {"active_volume_dissipation_liquid_measure", "bulk_viscous_dissipation_rate"},
+             .point_count = "active_volume_dissipation_qpoints",
+             .point_rule = FE::level_set::GroupPointRule::ActiveVolume,
+             .texts = {.state_incomplete = "[svMultiPhysics::Application] Active-volume dissipation requires a "
+                                           "communicator-consistent endpoint solution and complete accepted-state "
+                                           "coverage.",
+                       .context_missing = "[svMultiPhysics::Application] Active-volume dissipation requires an "
+                                          "authoritative geometry snapshot on every rank.",
+                       .snapshot_storage = "[svMultiPhysics::Application] Active-volume dissipation snapshot storage "
+                                           "is incomplete across the FE communicator for marker {}.",
+                       .evaluation_failed = "[svMultiPhysics::Application] Active-volume dissipation evaluation failed "
+                                            "on another FE communicator rank for marker {}."}},
+            {.switch_name = "external_pressure_power",
+             .channels = {"exterior_pressure_surface_area", "exterior_pressure_outward_liquid_flux_rate",
+                          "exterior_pressure_power"},
+             .point_count = "exterior_pressure_surface_qpoints",
+             .point_rule = FE::level_set::GroupPointRule::Interface,
+             .texts = {.state_incomplete = "[svMultiPhysics::Application] Exterior-pressure power requires a "
+                                           "communicator-consistent endpoint solution and complete accepted-state "
+                                           "coverage.",
+                       .context_missing = "[svMultiPhysics::Application] Exterior-pressure power requires an "
+                                          "authoritative geometry snapshot on every rank.",
+                       .snapshot_storage = "[svMultiPhysics::Application] Exterior-pressure-power snapshot storage is "
+                                           "incomplete across the FE communicator for marker {}.",
+                       .evaluation_failed = "[svMultiPhysics::Application] Exterior-pressure-power evaluation failed "
+                                            "on another FE communicator rank for marker {}."}}},
+        .endpoint_difference = {
+            .group = 1u,
+            .field_slot = "velocity_field",
+            .previous_revision = "backward_euler_previous_velocity_revision",
+            .endpoint_revision = "backward_euler_endpoint_velocity_revision",
+            .point_count = "endpoint_difference_qpoints",
+            .channels = {"endpoint_difference_liquid_measure", "backward_euler_kinetic_before_on_endpoint_domain",
+                         "backward_euler_kinetic_after", "backward_euler_kinetic_change_on_endpoint_domain",
+                         "backward_euler_step_integrated_inertia_work", "backward_euler_time_discretization_loss",
+                         "backward_euler_kinetic_identity_residual"},
+            .quantity = "kinetic_energy",
+            .previous_value = "backward_euler_kinetic_before_on_endpoint_domain",
+            .difference_value = "backward_euler_time_discretization_loss",
+            .previous_mass = "kinetic_energy_before_on_endpoint_domain",
+            .difference_mass = "time_discretization_loss",
+            .derives = {
+                ChannelDeclaration{
+                    .name = "backward_euler_kinetic_change_on_endpoint_domain",
+                    .identity = {.rule = Rule::LinearCombination,
+                                 .terms = {{.factors = {{"backward_euler_kinetic_after"}}},
+                                           {.factors = {{"backward_euler_kinetic_before_on_endpoint_domain"}}}},
+                                 .signs = {1, -1}, .replaces = true}},
+                ChannelDeclaration{
+                    .name = "backward_euler_step_integrated_inertia_work",
+                    .identity = {.rule = Rule::LinearCombination,
+                                 .terms = {{.factors = {{"backward_euler_kinetic_change_on_endpoint_domain"}}},
+                                           {.factors = {{"backward_euler_time_discretization_loss"}}}},
+                                 .replaces = true}},
+                ChannelDeclaration{
+                    .name = "backward_euler_kinetic_identity_residual",
+                    .identity = {.rule = Rule::LinearCombination,
+                                 .terms = {{.factors = {{"backward_euler_step_integrated_inertia_work"}}},
+                                           {.factors = {{"backward_euler_kinetic_change_on_endpoint_domain"}}},
+                                           {.factors = {{"backward_euler_time_discretization_loss"}}}},
+                                 .signs = {1, -1, -1}, .replaces = true}}},
+            .texts = {.previous_presence_differs = "[svMultiPhysics::Application] Backward-Euler kinetic-work endpoint "
+                                                   "coverage differs across the FE communicator.",
+                      .state_incomplete = "[svMultiPhysics::Application] Backward-Euler kinetic work requires "
+                                          "communicator-consistent previous and endpoint solutions with complete "
+                                          "accepted-state coverage.",
+                      .context_missing = "[svMultiPhysics::Application] Backward-Euler kinetic work requires an "
+                                         "authoritative endpoint geometry snapshot on every rank.",
+                      .previous_revision = {.slice_outside_state = "[svMultiPhysics::Application] Backward-Euler "
+                                                                   "previous velocity revision field slice is outside "
+                                                                   "the FE-ordered solution.",
+                                            .divergence = FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText},
+                      .endpoint_revision = {.slice_outside_state = "[svMultiPhysics::Application] Backward-Euler "
+                                                                   "endpoint velocity revision field slice is outside "
+                                                                   "the FE-ordered solution.",
+                                            .divergence = FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText},
+                      .snapshot_storage = "[svMultiPhysics::Application] Backward-Euler kinetic-work endpoint snapshot "
+                                          "storage is incomplete across the FE communicator for marker {}.",
+                      .evaluation_failed = "[svMultiPhysics::Application] Backward-Euler kinetic-work evaluation "
+                                           "failed on another FE communicator rank for marker {}.",
+                      .point_count_differs = "[svMultiPhysics::Application] Backward-Euler kinetic work and the "
+                                             "accepted stored energy cover different liquid quadrature for marker "
+                                             "{}."}},
+        .quantities = {
+            {"liquid_volume", {"liquid_volume", "active_volume_liquid_measure",
+                               "active_volume_dissipation_liquid_measure", "endpoint_difference_liquid_measure"}},
+            {"liquid_gas_area", {"liquid_gas_area", "exterior_pressure_surface_area"}},
+            {"liquid_gas_surface_energy", {"liquid_gas_surface_energy"}},
+            {"kinetic_energy", {"kinetic_energy", "backward_euler_kinetic_after"}},
+            {"gravitational_energy", {"gravitational_energy"}},
+            {"gravitational_potential_power", {"gravitational_potential_power"}},
+            {"bulk_viscous_dissipation_rate", {"bulk_viscous_dissipation_rate"}},
+            {"liquid_volume_flux", {"exterior_pressure_outward_liquid_flux_rate"}},
+            {"external_pressure_power", {"exterior_pressure_power"}},
+            {"liquid_volume_rate", {"endpoint_liquid_volume_power"}},
+            {"liquid_gas_area_rate", {"endpoint_liquid_gas_area_power"}}},
+        .boundary_passes = {
+            {{"wetted_area", {"{}wall_wetted_area"}}, {"young_energy", {"{}wall_young_energy"}},
+             {"contact_measure", {"{}wall_contact_measure"}}},
+            {{"wetted_area_rate", {"{}wall_wetted_area_power"}}, {"young_energy_rate", {"{}wall_young_energy_power"}}}},
+        .required_quantities = {
+            {"liquid_volume", ""}, {"liquid_gas_area", ""}, {"liquid_gas_surface_energy", ""},
+            {"kinetic_energy", "active_volume_qpoints"}, {"gravitational_energy", "active_volume_qpoints"},
+            {"gravitational_potential_power", "active_volume_qpoints"},
+            {"bulk_viscous_dissipation_rate", "active_volume_dissipation_qpoints"},
+            {"external_pressure_power", "exterior_pressure_surface_qpoints"},
+            {"liquid_volume_flux", "exterior_pressure_surface_qpoints"},
+            {"liquid_volume_rate", "endpoint_liquid_volume_power"},
+            {"liquid_gas_area_rate", "endpoint_liquid_volume_power"}},
+        .required_boundary_quantities = {{"wetted_area_rate", false}, {"young_energy_rate", true}},
+        .stage_quantity_suffixes = {"contact_line_friction_dissipation", "wall_slip_dissipation"},
+        .derives = {
+            ChannelDeclaration{.name = "wetted_wall_area",
+                               .identity = {.rule = Rule::SumOverInstances, .input = "boundary_rows",
+                                            .terms = {{.factors = {{"{}wall_wetted_area"}}}},
+                                            .replaces = true}},
+            ChannelDeclaration{.name = "contact_measure",
+                               .identity = {.rule = Rule::SumOverInstances, .input = "boundary_rows",
+                                            .terms = {{.factors = {{"{}wall_contact_measure"}}}},
+                                            .replaces = true}},
+            ChannelDeclaration{.name = "young_wall_energy",
+                               .identity = {.rule = Rule::SumOverInstances, .input = "boundary_rows",
+                                            .terms = {{.factors = {{"{}wall_young_energy"}}}},
+                                            .replaces = true}},
+            ChannelDeclaration{.name = "volume_constraint_potential",
+                               .identity = {.rule = Rule::LinearCombination,
+                                            .terms = {{.factors = {{"declared.volume_multiplier"}, {"liquid_volume"}}}},
+                                            .replaces = true}},
+            ChannelDeclaration{.name = "total_potential",
+                               .identity = {.rule = Rule::LinearCombination,
+                                            .terms = {{.factors = {{"liquid_gas_surface_energy"}}},
+                                                      {.factors = {{"young_wall_energy"}}},
+                                                      {.factors = {{"volume_constraint_potential"}}}},
+                                            .replaces = true}}},
+        .texts = {
+            .declarations_differ = "[svMultiPhysics::Application] Free-surface functional declarations differ across "
+                                   "the FE communicator.",
+            .context_missing = "[svMultiPhysics::Application] Free-surface functional evaluation requires an "
+                               "authoritative cut-integration context on every rank.",
+            .declaration_content_differs = "[svMultiPhysics::Application] Free-surface functional declaration content "
+                                           "differs across the FE communicator.",
+            .declaration_words_differ = "[svMultiPhysics::Application] Free-surface functional declaration ordering or "
+                                        "scalar parameters differ across the FE communicator.",
+            .snapshot = {.missing = "[svMultiPhysics::Application] Free-surface functional marker {} is missing an "
+                                    "authoritative geometry snapshot on at least one rank.",
+                         .revision_differs = "[svMultiPhysics::Application] Free-surface geometry revision differs "
+                                             "across the FE communicator for marker {}",
+                         .revision_detail = true,
+                         .storage_incomplete = "[svMultiPhysics::Application] Free-surface geometry snapshot storage "
+                                               "is incomplete across the FE communicator for marker {}."},
+            .snapshot_incomplete = "free-surface functional requires a revision-complete snapshot",
+            .boundary_markers = {.exterior_boundary_rule_without_marker = "free-surface functional encountered "
+                                                                          "exterior-boundary geometry without a "
+                                                                          "physical marker",
+                                 .contact_rule_without_marker = "free-surface functional encountered contact geometry "
+                                                                "without a physical marker"},
+            .boundary_count_differs = "[svMultiPhysics::Application] Free-surface functional wall sets differ across "
+                                      "the FE communicator for marker {}.",
+            .boundary_order_differs = "[svMultiPhysics::Application] Free-surface functional wall ordering differs "
+                                      "across the FE communicator for marker {}.",
+            .boundary_declared_differs = "[svMultiPhysics::Application] Free-surface functional wall coefficient "
+                                         "presence differs across the FE communicator for marker {}.",
+            .boundary_coefficients_differ = "[svMultiPhysics::Application] Free-surface functional wall angles differ "
+                                            "across the FE communicator for marker {}.",
+            .quantity_missing = "[svMultiPhysics::Application] The free-surface record of interface {} needs the "
+                                "declared functional {}; the formulation states its energies, powers and measures as "
+                                "measured 0-forms (D49).",
+            .boundary_quantity_missing = "[svMultiPhysics::Application] The free-surface record of interface {} needs "
+                                         "the declared wall functional {}wall.{}.{}; the contact-line part of the wall "
+                                         "power is a measured 0-form (D49).",
+            .forms_differ = "[svMultiPhysics::Application] The declared free-surface functionals of interface {} "
+                            "differ across the FE communicator.",
+            .pre_maintenance_revision = "[svMultiPhysics::Application] The pre-maintenance endpoint state revision "
+                                        "must be nonzero and identical across the FE communicator.",
+            .state_revision = "[svMultiPhysics::Application] The accepted state revision must be nonzero and identical "
+                              "across the FE communicator.",
+            .stage_coverage_differs = "[svMultiPhysics::Application] Accepted contact-stage coverage differs across "
+                                      "the FE communicator.",
+            .stage_markers = "[svMultiPhysics::Application] Accepted contact-stage states must have "
+                             "communicator-consistent unique nonnegative interface markers and must bind to the "
+                             "pre-maintenance endpoint revision.",
+            .record_context_missing = "[svMultiPhysics::Application] Accepted free-surface functional history requires "
+                                      "the authoritative cut-integration context.",
+            .record_snapshot_missing = "[svMultiPhysics::Application] Accepted free-surface functional history cannot "
+                                       "resolve its authoritative geometry snapshot.",
+            .stage_coverage_mismatch = "[svMultiPhysics::Application] Accepted contact-stage coverage does not match "
+                                       "the free-surface declaration for marker {}.",
+            .undeclared_stage = "[svMultiPhysics::Application] Accepted contact-stage states include an undeclared "
+                                "interface marker.",
+            .latest_group = "[svMultiPhysics::Application] Latest accepted free-surface history is not one complete "
+                            "declaration-aligned provenance group on every rank.",
+            .latest_provenance = "[svMultiPhysics::Application] Latest accepted free-surface history provenance "
+                                 "differs across the FE communicator.",
+            .maintenance_order_differs = "[svMultiPhysics::Application] Level-set maintenance functional ordering "
+                                         "differs across the FE communicator.",
+            .maintenance_snapshot_missing = "[svMultiPhysics::Application] Level-set maintenance work could not "
+                                            "resolve its authoritative geometry snapshot."},
+        .binding = {.zero_duration_revisions_differ = "zero_duration_baseline_with_distinct_velocity_endpoints",
+                    .no_previous_group = "no_previously_accepted_endpoint",
+                    .incomplete_history = "incomplete_accepted_functional_history",
+                    .latest_group_misaligned = "latest_accepted_group_not_declaration_aligned",
+                    .previous_without_group = "previous_endpoint_without_kinetic_work",
+                    .previous_revision_differs = "previous_velocity_differs_from_recorded_endpoint"},
+        .mass_layout = freeSurfaceFunctionalMassRecordLayout(),
+        .binding_layout = freeSurfaceKineticWorkBindingRecordLayout(),
+    };
+    return evaluation;
+}
+
+/// The install and record texts, the stage channels a centroid secant reads, the R2.11/R2.6 layouts, the contact
+/// stages' staging, binding, capture and constraint data, and how the records are evaluated.
 [[nodiscard]] inline const FE::level_set::FunctionalGroupTexts& freeSurfaceFunctionalGroupTexts()
 {
     static const FE::level_set::FunctionalGroupTexts texts{
@@ -2832,6 +3113,7 @@ inline constexpr FE::level_set::InterfaceStageEvaluationTexts contactStageEvalua
                           .texts = contactAttemptStageTexts,
                           .slice_texts = contactStageSliceTexts},
         .stage_constraints = acceptedContactStageConstraintData,
+        .evaluation = freeSurfaceFunctionalGroupEvaluation(),
     };
     return texts;
 }

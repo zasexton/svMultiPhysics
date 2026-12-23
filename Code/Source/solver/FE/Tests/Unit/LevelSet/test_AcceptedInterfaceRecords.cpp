@@ -10,6 +10,8 @@
 #include "Core/FEException.h"
 #include "Forms/FormExpr.h"
 #include "LevelSet/AcceptedInterfaceRecords.h"
+#include "LevelSet/LevelSetCutTopology.h"
+#include "LevelSet/Maintenance/MaintenanceSubstageLedger.h"
 #include "Spaces/H1Space.h"
 #include "Spaces/ProductSpace.h"
 #include "Systems/FESystem.h"
@@ -29,9 +31,11 @@
 #include <bit>
 #include <cmath>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1099,6 +1103,39 @@ TEST(AcceptedInterfaceRecords, ContentKeysFollowTheWordsWithoutTheLawOrTheSignOf
     EXPECT_NE(functionalGroupContentKey(base), 0u);
 }
 
+// The content key is the same for an equal declaration and sees the interface (marker, level-set field, domain), a
+// coefficient's value and the declared boundaries; a coefficient's sign of zero is not content.
+TEST(AcceptedInterfaceRecords, ContentKeysSeeTheInterfaceTheCoefficientsAndTheBoundaries)
+{
+    GroupSystem s;
+    const auto base = declaration(s);
+    const auto key = functionalGroupContentKey(base);
+    EXPECT_EQ(functionalGroupContentKey(declaration(s)), key);
+    std::set<std::uint64_t> keys{key};
+    auto marker = base;
+    marker.interface.interface_marker = 22;
+    keys.insert(functionalGroupContentKey(marker));
+    auto field = base;
+    field.interface.level_set_field = base.interface.level_set_field + 7;
+    keys.insert(functionalGroupContentKey(field));
+    auto domain = base;
+    domain.interface.domain_id = "other region";
+    keys.insert(functionalGroupContentKey(domain));
+    auto coefficient = base;
+    coefficient.coefficients[0] = params::Value{2.5};
+    keys.insert(functionalGroupContentKey(coefficient));
+    auto boundary = base;
+    boundary.boundaries.push_back(GroupBoundaryDeclaration{.marker = 2});
+    keys.insert(functionalGroupContentKey(boundary));
+    EXPECT_EQ(keys.size(), 6u);
+
+    auto positive = base;
+    positive.coefficients[0] = params::Value{0.0};
+    auto negative = base;
+    negative.coefficients[0] = params::Value{-0.0};
+    EXPECT_EQ(functionalGroupContentKey(positive), functionalGroupContentKey(negative));
+}
+
 TEST(AcceptedInterfaceRecords, CoverageNamesTheGroupsAndTheStageGroupsOnOneRank)
 {
     GroupSystem s;
@@ -1795,8 +1832,10 @@ TEST(AcceptedInterfaceRecords, TheStageEvaluationReducesStampsAndReplacesItsFunc
             EXPECT_EQ(bitsOf(held<Real>(block.values, 1)),
                       bitsOf((0.0 + value.value) + held<Real>(rows[1].values, law_integral)));
             ASSERT_EQ(block.declared_functional_masses.size(), 1u);
-            EXPECT_EQ(block.declared_functional_masses[0].first, declared[0].name);
-            EXPECT_EQ(bitsOf(block.declared_functional_masses[0].second), bitsOf(value.absolute_mass));
+            EXPECT_EQ(block.declared_functional_masses[0].name, declared[0].name);
+            EXPECT_EQ(block.declared_functional_masses[0].boundary, std::optional<int>(declared[0].boundary));
+            EXPECT_EQ(block.declared_functional_masses[0].quantity, declared[0].quantity);
+            EXPECT_EQ(bitsOf(block.declared_functional_masses[0].absolute_mass), bitsOf(value.absolute_mass));
             // The provenance.
             EXPECT_EQ(block.stage_level, point.level);
             EXPECT_EQ(block.sample_index, point.sample_index);
@@ -1945,6 +1984,576 @@ TEST(AcceptedInterfaceRecords, WorkDeclarationsKeepOneOwnerEach)
     ASSERT_TRUE(history.externalWorkCoverage().has_value());
     s.setup();
     EXPECT_EQ(declare("b", EnergyChannelApplicability::NotApplicable, "o", ""), "after setup");
+}
+
+// ---------------------------------------------------------------------------
+// The evaluation and recording of a group's records
+// ---------------------------------------------------------------------------
+
+/// The catalogue of the evaluated records: two evaluated table channels and their total, a channel group's rate (a
+/// step mean) and point count, the endpoint-difference group's two revisions, point count and four values, and one
+/// instance channel per boundary row.
+/// The evaluated record's catalogue; when @p staged, its boundaries tagged "evaluated" carry a stage block.
+std::shared_ptr<const RecordCatalogue> evaluatedCatalogue(bool staged = false)
+{
+    constexpr auto kOptional = ChannelPresence::Optional;
+    RecordCatalogue catalogue{
+        .subject = "test evaluated record",
+        .channels = {{.name = "volume", .nonnegative = true},
+                     {.name = "area", .nonnegative = true},
+                     {.name = "total"},
+                     {.name = "rate", .presence = kOptional, .step_mean = true},
+                     {.name = "count", .presence = kOptional},
+                     {.name = "previous_revision", .presence = kOptional},
+                     {.name = "endpoint_revision", .presence = kOptional},
+                     {.name = "difference_count", .presence = kOptional},
+                     {.name = "after", .presence = kOptional},
+                     {.name = "before", .presence = kOptional},
+                     {.name = "loss", .presence = kOptional},
+                     {.name = "change", .presence = kOptional},
+                     {.name = "{}measure", .nonnegative = true}},
+        .admissible_selections = {{}},
+        .slot_needs = {{.slot = "w", .switches = kExtra}},
+        .check_steps = {CheckStep{.flags = {"volume", "area", "total"}, .failure = "the values are invalid"}},
+        .switch_names = {"group"},
+        .instance_group = "rows",
+    };
+    if (staged) {
+        catalogue.admissible_boundary_tags = {kEvaluated};
+        catalogue.tag_names = {"evaluated"};
+        catalogue.stage_boundary_tags = kEvaluated;
+    }
+    return std::make_shared<const RecordCatalogue>(std::move(catalogue));
+}
+
+/// stageCatalogue() with a rate in each row form, both step means.
+std::shared_ptr<const RecordCatalogue> evaluatedStageCatalogue()
+{
+    auto catalogue = *stageCatalogue();
+    catalogue.channels.insert(catalogue.channels.begin() + 1,
+                              ChannelDeclaration{.name = "stage_rate", .step_mean = true});
+    catalogue.channels.push_back(
+        ChannelDeclaration{.name = "{}stage_rate", .presence = ChannelPresence::Optional, .step_mean = true});
+    return std::make_shared<const RecordCatalogue>(std::move(catalogue));
+}
+
+ChannelDeclaration derivedSum(std::string name, std::vector<std::string> terms, std::vector<int> signs = {})
+{
+    ChannelDeclaration derive{.name = std::move(name),
+                              .identity = {.rule = Rule::LinearCombination, .signs = std::move(signs), .replaces = true}};
+    for (auto& term : terms) {
+        derive.identity.terms.push_back(ChannelTerm{.factors = {valueOf(std::move(term))}});
+    }
+    return derive;
+}
+
+/// How the evaluated records are evaluated: the channel group "group" (rate, its point count over the active
+/// side's volume), the endpoint-difference group on the quantity "kinetic", the quantities, the per-boundary
+/// "measure", the required "volume" (and "rate" with the group), the total and the difference as derive rows.
+FunctionalGroupEvaluation evaluatedData()
+{
+    FunctionalGroupEvaluation evaluation;
+    evaluation.channel_groups = {RecordChannelGroup{.switch_name = "group",
+                                                    .channels = {"rate"},
+                                                    .point_count = "count",
+                                                    .point_rule = GroupPointRule::ActiveVolume,
+                                                    .texts = {.state_incomplete = "group state",
+                                                              .context_missing = "group context",
+                                                              .snapshot_storage = "group snapshot {}",
+                                                              .evaluation_failed = "group failed {}"}}};
+    evaluation.endpoint_difference = EndpointDifferenceGroup{
+        .group = 0u,
+        .field_slot = "w",
+        .previous_revision = "previous_revision",
+        .endpoint_revision = "endpoint_revision",
+        .point_count = "difference_count",
+        .channels = {"after", "before", "loss", "change"},
+        .quantity = "kinetic",
+        .previous_value = "before",
+        .difference_value = "loss",
+        .previous_mass = "kinetic_before",
+        .difference_mass = "kinetic_loss",
+        .derives = {derivedSum("change", {"after", "before"}, {1, -1})},
+        .texts = {.previous_presence_differs = "difference presence",
+                  .state_incomplete = "difference state",
+                  .context_missing = "difference context",
+                  .previous_revision = {.slice_outside_state = "previous slice", .divergence = "previous divergence"},
+                  .endpoint_revision = {.slice_outside_state = "endpoint slice", .divergence = "endpoint divergence"},
+                  .snapshot_storage = "difference snapshot {}",
+                  .evaluation_failed = "difference failed {}",
+                  .point_count_differs = "difference count {}"}};
+    evaluation.quantities = {{"volume", {"volume"}}, {"area", {"area"}}, {"rate", {"rate"}}, {"kinetic", {"after"}}};
+    evaluation.boundary_passes = {{{"measure", {"{}measure"}}}};
+    evaluation.required_quantities = {{"volume", ""}, {"rate", "count"}};
+    evaluation.derives = {derivedSum("total", {"volume", "area"})};
+    evaluation.texts = {.declarations_differ = "declarations differ",
+                        .context_missing = "context missing",
+                        .declaration_content_differs = "content differs",
+                        .declaration_words_differ = "words differ",
+                        .snapshot = {.missing = "snapshot missing {}",
+                                     .revision_differs = "snapshot revisions differ {}",
+                                     .storage_incomplete = "snapshot not stored {}"},
+                        .snapshot_incomplete = "snapshot incomplete",
+                        .boundary_count_differs = "boundary count {}",
+                        .boundary_order_differs = "boundary order {}",
+                        .boundary_declared_differs = "boundary declared {}",
+                        .boundary_coefficients_differ = "boundary coefficients {}",
+                        .quantity_missing = "interface {} needs {}",
+                        .boundary_quantity_missing = "interface {} needs {}boundary.{}.{}",
+                        .forms_differ = "forms {}",
+                        .pre_maintenance_revision = "pre-maintenance revision",
+                        .state_revision = "state revision",
+                        .stage_coverage_differs = "stage coverage",
+                        .stage_markers = "stage markers",
+                        .record_context_missing = "record context",
+                        .record_snapshot_missing = "record snapshot",
+                        .stage_coverage_mismatch = "stage mismatch {}",
+                        .undeclared_stage = "undeclared stage",
+                        .latest_group = "latest group",
+                        .latest_provenance = "latest provenance",
+                        .maintenance_order_differs = "maintenance order",
+                        .maintenance_snapshot_missing = "maintenance snapshot"};
+    evaluation.binding = {.zero_duration_revisions_differ = "zero duration",
+                          .no_previous_group = "no previous group",
+                          .incomplete_history = "incomplete history",
+                          .latest_group_misaligned = "misaligned",
+                          .previous_without_group = "previous without group",
+                          .previous_revision_differs = "revision differs"};
+    evaluation.mass_layout = RecordLayout{
+        .owner = "TestOwner",
+        .message = "masses",
+        .entries = {recordField("accepted_step"), recordField("interface_marker"),
+                    recordListInstances("quantities", {recordField("{}", RecordFormat::ByType, "mass.{}")}),
+                    recordChildren("boundaries", "test_mass_row", {"accepted_step"},
+                                   {recordField("boundary"),
+                                    recordListInstances("quantities",
+                                                        {recordField("{}", RecordFormat::ByType, "mass.{}")})})}};
+    evaluation.binding_layout = RecordLayout{
+        .owner = "TestOwner",
+        .message = "binding",
+        .entries = {recordField("accepted_step"), recordFieldOrText("reason", "elsewhere")}};
+    return evaluation;
+}
+
+/// A snapshot system (quadrilateral or triangle) with the vector field w, three padding fields and the level-set
+/// field phi (field 4, the fixture snapshot's source), the declared functionals of "g.<marker>." (volume, area and,
+/// reading w, rate and kinetic, on the negative side), the per-boundary "measure" of the negative boundary part, and
+/// one group of the interface with the switch "group"; @p state holds one value per unknown.
+struct EvaluatedSystem {
+    quad_cut::SnapshotSystem s{};
+    FieldId w{INVALID_FIELD_ID};
+    std::vector<Real> state{};
+    std::vector<Real> previous{};
+    std::string prefix{};
+
+    [[nodiscard]] systems::FESystem& system() { return *s.system; }
+};
+
+/// The evaluated fixture on @p type; when @p staged, the boundary the snapshot holds is declared evaluated at a stage.
+template <class MakeSystem>
+EvaluatedSystem evaluatedSystem(ElementType type, const MakeSystem& make_system, bool staged = false)
+{
+    EvaluatedSystem e;
+    e.s = make_system([&](systems::FESystem& system) {
+        const auto scalar = std::make_shared<spaces::H1Space>(type, 1);
+        const auto vector = std::make_shared<spaces::ProductSpace>(scalar, 2);
+        e.w = system.addField(systems::FieldSpec{.name = "w", .space = vector, .components = 2});
+        for (const char* pad : {"pad1", "pad2", "pad3"}) {
+            (void)system.addField(systems::FieldSpec{.name = pad, .space = scalar, .components = 1});
+        }
+        const FieldId phi = system.addField(systems::FieldSpec{.name = "phi", .space = scalar, .components = 1});
+        EXPECT_EQ(phi, 4);
+        const int marker = type == ElementType::Quad4 ? 107 : 151;
+        e.prefix = "g." + std::to_string(marker) + ".";
+        const auto field = forms::FormExpr::discreteField(e.w, *vector, "w");
+        const auto negative = forms::CutVolumeSide::Negative;
+        const auto one = forms::FormExpr::constant(1.0);
+        using Kind = systems::FunctionalKind;
+        const auto declare = [&](const char* quantity, Kind kind, forms::FormExpr form) {
+            systems::declareFunctionalForm(
+                system, {.name = e.prefix + quantity, .kind = kind, .form = std::move(form), .owner = "test"});
+        };
+        declare("volume", Kind::Measure, one.dCutVolume(marker, negative));
+        declare("area", Kind::Measure, one.dI(marker));
+        declare("rate", Kind::Power, forms::inner(field, field).dCutVolume(marker, negative));
+        declare("kinetic", Kind::Stored,
+                (forms::FormExpr::constant(0.5) * forms::inner(field, field)).dCutVolume(marker, negative));
+        systems::declareWallFunctionalForm(system, {.prefix = e.prefix,
+                                                    .quantity = "measure",
+                                                    .kind = Kind::Measure,
+                                                    .measure = systems::WallMeasure::ActiveBoundarySubset,
+                                                    .integrand = one,
+                                                    .owner = "test"});
+        auto texts = groupTexts();
+        texts.declaration_layout = RecordLayout{.owner = "TestOwner", .message = "declared group",
+                                                .entries = {recordField("interface_marker")}};
+        texts.record_layout = RecordLayout{.owner = "TestOwner", .message = "evaluated group",
+                                           .entries = {recordField("accepted_step"), recordField("total")}};
+        texts.selector_value.clear();
+        texts.coefficient.clear();
+        texts.evaluation = evaluatedData();
+        FunctionalGroupDeclaration declaration{
+            .interface = {.level_set_field = phi, .domain_id = "sharp_boundary_test", .interface_marker = marker},
+            .active_side = Side::Negative,
+            .fields = {FieldSlot{.name = "w",
+                                 .requirement = {.field = e.w},
+                                 .shape = systems::FieldShapeKind::VectorField,
+                                 .scope = systems::FieldScope::VolumeCell,
+                                 .in_unknown_vector = true}},
+            .switches = kExtra,
+            .prefix = e.prefix,
+            .owner = "TestOwner",
+            .catalogue = evaluatedCatalogue(staged)};
+        if (staged) {
+            declaration.boundaries = {
+                GroupBoundaryDeclaration{.marker = type == ElementType::Quad4 ? 13 : 17, .tags = kEvaluated}};
+            declaration.stage_catalogue = evaluatedStageCatalogue();
+        }
+        (void)FE::test::capturedOutput(
+            [&] { functionalGroupHistory(system).declare(std::move(declaration), texts); });
+        system.setup();
+    });
+    const auto dofs = static_cast<std::size_t>(e.system().dofHandler().getNumDofs());
+    for (std::size_t i = 0; i < dofs; ++i) {
+        e.state.push_back(Real{0.25} + static_cast<Real>(i % 5u) / Real{8.0});
+        e.previous.push_back(Real{0.5} - static_cast<Real>(i % 3u) / Real{16.0});
+    }
+    return e;
+}
+
+template <class Check>
+void forEvaluatedSystems(const Check& check)
+{
+    {
+        SCOPED_TRACE("Quad4");
+        auto e = evaluatedSystem(ElementType::Quad4, quad_cut::quadSystem);
+        check(e);
+    }
+    {
+        SCOPED_TRACE("Triangle3");
+        auto e = evaluatedSystem(ElementType::Triangle3, quad_cut::triangleSystem);
+        check(e);
+    }
+}
+
+std::size_t channelAt(std::string_view name, bool instance_row = false)
+{
+    const auto catalogue = evaluatedCatalogue();
+    const auto positions = systems::catalogueRowChannels(*catalogue, instance_row);
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        if (catalogue->channels[positions[i]].name == name) {
+            return i;
+        }
+    }
+    throw std::logic_error("no test channel " + std::string(name));
+}
+
+bool presentAt(const FunctionalGroupRecord& record, std::string_view name)
+{
+    return !std::holds_alternative<std::monostate>(record.values.at(channelAt(name)));
+}
+
+/// The values the declared functionals of @p e give at (time, dt) on @p state, in the order given (evaluated
+/// directly, as the records must hold them bit for bit).
+std::vector<systems::FunctionalFormValue> declaredValues(EvaluatedSystem& e, std::span<const Real> state, Real time,
+                                                         Real dt, std::initializer_list<const char*> quantities)
+{
+    std::vector<forms::FormExpr> forms;
+    for (const char* quantity : quantities) {
+        forms.push_back(systems::functionalForm(e.system(), e.prefix, quantity).value());
+    }
+    systems::SystemStateView view;
+    view.time = time;
+    view.dt = dt;
+    view.u = state;
+    return systems::evaluateFunctionalForms(e.system(), forms, view,
+                                            systems::activeCollectiveCommunicator(e.system()));
+}
+
+// The layouts: one record per declaration with a copy of its declaration and the snapshot's revision, one boundary
+// row per boundary the active side touches, +0.0 in each channel the catalogue declares Always and the absent value
+// in every other; on a quadrilateral and on a triangle.
+TEST(AcceptedInterfaceRecords, TheLayoutsHoldEveryTouchedBoundaryAndTheAlwaysChannelsAtZero)
+{
+    forEvaluatedSystems([](EvaluatedSystem& e) {
+        const auto records = functionalGroupLayouts(e.system());
+        ASSERT_EQ(records.size(), 1u);
+        const auto& record = records.front();
+        EXPECT_EQ(record.declaration.interface.interface_marker, e.s.interface_marker);
+        EXPECT_EQ(record.geometry_revision.snapshot_revision_key, e.s.revision());
+        EXPECT_FALSE(record.geometry_pruning_occurred);
+        ASSERT_EQ(record.boundaries.size(), 1u);
+        EXPECT_EQ(record.boundaries.front().marker, e.s.boundary_marker);
+        ASSERT_EQ(record.values.size(), 12u);
+        for (std::size_t i = 0; i < record.values.size(); ++i) {
+            if (i < 3u) {
+                EXPECT_EQ(bitsOf(std::get<Real>(record.values[i])), bitsOf(0.0)) << i;
+            } else {
+                EXPECT_TRUE(std::holds_alternative<std::monostate>(record.values[i])) << i;
+            }
+        }
+        ASSERT_EQ(record.boundaries.front().values.size(), 1u);
+        EXPECT_EQ(bitsOf(std::get<Real>(record.boundaries.front().values[0])), bitsOf(0.0));
+    });
+}
+
+// The evaluation entry: the declared quantities bit for bit in their channels (the per-boundary measure in its row),
+// the channel group with its owned point count, the total derived from them; without a state the forms that read a
+// field are skipped and the group is not attached.
+TEST(AcceptedInterfaceRecords, EvaluatedRecordsHoldTheDeclaredQuantitiesTheGroupAndTheTotal)
+{
+    forEvaluatedSystems([](EvaluatedSystem& e) {
+        constexpr Real time = 1.25;
+        constexpr Real dt = 0.25;
+        const auto records = evaluateFunctionalGroups(e.system(), e.state, time, dt);
+        ASSERT_EQ(records.size(), 1u);
+        const auto& record = records.front();
+        const auto direct = declaredValues(e, e.state, time, dt, {"volume", "area", "rate"});
+        EXPECT_EQ(bitsOf(std::get<Real>(record.values[channelAt("volume")])), bitsOf(direct[0].value));
+        EXPECT_EQ(bitsOf(std::get<Real>(record.values[channelAt("area")])), bitsOf(direct[1].value));
+        EXPECT_EQ(bitsOf(std::get<Real>(record.values[channelAt("rate")])), bitsOf(direct[2].value));
+        EXPECT_GT(direct[0].value, 0.0);
+        EXPECT_GT(direct[2].value, 0.0);
+        EXPECT_EQ(bitsOf(std::get<Real>(record.values[channelAt("total")])),
+                  bitsOf(direct[0].value + direct[1].value));
+        EXPECT_EQ(std::get<std::uint64_t>(record.values[channelAt("count")]),
+                  static_cast<std::uint64_t>(interfaces::ownedSnapshotRulePointCount(
+                      *e.s.snapshot, interfaces::LevelSetGeometryRuleRole::NegativeVolume,
+                      &e.system().meshAccess())));
+        EXPECT_FALSE(presentAt(record, "previous_revision"));
+        const std::vector<int> boundaries{e.s.boundary_marker};
+        const std::array<std::string_view, 1> measure{"measure"};
+        const auto boundary_forms = systems::declaredBoundaryFunctionalForms(e.system(), e.prefix, *e.s.snapshot,
+                                                                             boundaries, Side::Negative, measure);
+        ASSERT_EQ(boundary_forms.size(), 1u);
+        systems::SystemStateView view;
+        view.time = time;
+        view.dt = dt;
+        view.u = e.state;
+        const auto boundary_value = systems::evaluateFunctionalForms(
+            e.system(), std::vector<forms::FormExpr>{boundary_forms[0].form}, view,
+            systems::activeCollectiveCommunicator(e.system()));
+        EXPECT_EQ(bitsOf(std::get<Real>(record.boundaries.front().values[0])), bitsOf(boundary_value[0].value));
+
+        const auto without_state = evaluateFunctionalGroups(e.system(), {}, time, dt);
+        ASSERT_EQ(without_state.size(), 1u);
+        EXPECT_FALSE(presentAt(without_state.front(), "rate"));
+        EXPECT_FALSE(presentAt(without_state.front(), "count"));
+        EXPECT_EQ(bitsOf(std::get<Real>(without_state.front().values[channelAt("volume")])), bitsOf(direct[0].value));
+    });
+}
+
+/// The record of @p e at step 1 over [1, 1.25] (revisions 7 and 8) with the given level, law, previous state and
+/// stage records.
+std::vector<FunctionalGroupRecord> recordedAt(EvaluatedSystem& e,
+                                              const systems::OperatorStageMeasurementMetadata* level,
+                                              const timestepping::DiscreteEnergyLaw* law, bool with_previous,
+                                              std::span<const FunctionalGroupRecord> stage_records = {})
+{
+    std::vector<FunctionalGroupRecord> records;
+    (void)FE::test::capturedOutput([&] {
+        records = recordAcceptedFunctionalGroups(
+            e.system(),
+            FunctionalGroupEndpoint{.stamp = {.step = 1u, .time = 1.25, .dt = 0.25},
+                                    .pre_maintenance_state_revision = 7u,
+                                    .state_revision = 8u,
+                                    .level = level,
+                                    .law = law},
+            stage_records, e.state, with_previous ? std::span<const Real>(e.previous) : std::span<const Real>{},
+            systems::DeclarationCoverageTexts{.count = "count", .content = "content", .coefficients = "coefficients",
+                                              .selected_count = "selected"});
+    });
+    return records;
+}
+
+// The endpoint-difference group's gate, through the orchestrator: with an attempt level, the attempt's law must be
+// sampled at that level's observed end (an endpoint-difference law of the level's step at an endpoint level whose
+// integrator observes its attempts at their end); without a level, the previous state alone decides.
+TEST(AcceptedInterfaceRecords, TheEndpointDifferenceGateFollowsTheAttemptsEnergyLaw)
+{
+    const auto law = timestepping::energyLawForStep(ts_test::schemeOptions(timestepping::SchemeKind::BackwardEuler),
+                                                    1, 0.25, 0.25);
+    const ts_test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 1.0, .end = 1.25, .dt = 0.25};
+    const auto endpoint_level = ts_test::issuedEndpointLevel(timestepping::SchemeKind::BackwardEuler, attempt);
+    const auto parameter_level = ts_test::issuedParameterLevel(0.5, attempt);
+    const timestepping::AttemptTimeLevel unresolved{};
+    auto off = law;
+    off.step = std::nextafter(off.step, 1.0);
+    struct Case {
+        const char* name;
+        const systems::OperatorStageMeasurementMetadata* level;
+        const timestepping::DiscreteEnergyLaw* law;
+        bool with_previous;
+        bool present;
+    };
+    const std::vector<Case> cases{
+        {"the law at its endpoint level", &endpoint_level, &law, true, true},
+        {"a level without a law", &endpoint_level, nullptr, true, false},
+        {"the law at a parameter level", &parameter_level, &law, true, false},
+        {"the law at the default level", &unresolved.level, &law, true, false},
+        {"the law one ulp off the step", &endpoint_level, &off, true, false},
+        {"no level with a previous state", nullptr, nullptr, true, true},
+        {"no level without a previous state", nullptr, nullptr, false, false},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        forEvaluatedSystems([&](EvaluatedSystem& e) {
+            const auto records = recordedAt(e, c.level, c.law, c.with_previous);
+            ASSERT_EQ(records.size(), 1u);
+            EXPECT_EQ(presentAt(records.front(), "previous_revision"), c.present);
+            EXPECT_EQ(presentAt(records.front(), "change"), c.present);
+            if (c.present) {
+                const auto before = declaredValues(e, e.previous, 1.0, 0.25, {"kinetic"});
+                const auto after = declaredValues(e, e.state, 1.25, 0.25, {"kinetic"});
+                const auto& values = records.front().values;
+                EXPECT_EQ(bitsOf(std::get<Real>(values[channelAt("before")])), bitsOf(before[0].value));
+                EXPECT_EQ(bitsOf(std::get<Real>(values[channelAt("after")])), bitsOf(after[0].value));
+                EXPECT_EQ(bitsOf(std::get<Real>(values[channelAt("change")])),
+                          bitsOf(after[0].value - before[0].value));
+                EXPECT_EQ(std::get<std::uint64_t>(values[channelAt("difference_count")]),
+                          std::get<std::uint64_t>(values[channelAt("count")]));
+            }
+        });
+    }
+}
+
+// The rates keep their bits under the attempt's law: a record under an endpoint-difference law at its endpoint level
+// and one with no level hold equal rows, bit for bit: the table row, the boundary rows and a stage block whose level
+// observes the attempt's end, its two rates (one of them -0.0) as supplied; so do the evaluation entry's records under
+// that law of the step, under the law one ulp off the step, under two laws without the endpoint-difference form (a
+// two-sample starting law and a law sampled inside the step) and under no law.
+TEST(AcceptedInterfaceRecords, RatesKeepTheirBitsUnderTheAttemptsEnergyLaw)
+{
+    const auto options = [](timestepping::SchemeKind scheme) { return ts_test::schemeOptions(scheme, 0.5); };
+    const auto law = timestepping::energyLawForStep(options(timestepping::SchemeKind::BackwardEuler), 1, 0.25, 0.25);
+    const ts_test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 1.0, .end = 1.25, .dt = 0.25};
+    const auto level = ts_test::issuedEndpointLevel(timestepping::SchemeKind::BackwardEuler, attempt);
+    const auto words = [](const FunctionalGroupRecord& record) {
+        auto all = realBits(record.values);
+        for (const auto& row : record.boundaries) {
+            const auto row_words = realBits(row.values);
+            all.insert(all.end(), row_words.begin(), row_words.end());
+        }
+        return all;
+    };
+    const auto stage_words = [](const AcceptedInterfaceStage& stage) {
+        auto all = realBits(stage.values);
+        for (const auto& row : stage.boundaries) {
+            const auto row_words = realBits(row.values);
+            all.insert(all.end(), row_words.begin(), row_words.end());
+        }
+        return all;
+    };
+    std::vector<std::vector<std::uint64_t>> recorded;
+    std::vector<std::vector<std::uint64_t>> staged;
+    std::vector<std::uint64_t> supplied;
+    for (const bool with_law : {true, false}) {
+        auto e = evaluatedSystem(ElementType::Quad4, quad_cut::quadSystem, /*staged=*/true);
+        FunctionalGroupRecord stage_record;
+        AcceptedInterfaceStage stage;
+        stage.stage_level = level;
+        stage.previous_state_revision = 11u;
+        stage.endpoint_state_revision = 7u;
+        stage.stage_state_revision = 13u;
+        stage.geometry_revision = functionalGroupLayouts(e.system()).at(0).geometry_revision;
+        stage.values = {real(0.5), real(0.1)};
+        stage.boundaries = {GroupBoundaryRow{
+            .marker = e.s.boundary_marker,
+            .values = {real(0.5), point(0.25, 0.0, 0.0), point(1.0, 0.0, 0.0), real(0.3), real(-0.0)}}};
+        stage_record.stages = {stage};
+        supplied = stage_words(stage);
+        const auto records = recordedAt(e, with_law ? &level : nullptr, with_law ? &law : nullptr, true,
+                                        std::span<const FunctionalGroupRecord>(&stage_record, 1u));
+        ASSERT_EQ(records.size(), 1u);
+        EXPECT_TRUE(presentAt(records.front(), "rate"));
+        EXPECT_TRUE(presentAt(records.front(), "previous_revision"));
+        recorded.push_back(words(records.front()));
+        ASSERT_EQ(records.front().stages.size(), 1u);
+        EXPECT_TRUE(timestepping::timeLevelObservesAttemptEnd(records.front().stages.front().stage_level));
+        staged.push_back(stage_words(records.front().stages.front()));
+    }
+    EXPECT_EQ(recorded[0], recorded[1]);
+    EXPECT_EQ(staged[0], staged[1]);
+    EXPECT_EQ(staged[0], supplied);
+
+    auto e = evaluatedSystem(ElementType::Triangle3, quad_cut::triangleSystem);
+    auto off = law;
+    off.step = std::nextafter(off.step, 1.0);
+    const auto starter = timestepping::energyLawForStep(options(timestepping::SchemeKind::BDF2), 0, 0.25, 0.25);
+    const auto alpha = timestepping::energyLawForStep(options(timestepping::SchemeKind::GeneralizedAlpha), 1, 0.25, 0.25);
+    const auto reference = words(evaluateFunctionalGroups(e.system(), e.state, 1.25, 0.25).front());
+    const std::array<const timestepping::DiscreteEnergyLaw*, 4> candidates{&law, &off, &starter, &alpha};
+    for (const auto* candidate : candidates) {
+        const auto records = evaluateFunctionalGroups(e.system(), e.state, 1.25, 0.25, candidate);
+        ASSERT_EQ(records.size(), 1u);
+        EXPECT_EQ(words(records.front()), reference) << candidate->name;
+    }
+}
+
+// The absolute masses: one line of the interface's quantities, the endpoint-difference group's two masses after
+// them, and one child line per boundary with that boundary's quantities.
+TEST(AcceptedInterfaceRecords, TheAbsoluteMassesPrintByQuantityAndBoundary)
+{
+    auto e = evaluatedSystem(ElementType::Quad4, quad_cut::quadSystem);
+    const auto lines = FE::test::capturedLogLines(FE::test::capturedOutput([&] {
+        (void)recordAcceptedFunctionalGroups(
+            e.system(),
+            FunctionalGroupEndpoint{.stamp = {.step = 1u, .time = 1.25, .dt = 0.25},
+                                    .pre_maintenance_state_revision = 7u,
+                                    .state_revision = 8u},
+            {}, e.state, e.previous,
+            systems::DeclarationCoverageTexts{.count = "count", .content = "content", .coefficients = "coefficients",
+                                              .selected_count = "selected"});
+    }));
+    std::vector<std::string> mass_lines;
+    for (const auto& line : lines) {
+        if (line.find("TestOwner: masses") != std::string::npos) {
+            mass_lines.push_back(line);
+        }
+    }
+    ASSERT_EQ(mass_lines.size(), 2u);
+    const std::string head = "[INFO] TestOwner: masses accepted_step=1 interface_marker=107 volume=";
+    EXPECT_EQ(mass_lines[0].rfind(head, 0), 0u) << mass_lines[0];
+    for (const char* key : {" area=", " rate=", " kinetic=", " kinetic_before=", " kinetic_loss="}) {
+        EXPECT_NE(mass_lines[0].find(key), std::string::npos) << key;
+    }
+    EXPECT_EQ(mass_lines[1].rfind("[INFO] TestOwner: masses diagnostic=test_mass_row accepted_step=1 boundary=13 "
+                                  "measure=",
+                                  0),
+              0u)
+        << mass_lines[1];
+}
+
+// The values a maintenance ledger reads: per record its interface, snapshot and cut-topology revisions and the
+// schema's interface channels read from the record's named values.
+TEST(AcceptedInterfaceRecords, TheMaintenanceValuesReadTheRecordsThroughTheSchema)
+{
+    auto e = evaluatedSystem(ElementType::Quad4, quad_cut::quadSystem);
+    MaintenanceLedgerSchema schema;
+    schema.record_source = RecordCatalogue{.subject = "test source",
+                                           .channels = {{.name = "volume"},
+                                                        {.name = "doubled",
+                                                         .identity = {.rule = Rule::LinearCombination,
+                                                                      .terms = {ChannelTerm{.scale = 2.0,
+                                                                                            .factors = {valueOf(
+                                                                                                "volume")}}}}}}};
+    schema.interface_channels =
+        RecordCatalogue{.subject = "test interface",
+                        .channels = {{.name = "doubled_volume",
+                                      .readout = systems::ChannelReadout{.record = "test source",
+                                                                         .channel = "doubled"}}}};
+    const auto records = evaluateFunctionalGroups(e.system(), e.state, 1.25, 0.25);
+    const auto values = interfaceChannelValuesOf(e.system(), records, schema);
+    ASSERT_EQ(values.size(), 1u);
+    EXPECT_EQ(values[0].interface_marker, 107);
+    EXPECT_EQ(values[0].snapshot_revision, e.s.revision());
+    EXPECT_EQ(values[0].cut_topology_revision,
+              snapshotOwnedRuleTopologyRevision(*e.s.snapshot, systems::activeCollectiveCommunicator(e.system())));
+    ASSERT_EQ(values[0].values.size(), 1u);
+    ASSERT_TRUE(values[0].values[0].has_value());
+    EXPECT_EQ(bitsOf(*values[0].values[0]),
+              bitsOf(Real{2.0} * std::get<Real>(records[0].values[channelAt("volume")])));
+    EXPECT_TRUE(interfaceChannelValuesOf(e.system(), {}, schema).empty());
 }
 
 } // namespace

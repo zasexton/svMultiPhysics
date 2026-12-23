@@ -22,7 +22,10 @@
  * keeps the accepted and rejected history:
  *
  *   residual = (E_after - E_before) + dt * sum(rates) - sum(external work)
- *              - sum(numerical work).
+ *              - sum(numerical work),
+ *
+ * where dt * sum(rates) is the duration times the step-mean rates under the
+ * attempt's energy law.
  *
  * It does not assemble any channel and does not establish a discrete energy
  * theorem.
@@ -956,10 +959,10 @@ struct EnergyBalanceEndpoint {
  *
  * Stored channels have a value at the preceding post-maintenance accepted
  * endpoint (before), at the physical endpoint before maintenance and at the
- * resulting post-maintenance endpoint (after).  Rates are endpoint rates;
- * works are step-integrated, positive when they add to the modeled stored
- * energy.  A declared identity channel is staged as NaN and evaluated by the
- * ledger.
+ * resulting post-maintenance endpoint (after).  Rates are step means under
+ * the attempt's energy law; works are step-integrated, positive when they add
+ * to the modeled stored energy.  A declared identity channel is staged as NaN
+ * and evaluated by the ledger.
  */
 struct EnergyBalanceValues {
     std::vector<double> stored_before{};

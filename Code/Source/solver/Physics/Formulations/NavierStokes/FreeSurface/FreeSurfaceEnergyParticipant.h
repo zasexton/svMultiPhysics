@@ -20,8 +20,6 @@
  *        the complete energy ledger with its accepted and rejected records.
  */
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/AcceptedFunctionalRecorder.h"
-
 #include "FE/Backends/Interfaces/GenericVector.h"
 #include "FE/Core/LogRecord.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
@@ -110,7 +108,7 @@ public:
   void requireNoResidualWorkStageAtStepStart() const;
 
   /// Counts the energy attempts of the step of @p h and holds the energy law
-  /// the run's integrator issues for the attempt @p h holds.
+  /// the run's integrator issues for the attempt @p h holds and its level.
   void beginAttempt(const svmp::FE::timestepping::TimeHistory& h);
 
   /// Records the initial functional baseline once, before the first solve.
@@ -189,6 +187,10 @@ public:
   /// The energy law the run's integrator issued for the current attempt, held
   /// from beginAttempt; absent unless energy_law_evaluated.
   std::optional<svmp::FE::timestepping::DiscreteEnergyLaw> attempt_energy_law{};
+  /// The level of the current attempt as the run's integrator issues it,
+  /// resolved from beginAttempt (resolveAttemptTimeLevel; the default level
+  /// unless Resolved); the publication records the accepted attempt at it.
+  std::optional<svmp::FE::timestepping::AttemptTimeLevel> attempt_time_level{};
   bool complete_free_surface_energy_connector_available{false};
   std::optional<FreeSurfaceResidualWorkStage>
       pending_free_surface_residual_work_stage;

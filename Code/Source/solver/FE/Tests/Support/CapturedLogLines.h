@@ -175,6 +175,24 @@ std::vector<std::string> capturedLogLinesAfterPrecisionChange(Emit&& emit, int p
 }
 
 /**
+ * @brief What @p emit prints to standard output, captured.  If @p emit
+ *        throws, the capture ends, the captured output is written back to
+ *        standard output and the exception propagates.
+ */
+template <class Emit>
+std::string capturedOutput(Emit&& emit)
+{
+    ::testing::internal::CaptureStdout();
+    try {
+        std::forward<Emit>(emit)();
+    } catch (...) {
+        std::cout << ::testing::internal::GetCapturedStdout() << std::flush;
+        throw;
+    }
+    return ::testing::internal::GetCapturedStdout();
+}
+
+/**
  * @brief Expects @p actual to equal @p expected line for line.
  *
  * On a difference it reports @p what, both line counts, the first differing

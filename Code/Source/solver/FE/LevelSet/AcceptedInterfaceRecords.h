@@ -88,10 +88,16 @@ class FESystem;
 struct DeclarationCoverageTexts;
 }
 
+namespace timestepping {
+struct DiscreteEnergyLaw;
+}
+
 namespace level_set {
 
 class ConservativePhaseGeometryTransaction;
 struct InterfaceStageData;
+struct InterfaceChannelValues;
+struct MaintenanceLedgerSchema;
 
 // ---------------------------------------------------------------------------
 // Declarations
@@ -183,6 +189,18 @@ struct GroupBoundaryRow {
     std::vector<RecordValue> values{};
 };
 
+/// The absolute mass of one declared functional that a record or a stage
+/// block evaluated: its name, its boundary when it is a per-boundary
+/// functional, its quantity and the mass.
+struct DeclaredFunctionalMass {
+    std::string name{};
+    std::optional<int> boundary{};
+    std::string quantity{};
+    Real absolute_mass{0.0};
+
+    bool operator==(const DeclaredFunctionalMass&) const = default;
+};
+
 /**
  * @brief One accepted stage of an interface: its provenance, a table row of
  *        its stage catalogue, its boundary rows (the boundaries evaluated at
@@ -192,7 +210,7 @@ struct GroupBoundaryRow {
 struct AcceptedInterfaceStage : systems::AcceptedStageProvenance {
     std::vector<RecordValue> values{};
     std::vector<GroupBoundaryRow> boundaries{};
-    std::vector<std::pair<std::string, Real>> declared_functional_masses{};
+    std::vector<DeclaredFunctionalMass> declared_functional_masses{};
 };
 
 /**
@@ -231,12 +249,239 @@ struct FunctionalGroupRecord {
 
 /// The accepted endpoint a group is recorded for: its accepted step, the
 /// state revisions before and after maintenance and any extension-map
-/// revision.
+/// revision, the time level of the accepted attempt and the energy law the
+/// integrator issued for it.
 struct FunctionalGroupEndpoint {
     systems::AcceptedGroupStamp stamp{};
     std::uint64_t pre_maintenance_state_revision{0};
     std::uint64_t state_revision{0};
     std::optional<std::uint64_t> extension_map_revision{};
+    /// The level of the accepted attempt.  Null only for a record of a state
+    /// that no attempt produced (the initial baseline) and for direct calls
+    /// that record outside a time loop; a participant passes the resolved
+    /// level of every accepted attempt, so null is never an opt-out of the
+    /// endpoint-difference group's gate (recordAcceptedFunctionalGroups).
+    const systems::OperatorStageMeasurementMetadata* level{nullptr};
+    /// The energy law the integrator issued for the accepted attempt, as the
+    /// participant holds it (timestepping::StepIntegrationSource::energyLaw at
+    /// the attempt's start); null when level is null, and when the
+    /// participant evaluates no energy law for the run.
+    const timestepping::DiscreteEnergyLaw* law{nullptr};
+};
+
+// ---------------------------------------------------------------------------
+// How the records of a group are evaluated (the owner's data)
+// ---------------------------------------------------------------------------
+
+/// The channels the value of a declared functional "<prefix><quantity>"
+/// fills: each named channel of a record that holds a value (an absent
+/// channel stays absent), or, for a per-boundary quantity, the named instance
+/// channel of the boundary's row.
+struct DeclaredQuantityChannels {
+    std::string quantity{};
+    std::vector<std::string> channels{};
+};
+
+/// A declared quantity a record requires: always (empty @p when_present), or
+/// when the record holds a value of the channel @p when_present.
+struct RequiredQuantity {
+    std::string quantity{};
+    std::string when_present{};
+};
+
+/// A per-boundary quantity a record requires on each of its boundaries that
+/// the interface meets (a contact domain of the snapshot), when the boundary
+/// rows hold its channel; only on a declared boundary when @p declared_only.
+struct RequiredBoundaryQuantity {
+    std::string quantity{};
+    bool declared_only{false};
+};
+
+/// The snapshot rules whose owned points a channel group counts
+/// (interfaces::ownedSnapshotRulePointCount).
+enum class GroupPointRule : std::uint8_t {
+    None,          ///< no point count
+    ActiveVolume,  ///< the volume rules of the declaration's active side
+    Interface,     ///< the interface rules
+};
+
+/// The texts of one channel group's attach, each thrown as
+/// std::runtime_error on every rank; "{}" takes the interface marker.
+struct ChannelGroupAttachTexts {
+    /// The state is empty on some rank, or its size differs across ranks.
+    std::string state_incomplete{};
+    /// Some rank has no cut integration context.
+    std::string context_missing{};
+    /// The snapshot of the record's revision is not stored on some rank ("{}").
+    std::string snapshot_storage{};
+    /// The group's structure failed on another rank ("{}").
+    std::string evaluation_failed{};
+};
+
+/**
+ * @brief One optional channel group of a group's records.
+ *
+ * Present in the record of every declaration whose switch named
+ * @p switch_name (RecordCatalogue::switch_names) is set, when the record is
+ * evaluated with a state: @p channels of the
+ * table row and @p boundary_channels of each boundary row become present as
+ * +0.0, and @p point_count holds the snapshot's owned point count of
+ * @p point_rule summed over the ranks.  @p derives run when the record holds
+ * the group, after the record's declared quantities are written.
+ */
+struct RecordChannelGroup {
+    std::string switch_name{};
+    std::vector<std::string> channels{};
+    std::vector<std::string> boundary_channels{};
+    std::string point_count{};
+    GroupPointRule point_rule{GroupPointRule::None};
+    std::vector<systems::ChannelDeclaration> derives{};
+    ChannelGroupAttachTexts texts{};
+};
+
+/// The texts of the endpoint-difference group's attach, each thrown as
+/// std::runtime_error on every rank; "{}" takes the interface marker.
+struct EndpointDifferenceTexts {
+    /// The previous state is given on some ranks only.
+    std::string previous_presence_differs{};
+    /// A state is empty, or the two states' sizes differ, on some rank.
+    std::string state_incomplete{};
+    std::string context_missing{};
+    /// The field revisions of the previous and the endpoint state
+    /// (systems::collectiveFieldRevision).
+    systems::FieldRevisionTexts previous_revision{};
+    systems::FieldRevisionTexts endpoint_revision{};
+    std::string snapshot_storage{};
+    std::string evaluation_failed{};
+    /// Its point count differs from its channel group's ("{}").
+    std::string point_count_differs{};
+};
+
+/**
+ * @brief The group of a record evaluated on the previous and the endpoint
+ *        state of an accepted step (the endpoint-difference group).
+ *
+ * Present, when the record is evaluated with a previous state that its gate
+ * admits (recordAcceptedFunctionalGroups), in the record of every declaration
+ * whose switch of channel group @p group is set: @p channels
+ * become present as +0.0, @p previous_revision and @p endpoint_revision hold
+ * the field revisions of the declared slot @p field_slot on the two states,
+ * and @p point_count the owned point count of the active side's volume rules,
+ * which must equal the group's.  The declared quantity @p quantity is then
+ * evaluated on the previous state (@p previous_value; its absolute mass under
+ * "<prefix><previous_mass>") and on the difference of the two states
+ * (@p difference_value, "<prefix><difference_mass>"), and @p derives run.
+ */
+struct EndpointDifferenceGroup {
+    std::size_t group{0};
+    std::string field_slot{};
+    std::string previous_revision{};
+    std::string endpoint_revision{};
+    std::string point_count{};
+    std::vector<std::string> channels{};
+    std::string quantity{};
+    std::string previous_value{};
+    std::string difference_value{};
+    std::string previous_mass{};
+    std::string difference_mass{};
+    std::vector<systems::ChannelDeclaration> derives{};
+    EndpointDifferenceTexts texts{};
+};
+
+/// The reasons an accepted group's endpoint-difference groups cannot bind to
+/// the latest accepted group (endpointWorkBindingFailure).
+struct EndpointWorkBindingTexts {
+    /// A zero-duration record whose previous and endpoint revisions differ.
+    std::string zero_duration_revisions_differ{};
+    /// No group was accepted before.
+    std::string no_previous_group{};
+    /// The history holds fewer records than declarations.
+    std::string incomplete_history{};
+    /// The latest group is not aligned with the declarations.
+    std::string latest_group_misaligned{};
+    /// The latest group's record has no endpoint-difference group.
+    std::string previous_without_group{};
+    /// The previous revision differs from the latest group's endpoint revision.
+    std::string previous_revision_differs{};
+};
+
+/**
+ * @brief The texts of the evaluation and recording of a group's records, in
+ *        the order of their checks; "{}" takes, in order, the values the
+ *        comment names.
+ *
+ * Each collective refusal is thrown as std::runtime_error on every rank, a
+ * local one as std::invalid_argument.
+ */
+struct FunctionalGroupEvaluationTexts {
+    // ---- the layouts (functionalGroupLayouts) ----
+    std::string declarations_differ{};
+    std::string context_missing{};
+    std::string declaration_content_differs{};
+    std::string declaration_words_differ{};
+    /// The agreed snapshot of each interface (agreedInterfaceSnapshot).
+    InterfaceSnapshotAgreementTexts snapshot{};
+    /// The snapshot's revision is incomplete (local).
+    std::string snapshot_incomplete{};
+    /// The boundary markers of a record (interfaces::activeSideBoundaryMarkers).
+    interfaces::SnapshotMarkerTexts boundary_markers{};
+    /// {} the interface marker.
+    std::string boundary_count_differs{};
+    std::string boundary_order_differs{};
+    std::string boundary_declared_differs{};
+    std::string boundary_coefficients_differ{};
+    // ---- the declared quantities of a record ----
+    /// {} the interface marker, {} the functional's name.
+    std::string quantity_missing{};
+    /// {} the interface marker, {} the group's prefix, {} the boundary, {} the quantity.
+    std::string boundary_quantity_missing{};
+    /// {} the interface marker.
+    std::string forms_differ{};
+    // ---- the accepted group (recordAcceptedFunctionalGroups) ----
+    std::string pre_maintenance_revision{};
+    std::string state_revision{};
+    std::string stage_coverage_differs{};
+    std::string stage_markers{};
+    std::string record_context_missing{};
+    std::string record_snapshot_missing{};
+    /// {} the interface marker.
+    std::string stage_coverage_mismatch{};
+    std::string undeclared_stage{};
+    std::string latest_group{};
+    std::string latest_provenance{};
+    // ---- the values a maintenance ledger reads (interfaceChannelValuesOf) ----
+    std::string maintenance_order_differs{};
+    std::string maintenance_snapshot_missing{};
+};
+
+/**
+ * @brief How the records of a functional group family are evaluated: the
+ *        channel groups (in attach order) and the endpoint-difference group,
+ *        the channels each declared quantity fills, the per-boundary
+ *        quantities in their evaluation passes, the quantities a record
+ *        requires, the quantity suffixes evaluated at a stage instead, the
+ *        derive rows of the totals, the texts and the two record layouts.
+ *
+ * The mass layout prints one accepted record's absolute masses
+ * (accepted_step, interface_marker, the name list "quantities" with
+ * "mass.<quantity>", and one row of the child group "boundaries" per boundary
+ * with "boundary" and the same names); the binding layout prints an
+ * endpoint-difference binding that some rank could not establish
+ * (accepted_step, "reason" absent when this rank has none), by the root.
+ */
+struct FunctionalGroupEvaluation {
+    std::vector<RecordChannelGroup> channel_groups{};
+    EndpointDifferenceGroup endpoint_difference{};
+    std::vector<DeclaredQuantityChannels> quantities{};
+    std::vector<std::vector<DeclaredQuantityChannels>> boundary_passes{};
+    std::vector<RequiredQuantity> required_quantities{};
+    std::vector<RequiredBoundaryQuantity> required_boundary_quantities{};
+    std::vector<std::string> stage_quantity_suffixes{};
+    std::vector<systems::ChannelDeclaration> derives{};
+    FunctionalGroupEvaluationTexts texts{};
+    EndpointWorkBindingTexts binding{};
+    RecordLayout mass_layout{};
+    RecordLayout binding_layout{};
 };
 
 // ---------------------------------------------------------------------------
@@ -404,6 +649,8 @@ struct FunctionalGroupTexts {
     /// The contact-cell constraints taken from them
     /// (captureAcceptedStageBoundaryConstraints).
     StageBoundaryConstraintData stage_constraints{};
+    // ---- the evaluation of the records ----
+    FunctionalGroupEvaluation evaluation{};
 };
 
 /// The texts of the residual-work and external-work declarations; "{}" in
@@ -933,6 +1180,142 @@ struct FunctionalGroupCoverage {
 [[nodiscard]] std::vector<interfaces::CentroidSecantKinematics> functionalGroupCentroidSecants(
     const FunctionalGroupRecord& previous, std::uint64_t accepted_step, const AcceptedInterfaceStage& current,
     const FunctionalGroupDeclaration& declaration, const CentroidSecantChannels& channels);
+
+// ---------------------------------------------------------------------------
+// The evaluation and recording of a group's records
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief The records of every declared group of @p system's current
+ *        geometry, without values (collective over the system's active
+ *        communicator).
+ *
+ * The declarations' count agreed, a cut integration context on every rank,
+ * then per declaration in declaration order: its content key and its words
+ * (functionalGroupDeclarationWords) agreed; the
+ * agreed snapshot of its interface (agreedInterfaceSnapshot; every snapshot's
+ * currency is this rank's own assertion); whether rules were pruned on any
+ * rank; the boundaries of the record: its declared boundaries and every
+ * boundary the snapshot's domains or its retained, rank-owned rules of the
+ * active side touch (interfaces::activeSideBoundaryMarkers), with their count,
+ * order, declared presence and declared coefficients (their words) agreed.
+ * Each record holds a copy of its declaration, the snapshot's geometry
+ * revision, +0.0 in every channel the catalogue declares Always and the
+ * absent value in every other.  The texts are the owner's
+ * (FunctionalGroupTexts::evaluation.texts); a rank without declarations has
+ * no owner's data and refuses a count that differs with a text of its own.
+ */
+[[nodiscard]] std::vector<FunctionalGroupRecord> functionalGroupLayouts(const systems::FESystem& system);
+
+/**
+ * @brief The records of every declared group at @p state, evaluated without
+ *        recording them (collective).
+ *
+ * The layouts; with a nonempty @p state each channel group attached; then the
+ * declared quantities of each record evaluated at (@p time, @p dt) on the
+ * record's snapshot (a form that reads a field only with a nonempty state),
+ * their channels filled, and the derive rows run.  @p law is the energy law
+ * of the attempt whose end state, or a maintenance edit of it, @p state is;
+ * null for a state that no attempt produced.  When it has the
+ * endpoint-difference form and its step is @p dt, each channel declared a
+ * step mean holds its step mean under it.
+ */
+[[nodiscard]] std::vector<FunctionalGroupRecord> evaluateFunctionalGroups(
+    const systems::FESystem& system,
+    std::span<const Real> state,
+    Real time,
+    Real dt,
+    const timestepping::DiscreteEnergyLaw* law = nullptr);
+
+/**
+ * @brief Evaluates every declared group on its interface's authoritative
+ *        snapshot at the accepted endpoint and records the group
+ *        (FunctionalGroupHistory::record); prints each record's absolute
+ *        masses (collective).
+ *
+ * Coverage (requireFunctionalGroupCoverage with @p coverage_texts), the two
+ * state revisions and the stage records' coverage and markers agreed, the
+ * layouts, each channel group attached with @p endpoint_state, the
+ * endpoint-difference group attached when @p previous_state is given and the
+ * gate admits it: the endpoint carries a level and a law with
+ * timestepping::energyLawSampledAtObservedEnd, or it carries no level (the
+ * previous state alone decides).  The declared quantities, the step means
+ * when the endpoint's law is evaluated there, the derive rows, the binding of
+ * the endpoint-difference groups to the latest accepted group
+ * (endpointWorkBindingFailure; *@p endpoint_work_bound, and the binding
+ * record when some rank cannot bind), each record's cut-topology revision and
+ * its stage blocks (the stage-only record of its interface, whose own block's
+ * step means are formed when the record's law is evaluated and the block's
+ * level observes its attempt's end), the latest group checked and the
+ * centroid secants of a new step derived.
+ *
+ * @return the records, in declaration order
+ */
+std::vector<FunctionalGroupRecord> recordAcceptedFunctionalGroups(
+    systems::FESystem& system,
+    const FunctionalGroupEndpoint& endpoint,
+    std::span<const FunctionalGroupRecord> stage_records,
+    std::span<const Real> endpoint_state,
+    std::span<const Real> previous_state,
+    const systems::DeclarationCoverageTexts& coverage_texts,
+    bool* endpoint_work_bound = nullptr);
+
+/**
+ * @brief Records the group of the initial state @p state (a step length of
+ *        zero), with the stage blocks of that state at the level of a state
+ *        that no attempt produced (timestepping::endpointTimeLevel(time)); the
+ *        endpoint-difference group with @p state as its previous state when
+ *        @p endpoint_work_baseline (collective).
+ */
+void recordInitialFunctionalGroups(systems::FESystem& system,
+                                   std::uint64_t step,
+                                   Real time,
+                                   std::span<const Real> state,
+                                   bool endpoint_work_baseline,
+                                   std::optional<std::uint64_t> extension_map_revision,
+                                   const systems::DeclarationCoverageTexts& coverage_texts);
+
+/**
+ * @brief The reason this rank cannot bind the endpoint-difference groups of
+ *        @p accepted_records to the latest accepted group of @p history, or
+ *        empty when it binds or no record carries the group (not collective).
+ *
+ * For each record with the group (a value of @p group.previous_revision): with
+ * a zero step length its previous and endpoint revisions are equal.
+ * Otherwise a step after the latest accepted one needs a history of at least
+ * one record per declaration, whose last records share one step and time and
+ * hold the declarations in order (content keys), and the record's row among
+ * them carries the group with an endpoint revision equal to the record's
+ * previous revision.  A step that is not after the latest accepted one has no
+ * reason; when several records fail, the last one names it.  Requires
+ * accepted_records.size() == declarations.size().
+ */
+[[nodiscard]] std::string endpointWorkBindingFailure(std::uint64_t accepted_step,
+                                                     Real dt,
+                                                     std::span<const FunctionalGroupRecord> accepted_records,
+                                                     std::span<const FunctionalGroupRecord> history,
+                                                     std::span<const FunctionalGroupDeclaration> declarations,
+                                                     const EndpointDifferenceGroup& group,
+                                                     const EndpointWorkBindingTexts& texts);
+
+/// The named values of the binding record (FunctionalGroupEvaluation::binding_layout): accepted_step, and reason
+/// (absent when @p failure is empty).
+[[nodiscard]] RecordValues endpointWorkBindingValues(std::uint64_t accepted_step, const std::string& failure);
+
+/**
+ * @brief The values a maintenance ledger reads of @p records, one per
+ *        record, sorted by interface marker (collective).
+ *
+ * Per record in order: its interface marker agreed, its snapshot found on
+ * every rank, the snapshot's cut-topology revision
+ * (snapshotOwnedRuleTopologyRevision), and its values: the record's named
+ * values (functionalGroupRecordValues) with @p schema's record-source derive
+ * rows, read into the interface channels (systems::readChannels).
+ */
+[[nodiscard]] std::vector<InterfaceChannelValues> interfaceChannelValuesOf(
+    const systems::FESystem& system,
+    std::span<const FunctionalGroupRecord> records,
+    const MaintenanceLedgerSchema& schema);
 
 } // namespace level_set
 } // namespace FE

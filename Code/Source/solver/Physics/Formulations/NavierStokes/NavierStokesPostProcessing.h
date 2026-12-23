@@ -253,8 +253,8 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                 {.name = "young_wall_energy"},
                 {.name = "volume_constraint_potential"},
                 {.name = "total_potential"},
-                {.name = "endpoint_liquid_volume_power", .presence = kOptional},
-                {.name = "endpoint_liquid_gas_area_power", .presence = kOptional},
+                {.name = "endpoint_liquid_volume_power", .presence = kOptional, .step_mean = true},
+                {.name = "endpoint_liquid_gas_area_power", .presence = kOptional, .step_mean = true},
                 {.name = "endpoint_wetted_wall_area_power", .presence = kOptional},
                 {.name = "endpoint_liquid_gas_surface_energy_power", .presence = kOptional},
                 {.name = "endpoint_young_wall_energy_power", .presence = kOptional},
@@ -264,15 +264,16 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                 {.name = "active_volume_liquid_measure", .nonnegative = true, .presence = kOptional},
                 {.name = "kinetic_energy", .nonnegative = true, .presence = kOptional},
                 {.name = "gravitational_energy", .presence = kOptional},
-                {.name = "gravitational_potential_power", .presence = kOptional},
+                {.name = "gravitational_potential_power", .presence = kOptional, .step_mean = true},
                 {.name = "active_volume_total_energy", .presence = kOptional},
                 {.name = "active_volume_dissipation_qpoints", .presence = kOptional},
                 {.name = "active_volume_dissipation_liquid_measure", .nonnegative = true, .presence = kOptional},
-                {.name = "bulk_viscous_dissipation_rate", .nonnegative = true, .presence = kOptional},
+                {.name = "bulk_viscous_dissipation_rate", .nonnegative = true, .presence = kOptional,
+                 .step_mean = true},
                 {.name = "exterior_pressure_surface_qpoints", .presence = kOptional},
                 {.name = "exterior_pressure_surface_area", .nonnegative = true, .presence = kOptional},
-                {.name = "exterior_pressure_outward_liquid_flux_rate", .presence = kOptional},
-                {.name = "exterior_pressure_power", .presence = kOptional},
+                {.name = "exterior_pressure_outward_liquid_flux_rate", .presence = kOptional, .step_mean = true},
+                {.name = "exterior_pressure_power", .presence = kOptional, .step_mean = true},
                 {.name = "backward_euler_previous_velocity_revision", .positive = true, .presence = kOptional},
                 {.name = "backward_euler_endpoint_velocity_revision", .positive = true, .presence = kOptional},
                 {.name = "endpoint_difference_qpoints", .presence = kOptional},
@@ -288,8 +289,8 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                 {.name = "{}wall_wetted_area", .nonnegative = true},
                 {.name = "{}wall_contact_measure", .nonnegative = true},
                 {.name = "{}wall_young_energy"},
-                {.name = "{}wall_wetted_area_power", .presence = kOptional},
-                {.name = "{}wall_young_energy_power", .presence = kOptional},
+                {.name = "{}wall_wetted_area_power", .presence = kOptional, .step_mean = true},
+                {.name = "{}wall_young_energy_power", .presence = kOptional, .step_mean = true},
             },
             // The rows of the ordered steps S2-S14 (S1 has none), in step order; check_steps gives each step's count.
             .checks = {
@@ -728,8 +729,8 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                 // The stage's table row.
                 {.name = "contact_stage_measure", .nonnegative = true},
                 {.name = "contact_stage_wetted_wall_measure", .nonnegative = true},
-                {.name = "contact_stage_line_friction_dissipation", .nonnegative = true},
-                {.name = "contact_stage_wall_slip_dissipation", .nonnegative = true},
+                {.name = "contact_stage_line_friction_dissipation", .nonnegative = true, .step_mean = true},
+                {.name = "contact_stage_wall_slip_dissipation", .nonnegative = true, .step_mean = true},
                 {.name = "contact_stage_total_dissipation", .nonnegative = true},
                 // A contact wall's instance row: counts, integrals, then means.
                 {.name = "{}contact_qpoints"},
@@ -2619,7 +2620,7 @@ inline constexpr const char* kMaintenanceLedgerValuesInvalid =
 /// The channels in derive order (each coupling work after its energy change), finite when present and the
 /// dissipation nonnegative: the energy changes since the preceding accepted group, the coupling works (the change
 /// minus dt times the potential power: the duration times the step-mean rate), the dissipation and the exterior work
-/// (dt times the power).  FE::level_set::maintenanceStepEndpointChannels derives them through the schema.
+/// (dt times the step-mean power).  FE::level_set::maintenanceStepEndpointChannels derives them through the schema.
 [[nodiscard]] inline std::span<const FE::systems::ChannelDeclaration> maintenancePhysicalEndpointChannels()
 {
     using Rule = FE::systems::ChannelIdentity::Rule;

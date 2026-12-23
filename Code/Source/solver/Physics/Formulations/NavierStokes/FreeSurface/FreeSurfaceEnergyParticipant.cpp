@@ -550,6 +550,9 @@ void EnergyParticipant::beginAttempt(
   } else {
     attempt_energy_law.reset();
   }
+  attempt_time_level = svmp::FE::timestepping::resolveAttemptTimeLevel(
+      transient_scheme.stage_capabilities, transient_scheme.stage_record_name, sim.fe_system->temporalOrder(), h,
+      static_cast<int>(free_surface_energy_attempt), nullptr);
 }
 
 void EnergyParticipant::recordInitialBaseline(
@@ -563,14 +566,15 @@ void EnergyParticipant::recordInitialBaseline(
     const auto initial_solution =
         captureFeOrderedVectorCollectively(
             h.u(), active_comm);
-    recordInitialAcceptedFunctionalBaseline(
-        sim,
+    svmp::FE::level_set::recordInitialFunctionalGroups(
+        *sim.fe_system,
         static_cast<std::uint64_t>(h.stepIndex()),
         static_cast<svmp::FE::Real>(h.time()),
         std::span<const svmp::FE::Real>(
             initial_solution.data(), initial_solution.size()),
         energy_law_evaluated,
-        current_velocity_extension_revision());
+        current_velocity_extension_revision(),
+        functionalGroupCoverageTexts);
     initial_free_surface_functional_baseline_recorded = true;
   }
 }
@@ -984,14 +988,21 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
                     .boolean("complete_energy_record_connected", false));
     }
     bool backward_euler_kinetic_work_bound = true;
+    // The accepted attempt's level, and its energy law where the participant holds one: the level must be resolved
+    // where the endpoint-difference gate reads it, beside a held law.
+    FE_ASSERT(!attempt_energy_law ||
+              (attempt_time_level.has_value() &&
+               attempt_time_level->status == svmp::FE::timestepping::AttemptTimeLevelStatus::Resolved));
     const auto accepted_functional_states =
-        recordAcceptedFunctionals(
-            sim,
-            static_cast<std::uint64_t>(h.stepIndex()),
-            h.time(),
-            h.dt(),
-            pending_pre_maintenance_endpoint_state_revision,
-            accepted_state_revision,
+        svmp::FE::level_set::recordAcceptedFunctionalGroups(
+            *sim.fe_system,
+            svmp::FE::level_set::FunctionalGroupEndpoint{
+                .stamp = {.step = static_cast<std::uint64_t>(h.stepIndex()), .time = h.time(), .dt = h.dt()},
+                .pre_maintenance_state_revision = pending_pre_maintenance_endpoint_state_revision,
+                .state_revision = accepted_state_revision,
+                .extension_map_revision = accepted_functional_extension_map_revision,
+                .level = attempt_time_level.has_value() ? &attempt_time_level->level : nullptr,
+                .law = attempt_energy_law ? &*attempt_energy_law : nullptr},
             svmp::FE::level_set::functionalGroupHistory(*sim.fe_system)
                 .pendingStages(),
             std::span<const svmp::FE::Real>(
@@ -1000,7 +1011,7 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
             std::span<const svmp::FE::Real>(
                 backward_euler_previous_solution.data(),
                 backward_euler_previous_solution.size()),
-            accepted_functional_extension_map_revision,
+            functionalGroupCoverageTexts,
             &backward_euler_kinetic_work_bound);
     if (!backward_euler_kinetic_work_bound) {
       // The complete energy ledger cannot telescope across an unbound

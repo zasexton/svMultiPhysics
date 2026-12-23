@@ -7,23 +7,33 @@
 
 #include "LevelSet/AcceptedInterfaceRecords.h"
 
+#include "Analysis/DiscreteEnergyIdentity.h"
 #include "Assembly/CutIntegrationContext.h"
+#include "Core/FEConfig.h"
 #include "Core/FEException.h"
 #include "Forms/FormExpr.h"
 #include "Interfaces/LevelSetInterfaceDomain.h"
 #include "LevelSet/LevelSetConservativePhaseWorkflow.h"
+#include "LevelSet/LevelSetCutTopology.h"
 #include "LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
+#include "LevelSet/Maintenance/MaintenanceSubstageLedger.h"
+#include "PostProcessing/DerivedResultRegistry.h"
 #include "Spaces/FunctionSpace.h"
 #include "Systems/FESystem.h"
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Systems/FunctionalForms.h"
 #include "Systems/SnapshotFieldAccess.h"
 #include "Systems/SystemCollectives.h"
+#include "TimeStepping/DiscreteEnergyLaw.h"
 #include "TimeStepping/StepIntegration.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <exception>
+#include <initializer_list>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -1551,7 +1561,10 @@ void evaluateStageBoundaryFunctionals(const systems::FESystem& system, const Fun
                 table.set(RecordValues::instanceText(functional->second, names[i]), values[k].value);
             }
         }
-        stage.declared_functional_masses.emplace_back(declared[k].name, values[k].absolute_mass);
+        stage.declared_functional_masses.push_back(DeclaredFunctionalMass{.name = declared[k].name,
+                                                                          .boundary = declared[k].boundary,
+                                                                          .quantity = declared[k].quantity,
+                                                                          .absolute_mass = values[k].absolute_mass});
     }
     systems::deriveChannels(data.totals, table);
     const auto& stage_catalogue = stageCatalogueOf(declaration);
@@ -1916,6 +1929,1031 @@ FunctionalGroupHistory functionalGroupHistory(systems::FESystem& system)
 ConstFunctionalGroupHistory functionalGroupHistory(const systems::FESystem& system) noexcept
 {
     return ConstFunctionalGroupHistory(system);
+}
+
+// ---------------------------------------------------------------------------
+// The evaluation and recording of a group's records
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using systems::collectiveMaxDouble;
+using systems::collectiveMinDouble;
+using systems::collectiveMinMaxUint64;
+using systems::collectiveSumSize;
+
+/// The owner's data of the functional groups of @p system: set by the first declaration.  A system that evaluates
+/// a group has one; its absence is a defect of the caller (std::logic_error).
+const FunctionalGroupTexts& ownerData(const systems::FESystem& system)
+{
+    const auto* store = system.findAttachment<FunctionalGroupStore>();
+    if (store == nullptr || !store->texts.has_value()) {
+        throw std::logic_error("The functional groups of a system without declarations have no owner's data.");
+    }
+    return *store->texts;
+}
+
+/// Whether the switch named @p name (RecordCatalogue::switch_names) is set in @p declaration.  A name its catalogue
+/// does not declare is a defect of the owner's data.
+bool switchSet(const FunctionalGroupDeclaration& declaration, std::string_view name)
+{
+    const auto& names = catalogueOf(declaration).switch_names;
+    const auto found = std::find(names.begin(), names.end(), name);
+    if (found == names.end()) {
+        throw std::logic_error("The evaluation data of a functional group names the switch '" + std::string(name) +
+                               "', which its catalogue does not declare.");
+    }
+    return ((declaration.switches >> static_cast<std::size_t>(found - names.begin())) & 1u) != 0u;
+}
+
+/// @p pattern with each "{}" in turn taking the next of @p values.
+std::string filled(std::string_view pattern, std::initializer_list<std::string_view> values)
+{
+    std::string text(pattern);
+    for (const auto value : values) {
+        text = RecordValues::instanceText(text, value);
+    }
+    return text;
+}
+
+std::string markerText(int marker)
+{
+    return std::to_string(marker);
+}
+
+/// Whether @p text is not empty and holds letters, digits and '_' only.
+bool wordText(std::string_view text) noexcept
+{
+    return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+    });
+}
+
+/// The position in one row form of @p catalogue of the channel named @p name (as the catalogue spells it, "{}"
+/// included for an instance channel).  A name the catalogue does not declare is a defect of the owner's data.
+std::size_t rowPosition(const RecordCatalogue& catalogue, std::string_view name, bool instance_row)
+{
+    const auto channels = systems::catalogueRowChannels(catalogue, instance_row);
+    for (std::size_t i = 0; i < channels.size(); ++i) {
+        if (catalogue.channels[channels[i]].name == name) {
+            return i;
+        }
+    }
+    throw std::logic_error("The evaluation data of a functional group names the channel '" + std::string(name) +
+                           "', which its catalogue does not declare in that row.");
+}
+
+bool present(const RecordValue& value) noexcept
+{
+    return !std::holds_alternative<std::monostate>(value);
+}
+
+/// Whether @p record holds a value of its table channel @p name.
+bool holdsChannel(const FunctionalGroupRecord& record, std::string_view name)
+{
+    const auto position = rowPosition(catalogueOf(record.declaration), name, false);
+    return position < record.values.size() && present(record.values[position]);
+}
+
+/// Whether the boundary rows of @p record hold a value of the instance channel @p name (its first row decides: a
+/// group's channels are present on every row or on none).
+bool boundaryRowsHold(const FunctionalGroupRecord& record, std::string_view name)
+{
+    if (record.boundaries.empty()) {
+        return false;
+    }
+    const auto position = rowPosition(catalogueOf(record.declaration), name, true);
+    const auto& row = record.boundaries.front().values;
+    return position < row.size() && present(row[position]);
+}
+
+void setChannel(FunctionalGroupRecord& record, std::string_view name, RecordValue value)
+{
+    const auto position = rowPosition(catalogueOf(record.declaration), name, false);
+    record.values.at(position) = std::move(value);
+}
+
+/// +0.0 for a channel the catalogue declares Always (a real, or a real array of its components), the absent value
+/// otherwise.
+RecordValue layoutValue(const systems::ChannelDeclaration& channel)
+{
+    if (channel.presence != systems::ChannelPresence::Always) {
+        return RecordValue{};
+    }
+    if (channel.components == 1u) {
+        return RecordValue(std::in_place_type<Real>, Real{0.0});
+    }
+    return RecordValue(std::in_place_type<std::vector<Real>>, channel.components, Real{0.0});
+}
+
+std::vector<RecordValue> layoutRow(const RecordCatalogue& catalogue, bool instance_row)
+{
+    std::vector<RecordValue> row;
+    for (const auto position : systems::catalogueRowChannels(catalogue, instance_row)) {
+        row.push_back(layoutValue(catalogue.channels[position]));
+    }
+    return row;
+}
+
+std::vector<FunctionalGroupRecord> layoutsOf(const systems::FESystem& system, const FunctionalGroupEvaluationTexts& texts)
+{
+    const auto declarations = functionalGroupHistory(system).declarations();
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    const auto count = static_cast<Real>(declarations.size());
+    systems::requireCoefficientWordConsensus(std::span<const Real>(&count, 1u), comm, texts.declarations_differ);
+    if (declarations.empty()) {
+        return {};
+    }
+    const auto* context = system.cutIntegrationContext();
+    if (collectiveMinDouble(context != nullptr ? 1.0 : 0.0, comm) != 1.0) {
+        throw std::runtime_error(texts.context_missing);
+    }
+    std::vector<FunctionalGroupRecord> records;
+    records.reserve(declarations.size());
+    for (const auto& declaration : declarations) {
+        const auto& catalogue = catalogueOf(declaration);
+        const int marker = declaration.interface.interface_marker;
+        const auto key = functionalGroupContentKey(declaration);
+        systems::requireWordConsensus(std::span<const std::uint64_t>(&key, 1u), comm,
+                                      texts.declaration_content_differs);
+        systems::requireWordConsensus(functionalGroupDeclarationWords(declaration), comm,
+                                      texts.declaration_words_differ);
+        // The agreed snapshot of the interface (presence, revision, storage); the currency of every snapshot is this
+        // rank's own assertion.
+        const auto& snapshot = agreedInterfaceSnapshot(*context, system.meshAccess(), marker, comm, texts.snapshot);
+        context->assertAllLevelSetGeometrySnapshotsCurrent(system.meshAccess());
+        const bool pruned = collectiveMaxDouble(snapshot.ledger().pruned_rule_count != 0u ? 1.0 : 0.0, comm) == 1.0;
+        if (!snapshot.revision().complete()) {
+            throw std::invalid_argument(texts.snapshot_incomplete);
+        }
+        std::vector<int> declared;
+        declared.reserve(declaration.boundaries.size());
+        for (const auto& boundary : declaration.boundaries) {
+            declared.push_back(boundary.marker);
+        }
+        const auto markers = interfaces::activeSideBoundaryMarkers(snapshot, declaration.active_side, declared,
+                                                                   texts.boundary_markers);
+        const auto boundary_count = static_cast<Real>(markers.size());
+        systems::requireCoefficientWordConsensus(std::span<const Real>(&boundary_count, 1u), comm,
+                                                 filled(texts.boundary_count_differs, {markerText(marker)}));
+        for (const int boundary_marker : markers) {
+            const auto value = static_cast<Real>(boundary_marker);
+            systems::requireCoefficientWordConsensus(std::span<const Real>(&value, 1u), comm,
+                                                     filled(texts.boundary_order_differs, {markerText(marker)}));
+            const GroupBoundaryDeclaration* boundary = declaredBoundary(declaration, boundary_marker);
+            const Real declared_here = boundary != nullptr ? Real{1.0} : Real{0.0};
+            systems::requireCoefficientWordConsensus(std::span<const Real>(&declared_here, 1u), comm,
+                                                     filled(texts.boundary_declared_differs, {markerText(marker)}));
+            if (boundary != nullptr) {
+                CanonicalWords coefficients;
+                appendCoefficientWords(coefficients, boundary->coefficients);
+                systems::requireWordConsensus(coefficients, comm,
+                                              filled(texts.boundary_coefficients_differ, {markerText(marker)}));
+            }
+        }
+        FunctionalGroupRecord record;
+        record.declaration = declaration;
+        record.geometry_revision = snapshot.revision();
+        record.geometry_pruning_occurred = pruned;
+        record.values = layoutRow(catalogue, false);
+        for (const int boundary_marker : markers) {
+            record.boundaries.push_back(
+                GroupBoundaryRow{.marker = boundary_marker, .values = layoutRow(catalogue, true)});
+        }
+        records.push_back(std::move(record));
+    }
+    return records;
+}
+
+/// The one attach of an optional channel group (RecordChannelGroup) to the @p records of @p declarations
+/// (collective).
+void attachChannelGroup(const systems::FESystem& system, const RecordChannelGroup& group,
+                        std::span<const Real> state, std::span<FunctionalGroupRecord> records,
+                        std::span<const FunctionalGroupDeclaration> declarations)
+{
+    const auto holds = [&](const FunctionalGroupDeclaration& declaration) {
+        return switchSet(declaration, group.switch_name);
+    };
+    if (std::none_of(declarations.begin(), declarations.end(), holds)) {
+        return;
+    }
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    const double local_coverage = records.size() == declarations.size() && !state.empty() ? 1.0 : 0.0;
+    const auto size = static_cast<double>(state.size());
+    if (collectiveMinDouble(local_coverage, comm) != 1.0 ||
+        collectiveMinDouble(size, comm) != collectiveMaxDouble(size, comm)) {
+        throw std::runtime_error(group.texts.state_incomplete);
+    }
+    const auto* context = system.cutIntegrationContext();
+    if (collectiveMinDouble(context != nullptr ? 1.0 : 0.0, comm) != 1.0) {
+        throw std::runtime_error(group.texts.context_missing);
+    }
+    for (std::size_t i = 0; i < declarations.size(); ++i) {
+        const auto& declaration = declarations[i];
+        if (!holds(declaration)) {
+            continue;
+        }
+        auto& record = records[i];
+        const auto marker = markerText(declaration.interface.interface_marker);
+        const auto found = context->levelSetGeometrySnapshotForRevision(record.geometry_revision.snapshot_revision_key);
+        if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) != 1.0) {
+            throw std::runtime_error(filled(group.texts.snapshot_storage, {marker}));
+        }
+        std::optional<std::size_t> local_count;
+        std::exception_ptr local_failure;
+        try {
+            switch (group.point_rule) {
+                case GroupPointRule::None:
+                    local_count = 0u;
+                    break;
+                case GroupPointRule::ActiveVolume:
+                    local_count = interfaces::ownedSnapshotRulePointCount(
+                        *found, interfaces::activeVolumeRole(declaration.active_side), &system.meshAccess());
+                    break;
+                case GroupPointRule::Interface:
+                    local_count = interfaces::ownedSnapshotRulePointCount(
+                        *found, interfaces::LevelSetGeometryRuleRole::Interface);
+                    break;
+            }
+        } catch (...) {
+            local_failure = std::current_exception();
+        }
+        if (collectiveMinDouble(local_count.has_value() ? 1.0 : 0.0, comm) != 1.0) {
+            if (local_failure) {
+                std::rethrow_exception(local_failure);
+            }
+            throw std::runtime_error(filled(group.texts.evaluation_failed, {marker}));
+        }
+        for (const auto& channel : group.channels) {
+            setChannel(record, channel, RecordValue(std::in_place_type<Real>, Real{0.0}));
+        }
+        const auto& catalogue = catalogueOf(record.declaration);
+        for (auto& row : record.boundaries) {
+            for (const auto& channel : group.boundary_channels) {
+                row.values.at(rowPosition(catalogue, channel, true)) = RecordValue(std::in_place_type<Real>, Real{0.0});
+            }
+        }
+        if (group.point_rule != GroupPointRule::None) {
+            setChannel(record, group.point_count,
+                       RecordValue(std::in_place_type<std::uint64_t>,
+                                   static_cast<std::uint64_t>(collectiveSumSize(*local_count, comm))));
+        }
+    }
+}
+
+/// The attach of the endpoint-difference group (EndpointDifferenceGroup) with the previous state @p previous
+/// (collective).
+void attachEndpointDifference(const systems::FESystem& system, const FunctionalGroupEvaluation& evaluation,
+                              std::span<const Real> previous, std::span<const Real> state,
+                              std::span<FunctionalGroupRecord> records,
+                              std::span<const FunctionalGroupDeclaration> declarations)
+{
+    const auto& group = evaluation.endpoint_difference;
+    const auto& texts = group.texts;
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    const Real previous_present = previous.empty() ? Real{0.0} : Real{1.0};
+    systems::requireCoefficientWordConsensus(std::span<const Real>(&previous_present, 1u), comm,
+                                             texts.previous_presence_differs);
+    if (previous.empty()) {
+        return;
+    }
+    const double local_coverage =
+        records.size() == declarations.size() && !state.empty() && previous.size() == state.size() ? 1.0 : 0.0;
+    const auto size = static_cast<double>(state.size());
+    if (collectiveMinDouble(local_coverage, comm) != 1.0 ||
+        collectiveMinDouble(size, comm) != collectiveMaxDouble(size, comm)) {
+        throw std::runtime_error(texts.state_incomplete);
+    }
+    const auto* context = system.cutIntegrationContext();
+    if (collectiveMinDouble(context != nullptr ? 1.0 : 0.0, comm) != 1.0) {
+        throw std::runtime_error(texts.context_missing);
+    }
+    const auto& owner_group = evaluation.channel_groups.at(group.group);
+    std::map<FieldId, std::pair<std::uint64_t, std::uint64_t>> revisions;
+    for (std::size_t i = 0; i < declarations.size(); ++i) {
+        const auto& declaration = declarations[i];
+        if (!switchSet(declaration, owner_group.switch_name)) {
+            continue;
+        }
+        auto& record = records[i];
+        const auto marker = markerText(declaration.interface.interface_marker);
+        const FieldSlot* slot = namedSlot(declaration, group.field_slot);
+        const FieldId field = slot != nullptr ? slot->requirement.field : INVALID_FIELD_ID;
+        const auto [entry, inserted] = revisions.try_emplace(field, std::uint64_t{0u}, std::uint64_t{0u});
+        if (inserted) {
+            entry->second.first =
+                systems::collectiveFieldRevision(system, field, previous, comm, texts.previous_revision);
+            entry->second.second = systems::collectiveFieldRevision(system, field, state, comm, texts.endpoint_revision);
+        }
+        const auto found = context->levelSetGeometrySnapshotForRevision(record.geometry_revision.snapshot_revision_key);
+        if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) != 1.0) {
+            throw std::runtime_error(filled(texts.snapshot_storage, {marker}));
+        }
+        std::optional<std::size_t> local_count;
+        std::exception_ptr local_failure;
+        try {
+            local_count = interfaces::ownedSnapshotRulePointCount(
+                *found, interfaces::activeVolumeRole(declaration.active_side), &system.meshAccess());
+        } catch (...) {
+            local_failure = std::current_exception();
+        }
+        if (collectiveMinDouble(local_count.has_value() ? 1.0 : 0.0, comm) != 1.0) {
+            if (local_failure) {
+                std::rethrow_exception(local_failure);
+            }
+            throw std::runtime_error(filled(texts.evaluation_failed, {marker}));
+        }
+        const auto point_count = static_cast<std::uint64_t>(collectiveSumSize(*local_count, comm));
+        const auto group_count_position = rowPosition(catalogueOf(record.declaration), owner_group.point_count, false);
+        const auto* group_count = std::get_if<std::uint64_t>(&record.values.at(group_count_position));
+        if (group_count == nullptr || point_count != *group_count) {
+            throw std::runtime_error(filled(texts.point_count_differs, {marker}));
+        }
+        for (const auto& channel : group.channels) {
+            setChannel(record, channel, RecordValue(std::in_place_type<Real>, Real{0.0}));
+        }
+        setChannel(record, group.previous_revision, RecordValue(std::in_place_type<std::uint64_t>, entry->second.first));
+        setChannel(record, group.endpoint_revision,
+                   RecordValue(std::in_place_type<std::uint64_t>, entry->second.second));
+        setChannel(record, group.point_count, RecordValue(std::in_place_type<std::uint64_t>, point_count));
+    }
+}
+
+/// The absolute mass of the declared functional @p name under @p prefix that is not per-boundary: its quantity is the
+/// name after @p prefix when that is a word, else the whole name.
+DeclaredFunctionalMass groupMass(std::string_view prefix, const std::string& name, Real mass)
+{
+    const bool word = name.compare(0, prefix.size(), prefix) == 0 && wordText(std::string_view(name).substr(prefix.size()));
+    return DeclaredFunctionalMass{.name = name, .quantity = word ? name.substr(prefix.size()) : name, .absolute_mass = mass};
+}
+
+/// The step mean, under @p law, of each channel of one row of @p catalogue declared a step mean: the value the
+/// row holds in @p values (the table row, or the instance row @p instance), its one sample.  An absent value stays
+/// absent.  @p law has the endpoint-difference form (asserted): its one pairing term samples the end state at which
+/// the value was evaluated.
+void enterStepMeans(RecordValues& values, const RecordCatalogue& catalogue, std::optional<std::string_view> instance,
+                    const timestepping::DiscreteEnergyLaw& law, double step_start_time)
+{
+    for (const std::size_t j : systems::catalogueRowChannels(catalogue, instance.has_value())) {
+        const auto& channel = catalogue.channels[j];
+        if (!channel.step_mean) {
+            continue;
+        }
+        const std::string name = instance.has_value() ? RecordValues::instanceText(channel.name, *instance)
+                                                      : channel.name;
+        const std::optional<Real> value = values.real(name);
+        if (!value) {
+            continue;
+        }
+        values.set(name, analysis::lawSampleSum(law, step_start_time, analysis::LawSampleWeighting::StepMean,
+                                                [&](const timestepping::EnergyPairingTerm&, double) {
+                                                    FE_ASSERT(timestepping::energyLawIsEndpointDifference(law));
+                                                    return *value;
+                                                }));
+    }
+}
+
+/// The step means of the stage blocks of @p record whose level observes its attempt's end, through the one row
+/// conversion (systems::setRowValues, enterStepMeans, systems::rowFromValues).
+void enterStageStepMeans(FunctionalGroupRecord& record, const timestepping::DiscreteEnergyLaw& law,
+                         double step_start_time)
+{
+    if (!record.declaration.stage_catalogue) {
+        return;
+    }
+    const auto& stage_catalogue = *record.declaration.stage_catalogue;
+    for (auto& stage : record.stages) {
+        if (!timestepping::timeLevelObservesAttemptEnd(stage.stage_level)) {
+            continue;
+        }
+        RecordValues table;
+        systems::setRowValues(table, stage_catalogue, stage.values);
+        enterStepMeans(table, stage_catalogue, std::nullopt, law, step_start_time);
+        stage.values = systems::rowFromValues<RecordValue>(stage_catalogue, table);
+        for (auto& row : stage.boundaries) {
+            RecordValues boundary;
+            systems::setRowValues(boundary, stage_catalogue, row.values, {}, "");
+            enterStepMeans(boundary, stage_catalogue, std::string_view{}, law, step_start_time);
+            row.values = systems::rowFromValues<RecordValue>(stage_catalogue, boundary, {}, "");
+        }
+    }
+}
+
+/// The absolute masses of the declared functionals a record evaluated.
+using DeclaredMasses = std::vector<DeclaredFunctionalMass>;
+
+/// The record's declared quantities: each declared functional "<prefix><quantity>" evaluated on the record's snapshot
+/// at (@p time, @p dt) on @p state into its channels, the endpoint-difference group's quantity on @p previous and on
+/// the difference of the states, the step means under @p law when given, and the derive rows (collective).  Returns
+/// each record's absolute masses.
+std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& system,
+                                                       const FunctionalGroupEvaluation& evaluation,
+                                                       std::span<const Real> state, std::span<const Real> previous,
+                                                       std::span<FunctionalGroupRecord> records, Real time, Real dt,
+                                                       const timestepping::DiscreteEnergyLaw* law,
+                                                       double step_start_time)
+{
+    std::vector<DeclaredMasses> out;
+    const auto declared = systems::functionalForms(system);
+    if (records.empty()) {
+        return out;
+    }
+    const auto& texts = evaluation.texts;
+    const auto& difference = evaluation.endpoint_difference;
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    const auto* context = system.cutIntegrationContext();
+    for (auto& record : records) {
+        const auto& declaration = record.declaration;
+        const auto& catalogue = catalogueOf(declaration);
+        const std::string& prefix = declaration.prefix;
+        const auto marker = markerText(declaration.interface.interface_marker);
+        std::vector<forms::FormExpr> forms;
+        std::vector<std::string> names;
+        // The boundary and quantity of each per-boundary form (none for the group's own functionals).
+        std::vector<std::optional<std::pair<int, std::string>>> boundary_of;
+        const systems::FunctionalFormDeclaration* difference_form = nullptr;
+        for (const auto& functional : declared) {
+            if (functional.name.compare(0, prefix.size(), prefix) != 0) {
+                continue;
+            }
+            const std::string_view quantity = std::string_view(functional.name).substr(prefix.size());
+            const bool at_stage = std::any_of(
+                evaluation.stage_quantity_suffixes.begin(), evaluation.stage_quantity_suffixes.end(),
+                [&](const std::string& suffix) {
+                    return quantity.size() >= suffix.size() && quantity.substr(quantity.size() - suffix.size()) == suffix;
+                });
+            if (at_stage) {
+                continue;
+            }
+            if (state.empty() && post::collectFieldReads(*functional.form.node()).any()) {
+                continue;
+            }
+            if (quantity == difference.quantity) {
+                difference_form = &functional;
+            }
+            names.push_back(functional.name);
+            forms.push_back(functional.form);
+            boundary_of.emplace_back();
+        }
+        for (const auto& required : evaluation.required_quantities) {
+            if (!required.when_present.empty() && !holdsChannel(record, required.when_present)) {
+                continue;
+            }
+            const bool found = std::any_of(names.begin(), names.end(), [&](const std::string& name) {
+                return std::string_view(name).substr(prefix.size()) == required.quantity;
+            });
+            if (!found) {
+                throw std::runtime_error(filled(texts.quantity_missing, {marker, prefix + required.quantity}));
+            }
+        }
+        // The per-boundary quantities over the snapshot's domains of the record's boundaries, pass by pass.
+        const auto snapshot =
+            context != nullptr ? context->levelSetGeometrySnapshotForRevision(record.geometry_revision.snapshot_revision_key)
+                               : nullptr;
+        if (snapshot != nullptr) {
+            std::vector<int> boundaries;
+            for (const auto& row : record.boundaries) {
+                boundaries.push_back(row.marker);
+            }
+            for (const auto& pass : evaluation.boundary_passes) {
+                std::vector<std::string_view> quantities;
+                for (const auto& entry : pass) {
+                    if (!entry.channels.empty() && boundaryRowsHold(record, entry.channels.front())) {
+                        quantities.push_back(entry.quantity);
+                    }
+                }
+                if (quantities.empty()) {
+                    continue;
+                }
+                for (auto& form : systems::declaredBoundaryFunctionalForms(system, prefix, *snapshot, boundaries,
+                                                                           declaration.active_side, quantities)) {
+                    names.push_back(std::move(form.name));
+                    forms.push_back(std::move(form.form));
+                    boundary_of.emplace_back(std::pair<int, std::string>{form.boundary, form.quantity});
+                }
+                // A required per-boundary quantity on each boundary the interface meets.
+                const auto& contact_domains = snapshot->contactDomains();
+                for (const auto& row : record.boundaries) {
+                    const bool meets = std::any_of(contact_domains.begin(), contact_domains.end(),
+                                                   [&](const auto& domain) { return domain.boundaryMarker() == row.marker; });
+                    if (!meets) {
+                        continue;
+                    }
+                    for (const auto& required : evaluation.required_boundary_quantities) {
+                        if (std::find(quantities.begin(), quantities.end(), required.quantity) == quantities.end() ||
+                            (required.declared_only && declaredBoundary(declaration, row.marker) == nullptr)) {
+                            continue;
+                        }
+                        const std::pair<int, std::string> wanted{row.marker, required.quantity};
+                        if (std::find(boundary_of.begin(), boundary_of.end(), wanted) == boundary_of.end()) {
+                            throw std::runtime_error(filled(texts.boundary_quantity_missing,
+                                                            {marker, prefix, std::to_string(row.marker),
+                                                             required.quantity}));
+                        }
+                    }
+                }
+            }
+        }
+        // The evaluation is collective: every rank must state the same forms.
+        const auto form_count = static_cast<std::uint64_t>(forms.size());
+        systems::requireWordConsensus(std::span<const std::uint64_t>(&form_count, 1u), comm,
+                                      filled(texts.forms_differ, {marker}));
+        systems::SystemStateView view;
+        view.time = time;
+        view.dt = dt;
+        view.u = state;
+        const auto values = systems::evaluateFunctionalForms(system, forms, view, comm);
+
+        // The record's values by name: its table row, each boundary row under "row.<i>.", the name list
+        // boundary_rows and the declaration's values, which the derive rows read.
+        RecordValues table;
+        systems::setRowValues(table, catalogue, record.values);
+        std::vector<std::string> instances;
+        std::map<int, std::string> instance_of;
+        for (std::size_t i = 0; i < record.boundaries.size(); ++i) {
+            instances.push_back(rowInstance(i));
+            instance_of.emplace(record.boundaries[i].marker, instances.back());
+            systems::setRowValues(table, catalogue, record.boundaries[i].values, {}, instances.back());
+        }
+        table.setNames("boundary_rows", instances);
+        enterDeclaredGroupValues(table, declaration, catalogue);
+        const auto write = [&](const std::string& name, Real value) {
+            if (const auto* current = table.find(name); current != nullptr && present(*current)) {
+                table.set(name, value);
+            }
+        };
+        DeclaredMasses masses;
+        for (std::size_t k = 0; k < names.size(); ++k) {
+            if (boundary_of[k].has_value()) {
+                const auto& [boundary, quantity] = *boundary_of[k];
+                const auto instance = instance_of.find(boundary);
+                for (const auto& pass : evaluation.boundary_passes) {
+                    for (const auto& channels : pass) {
+                        if (channels.quantity != quantity || instance == instance_of.end()) {
+                            continue;
+                        }
+                        for (const auto& channel : channels.channels) {
+                            write(RecordValues::instanceText(channel, instance->second), values[k].value);
+                        }
+                    }
+                }
+                masses.push_back(DeclaredFunctionalMass{.name = names[k], .boundary = boundary, .quantity = quantity,
+                                                        .absolute_mass = values[k].absolute_mass});
+                continue;
+            }
+            const std::string_view quantity = std::string_view(names[k]).substr(prefix.size());
+            for (const auto& channels : evaluation.quantities) {
+                if (channels.quantity != quantity) {
+                    continue;
+                }
+                for (const auto& channel : channels.channels) {
+                    write(channel, values[k].value);
+                }
+            }
+            masses.push_back(groupMass(prefix, names[k], values[k].absolute_mass));
+        }
+        const bool difference_present = holdsChannel(record, difference.previous_revision);
+        if (difference_present && difference_form != nullptr && previous.size() == state.size() && !previous.empty()) {
+            std::vector<Real> change(state.size());
+            for (std::size_t i = 0; i < change.size(); ++i) {
+                change[i] = state[i] - previous[i];
+            }
+            const std::vector<forms::FormExpr> form{difference_form->form};
+            systems::SystemStateView before_view;
+            before_view.time = time - dt;
+            before_view.dt = dt;
+            before_view.u = previous;
+            const auto before = systems::evaluateFunctionalForms(system, form, before_view, comm);
+            systems::SystemStateView change_view;
+            change_view.time = time;
+            change_view.dt = dt;
+            change_view.u = change;
+            const auto loss = systems::evaluateFunctionalForms(system, form, change_view, comm);
+            table.set(difference.previous_value, before.front().value);
+            table.set(difference.difference_value, loss.front().value);
+            masses.push_back(groupMass(prefix, prefix + difference.previous_mass, before.front().absolute_mass));
+            masses.push_back(groupMass(prefix, prefix + difference.difference_mass, loss.front().absolute_mass));
+        }
+        if (law != nullptr) {
+            enterStepMeans(table, catalogue, std::nullopt, *law, step_start_time);
+            for (const auto& instance : instances) {
+                enterStepMeans(table, catalogue, instance, *law, step_start_time);
+            }
+        }
+        const std::vector<std::string_view> instance_names(instances.begin(), instances.end());
+        systems::deriveChannels(evaluation.derives, table, instance_names);
+        for (const auto& group : evaluation.channel_groups) {
+            if (!group.derives.empty() && !group.channels.empty() && holdsChannel(record, group.channels.front())) {
+                systems::deriveChannels(group.derives, table, instance_names);
+            }
+        }
+        if (difference_present) {
+            systems::deriveChannels(difference.derives, table, instance_names);
+        }
+        record.values = systems::rowFromValues<RecordValue>(catalogue, table);
+        for (std::size_t i = 0; i < record.boundaries.size(); ++i) {
+            record.boundaries[i].values = systems::rowFromValues<RecordValue>(catalogue, table, {}, instances[i]);
+        }
+        out.push_back(std::move(masses));
+    }
+    return out;
+}
+
+/// Prints the absolute masses of each record (FunctionalGroupEvaluation::mass_layout) with those of its own stage
+/// block's declared functionals.
+void printDeclaredMasses(const FunctionalGroupEvaluation& evaluation, std::uint64_t accepted_step,
+                         std::span<const FunctionalGroupRecord> records, std::span<const DeclaredMasses> masses)
+{
+    for (std::size_t r = 0; r < masses.size(); ++r) {
+        const auto& record = records[r];
+        const int interface_marker = record.declaration.interface.interface_marker;
+        RecordValues line;
+        line.set("accepted_step", accepted_step).set("interface_marker", interface_marker);
+        std::vector<std::string> quantities;
+        std::vector<std::pair<int, DeclaredMasses>> boundaries;
+        const auto add = [&](const DeclaredFunctionalMass& mass) {
+            if (!mass.boundary.has_value()) {
+                line.set("mass." + mass.quantity, mass.absolute_mass);
+                quantities.push_back(mass.quantity);
+                return;
+            }
+            auto entry = std::find_if(boundaries.begin(), boundaries.end(),
+                                      [&](const auto& candidate) { return candidate.first == *mass.boundary; });
+            if (entry == boundaries.end()) {
+                boundaries.emplace_back(*mass.boundary, DeclaredMasses{});
+                entry = std::prev(boundaries.end());
+            }
+            entry->second.push_back(mass);
+        };
+        for (const auto& mass : masses[r]) {
+            add(mass);
+        }
+        // Then the declared functionals the record's own stage block evaluated.
+        for (const auto& candidate : records) {
+            const auto* own = ownStage(candidate);
+            if (candidate.declaration.interface.interface_marker == interface_marker && own != nullptr) {
+                for (const auto& mass : own->declared_functional_masses) {
+                    add(mass);
+                }
+            }
+        }
+        line.setNames("quantities", std::move(quantities));
+        for (const auto& [boundary, boundary_masses] : boundaries) {
+            auto& row = line.addRow("boundaries");
+            row.set("boundary", std::to_string(boundary));
+            std::vector<std::string> names;
+            for (const auto& mass : boundary_masses) {
+                row.set("mass." + mass.quantity, mass.absolute_mass);
+                names.push_back(mass.quantity);
+            }
+            row.setNames("quantities", std::move(names));
+        }
+        logRecord(renderRecord(evaluation.mass_layout, line));
+    }
+}
+
+/// Whether @p record's endpoint-difference group reads the revision channel @p name, and its value.
+const std::uint64_t* groupRevision(const FunctionalGroupRecord& record, std::string_view name)
+{
+    const auto& catalogue = catalogueOf(record.declaration);
+    const auto position = rowPosition(catalogue, name, false);
+    return position < record.values.size() ? std::get_if<std::uint64_t>(&record.values[position]) : nullptr;
+}
+
+} // namespace
+
+std::vector<FunctionalGroupRecord> functionalGroupLayouts(const systems::FESystem& system)
+{
+    if (functionalGroupHistory(system).declarations().empty()) {
+        // No owner's data on this rank: only the count is agreed.
+        FunctionalGroupEvaluationTexts texts;
+        texts.declarations_differ = "The declared functional groups differ across the communicator.";
+        return layoutsOf(system, texts);
+    }
+    return layoutsOf(system, ownerData(system).evaluation.texts);
+}
+
+std::vector<FunctionalGroupRecord> evaluateFunctionalGroups(const systems::FESystem& system,
+                                                            std::span<const Real> state, Real time, Real dt,
+                                                            const timestepping::DiscreteEnergyLaw* law)
+{
+    auto records = functionalGroupLayouts(system);
+    if (records.empty()) {
+        return records;
+    }
+    const auto& evaluation = ownerData(system).evaluation;
+    const auto declarations = functionalGroupHistory(system).declarations();
+    if (!state.empty()) {
+        for (const auto& group : evaluation.channel_groups) {
+            attachChannelGroup(system, group, state, records, declarations);
+        }
+    }
+    const bool law_evaluated = law != nullptr && timestepping::energyLawIsEndpointDifference(*law) && law->step == dt;
+    (void)evaluateDeclaredQuantities(system, evaluation, state, {}, records, time, dt, law_evaluated ? law : nullptr,
+                                     time - dt);
+    return records;
+}
+
+std::string endpointWorkBindingFailure(std::uint64_t accepted_step, Real dt,
+                                       std::span<const FunctionalGroupRecord> accepted_records,
+                                       std::span<const FunctionalGroupRecord> history,
+                                       std::span<const FunctionalGroupDeclaration> declarations,
+                                       const EndpointDifferenceGroup& group, const EndpointWorkBindingTexts& texts)
+{
+    const auto previous_revision = [&](const FunctionalGroupRecord& record) {
+        return groupRevision(record, group.previous_revision);
+    };
+    const auto endpoint_revision = [&](const FunctionalGroupRecord& record) {
+        return groupRevision(record, group.endpoint_revision);
+    };
+    const bool any_group = std::any_of(accepted_records.begin(), accepted_records.end(), [&](const auto& record) {
+        return previous_revision(record) != nullptr;
+    });
+    std::string failure;
+    if (!any_group) {
+        return failure;
+    }
+    if (dt == Real{0.0}) {
+        for (const auto& record : accepted_records) {
+            const auto* previous = previous_revision(record);
+            if (previous == nullptr) {
+                continue;
+            }
+            const auto* endpoint = endpoint_revision(record);
+            if (endpoint == nullptr || *previous != *endpoint) {
+                failure = texts.zero_duration_revisions_differ;
+            }
+        }
+    } else if (history.empty()) {
+        failure = texts.no_previous_group;
+    } else if (accepted_step > history.back().stamp.step) {
+        if (history.size() < declarations.size()) {
+            failure = texts.incomplete_history;
+        } else {
+            const auto begin = history.size() - declarations.size();
+            const auto latest_step = history[begin].stamp.step;
+            const auto latest_time = history[begin].stamp.time;
+            for (std::size_t i = 0; i < accepted_records.size(); ++i) {
+                const auto* current = previous_revision(accepted_records[i]);
+                if (current == nullptr) {
+                    continue;
+                }
+                const auto& latest = history[begin + i];
+                const auto* recorded_endpoint = endpoint_revision(latest);
+                if (latest.stamp.step != latest_step || latest.stamp.time != latest_time ||
+                    functionalGroupContentKey(latest.declaration) != functionalGroupContentKey(declarations[i])) {
+                    failure = texts.latest_group_misaligned;
+                } else if (previous_revision(latest) == nullptr) {
+                    failure = texts.previous_without_group;
+                } else if (recorded_endpoint == nullptr || *current != *recorded_endpoint) {
+                    failure = texts.previous_revision_differs;
+                }
+            }
+        }
+    }
+    return failure;
+}
+
+RecordValues endpointWorkBindingValues(std::uint64_t accepted_step, const std::string& failure)
+{
+    RecordValues values;
+    values.set("accepted_step", accepted_step);
+    if (failure.empty()) {
+        values.setAbsent("reason");
+    } else {
+        values.set("reason", failure);
+    }
+    return values;
+}
+
+std::vector<FunctionalGroupRecord> recordAcceptedFunctionalGroups(
+    systems::FESystem& system, const FunctionalGroupEndpoint& endpoint,
+    std::span<const FunctionalGroupRecord> stage_records, std::span<const Real> endpoint_state,
+    std::span<const Real> previous_state, const systems::DeclarationCoverageTexts& coverage_texts,
+    bool* endpoint_work_bound)
+{
+    FE_ASSERT(endpoint.law == nullptr || endpoint.level != nullptr);
+    if (endpoint_work_bound != nullptr) {
+        *endpoint_work_bound = true;
+    }
+    const auto declarations = functionalGroupHistory(std::as_const(system)).declarations();
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    const auto coverage = requireFunctionalGroupCoverage(declarations, comm, coverage_texts);
+    // The stage-only records that carry a stage, in record order.
+    std::vector<const FunctionalGroupRecord*> staged;
+    for (const auto& stage_record : stage_records) {
+        if (ownStage(stage_record) != nullptr) {
+            staged.push_back(&stage_record);
+        }
+    }
+    if (!coverage.has_group) {
+        if (!staged.empty()) {
+            throw std::runtime_error("Stage blocks were supplied to a system without declared functional groups.");
+        }
+        return {};
+    }
+    const auto& owner = ownerData(system);
+    const auto& evaluation = owner.evaluation;
+    const auto& texts = evaluation.texts;
+    const auto pre_maintenance = endpoint.pre_maintenance_state_revision;
+    const auto [minimum_pre_maintenance, maximum_pre_maintenance] = collectiveMinMaxUint64(pre_maintenance, comm);
+    if (pre_maintenance == 0u || minimum_pre_maintenance != maximum_pre_maintenance) {
+        throw std::runtime_error(texts.pre_maintenance_revision);
+    }
+    const auto [minimum_state, maximum_state] = collectiveMinMaxUint64(endpoint.state_revision, comm);
+    if (endpoint.state_revision == 0u || minimum_state != maximum_state) {
+        throw std::runtime_error(texts.state_revision);
+    }
+    const auto staged_count = static_cast<Real>(staged.size());
+    systems::requireCoefficientWordConsensus(std::span<const Real>(&staged_count, 1u), comm,
+                                             texts.stage_coverage_differs);
+    std::map<int, const FunctionalGroupRecord*> stage_by_marker;
+    bool local_stages_valid = true;
+    for (const auto* stage_record : staged) {
+        const auto& stage = *ownStage(*stage_record);
+        const int marker = stage.geometry_revision.interface_marker;
+        const auto local_marker = static_cast<double>(marker);
+        if (collectiveMinDouble(local_marker, comm) != collectiveMaxDouble(local_marker, comm)) {
+            local_stages_valid = false;
+        }
+        local_stages_valid = marker >= 0 && stage.endpoint_state_revision == pre_maintenance &&
+                             stage_by_marker.emplace(marker, stage_record).second && local_stages_valid;
+    }
+    if (collectiveMinDouble(local_stages_valid ? 1.0 : 0.0, comm) != 1.0) {
+        throw std::runtime_error(texts.stage_markers);
+    }
+    auto records = layoutsOf(system, texts);
+    for (const auto& group : evaluation.channel_groups) {
+        attachChannelGroup(system, group, endpoint_state, records, declarations);
+    }
+    const auto history = functionalGroupHistory(std::as_const(system)).history();
+    // The endpoint-difference group's gate: the attempt's law sampled at its observed end, or no attempt level
+    // (the previous state alone decides).
+    const bool law_evaluated = endpoint.law != nullptr && endpoint.level != nullptr &&
+                               timestepping::energyLawSampledAtObservedEnd(*endpoint.law, *endpoint.level);
+    const std::span<const Real> previous =
+        endpoint.level == nullptr || law_evaluated ? previous_state : std::span<const Real>{};
+    attachEndpointDifference(system, evaluation, previous, endpoint_state, records, declarations);
+    const double step_start_time = endpoint.level != nullptr ? endpoint.level->step_start_time : 0.0;
+    const auto masses =
+        evaluateDeclaredQuantities(system, evaluation, endpoint_state, previous, records, endpoint.stamp.time,
+                                   endpoint.stamp.dt, law_evaluated ? endpoint.law : nullptr, step_start_time);
+    const auto failure = endpointWorkBindingFailure(endpoint.stamp.step, endpoint.stamp.dt, records, history,
+                                                    declarations, evaluation.endpoint_difference, evaluation.binding);
+    const bool bound = collectiveMinDouble(failure.empty() ? 1.0 : 0.0, comm) == 1.0;
+    if (endpoint_work_bound != nullptr) {
+        *endpoint_work_bound = bound;
+    }
+    if (!bound) {
+        logRecord(renderRecord(evaluation.binding_layout, endpointWorkBindingValues(endpoint.stamp.step, failure),
+                               /*root_only=*/true));
+    }
+    const auto* context = system.cutIntegrationContext();
+    if (collectiveMinDouble(context != nullptr ? 1.0 : 0.0, comm) != 1.0) {
+        throw std::runtime_error(texts.record_context_missing);
+    }
+    std::size_t stage_groups = 0u;
+    for (std::size_t i = 0; i < declarations.size(); ++i) {
+        const auto& declaration = declarations[i];
+        auto& record = records[i];
+        const auto snapshot = context->levelSetGeometrySnapshotForRevision(record.geometry_revision.snapshot_revision_key);
+        if (collectiveMinDouble(snapshot != nullptr ? 1.0 : 0.0, comm) != 1.0) {
+            throw std::runtime_error(texts.record_snapshot_missing);
+        }
+        record.cut_topology_revision = snapshotOwnedRuleTopologyRevision(*snapshot, comm);
+        const auto stage = stage_by_marker.find(declaration.interface.interface_marker);
+        const bool stage_declared = hasStageBoundary(declaration);
+        stage_groups += stage_declared ? 1u : 0u;
+        if (stage_declared != (stage != stage_by_marker.end())) {
+            throw std::runtime_error(
+                filled(texts.stage_coverage_mismatch, {markerText(declaration.interface.interface_marker)}));
+        }
+        if (stage != stage_by_marker.end()) {
+            record.stages = stage->second->stages;
+            if (law_evaluated) {
+                enterStageStepMeans(record, *endpoint.law, step_start_time);
+            }
+        }
+    }
+    if (stage_by_marker.size() != stage_groups) {
+        throw std::runtime_error(texts.undeclared_stage);
+    }
+    if (!history.empty()) {
+        bool local_latest_valid = systems::acceptedGroupCount(history.size(), declarations.size()).value_or(0u) != 0u;
+        std::size_t begin = 0u;
+        if (local_latest_valid) {
+            begin = history.size() - declarations.size();
+            const auto& latest = history[begin];
+            for (std::size_t i = 0; i < declarations.size(); ++i) {
+                const auto& row = history[begin + i];
+                local_latest_valid = row.stamp.step == latest.stamp.step && row.stamp.time == latest.stamp.time &&
+                                     row.stamp.dt == latest.stamp.dt &&
+                                     row.pre_maintenance_state_revision == latest.pre_maintenance_state_revision &&
+                                     row.state_revision == latest.state_revision &&
+                                     row.extension_map_revision == latest.extension_map_revision &&
+                                     functionalGroupContentKey(row.declaration) ==
+                                         functionalGroupContentKey(declarations[i]) &&
+                                     local_latest_valid;
+            }
+        }
+        if (collectiveMinDouble(local_latest_valid ? 1.0 : 0.0, comm) != 1.0) {
+            throw std::runtime_error(texts.latest_group);
+        }
+        const auto& latest = history[begin];
+        const std::array<std::uint64_t, 4> latest_words{latest.stamp.step, latest.pre_maintenance_state_revision,
+                                                        latest.state_revision,
+                                                        latest.extension_map_revision.value_or(0u)};
+        systems::requireWordConsensus(latest_words, comm, texts.latest_provenance);
+        const std::array<Real, 3> latest_values{latest.stamp.time, latest.stamp.dt,
+                                                latest.extension_map_revision.has_value() ? 1.0 : 0.0};
+        systems::requireCoefficientWordConsensus(latest_values, comm, texts.latest_provenance);
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            auto& record = records[i];
+            const auto* own = ownStage(record);
+            if (own == nullptr) {
+                continue;
+            }
+            const auto& previous_record = history[begin + i];
+            if (endpoint.stamp.step == latest.stamp.step) {
+                record.centroid_secants = previous_record.centroid_secants;
+            } else if (endpoint.stamp.step > latest.stamp.step) {
+                record.centroid_secants = functionalGroupCentroidSecants(previous_record, endpoint.stamp.step, *own,
+                                                                         declarations[i], owner.secant_channels);
+            }
+        }
+    }
+    functionalGroupHistory(system).record(endpoint, records);
+    printDeclaredMasses(evaluation, endpoint.stamp.step, records, masses);
+    return records;
+}
+
+void recordInitialFunctionalGroups(systems::FESystem& system, std::uint64_t step, Real time,
+                                   std::span<const Real> state, bool endpoint_work_baseline,
+                                   std::optional<std::uint64_t> extension_map_revision,
+                                   const systems::DeclarationCoverageTexts& coverage_texts)
+{
+    const auto revision = systems::collectiveStateRevision(state, systems::activeCollectiveCommunicator(system),
+                                                           kMaintenanceAlgebraicRevisionDivergenceText);
+    // The initial state is no attempt's stage: its level is the endpoint level of the initial time, with no step.
+    const auto declarations = functionalGroupHistory(std::as_const(system)).declarations();
+    const timestepping::AttemptStageState initial_point{
+        .level = timestepping::endpointTimeLevel(time),
+        .state = std::vector<Real>(state.begin(), state.end())};
+    const auto stage_records = stageOnlyRecords(
+        declarations, evaluateAcceptedInterfaceStages(system, declarations, std::span(&initial_point, 1u),
+                                                      /*transaction=*/nullptr, Real{0.0}, revision, revision));
+    (void)recordAcceptedFunctionalGroups(
+        system,
+        FunctionalGroupEndpoint{.stamp = {.step = step, .time = time, .dt = Real{0.0}},
+                                .pre_maintenance_state_revision = revision,
+                                .state_revision = revision,
+                                .extension_map_revision = extension_map_revision},
+        stage_records, state, endpoint_work_baseline ? state : std::span<const Real>{}, coverage_texts);
+}
+
+std::vector<InterfaceChannelValues> interfaceChannelValuesOf(const systems::FESystem& system,
+                                                              std::span<const FunctionalGroupRecord> records,
+                                                              const MaintenanceLedgerSchema& schema)
+{
+    std::vector<InterfaceChannelValues> values;
+    if (records.empty()) {
+        return values;
+    }
+    const auto& texts = ownerData(system).evaluation.texts;
+    const auto declarations = functionalGroupHistory(system).declarations();
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    const auto* context = system.cutIntegrationContext();
+    values.reserve(records.size());
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const auto& record = records[i];
+        const int marker = record.declaration.interface.interface_marker;
+        const auto local_marker = static_cast<Real>(marker);
+        systems::requireCoefficientWordConsensus(std::span<const Real>(&local_marker, 1u), comm,
+                                                 texts.maintenance_order_differs);
+        const auto found = context != nullptr
+                               ? context->levelSetGeometrySnapshotForRevision(record.geometry_revision.snapshot_revision_key)
+                               : nullptr;
+        if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) != 1.0) {
+            throw std::runtime_error(texts.maintenance_snapshot_missing);
+        }
+        InterfaceChannelValues value{
+            .interface_marker = marker,
+            .snapshot_revision = record.geometry_revision.snapshot_revision_key,
+            .mesh_topology_revision = record.geometry_revision.mesh_topology_revision,
+            .cut_topology_revision = snapshotOwnedRuleTopologyRevision(*found, comm),
+            .values = std::vector<std::optional<Real>>(schema.interface_channels.channels.size()),
+        };
+        const auto& declaration = declarations[i];
+        auto named = functionalGroupRecordValues(record, declaration, catalogueOf(declaration));
+        systems::deriveChannels(schema.record_source.channels, named);
+        std::vector<std::vector<std::optional<Real>>> rows;
+        rows.push_back(systems::rowFromValues<std::optional<Real>>(schema.record_source, named));
+        systems::readChannels(schema.interface_channels, schema.record_source, rows, value.values);
+        values.push_back(std::move(value));
+    }
+    std::sort(values.begin(), values.end(),
+              [](const auto& a, const auto& b) { return a.interface_marker < b.interface_marker; });
+    return values;
 }
 
 } // namespace level_set
