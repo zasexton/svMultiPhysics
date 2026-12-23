@@ -1,8 +1,8 @@
 {
-  "schema_version": 2,
-  "matrix_id": "free_surface_wp10_viscous_jump_v2",
-  "supersedes_matrix_id": "free_surface_wp10_viscous_jump_v1",
-  "revision_basis": "Declares the assembled-roundoff nonlinear entry bound and root-only accepted-state diagnostic policy exposed by the version-1 development run.",
+  "schema_version": 3,
+  "matrix_id": "free_surface_wp10_viscous_jump_v3",
+  "supersedes_matrix_id": "free_surface_wp10_viscous_jump_v2",
+  "revision_basis": "Derives each case's nonlinear entry bound from its own scales, the larger of the version-2 assembled-roundoff bound and the rate-term residual of a one-ulp state perturbation, because the version-2 bound sits below the exact entry residual of the density-ratio-1e4 diagonal cases.",
   "status": "FROZEN_BEFORE_EXECUTION",
   "work_package": "WP-10",
   "qualification_campaign": "Q7",
@@ -62,7 +62,8 @@
   },
   "nonlinear_solver": {
     "control_source": "GeneralSimulationParameters",
-    "absolute_tolerance": 5e-10,
+    "absolute_tolerance_rule": "maximum_of_floor_and_one_ulp_state_rate_residual",
+    "absolute_tolerance_floor": 5e-10,
     "relative_tolerance": 0.0,
     "entry_state_requirement": "zero_update_zero_iteration"
   },

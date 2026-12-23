@@ -604,3 +604,48 @@ def test_output_budget_excludes_runtime_temporary_storage(tmp_path):
     (runtime_directory / "shared-memory-backing").write_bytes(b"c" * 4096)
 
     assert runner.qualification_output_size(case_directory) == 30
+
+
+def test_session_memory_scan_skips_processes_that_exit_during_the_scan(
+    monkeypatch,
+):
+    runner = load_runner()
+    page_kib = runner.os.sysconf("SC_PAGE_SIZE") // 1024
+
+    def stat_line(session, resident_pages):
+        # /proc/<pid>/stat: field 5 is the session, field 23 the resident pages.
+        fields = ["1", "(solver)", "S", *["0"] * 21]
+        fields[5] = str(session)
+        fields[23] = str(resident_pages)
+        return " ".join(fields)
+
+    class Entry:
+        def __init__(self, content):
+            self.content = content
+
+        def read_text(self, encoding):
+            assert encoding == "utf-8"
+            if isinstance(self.content, BaseException):
+                raise self.content
+            return self.content
+
+    # A process can exit between the directory scan and the read of its stat
+    # file; the read then fails with ESRCH or ENOENT.
+    entries = [
+        Entry(stat_line(77, 5)),
+        Entry(ProcessLookupError(3, "No such process")),
+        Entry(FileNotFoundError(2, "No such file or directory")),
+        Entry(stat_line(78, 11)),
+        Entry(stat_line(77, 7)),
+    ]
+
+    class Proc:
+        def __init__(self, path):
+            assert path == "/proc"
+
+        def glob(self, pattern):
+            assert pattern == "[0-9]*/stat"
+            return iter(entries)
+
+    monkeypatch.setattr(runner, "Path", Proc)
+    assert runner.process_session_resident_kib(77) == 12 * page_kib

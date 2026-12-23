@@ -1,3 +1,4 @@
+import copy
 import importlib.util
 import json
 import math
@@ -50,6 +51,7 @@ def passing_output(
     reconciliation_initial_residual_norm=1.0e-6,
     nonlinear_initial_residual_norm=1.0e-12,
     initialized_dofs=None,
+    absolute_tolerance=None,
 ):
     expected = runner.expected_case_observables(case, matrix)
     geometry = runner.PRESSURE.COMMON.analytic_planar_geometry(case)
@@ -100,10 +102,11 @@ def passing_output(
     )
     negative_volume = geometry["negative_volume"]
     positive_volume = geometry["positive_volume"]
-    nonlinear_solver = matrix.get(
-        "nonlinear_solver",
-        {"absolute_tolerance": 1.0e-10, "relative_tolerance": 0.0},
-    )
+    if absolute_tolerance is None:
+        absolute_tolerance = runner.nonlinear_entry_bound(matrix, case)[
+            "absolute_tolerance"
+        ]
+    relative_tolerance = matrix["nonlinear_solver"]["relative_tolerance"]
     return "\n".join(
         initializer_lines
         + [
@@ -113,8 +116,8 @@ def passing_output(
                 "scheme=BackwardEuler rho_inf=n/a pde_udot_init=0 "
                 "last_step_absorb_fraction=0 "
                 f"newton(max_it=25, min_it=0, "
-                f"abs_tol={nonlinear_solver['absolute_tolerance']:.17g}, "
-                f"rel_tol={nonlinear_solver['relative_tolerance']:.17g})"
+                f"abs_tol={absolute_tolerance:.17g}, "
+                f"rel_tol={relative_tolerance:.17g})"
             ),
             (
                 "Conservative phase staged field='phase' step=1 "
@@ -291,9 +294,9 @@ def test_matrix_freezes_a_nonclosure_finite_step_viscous_gate():
     runner = load_runner()
     matrix = runner.load_matrix(MATRIX_PATH)
 
-    assert matrix["matrix_id"] == "free_surface_wp10_viscous_jump_v2"
+    assert matrix["matrix_id"] == "free_surface_wp10_viscous_jump_v3"
     assert matrix["supersedes_matrix_id"] == (
-        "free_surface_wp10_viscous_jump_v1"
+        "free_surface_wp10_viscous_jump_v2"
     )
     assert matrix["status"] == "FROZEN_BEFORE_EXECUTION"
     assert matrix["accepted_claim"] == "planar_viscous_traction_jump_prerequisite"
@@ -305,7 +308,10 @@ def test_matrix_freezes_a_nonclosure_finite_step_viscous_gate():
     assert matrix["thresholds"]["maximum_finite_step_courant"] == 2.5e-3
     assert matrix["nonlinear_solver"] == {
         "control_source": "GeneralSimulationParameters",
-        "absolute_tolerance": 5.0e-10,
+        "absolute_tolerance_rule": (
+            "maximum_of_floor_and_one_ulp_state_rate_residual"
+        ),
+        "absolute_tolerance_floor": 5.0e-10,
         "relative_tolerance": 0.0,
         "entry_state_requirement": "zero_update_zero_iteration",
     }
@@ -442,9 +448,10 @@ def test_generated_inputs_bind_affine_velocity_wall_and_viscous_target():
     assert parameters is not None
     assert parameters.findtext("Number_of_time_steps") == "1"
     assert float(parameters.findtext("Time_step_size")) == 1e-4
-    assert float(parameters.findtext("Newton_absolute_tolerance")) == matrix[
-        "nonlinear_solver"
-    ]["absolute_tolerance"]
+    assert float(parameters.findtext("Newton_absolute_tolerance")) == 5.0e-10
+    assert float(
+        parameters.findtext("Newton_absolute_tolerance")
+    ) == runner.nonlinear_entry_bound(matrix, case)["absolute_tolerance"]
     assert float(parameters.findtext("Newton_relative_tolerance")) == matrix[
         "nonlinear_solver"
     ]["relative_tolerance"]
@@ -547,11 +554,17 @@ def test_exact_affine_output_passes_bulk_and_traction_gates():
     assert result["metrics"]["traction_jump_sq"] == pytest.approx(0.0036)
 
 
-def test_exact_entry_residual_is_bounded_by_declared_newton_tolerance():
+@pytest.mark.parametrize(
+    "case_id",
+    ["x037_s4_ratio1e3_serial_negative", "diag121_s3_ratio1e4_mpi2_negative"],
+)
+def test_exact_entry_residual_is_bounded_by_the_cases_derived_newton_bound(
+    case_id,
+):
     runner = load_runner()
     matrix = runner.load_matrix(MATRIX_PATH)
-    case = matrix["cases"][0]
-    tolerance = matrix["nonlinear_solver"]["absolute_tolerance"]
+    case = next(case for case in matrix["cases"] if case["case_id"] == case_id)
+    tolerance = runner.nonlinear_entry_bound(matrix, case)["absolute_tolerance"]
 
     accepted = runner.evaluate_case(
         case,
@@ -570,6 +583,10 @@ def test_exact_entry_residual_is_bounded_by_declared_newton_tolerance():
     assert accepted["metrics"]["nonlinear_initial_residual_norm"] == pytest.approx(
         0.99 * tolerance
     )
+    assert accepted["metrics"]["newton_abs_tol"] == tolerance
+    assert accepted["nonlinear_entry_bound"] == runner.nonlinear_entry_bound(
+        matrix, case
+    )
 
     rejected = runner.evaluate_case(
         case,
@@ -586,6 +603,150 @@ def test_exact_entry_residual_is_bounded_by_declared_newton_tolerance():
     )
     assert rejected["passed"] is False
     assert "nonlinear_initial_residual_norm" in rejected["failed_checks"]
+
+
+# Exact entry residuals the solver printed for each reversal pair at the
+# matrix's rank counts (the larger of the two cases), with the version-2 bound
+# of 5e-10.  The diag121 pair sits above that bound and stops Newton; its entry
+# residual stays between 6.9e-10 and 7.2e-10 at 1 to 4 ranks.
+MEASURED_ENTRY_RESIDUALS = {
+    "x037_s4_ratio1e3_serial": 6.530462085322339e-18,
+    "y043_sm3_ratio1e3_serial": 2.4404100868050708e-11,
+    "diag079_s25_ratio1e3_serial": 8.504533568129776e-11,
+    "antidiag013_sm15_ratio1e4_serial": 2.1048926318909257e-10,
+    "x061_sm4_ratio1e4_mpi2": 4.3520420812601515e-17,
+    "diag121_s3_ratio1e4_mpi2": 7.16437e-10,
+}
+
+
+def test_newton_bound_is_derived_from_each_cases_scales():
+    runner = load_runner()
+    matrix = runner.load_matrix(MATRIX_PATH)
+    floor = matrix["nonlinear_solver"]["absolute_tolerance_floor"]
+    nx = matrix["mesh"]["nx"]
+    ny = matrix["mesh"]["ny"]
+    expected_tolerances = {
+        "x037_s4_ratio1e3_serial": floor,
+        "y043_sm3_ratio1e3_serial": floor,
+        "diag079_s25_ratio1e3_serial": floor,
+        "antidiag013_sm15_ratio1e4_serial": 2.217755597890832e-09,
+        "x061_sm4_ratio1e4_mpi2": 4.5149069668089697e-09,
+        "diag121_s3_ratio1e4_mpi2": 4.7495296875184188e-09,
+    }
+    for case in matrix["cases"]:
+        bound = runner.nonlinear_entry_bound(matrix, case)
+        density_over_step = max(
+            case["negative_density"], case["positive_density"]
+        ) / matrix["time"]["dt"]
+        # Vertices where four cell diagonals meet carry eight triangles.
+        lumped_mass = 8.0 * (0.5 / (nx * ny)) / 3.0
+        velocity_magnitude = max(
+            math.hypot(*runner.velocity(case, i / nx, j / ny))
+            for i in range(nx + 1)
+            for j in range(ny + 1)
+        )
+        assert bound["maximum_density_over_step"] == density_over_step
+        assert bound["maximum_lumped_mass"] == pytest.approx(lumped_mass)
+        assert bound["maximum_velocity_magnitude"] == pytest.approx(
+            velocity_magnitude, rel=1.0e-15
+        )
+        assert bound["one_ulp_state_rate_residual"] == pytest.approx(
+            sys.float_info.epsilon
+            * density_over_step
+            * lumped_mass
+            * velocity_magnitude,
+            rel=1.0e-14,
+        )
+        assert bound["absolute_tolerance_floor"] == floor
+        assert bound["absolute_tolerance"] == max(
+            floor, bound["one_ulp_state_rate_residual"]
+        )
+        pair = case["reversal_pair"]
+        assert bound["absolute_tolerance"] == pytest.approx(
+            expected_tolerances[pair], rel=1.0e-12
+        )
+        if expected_tolerances[pair] == floor:
+            assert bound["absolute_tolerance"] == floor
+        assert MEASURED_ENTRY_RESIDUALS[pair] <= bound["absolute_tolerance"]
+    assert MEASURED_ENTRY_RESIDUALS["diag121_s3_ratio1e4_mpi2"] > floor
+
+    case = next(
+        case
+        for case in matrix["cases"]
+        if case["case_id"] == "diag121_s3_ratio1e4_mpi2_negative"
+    )
+    reference = runner.nonlinear_entry_bound(matrix, case)[
+        "one_ulp_state_rate_residual"
+    ]
+    longer_step = copy.deepcopy(matrix)
+    longer_step["time"]["dt"] *= 10.0
+    denser = dict(case, negative_density=10.0 * case["negative_density"])
+    faster = dict(case, shear_rate=2.0 * case["shear_rate"])
+    finer = copy.deepcopy(matrix)
+    finer["mesh"]["nx"] *= 2
+    finer["mesh"]["ny"] *= 2
+    for scaled_matrix, scaled_case, factor in (
+        (longer_step, case, 0.1),
+        (matrix, denser, 10.0),
+        (matrix, faster, 2.0),
+        (finer, case, 0.25),
+    ):
+        assert runner.nonlinear_entry_bound(scaled_matrix, scaled_case)[
+            "one_ulp_state_rate_residual"
+        ] == pytest.approx(factor * reference, rel=1.0e-12)
+
+
+def test_rendered_newton_bound_and_printed_bound_must_agree():
+    runner = load_runner()
+    matrix = runner.load_matrix(MATRIX_PATH)
+    case = next(
+        case
+        for case in matrix["cases"]
+        if case["case_id"] == "diag121_s3_ratio1e4_mpi2_positive"
+    )
+    bound = runner.nonlinear_entry_bound(matrix, case)["absolute_tolerance"]
+    floor = matrix["nonlinear_solver"]["absolute_tolerance_floor"]
+    assert bound > floor
+    parameters = ET.fromstring(runner.render_solver(matrix, case)).find(
+        "GeneralSimulationParameters"
+    )
+    assert parameters is not None
+    assert float(parameters.findtext("Newton_absolute_tolerance")) == bound
+
+    ranks = tuple(range(case["mpi_ranks"]))
+    entry = MEASURED_ENTRY_RESIDUALS[case["reversal_pair"]]
+    accepted = runner.evaluate_case(
+        case,
+        matrix,
+        runner.parse_case_output(
+            passing_output(
+                runner,
+                matrix,
+                case,
+                ranks=ranks,
+                nonlinear_initial_residual_norm=entry,
+            )
+        ),
+        return_code=0,
+    )
+    assert accepted["passed"] is True, accepted["failed_checks"]
+
+    floor_deck = runner.evaluate_case(
+        case,
+        matrix,
+        runner.parse_case_output(
+            passing_output(
+                runner,
+                matrix,
+                case,
+                ranks=ranks,
+                nonlinear_initial_residual_norm=0.5 * floor,
+                absolute_tolerance=floor,
+            )
+        ),
+        return_code=0,
+    )
+    assert floor_deck["failed_checks"] == ["newton_abs_tol"]
 
 
 def test_qualification_environment_disables_inherited_rank_trace():
@@ -819,7 +980,7 @@ def test_validation_cli_reports_frozen_case_and_pair_counts():
     )
     assert completed.returncode == 0, completed.stderr
     record = json.loads(completed.stdout)
-    assert record["matrix_id"] == "free_surface_wp10_viscous_jump_v2"
+    assert record["matrix_id"] == "free_surface_wp10_viscous_jump_v3"
     assert record["case_count"] == 12
     assert record["reversal_pair_count"] == 6
     assert record["outcome"] == "PASS"

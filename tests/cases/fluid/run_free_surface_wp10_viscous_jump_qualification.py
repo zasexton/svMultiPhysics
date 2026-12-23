@@ -25,10 +25,10 @@ PRESSURE_RUNNER_PATH = SCRIPT_PATH.with_name(
     "run_free_surface_wp10_pressure_jump_qualification.py"
 )
 EXPECTED_MATRIX_SHA256 = (
-    "c34010874cd5df659c26b41b4a63c43e6fba10d4d4b982e63dd9c1b74a1cbf28"
+    "782742d858bd22a006ca6cc1a82af36427b2648aaf8be9f9777a370e2431b6e5"
 )
 EXPECTED_PRESSURE_RUNNER_SHA256 = (
-    "6878eb94bd368718d3366806700c1e26ac05bb60586f9640f55de060acc3fc59"
+    "a6a4ac99a4f6ef94322da3d935dbe2991a501f2c7aeba731b7bee0e7a547c86c"
 )
 EXPECTED_TOP_LEVEL_KEYS = {
     "schema_version",
@@ -84,8 +84,8 @@ def _validate_matrix_structure(matrix: Any) -> dict[str, Any]:
     if not isinstance(matrix, dict) or set(matrix) != EXPECTED_TOP_LEVEL_KEYS:
         raise ValueError("viscous-jump matrix top-level contract changed")
     expected_metadata = {
-        "schema_version": 2,
-        "matrix_id": "free_surface_wp10_viscous_jump_v2",
+        "schema_version": 3,
+        "matrix_id": "free_surface_wp10_viscous_jump_v3",
         "status": "FROZEN_BEFORE_EXECUTION",
         "work_package": "WP-10",
         "qualification_campaign": "Q7",
@@ -95,13 +95,15 @@ def _validate_matrix_structure(matrix: Any) -> dict[str, Any]:
         if matrix.get(key) != expected:
             raise ValueError(f"viscous-jump matrix {key} changed")
     if matrix.get("supersedes_matrix_id") != (
-        "free_surface_wp10_viscous_jump_v1"
+        "free_surface_wp10_viscous_jump_v2"
     ):
         raise ValueError("viscous-jump matrix predecessor changed")
     if matrix.get("revision_basis") != (
-        "Declares the assembled-roundoff nonlinear entry bound and root-only "
-        "accepted-state diagnostic policy exposed by the version-1 "
-        "development run."
+        "Derives each case's nonlinear entry bound from its own scales, the "
+        "larger of the version-2 assembled-roundoff bound and the rate-term "
+        "residual of a one-ulp state perturbation, because the version-2 "
+        "bound sits below the exact entry residual of the density-ratio-1e4 "
+        "diagonal cases."
     ):
         raise ValueError("viscous-jump matrix revision basis changed")
     if matrix.get("rejected_claims") != [
@@ -198,18 +200,21 @@ def _validate_matrix_structure(matrix: Any) -> dict[str, Any]:
     nonlinear_solver = matrix.get("nonlinear_solver")
     if not isinstance(nonlinear_solver, dict) or set(nonlinear_solver) != {
         "control_source",
-        "absolute_tolerance",
+        "absolute_tolerance_rule",
+        "absolute_tolerance_floor",
         "relative_tolerance",
         "entry_state_requirement",
     }:
         raise ValueError("viscous-jump nonlinear solver contract changed")
     if (
         nonlinear_solver.get("control_source") != "GeneralSimulationParameters"
+        or nonlinear_solver.get("absolute_tolerance_rule")
+        != "maximum_of_floor_and_one_ulp_state_rate_residual"
         or nonlinear_solver.get("entry_state_requirement")
         != "zero_update_zero_iteration"
         or COMMON.require_finite_positive(
-            nonlinear_solver.get("absolute_tolerance"),
-            "nonlinear absolute tolerance",
+            nonlinear_solver.get("absolute_tolerance_floor"),
+            "nonlinear absolute tolerance floor",
         )
         != 5.0e-10
         or COMMON.require_finite(
@@ -380,6 +385,15 @@ def _validate_matrix_structure(matrix: Any) -> dict[str, Any]:
     )
     if maximum_density_ratio != 10000.0:
         raise ValueError("viscous-jump density-ratio coverage changed")
+    for case in cases:
+        bound = nonlinear_entry_bound(matrix, case)
+        if not (
+            math.isfinite(bound["one_ulp_state_rate_residual"])
+            and bound["one_ulp_state_rate_residual"] > 0.0
+        ):
+            raise ValueError(
+                f"{case['case_id']} nonlinear entry bound is not finite and positive"
+            )
     progression = matrix.get("required_later_progression")
     if not isinstance(progression, list) or len(progression) < 8:
         raise ValueError("viscous-jump later progression is incomplete")
@@ -555,6 +569,70 @@ def velocity(case: dict[str, Any], x: float, y: float) -> tuple[float, float]:
     return scale * tangent[0], scale * tangent[1]
 
 
+def nonlinear_entry_bound(
+    matrix: dict[str, Any], case: dict[str, Any]
+) -> dict[str, float]:
+    """Return the case's Newton absolute tolerance and the scales it comes from.
+
+    The case enters the step at an exact discrete state, so its entry
+    residual is round-off.  The largest assembled term is the rate term, the
+    density over the step times the mass matrix times the velocity.  One
+    rounding unit of the state therefore leaves a residual of machine epsilon
+    times the largest density over the step, times the largest absolute row
+    sum of the mass matrix (the largest lumped vertex mass of the rendered
+    linear triangles), times the largest velocity magnitude of the rendered
+    state.  The tolerance is the larger of that residual and the declared
+    floor, which covers the round-off of the other assembled terms.
+    """
+    root = ET.fromstring(render_mesh(matrix, case))
+    piece = root.find("./UnstructuredGrid/Piece")
+    points = None if piece is None else piece.find("./Points/DataArray")
+    if piece is None or points is None or points.text is None:
+        raise ValueError("rendered mesh has no points")
+    arrays = {item.attrib.get("Name"): item for item in piece.iter("DataArray")}
+    coordinates = [float(value) for value in points.text.split()]
+    connectivity = [int(value) for value in arrays["connectivity"].text.split()]
+    if {int(value) for value in arrays["types"].text.split()} != {5}:
+        raise ValueError("the nonlinear entry bound needs linear triangles")
+    lumped_mass = [0.0] * (len(coordinates) // 3)
+    for start in range(0, len(connectivity), 3):
+        first, second, third = connectivity[start : start + 3]
+        x0, y0 = coordinates[3 * first], coordinates[3 * first + 1]
+        x1, y1 = coordinates[3 * second], coordinates[3 * second + 1]
+        x2, y2 = coordinates[3 * third], coordinates[3 * third + 1]
+        area = 0.5 * abs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0))
+        for vertex in (first, second, third):
+            lumped_mass[vertex] += area / 3.0
+    velocity_magnitude = 0.0
+    for name in ("u_negative", "u_positive"):
+        components = int(arrays[name].attrib["NumberOfComponents"])
+        values = [float(value) for value in arrays[name].text.split()]
+        for start in range(0, len(values), components):
+            velocity_magnitude = max(
+                velocity_magnitude,
+                math.hypot(*values[start : start + components]),
+            )
+    density_over_step = max(
+        float(case["negative_density"]), float(case["positive_density"])
+    ) / float(matrix["time"]["dt"])
+    rate_residual = (
+        sys.float_info.epsilon
+        * density_over_step
+        * max(lumped_mass)
+        * velocity_magnitude
+    )
+    floor = float(matrix["nonlinear_solver"]["absolute_tolerance_floor"])
+    return {
+        "absolute_tolerance": max(floor, rate_residual),
+        "absolute_tolerance_floor": floor,
+        "one_ulp_state_rate_residual": rate_residual,
+        "machine_epsilon": sys.float_info.epsilon,
+        "maximum_density_over_step": density_over_step,
+        "maximum_lumped_mass": max(lumped_mass),
+        "maximum_velocity_magnitude": velocity_magnitude,
+    }
+
+
 def traction_jump_target(case: dict[str, Any]) -> tuple[float, float, float]:
     _, tangent, _ = unit_normal_and_tangent(case)
     scale = (
@@ -654,7 +732,7 @@ def render_solver(matrix: dict[str, Any], case: dict[str, Any]) -> str:
     step_count.text = str(matrix["time"]["steps"])
     time_step.text = format(float(matrix["time"]["dt"]), ".17g")
     ET.SubElement(parameters, "Newton_absolute_tolerance").text = format(
-        float(matrix["nonlinear_solver"]["absolute_tolerance"]), ".17g"
+        nonlinear_entry_bound(matrix, case)["absolute_tolerance"], ".17g"
     )
     ET.SubElement(parameters, "Newton_relative_tolerance").text = format(
         float(matrix["nonlinear_solver"]["relative_tolerance"]), ".17g"
@@ -845,8 +923,11 @@ def evaluate_case(
         thresholds["prescribed_stress_error_squared"],
     )
 
+    entry_bound = nonlinear_entry_bound(matrix, case)
+    absolute_tolerance = entry_bound["absolute_tolerance"]
+    result["nonlinear_entry_bound"] = entry_bound
     for field, expected_value in (
-        ("abs_tol", matrix["nonlinear_solver"]["absolute_tolerance"]),
+        ("abs_tol", absolute_tolerance),
         ("rel_tol", matrix["nonlinear_solver"]["relative_tolerance"]),
     ):
         check_name = f"newton_{field}"
@@ -880,10 +961,7 @@ def evaluate_case(
             passed = False
         else:
             actual = value
-            passed = (
-                0.0 <= value
-                <= matrix["nonlinear_solver"]["absolute_tolerance"]
-            )
+            passed = 0.0 <= value <= absolute_tolerance
             nonlinear_residuals[key] = value
             result["metrics"][key] = value
         result["checks"].append(
@@ -893,9 +971,7 @@ def evaluate_case(
                 "actual": actual,
                 "expected": {
                     "minimum": 0.0,
-                    "maximum": matrix["nonlinear_solver"][
-                        "absolute_tolerance"
-                    ],
+                    "maximum": absolute_tolerance,
                 },
             }
         )
@@ -1643,7 +1719,8 @@ def main(arguments: list[str] | None = None) -> int:
             print(
                 f"{case['case_id']} ranks={case['mpi_ranks']} "
                 f"orientation={case['orientation']} sign={case['level_set_sign']} "
-                f"shear_rate={case['shear_rate']}"
+                f"shear_rate={case['shear_rate']} newton_absolute_tolerance="
+                f"{nonlinear_entry_bound(matrix, case)['absolute_tolerance']:.17g}"
             )
         return 0
     if options.solver is None or options.launcher is None or options.output_dir is None:

@@ -1106,7 +1106,13 @@ def process_session_resident_kib(session_id: int) -> int:
             fields = status_path.read_text(encoding="utf-8").split()
             if int(fields[5]) == session_id:
                 total += int(fields[23]) * page_kib
-        except (FileNotFoundError, PermissionError, ValueError, IndexError):
+        except (
+            FileNotFoundError,
+            ProcessLookupError,
+            PermissionError,
+            ValueError,
+            IndexError,
+        ):
             continue
     return total
 
