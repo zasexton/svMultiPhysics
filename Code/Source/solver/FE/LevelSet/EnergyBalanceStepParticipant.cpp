@@ -337,7 +337,7 @@ EnergyBalanceStepParticipant::EnergyBalanceStepParticipant(const timestepping::S
         const timestepping::TimeHistory* const history = context_.sim.time_history.get();
         if (timestepping::capabilitiesObserveAttemptEnd(context_.transient_scheme.stage_capabilities) &&
             history != nullptr) {
-            law = context_.transient_scheme.integration_source.energyLaw(*history);
+            law = context_.transient_scheme.integration_source.energyLaw(*history).law;
         }
         energy_law_evaluated = law.has_value() && timestepping::energyLawIsEndpointDifference(*law);
     }
@@ -589,7 +589,7 @@ void EnergyBalanceStepParticipant::beginAttempt(const timestepping::TimeHistory&
     }
     const auto& scheme = context_.transient_scheme;
     if (energy_law_evaluated) {
-        attempt_energy_law = scheme.integration_source.energyLaw(h);
+        attempt_energy_law = scheme.integration_source.energyLaw(h).law;
     } else {
         attempt_energy_law.reset();
     }

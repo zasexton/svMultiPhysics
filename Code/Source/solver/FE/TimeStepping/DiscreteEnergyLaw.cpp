@@ -102,7 +102,21 @@ bool energyLawIsEndpointDifference(const DiscreteEnergyLaw& law) noexcept
            remainder[1].coefficient == -remainder[0].coefficient;
 }
 
-DiscreteEnergyLaw oneLegEnergyLaw(const assembly::TimeDerivativeStencil& dt1, double step)
+namespace {
+
+/// The step-scaled weights b_j = step * a_j of a first-derivative stencil of at most two history levels, and the
+/// tolerance of its identities, 64 eps (|b0| + |b1| + |b2|).
+struct OneLegWeights {
+    Real b0{0.0};
+    Real b1{0.0};
+    Real b2{0.0};
+    Real tolerance{0.0};
+};
+
+/// The weights of @p dt1 at @p step after the checks every stencil an integrator issues meets: a finite positive
+/// step, a first-derivative stencil of one or two history levels, consistent (its weights sum to zero), with a
+/// negative first history weight.  Each failure throws its text.
+OneLegWeights oneLegWeights(const assembly::TimeDerivativeStencil& dt1, double step)
 {
     requirePositiveStep(step, "oneLegEnergyLaw");
     FE_THROW_IF(dt1.order != 1, InvalidArgumentException,
@@ -111,23 +125,61 @@ DiscreteEnergyLaw oneLegEnergyLaw(const assembly::TimeDerivativeStencil& dt1, do
                 "oneLegEnergyLaw: a G-norm law is available for stencils of one or two history levels only");
 
     const Real k = static_cast<Real>(step);
-    const Real b0 = k * dt1.coeff(0);
-    const Real b1 = k * dt1.coeff(1);
-    const Real b2 = k * dt1.coeff(2);
-    const Real size = std::abs(b0) + std::abs(b1) + std::abs(b2);
-    const Real tolerance = Real(64) * std::numeric_limits<Real>::epsilon() * size;
-    FE_THROW_IF(!(size > 0.0) || std::abs(b0 + b1 + b2) > tolerance, InvalidArgumentException,
+    OneLegWeights w;
+    w.b0 = k * dt1.coeff(0);
+    w.b1 = k * dt1.coeff(1);
+    w.b2 = k * dt1.coeff(2);
+    const Real size = std::abs(w.b0) + std::abs(w.b1) + std::abs(w.b2);
+    w.tolerance = Real(64) * std::numeric_limits<Real>::epsilon() * size;
+    FE_THROW_IF(!(size > 0.0) || std::abs(w.b0 + w.b1 + w.b2) > w.tolerance, InvalidArgumentException,
                 "oneLegEnergyLaw: the stencil is not consistent (its weights do not sum to zero)");
-    FE_THROW_IF(!(b1 < 0.0), InvalidArgumentException,
+    FE_THROW_IF(!(w.b1 < 0.0), InvalidArgumentException,
                 "oneLegEnergyLaw: the stencil has no G-norm law (its first history weight is not negative)");
+    return w;
+}
+
+/// The refusal of a one-leg stencil without a real G-norm law (oneLegLawAdmits).
+constexpr const char* kNoRealGNormLaw =
+    "oneLegEnergyLaw: the stencil has no real G-norm law (b1^2 < 8 b2; e.g. variable-step BDF2 "
+    "with a step ratio above one)";
+
+/// Whether the G-norm law of the weights @p w exists: x^2 - s x + b2/2 with s^2 = -b1/2 has real roots within the
+/// weights' tolerance.  False for variable-step BDF2 with a step ratio above one.
+[[nodiscard]] bool oneLegLawAdmits(const OneLegWeights& w) noexcept
+{
+    const Real s = std::sqrt(-0.5 * w.b1);
+    const Real discriminant = s * s - 2.0 * w.b2;
+    return !(discriminant < -w.tolerance);
+}
+
+/// The refusal of carried-rate parameters outside identity (8) (carriedRateLawAdmits).
+constexpr const char* kCarriedRateIdentityRefusal =
+    "generalizedAlphaEnergyLaw: identity (8) needs gamma = 1/2 + alpha_m - alpha_f = alpha_f "
+    "(a constant step of the spectral-radius family)";
+
+/// Whether identity (8) holds for the carried-rate parameters: gamma = 1/2 + alpha_m - alpha_f and gamma = alpha_f,
+/// each within 64 eps (1 + |alpha_f| + |alpha_m| + |gamma|) (the spectral-radius family at a constant step).
+[[nodiscard]] bool carriedRateLawAdmits(Real alpha_f, Real alpha_m, Real gamma) noexcept
+{
+    const Real tolerance = Real(64) * std::numeric_limits<Real>::epsilon() *
+                           (Real(1) + std::abs(alpha_f) + std::abs(alpha_m) + std::abs(gamma));
+    return !(std::abs(gamma - (0.5 + alpha_m - alpha_f)) > tolerance || std::abs(gamma - alpha_f) > tolerance);
+}
+
+} // namespace
+
+DiscreteEnergyLaw oneLegEnergyLaw(const assembly::TimeDerivativeStencil& dt1, double step)
+{
+    const auto w = oneLegWeights(dt1, step);
+    FE_THROW_IF(!oneLegLawAdmits(w), InvalidArgumentException, kNoRealGNormLaw);
+    const Real k = static_cast<Real>(step);
+    const Real b1 = w.b1;
+    const Real b2 = w.b2;
 
     // Coefficient matching of b0 x0.x0 + b1 x0.x1 + b2 x0.x2 against
     // E(x0,x1) - E(x1,x2) + |c0 x0 + c1 x1 + c2 x2|^2.
     const Real s = std::sqrt(-0.5 * b1);
-    Real discriminant = s * s - 2.0 * b2;
-    FE_THROW_IF(discriminant < -tolerance, InvalidArgumentException,
-                "oneLegEnergyLaw: the stencil has no real G-norm law (b1^2 < 8 b2; e.g. variable-step BDF2 "
-                "with a step ratio above one)");
+    const Real discriminant = s * s - 2.0 * b2;
     // c0 >= c2; a one-level stencil (b2 = 0) has c2 = 0 exactly.
     Real c0 = s;
     Real c2 = 0.0;
@@ -197,14 +249,10 @@ DiscreteEnergyLaw generalizedAlphaEnergyLaw(const utils::GeneralizedAlphaFirstOr
     const Real alpha_f = static_cast<Real>(params.alpha_f);
     const Real alpha_m = static_cast<Real>(params.alpha_m);
     const Real gamma = static_cast<Real>(params.gamma);
-    const Real tolerance = Real(64) * std::numeric_limits<Real>::epsilon() *
-                           (Real(1) + std::abs(alpha_f) + std::abs(alpha_m) + std::abs(gamma));
     FE_THROW_IF(!std::isfinite(alpha_f) || !std::isfinite(alpha_m) || !std::isfinite(gamma) || !(alpha_f > 0.0),
                 InvalidArgumentException, "generalizedAlphaEnergyLaw: invalid parameters");
-    FE_THROW_IF(std::abs(gamma - (0.5 + alpha_m - alpha_f)) > tolerance || std::abs(gamma - alpha_f) > tolerance,
-                InvalidArgumentException,
-                "generalizedAlphaEnergyLaw: identity (8) needs gamma = 1/2 + alpha_m - alpha_f = alpha_f "
-                "(a constant step of the spectral-radius family)");
+    FE_THROW_IF(!carriedRateLawAdmits(alpha_f, alpha_m, gamma), InvalidArgumentException,
+                kCarriedRateIdentityRefusal);
 
     const Real k = static_cast<Real>(step);
     const Real d = alpha_f - 0.5;
@@ -224,41 +272,103 @@ DiscreteEnergyLaw generalizedAlphaEnergyLaw(const utils::GeneralizedAlphaFirstOr
     return law;
 }
 
-DiscreteEnergyLaw energyLawForStep(const TimeLoopOptions& options,
-                                   int step_index,
-                                   double step,
-                                   double previous_step)
+namespace {
+
+/// The energy law of step @p step_index of a run with @p options, or why there is none, with the text that states
+/// the absence (the refusing builder's text for StepChange and InvalidStep, the scheme refusal for NotIssued).  The
+/// carried rate continues from the previous step when @p continuing_rate.  The one body of issuedEnergyLaw and
+/// energyLawForStep.
+struct StepLaw {
+    IssuedEnergyLaw issued{};
+    std::string refusal{};
+};
+
+StepLaw stepLaw(const TimeLoopOptions& options, int step_index, double step, double previous_step,
+                bool continuing_rate)
 {
-    requirePositiveStep(step, "energyLawForStep");
+    const auto absent = [](EnergyLawAbsence absence, std::string refusal) {
+        return StepLaw{.issued = {.law = std::nullopt, .absence = absence}, .refusal = std::move(refusal)};
+    };
+    const auto issue = [](DiscreteEnergyLaw law) {
+        return StepLaw{.issued = {.law = std::move(law), .absence = EnergyLawAbsence::None}, .refusal = {}};
+    };
+    if (!(step > 0.0) || !std::isfinite(step)) {
+        return absent(EnergyLawAbsence::InvalidStep, "energyLawForStep: the step must be finite and positive");
+    }
     const double previous = previous_step > 0.0 ? previous_step : step;
     switch (options.scheme) {
         case SchemeKind::BackwardEuler: {
             systems::SystemStateView view;
             view.dt = step;
             const auto context = systems::BackwardDifferenceIntegrator{}.buildContext(1, view);
-            return oneLegEnergyLaw(*context.dt1, step);
+            return issue(oneLegEnergyLaw(*context.dt1, step));
         }
         case SchemeKind::BDF2: {
             if (const auto theta = startingThetaAtStep(startingStepTheta(options), step_index)) {
-                return endpointTrapezoidalEnergyLaw(step, *theta);
+                return issue(endpointTrapezoidalEnergyLaw(step, *theta));
             }
             systems::SystemStateView view;
             view.dt = step;
             view.dt_prev = previous;
             const auto context = systems::BDF2Integrator{}.buildContext(1, view);
-            return oneLegEnergyLaw(*context.dt1, step);
+            if (!oneLegLawAdmits(oneLegWeights(*context.dt1, step))) {
+                return absent(EnergyLawAbsence::StepChange, kNoRealGNormLaw);
+            }
+            return issue(oneLegEnergyLaw(*context.dt1, step));
         }
         case SchemeKind::GeneralizedAlpha: {
-            // As TimeLoop, for a run that carries its rate from the first step.
-            return generalizedAlphaEnergyLaw(
-                utils::generalizedAlphaFirstOrderForAttempt(options.generalized_alpha_rho_inf, step_index > 0,
-                                                            previous, step),
-                step);
+            // As TimeLoop: the parameters of the attempt for the step lengths and the carried-rate rule.
+            if (continuing_rate && !std::isfinite(previous)) {
+                return absent(EnergyLawAbsence::InvalidStep,
+                              "generalized-alpha step lengths must be finite and positive");
+            }
+            const auto params = utils::generalizedAlphaFirstOrderForAttempt(options.generalized_alpha_rho_inf,
+                                                                            continuing_rate, previous, step);
+            const Real alpha_f = static_cast<Real>(params.alpha_f);
+            const Real alpha_m = static_cast<Real>(params.alpha_m);
+            const Real gamma = static_cast<Real>(params.gamma);
+            if (std::isfinite(alpha_f) && std::isfinite(alpha_m) && std::isfinite(gamma) && alpha_f > 0.0 &&
+                !carriedRateLawAdmits(alpha_f, alpha_m, gamma)) {
+                return absent(EnergyLawAbsence::StepChange, kCarriedRateIdentityRefusal);
+            }
+            return issue(generalizedAlphaEnergyLaw(params, step));
         }
         default:
             break;
     }
-    FE_NOT_IMPLEMENTED("energyLawForStep: no discrete energy law is recorded for this scheme");
+    return absent(EnergyLawAbsence::NotIssued, "energyLawForStep: no discrete energy law is recorded for this scheme");
+}
+
+} // namespace
+
+DiscreteEnergyLaw energyLawForStep(const TimeLoopOptions& options,
+                                   int step_index,
+                                   double step,
+                                   double previous_step)
+{
+    // A run that carries its rate from the first step.
+    auto answer = stepLaw(options, step_index, step, previous_step, step_index > 0);
+    if (answer.issued.law.has_value()) {
+        return std::move(*answer.issued.law);
+    }
+    if (answer.issued.absence == EnergyLawAbsence::NotIssued) {
+        FE_NOT_IMPLEMENTED(answer.refusal);
+    }
+    FE_THROW(InvalidArgumentException, answer.refusal);
+}
+
+IssuedEnergyLaw issuedEnergyLaw(const TimeLoopOptions& options, const TimeHistory& history)
+{
+    const bool continuing_rate = history.stepIndex() > 0 && history.hasUDotState();
+    return stepLaw(options, history.stepIndex(), history.dt(), history.dtPrev(), continuing_rate).issued;
+}
+
+IssuedEnergyLaw issuedEnergyLaw(const TimeLoopOptions& options,
+                                int step_index,
+                                double step,
+                                double previous_step)
+{
+    return stepLaw(options, step_index, step, previous_step, step_index > 0).issued;
 }
 
 } // namespace timestepping

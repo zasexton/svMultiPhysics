@@ -100,9 +100,10 @@ struct StepIntegration {
  * the level's own stage alone.  Whether a level has samples, and how many, depends only on the run's options and
  * the step index, never on a value of the level, so every rank of a run gets the same count.
  *
- * For the attempt a run's history holds at the attempt's start, the source also issues the attempt's energy law
- * (energyLaw) and its integrator and stage map (integration), as energyLawForStep and stepIntegrationForStep state
- * them for that step.  A default-constructed source issues neither and reads nothing from the history it is given.
+ * For the attempt a run's history holds at the attempt's start, the source also issues the attempt's energy law or
+ * why there is none (energyLaw, issuedEnergyLaw) and its integrator and stage map (integration, as
+ * stepIntegrationForStep states them for that step).  A default-constructed source issues neither and reads nothing
+ * from the history it is given.
  */
 class StepIntegrationSource {
 public:
@@ -117,11 +118,11 @@ public:
     [[nodiscard]] std::vector<systems::OperatorStageSample>
     samples(const systems::OperatorStageMeasurementMetadata& level, int step_index) const;
 
-    /// The energy law of the attempt @p history holds at its start (TimeHistory::stepIndex(), dt() and dtPrev() as
-    /// the time loop sets them before on_step_start): energyLawForStep(options, history.stepIndex(), history.dt(),
-    /// history.dtPrev()).  std::nullopt for a default source, which reads nothing from @p history, and wherever
-    /// energyLawForStep records no law for that step (it refuses the scheme or the step).  A refusal is never thrown.
-    [[nodiscard]] std::optional<DiscreteEnergyLaw> energyLaw(const TimeHistory& history) const;
+    /// The energy law of the attempt @p history holds at its start, or why there is none: issuedEnergyLaw(options,
+    /// history), which reads TimeHistory::stepIndex(), dt() and dtPrev() as the time loop sets them before
+    /// on_step_start and the carried-rate rule of the attempt's time level.  A default source issues none
+    /// (EnergyLawAbsence::NotIssued) and reads nothing from @p history.  An absence is never thrown.
+    [[nodiscard]] IssuedEnergyLaw energyLaw(const TimeHistory& history) const;
 
     /// The integrator and stage map of the attempt @p history holds at its start: stepIntegrationForStep(options,
     /// history.stepIndex(), history.dt(), history.dtPrev()).  Throws where that refuses, and

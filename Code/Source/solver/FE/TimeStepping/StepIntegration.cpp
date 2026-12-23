@@ -90,21 +90,15 @@ StepIntegrationSource::samples(const systems::OperatorStageMeasurementMetadata& 
     };
 }
 
-std::optional<DiscreteEnergyLaw> StepIntegrationSource::energyLaw(const TimeHistory& history) const
+IssuedEnergyLaw StepIntegrationSource::energyLaw(const TimeHistory& history) const
 {
     if (!scheme_and_radius_.has_value()) {
-        return std::nullopt;
+        return {};
     }
     TimeLoopOptions options;
     options.scheme = scheme_and_radius_->first;
     options.generalized_alpha_rho_inf = scheme_and_radius_->second;
-    try {
-        return energyLawForStep(options, history.stepIndex(), history.dt(), history.dtPrev());
-    } catch (const InvalidArgumentException&) {
-        return std::nullopt;
-    } catch (const NotImplementedException&) {
-        return std::nullopt;
-    }
+    return issuedEnergyLaw(options, history);
 }
 
 StepIntegration StepIntegrationSource::integration(const TimeHistory& history) const

@@ -267,6 +267,18 @@ ts::TimeHistory historyAt(double time, int step_index, double dt, double end_tim
     return history;
 }
 
+// The same attempt for a history of two entries that holds a rate state, as the history of a run that carries its
+// rate from the first step does.
+ts::TimeHistory rateHistoryAt(const svmp::FE::backends::BackendFactory& factory, double time, int step_index,
+                              double dt, double end_time)
+{
+    auto history = ts::TimeHistory::allocate(factory, 2, /*history_depth=*/2, /*allocate_second_order_state=*/true);
+    history.setStepIndex(step_index);
+    history.setTime(time);
+    history.setAttemptInterval(dt, end_time);
+    return history;
+}
+
 } // namespace
 
 // The capability table for every scheme, with its record name.  For a
@@ -1187,11 +1199,17 @@ TEST(TimeLevel, ObservedEndLevelIsTheObservedEndpointOfAFinitePositiveStep)
 }
 
 // The source of a run's integrator issues the energy law of the attempt the
-// history holds: energyLawForStep of the run's options at the history's step,
-// step and previous step where that records one, std::nullopt exactly where it
-// refuses, never a throw; a default source issues none.
+// history holds: for the history of a run that carries its rate from the first
+// step, energyLawForStep of the run's options at the history's step, step and
+// previous step where that records one, std::nullopt exactly where it refuses,
+// never a throw; a default source issues none.
 TEST(StepIntegrationSource, EnergyLawIsTheLawOfTheStepWhereOneIsRecorded)
 {
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeSteppingUtils tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    auto factory = ts_test::createTestFactory();
+    ASSERT_NE(factory.get(), nullptr);
     const auto same = [](const ts::DiscreteEnergyLaw& a, const ts::DiscreteEnergyLaw& b) {
         const auto same_combination = [](const ts::EnergyLevelCombination& x, const ts::EnergyLevelCombination& y) {
             return std::equal(x.begin(), x.end(), y.begin(), y.end(), [](const auto& p, const auto& q) {
@@ -1219,12 +1237,12 @@ TEST(StepIntegrationSource, EnergyLawIsTheLawOfTheStepWhereOneIsRecorded)
         for (const int step : {0, 1, 2}) {
             for (const double ratio : {1.0, 0.5, 2.0}) {
                 const double dt = 0.1;
-                ts::TimeHistory history = historyAt(1.0, step, dt, 1.0 + dt);
+                ts::TimeHistory history = rateHistoryAt(*factory, 1.0, step, dt, 1.0 + dt);
                 history.setPrevDt(ratio * dt);
                 const auto options = ts_test::schemeOptions(scheme, 0.5);
                 const auto source = ts::stepIntegrationSource(options);
                 std::optional<ts::DiscreteEnergyLaw> law;
-                EXPECT_NO_THROW(law = source.energyLaw(history)) << static_cast<int>(scheme);
+                EXPECT_NO_THROW(law = source.energyLaw(history).law) << static_cast<int>(scheme);
                 try {
                     const auto expected = ts::energyLawForStep(options, step, dt, ratio * dt);
                     ASSERT_TRUE(law.has_value()) << static_cast<int>(scheme) << " " << step << " " << ratio;
@@ -1242,11 +1260,133 @@ TEST(StepIntegrationSource, EnergyLawIsTheLawOfTheStepWhereOneIsRecorded)
     ts::TimeHistory zero_step = historyAt(1.0, 0, 0.0, 1.0);
     EXPECT_FALSE(ts::stepIntegrationSource(ts_test::schemeOptions(ts::SchemeKind::BackwardEuler))
                      .energyLaw(zero_step)
-                     .has_value());
-    EXPECT_FALSE(ts::StepIntegrationSource{}.energyLaw(historyAt(1.0, 1, 0.1, 1.1)).has_value());
+                     .law.has_value());
+    EXPECT_FALSE(ts::StepIntegrationSource{}.energyLaw(historyAt(1.0, 1, 0.1, 1.1)).law.has_value());
     // A source that issues no evaluation samples still issues its energy law, so it is not the default source.
     EXPECT_FALSE(ts::stepIntegrationSource(ts_test::schemeOptions(ts::SchemeKind::BackwardEuler)) ==
                  ts::StepIntegrationSource{});
+}
+
+// The issued energy law states why it is absent: InvalidStep for a step that is
+// not finite and positive (under every scheme, as energyLawForStep refuses it
+// first), NotIssued for a scheme that issues none (DG0 and every scheme without
+// a recorded law), StepChange for a step-length change at which the scheme's law
+// does not hold (a carried-rate step after a step of another length, a BDF2 step
+// longer than its predecessor).  Where a law is issued it is energyLawForStep's,
+// bit for bit, and energyLawForStep throws exactly at the absences:
+// NotImplementedException for NotIssued, InvalidArgumentException otherwise.
+TEST(DiscreteEnergyLaw, TheIssuedLawStatesWhyItIsAbsent)
+{
+    using Absence = ts::EnergyLawAbsence;
+    const auto words = [](const ts::DiscreteEnergyLaw& law) {
+        std::vector<std::uint64_t> out{bits(law.step)};
+        const auto add = [&](const ts::EnergyLevelCombination& combination) {
+            for (const auto& term : combination) {
+                out.push_back(static_cast<std::uint64_t>(term.level.kind));
+                out.push_back(static_cast<std::uint64_t>(term.level.lag));
+                out.push_back(bits(term.coefficient));
+            }
+        };
+        for (const auto& term : law.pairing) {
+            out.push_back(bits(term.weight));
+            out.push_back(bits(term.time_fraction));
+            add(term.rate);
+            add(term.state);
+        }
+        for (const auto* squares : {&law.energy, &law.remainder}) {
+            for (const auto& term : *squares) {
+                out.push_back(bits(term.weight));
+                add(term.combination);
+            }
+        }
+        return out;
+    };
+    std::size_t step_changes = 0u;
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto options = ts_test::schemeOptions(scheme, 0.5);
+        for (const int step : {0, 1, 2}) {
+            for (const double ratio : {1.0, 0.5, 2.0}) {
+                SCOPED_TRACE(::testing::Message() << static_cast<int>(scheme) << " step " << step << " ratio " << ratio);
+                const double dt = 0.1;
+                const auto issued = ts::issuedEnergyLaw(options, step, dt, ratio * dt);
+                EXPECT_EQ(issued.law.has_value(), issued.absence == Absence::None);
+                try {
+                    const auto expected = ts::energyLawForStep(options, step, dt, ratio * dt);
+                    ASSERT_TRUE(issued.law.has_value());
+                    EXPECT_EQ(issued.law->name, expected.name);
+                    EXPECT_EQ(words(*issued.law), words(expected));
+                } catch (const svmp::FE::NotImplementedException&) {
+                    EXPECT_EQ(issued.absence, Absence::NotIssued);
+                } catch (const svmp::FE::InvalidArgumentException&) {
+                    EXPECT_EQ(issued.absence, Absence::StepChange);
+                    ++step_changes;
+                }
+            }
+        }
+        for (const double invalid : {0.0, -0.1, std::numeric_limits<double>::quiet_NaN(),
+                                     std::numeric_limits<double>::infinity()}) {
+            SCOPED_TRACE(::testing::Message() << static_cast<int>(scheme) << " step " << invalid);
+            const auto issued = ts::issuedEnergyLaw(options, 1, invalid, 0.1);
+            EXPECT_EQ(issued.absence, Absence::InvalidStep);
+            EXPECT_FALSE(issued.law.has_value());
+            EXPECT_THROW((void)ts::energyLawForStep(options, 1, invalid, 0.1), svmp::FE::InvalidArgumentException);
+        }
+    }
+    EXPECT_GT(step_changes, 0u);
+    // The named cases.
+    const auto absence = [](ts::SchemeKind scheme, int step, double previous) {
+        return ts::issuedEnergyLaw(ts_test::schemeOptions(scheme, 0.5), step, 0.1, previous).absence;
+    };
+    EXPECT_EQ(absence(ts::SchemeKind::DG0, 1, 0.1), Absence::NotIssued);
+    EXPECT_EQ(absence(ts::SchemeKind::ThetaMethod, 1, 0.1), Absence::NotIssued);
+    EXPECT_EQ(absence(ts::SchemeKind::GeneralizedAlpha, 1, 0.05), Absence::StepChange);
+    EXPECT_EQ(absence(ts::SchemeKind::GeneralizedAlpha, 1, 0.2), Absence::StepChange);
+    EXPECT_EQ(absence(ts::SchemeKind::GeneralizedAlpha, 0, 0.05), Absence::None);
+    EXPECT_EQ(absence(ts::SchemeKind::BDF2, 1, 0.05), Absence::StepChange);
+    EXPECT_EQ(absence(ts::SchemeKind::BDF2, 1, 0.2), Absence::None);
+    EXPECT_EQ(absence(ts::SchemeKind::BDF2, 0, 0.05), Absence::None);
+    EXPECT_EQ(absence(ts::SchemeKind::BackwardEuler, 1, 0.05), Absence::None);
+}
+
+// The history form builds the law with the carried-rate rule of the attempt's
+// time level (nextAttemptTimeLevel): a history without a rate state starts a new
+// rate at step 1 after a step of another length, so the law is the constant-step
+// law whose stage fraction and end rate weight are the level's stage and rate
+// fractions, bit for bit; the same history with a rate state carries it, so the
+// level's parameters move and the law is absent (a step change).
+TEST(DiscreteEnergyLaw, TheHistoryLawFollowsTheCarriedRateRuleOfTheLevel)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeSteppingUtils tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    auto factory = ts_test::createTestFactory();
+    ASSERT_NE(factory.get(), nullptr);
+    const auto options = ts_test::schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
+    for (const bool with_rate : {false, true}) {
+        SCOPED_TRACE(with_rate);
+        ts::TimeHistory history =
+            with_rate ? rateHistoryAt(*factory, 1.0, 1, 0.1, 1.1) : historyAt(1.0, 1, 0.1, 1.1);
+        history.setPrevDt(0.05);
+        const auto issued = ts::issuedEnergyLaw(options, history);
+        const auto level = ts::nextAttemptTimeLevel(options, 1, history, 0.1, 1.1, 0u);
+        if (with_rate) {
+            EXPECT_EQ(issued.absence, ts::EnergyLawAbsence::StepChange);
+            EXPECT_FALSE(issued.law.has_value());
+            EXPECT_NE(bits(level.rate_fraction),
+                      bits(Real(ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.5).alpha_m)));
+            continue;
+        }
+        ASSERT_EQ(issued.absence, ts::EnergyLawAbsence::None);
+        ASSERT_TRUE(issued.law.has_value());
+        ASSERT_EQ(issued.law->pairing.size(), 1u);
+        const auto& term = issued.law->pairing.front();
+        EXPECT_EQ(bits(term.time_fraction), bits(level.stage_fraction));
+        const auto end_rate = std::find_if(term.rate.begin(), term.rate.end(), [](const ts::EnergyLevelTerm& t) {
+            return t.level.kind == ts::EnergyLevelKind::Rate && t.level.lag == 0;
+        });
+        ASSERT_NE(end_rate, term.rate.end());
+        EXPECT_EQ(bits(end_rate->coefficient), bits(level.rate_fraction));
+    }
 }
 
 // The source of a run's integrator also issues the attempt's integrator and
@@ -1310,7 +1450,8 @@ TEST(TimeLevel, TheEnergyLawSampledAtTheObservedEndAnswersTheEndpointWorkTable)
         EXPECT_EQ(ts::energyLawSampledAtObservedEnd(backward_euler, level), scheme == ts::SchemeKind::BackwardEuler)
             << static_cast<int>(scheme);
         const auto own = ts::stepIntegrationSource(ts_test::schemeOptions(scheme))
-                             .energyLaw(historyAt(1.0, 0, level.dt, level.step_end_time));
+                             .energyLaw(historyAt(1.0, 0, level.dt, level.step_end_time))
+                             .law;
         if (own.has_value()) {
             EXPECT_EQ(ts::energyLawSampledAtObservedEnd(*own, level), scheme == ts::SchemeKind::BackwardEuler)
                 << static_cast<int>(scheme);

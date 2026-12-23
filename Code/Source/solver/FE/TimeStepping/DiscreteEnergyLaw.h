@@ -45,6 +45,8 @@
  *   step at a constant step, identity (8): with d = alpha_f - 1/2 and
  *   Y = U + k d g, E = 1/2 (|Y|^2 + k^2 d^2 |g|^2), D = 2 k^2 d^3 |g^{n+1} - g^n|^2.
  * - energyLawForStep: the law of the step the TimeLoop takes for a scheme.
+ * - issuedEnergyLaw: the same law, or why the integrator issues none for an
+ *   attempt (EnergyLawAbsence), never thrown for an absence.
  */
 
 #include "Assembly/TimeIntegrationContext.h"
@@ -53,6 +55,7 @@
 #include "TimeStepping/TimeSteppingUtils.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -172,6 +175,37 @@ struct DiscreteEnergyLaw {
                                                  int step_index,
                                                  double step,
                                                  double previous_step);
+
+/// Why the integrator issues no energy law for an attempt: None when it issues one; NotIssued when the scheme issues
+/// none; StepChange when the law holds only at steps the attempt's step lengths do not meet (the carried-rate
+/// identity at a change of the step length, a one-leg stencil without a real G-norm); InvalidStep when a step length
+/// the law reads is not finite and positive.
+enum class EnergyLawAbsence : std::uint8_t { None, NotIssued, StepChange, InvalidStep };
+
+/// The energy law the integrator issues for an attempt, or why there is none (law is empty exactly when absence is
+/// not None).
+struct IssuedEnergyLaw {
+    std::optional<DiscreteEnergyLaw> law{};
+    EnergyLawAbsence absence{EnergyLawAbsence::NotIssued};
+};
+
+/**
+ * @brief The energy law of the attempt @p history holds at its start, or why there is none
+ *
+ * The step index, step and previous step are the history's (stepIndex(), dt(), dtPrev(), as the time loop sets
+ * them before on_step_start), and a carried rate continues from the previous step exactly when stepIndex() > 0 and
+ * the history holds a rate (the rule of nextAttemptTimeLevel), so the law and the attempt's time level are built
+ * from one rule.  Each admissibility condition is the one the throwing builders state.  Never throws for an
+ * absence; a stencil or parameter set that no integrator issues stays a thrown defect of its builder.
+ */
+[[nodiscard]] IssuedEnergyLaw issuedEnergyLaw(const TimeLoopOptions& options, const TimeHistory& history);
+
+/// The same for explicit step data and a run that carries its rate from the first step (the step data of
+/// energyLawForStep, which throws through this answer for an absence).
+[[nodiscard]] IssuedEnergyLaw issuedEnergyLaw(const TimeLoopOptions& options,
+                                              int step_index,
+                                              double step,
+                                              double previous_step);
 
 } // namespace timestepping
 } // namespace FE

@@ -401,7 +401,7 @@ TEST(DiscreteEnergyIdentity, TheStartingStepsSamplesAreItsEnergyLawsPairingTerms
         TimeHistory history;
         history.setAttemptInterval(dt, dt);
         history.setPrevDt(dt);
-        const auto issued = source.energyLaw(history);
+        const auto issued = source.energyLaw(history).law;
         ASSERT_TRUE(issued.has_value());
         const auto& law = *issued;
         const auto level = endpointTimeLevel(operatorStageCapabilities(options, 1), operatorStageRecordName(options), 1,
