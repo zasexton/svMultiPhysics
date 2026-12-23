@@ -67,6 +67,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -2497,8 +2498,8 @@ TEST(SmallCutAggregationConstraint, RootlessFallbackPinsCandidatesBeyondRootPath
                    {vertexDof(system, pressure, 7), -1.0}});
     const auto reports = system.completedSmallCutAggregationRefreshReports();
     ASSERT_EQ(reports.size(), 1u);
-    EXPECT_EQ(reports.front().root_path_guard_rejections, 2u);
-    EXPECT_EQ(reports.front().maximum_observed_root_path, 1u);
+    EXPECT_EQ(reports.front().summary.root_path_guard_rejections, 2u);
+    EXPECT_EQ(reports.front().summary.maximum_observed_root_path, 1u);
     EXPECT_NE(log_output.find("diagnostic=aggregation_guard_rootless "
                               "reason=root_path_guard"),
               std::string::npos);
@@ -2562,9 +2563,9 @@ TEST(SmallCutAggregationConstraint,
 
     const auto reports = system.completedSmallCutAggregationRefreshReports();
     ASSERT_EQ(reports.size(), 1u);
-    EXPECT_EQ(reports.front().maximum_root_path_length, 3u);
-    EXPECT_EQ(reports.front().maximum_observed_root_path, 3u);
-    EXPECT_EQ(reports.front().root_path_guard_rejections, 0u);
+    EXPECT_EQ(reports.front().summary.maximum_root_path_length, 3u);
+    EXPECT_EQ(reports.front().summary.maximum_observed_root_path, 3u);
+    EXPECT_EQ(reports.front().summary.root_path_guard_rejections, 0u);
     EXPECT_NE(log_output.find(
                   "root_path_search=bounded_candidate_neighborhood"),
               std::string::npos);
@@ -2780,9 +2781,9 @@ TEST(SmallCutAggregationConstraint,
         system.completedSmallCutAggregationRefreshReports();
     ASSERT_EQ(reports.size(), 1u);
     const auto& report = reports.front();
-    EXPECT_GT(report.extrapolation_guard_rejections, 0u);
-    EXPECT_LE(report.maximum_observed_reference_extrapolation,
-              report.maximum_reference_extrapolation_distance);
+    EXPECT_GT(report.summary.extrapolation_guard_rejections, 0u);
+    EXPECT_LE(report.summary.maximum_observed_reference_extrapolation,
+              report.summary.maximum_reference_extrapolation_distance);
     EXPECT_NE(log_output.find(
                   "maximum_attempted_reference_extrapolation=4"),
               std::string::npos);
@@ -2852,8 +2853,8 @@ TEST(SmallCutAggregationConstraint,
         const auto reports =
             system.completedSmallCutAggregationRefreshReports();
         ASSERT_EQ(reports.size(), 1u);
-        EXPECT_EQ(reports.front().extrapolation_guard_rejections, 0u);
-        EXPECT_NEAR(reports.front().maximum_observed_reference_extrapolation,
+        EXPECT_EQ(reports.front().summary.extrapolation_guard_rejections, 0u);
+        EXPECT_NEAR(reports.front().summary.maximum_observed_reference_extrapolation,
                     std::sqrt(Real{10.0}), 1.0e-12);
     }
     {
@@ -3296,15 +3297,15 @@ TEST(SmallCutAggregationConstraint, NoRootIslandCandidatesArePinnedHomogeneously
     // The report and the prolongation separate the island from the block.
     const auto& report = aggregation_view->completedRefreshReport();
     ASSERT_TRUE(report.has_value());
-    EXPECT_EQ(report->canonical_candidate_vertices, 4u);
-    EXPECT_EQ(report->canonical_rooted_candidate_vertices, 0u);
-    EXPECT_EQ(report->canonical_rootless_candidate_vertices, 4u);
-    EXPECT_EQ(report->canonical_owned_aggregate_dofs, 0u);
-    EXPECT_EQ(report->canonical_owned_pinned_dofs, 4u);
-    EXPECT_EQ(report->canonical_active_feature_count, 2u);
-    EXPECT_EQ(report->canonical_rooted_active_feature_count, 1u);
-    EXPECT_EQ(report->canonical_rootless_active_feature_count, 1u);
-    EXPECT_NEAR(report->canonical_rootless_active_physical_volume, 0.3, 1.0e-14);
+    EXPECT_EQ(report->summary.canonical_candidate_vertices, 4u);
+    EXPECT_EQ(report->summary.canonical_rooted_candidate_vertices, 0u);
+    EXPECT_EQ(report->summary.canonical_rootless_candidate_vertices, 4u);
+    EXPECT_EQ(report->summary.canonical_owned_aggregate_dofs, 0u);
+    EXPECT_EQ(report->summary.canonical_owned_pinned_dofs, 4u);
+    EXPECT_EQ(report->summary.canonical_active_feature_count, 2u);
+    EXPECT_EQ(report->summary.canonical_rooted_active_feature_count, 1u);
+    EXPECT_EQ(report->summary.canonical_rootless_active_feature_count, 1u);
+    EXPECT_NEAR(report->summary.canonical_rootless_active_physical_volume, 0.3, 1.0e-14);
     ASSERT_EQ(report->canonical_active_features.size(), 2u);
     const auto island = std::find_if(
         report->canonical_active_features.begin(),
@@ -3472,17 +3473,17 @@ TEST(SmallCutAggregationConstraint,
         EXPECT_EQ(report->active_side,
                   geometry::CutIntegrationSide::Negative);
         EXPECT_EQ(report->interface_marker, kInterfaceMarker);
-        EXPECT_EQ(report->canonical_candidate_vertices, 2u);
-        EXPECT_EQ(report->canonical_rooted_candidate_vertices, 2u);
-        EXPECT_EQ(report->canonical_rootless_candidate_vertices, 0u);
-        EXPECT_EQ(report->canonical_owned_aggregate_dofs, 2u);
-        EXPECT_EQ(report->canonical_owned_pinned_dofs, 0u);
-        EXPECT_EQ(report->canonical_strong_suppressed_dofs, 0u);
-        EXPECT_EQ(report->canonical_active_feature_count, 1u);
-        EXPECT_EQ(report->canonical_rooted_active_feature_count, 1u);
-        EXPECT_EQ(report->canonical_rootless_active_feature_count, 0u);
+        EXPECT_EQ(report->summary.canonical_candidate_vertices, 2u);
+        EXPECT_EQ(report->summary.canonical_rooted_candidate_vertices, 2u);
+        EXPECT_EQ(report->summary.canonical_rootless_candidate_vertices, 0u);
+        EXPECT_EQ(report->summary.canonical_owned_aggregate_dofs, 2u);
+        EXPECT_EQ(report->summary.canonical_owned_pinned_dofs, 0u);
+        EXPECT_EQ(report->summary.canonical_strong_suppressed_dofs, 0u);
+        EXPECT_EQ(report->summary.canonical_active_feature_count, 1u);
+        EXPECT_EQ(report->summary.canonical_rooted_active_feature_count, 1u);
+        EXPECT_EQ(report->summary.canonical_rootless_active_feature_count, 0u);
         EXPECT_DOUBLE_EQ(
-            report->canonical_rootless_active_physical_volume, 0.0);
+            report->summary.canonical_rootless_active_physical_volume, 0.0);
         ASSERT_EQ(report->canonical_active_features.size(), 1u);
         const auto& feature = report->canonical_active_features.front();
         EXPECT_EQ(feature.stable_feature_id, 0);
@@ -3632,16 +3633,16 @@ TEST(SmallCutAggregationConstraint,
               first_feature.canonical_full_active_cell_gid_digest);
     EXPECT_NE(second_feature.canonical_cut_cell_gid_digest,
               first_feature.canonical_cut_cell_gid_digest);
-    EXPECT_NE(second.canonical_feature_class_fingerprint,
-              first.canonical_feature_class_fingerprint);
+    EXPECT_NE(second.summary.canonical_feature_class_fingerprint,
+              first.summary.canonical_feature_class_fingerprint);
 
     ASSERT_TRUE(second.canonical_topology_transition.has_value());
     const auto& transition = *second.canonical_topology_transition;
-    EXPECT_TRUE(transition.canonical_topology_changed);
-    EXPECT_EQ(transition.canonical_features_entered, 0u);
-    EXPECT_EQ(transition.canonical_features_exited, 0u);
-    EXPECT_EQ(transition.canonical_features_persisted, 1u);
-    EXPECT_EQ(transition.canonical_feature_classification_changes, 1u);
+    EXPECT_TRUE(transition.summary.canonical_topology_changed);
+    EXPECT_EQ(transition.summary.canonical_features_entered, 0u);
+    EXPECT_EQ(transition.summary.canonical_features_exited, 0u);
+    EXPECT_EQ(transition.summary.canonical_features_persisted, 1u);
+    EXPECT_EQ(transition.summary.canonical_feature_classification_changes, 1u);
     ASSERT_EQ(transition.canonical_feature_transitions.size(), 1u);
     const auto& feature_transition =
         transition.canonical_feature_transitions.front();
@@ -3679,10 +3680,10 @@ TEST(SmallCutAggregationConstraint,
     EXPECT_TRUE(
         transition.geometry_identity_after
             .communicator_fingerprint_consensus_validated);
-    EXPECT_EQ(transition.canonical_feature_class_fingerprint_before,
-              first.canonical_feature_class_fingerprint);
-    EXPECT_EQ(transition.canonical_feature_class_fingerprint_after,
-              second.canonical_feature_class_fingerprint);
+    EXPECT_EQ(transition.summary.canonical_feature_class_fingerprint_before,
+              first.summary.canonical_feature_class_fingerprint);
+    EXPECT_EQ(transition.summary.canonical_feature_class_fingerprint_after,
+              second.summary.canonical_feature_class_fingerprint);
 #endif
 }
 
@@ -3728,8 +3729,8 @@ TEST(SmallCutAggregationConstraint,
     const auto prior_refresh = *prior_refresh_optional;
     EXPECT_EQ(
         prior_refresh.local_lineage.successful_publication_ordinal, 1u);
-    EXPECT_EQ(prior_refresh.canonical_rooted_candidate_vertices, 2u);
-    EXPECT_EQ(prior_refresh.canonical_rootless_candidate_vertices, 0u);
+    EXPECT_EQ(prior_refresh.summary.canonical_rooted_candidate_vertices, 2u);
+    EXPECT_EQ(prior_refresh.summary.canonical_rootless_candidate_vertices, 0u);
 
     const auto bottom_slave = vertexDof(system, pressure, 0);
     const auto top_slave = vertexDof(system, pressure, 3);
@@ -3771,8 +3772,8 @@ TEST(SmallCutAggregationConstraint,
     ASSERT_TRUE(trial_refresh.has_value());
     EXPECT_EQ(
         trial_refresh->local_lineage.successful_publication_ordinal, 2u);
-    EXPECT_EQ(trial_refresh->canonical_rooted_candidate_vertices, 2u);
-    EXPECT_EQ(trial_refresh->canonical_rootless_candidate_vertices, 0u);
+    EXPECT_EQ(trial_refresh->summary.canonical_rooted_candidate_vertices, 2u);
+    EXPECT_EQ(trial_refresh->summary.canonical_rootless_candidate_vertices, 0u);
     EXPECT_EQ(system.constraints().numConstraints(), 2u);
     EXPECT_FALSE(system.constraints().isConstrained(bottom_slave));
     EXPECT_FALSE(system.constraints().isConstrained(top_slave));
@@ -3799,16 +3800,16 @@ TEST(SmallCutAggregationConstraint,
               prior_refresh.active_side);
     EXPECT_EQ(restored_refresh->interface_marker,
               prior_refresh.interface_marker);
-    EXPECT_EQ(restored_refresh->canonical_candidate_vertices,
-              prior_refresh.canonical_candidate_vertices);
-    EXPECT_EQ(restored_refresh->canonical_rooted_candidate_vertices,
-              prior_refresh.canonical_rooted_candidate_vertices);
-    EXPECT_EQ(restored_refresh->canonical_rootless_candidate_vertices,
-              prior_refresh.canonical_rootless_candidate_vertices);
-    EXPECT_EQ(restored_refresh->canonical_owned_aggregate_dofs,
-              prior_refresh.canonical_owned_aggregate_dofs);
-    EXPECT_EQ(restored_refresh->canonical_owned_pinned_dofs,
-              prior_refresh.canonical_owned_pinned_dofs);
+    EXPECT_EQ(restored_refresh->summary.canonical_candidate_vertices,
+              prior_refresh.summary.canonical_candidate_vertices);
+    EXPECT_EQ(restored_refresh->summary.canonical_rooted_candidate_vertices,
+              prior_refresh.summary.canonical_rooted_candidate_vertices);
+    EXPECT_EQ(restored_refresh->summary.canonical_rootless_candidate_vertices,
+              prior_refresh.summary.canonical_rootless_candidate_vertices);
+    EXPECT_EQ(restored_refresh->summary.canonical_owned_aggregate_dofs,
+              prior_refresh.summary.canonical_owned_aggregate_dofs);
+    EXPECT_EQ(restored_refresh->summary.canonical_owned_pinned_dofs,
+              prior_refresh.summary.canonical_owned_pinned_dofs);
     EXPECT_EQ(restored_refresh->canonical_active_features.size(),
               prior_refresh.canonical_active_features.size());
     ASSERT_EQ(restored_refresh->canonical_active_features.size(), 1u);
@@ -4824,22 +4825,22 @@ struct AggregationPublicationSummary {
          system.completedSmallCutAggregationRefreshReports()) {
         auto& words = summary.report_words;
         words.push_back(static_cast<std::uint64_t>(report.field));
-        words.push_back(report.canonical_feature_class_fingerprint);
-        words.push_back(report.canonical_slave_set_fingerprint);
-        words.push_back(report.maximum_observed_root_path);
+        words.push_back(report.summary.canonical_feature_class_fingerprint);
+        words.push_back(report.summary.canonical_slave_set_fingerprint);
+        words.push_back(report.summary.maximum_observed_root_path);
         words.push_back(realBits(
-            report.maximum_observed_reference_extrapolation));
-        words.push_back(realBits(report.maximum_observed_absolute_coefficient));
-        words.push_back(realBits(report.maximum_observed_row_l1_norm));
-        words.push_back(report.canonical_candidate_vertices);
-        words.push_back(report.canonical_rooted_candidate_vertices);
-        words.push_back(report.canonical_rootless_candidate_vertices);
-        words.push_back(report.canonical_owned_aggregate_dofs);
-        words.push_back(report.canonical_owned_pinned_dofs);
-        words.push_back(report.canonical_strong_suppressed_dofs);
-        words.push_back(report.canonical_active_feature_count);
+            report.summary.maximum_observed_reference_extrapolation));
+        words.push_back(realBits(report.summary.maximum_observed_absolute_coefficient));
+        words.push_back(realBits(report.summary.maximum_observed_row_l1_norm));
+        words.push_back(report.summary.canonical_candidate_vertices);
+        words.push_back(report.summary.canonical_rooted_candidate_vertices);
+        words.push_back(report.summary.canonical_rootless_candidate_vertices);
+        words.push_back(report.summary.canonical_owned_aggregate_dofs);
+        words.push_back(report.summary.canonical_owned_pinned_dofs);
+        words.push_back(report.summary.canonical_strong_suppressed_dofs);
+        words.push_back(report.summary.canonical_active_feature_count);
         words.push_back(realBits(
-            report.canonical_rootless_active_physical_volume));
+            report.summary.canonical_rootless_active_physical_volume));
         words.push_back(report.local_lineage.successful_publication_ordinal);
         for (const auto& feature : report.canonical_active_features) {
             words.push_back(
@@ -4853,13 +4854,13 @@ struct AggregationPublicationSummary {
         words.push_back(report.canonical_topology_transition.has_value());
         if (report.canonical_topology_transition.has_value()) {
             const auto& transition = *report.canonical_topology_transition;
-            words.push_back(transition.canonical_topology_changed);
-            words.push_back(transition.canonical_aggregate_slaves_entered);
-            words.push_back(transition.canonical_aggregate_slaves_left);
-            words.push_back(transition.canonical_features_entered);
-            words.push_back(transition.canonical_features_exited);
+            words.push_back(transition.summary.canonical_topology_changed);
+            words.push_back(transition.summary.canonical_aggregate_slaves_entered);
+            words.push_back(transition.summary.canonical_aggregate_slaves_left);
+            words.push_back(transition.summary.canonical_features_entered);
+            words.push_back(transition.summary.canonical_features_exited);
             words.push_back(realBits(
-                transition.canonical_rootless_active_physical_volume_delta));
+                transition.summary.canonical_rootless_active_physical_volume_delta));
         }
     }
     return summary;
@@ -5289,28 +5290,28 @@ SmallCutAggregationRefreshReport distinctRefreshReport()
     report.geometry_identity =
         distinctIdentity(IdentityKind::AuthoritativeLevelSetSnapshot, 100u);
     report.local_lineage = distinctLineage(1000u);
-    report.canonical_feature_class_fingerprint = 201u;
-    report.canonical_slave_set_fingerprint = 202u;
-    report.maximum_root_path_length = 9u;
-    report.maximum_observed_root_path = 4u;
-    report.maximum_reference_extrapolation_distance = Real{4.0};
-    report.maximum_observed_reference_extrapolation = Real{1.25};
-    report.extrapolation_guard_rejections = 6u;
-    report.maximum_absolute_coefficient = Real{16.0};
-    report.maximum_observed_absolute_coefficient = Real{2.5};
-    report.maximum_row_l1_norm = Real{32.0};
-    report.maximum_observed_row_l1_norm = Real{3.75};
-    report.line_guard_rejections = 7u;
-    report.canonical_candidate_vertices = 23u;
-    report.canonical_rooted_candidate_vertices = 11u;
-    report.canonical_rootless_candidate_vertices = 12u;
-    report.canonical_owned_aggregate_dofs = 14u;
-    report.canonical_owned_pinned_dofs = 15u;
-    report.canonical_strong_suppressed_dofs = 16u;
-    report.canonical_active_feature_count = 13u;
-    report.canonical_rooted_active_feature_count = 5u;
-    report.canonical_rootless_active_feature_count = 8u;
-    report.canonical_rootless_active_physical_volume = Real{0.0625};
+    report.summary.canonical_feature_class_fingerprint = 201u;
+    report.summary.canonical_slave_set_fingerprint = 202u;
+    report.summary.maximum_root_path_length = 9u;
+    report.summary.maximum_observed_root_path = 4u;
+    report.summary.maximum_reference_extrapolation_distance = Real{4.0};
+    report.summary.maximum_observed_reference_extrapolation = Real{1.25};
+    report.summary.extrapolation_guard_rejections = 6u;
+    report.summary.maximum_absolute_coefficient = Real{16.0};
+    report.summary.maximum_observed_absolute_coefficient = Real{2.5};
+    report.summary.maximum_row_l1_norm = Real{32.0};
+    report.summary.maximum_observed_row_l1_norm = Real{3.75};
+    report.summary.line_guard_rejections = 7u;
+    report.summary.canonical_candidate_vertices = 23u;
+    report.summary.canonical_rooted_candidate_vertices = 11u;
+    report.summary.canonical_rootless_candidate_vertices = 12u;
+    report.summary.canonical_owned_aggregate_dofs = 14u;
+    report.summary.canonical_owned_pinned_dofs = 15u;
+    report.summary.canonical_strong_suppressed_dofs = 16u;
+    report.summary.canonical_active_feature_count = 13u;
+    report.summary.canonical_rooted_active_feature_count = 5u;
+    report.summary.canonical_rootless_active_feature_count = 8u;
+    report.summary.canonical_rootless_active_physical_volume = Real{0.0625};
     report.canonical_active_features.push_back(
         {.stable_feature_id = 17, .canonical_cell_count = 3u});
 
@@ -5320,26 +5321,26 @@ SmallCutAggregationRefreshReport distinctRefreshReport()
     transition.geometry_identity_after = report.geometry_identity;
     transition.local_lineage_before = distinctLineage(2000u);
     transition.local_lineage_after = distinctLineage(3000u);
-    transition.canonical_feature_class_fingerprint_before = 401u;
-    transition.canonical_feature_class_fingerprint_after = 402u;
-    transition.canonical_slave_set_fingerprint_before = 403u;
-    transition.canonical_slave_set_fingerprint_after = 404u;
-    transition.canonical_active_feature_count_before = 411u;
-    transition.canonical_active_feature_count_after = 412u;
-    transition.canonical_features_entered = 413u;
-    transition.canonical_features_exited = 414u;
-    transition.canonical_features_persisted = 415u;
-    transition.canonical_feature_classification_changes = 416u;
-    transition.canonical_features_became_rooted = 417u;
-    transition.canonical_features_became_rootless = 418u;
-    transition.canonical_aggregate_slaves_before = 419u;
-    transition.canonical_aggregate_slaves_after = 420u;
-    transition.canonical_aggregate_slaves_entered = 421u;
-    transition.canonical_aggregate_slaves_left = 422u;
-    transition.canonical_rootless_active_physical_volume_before = Real{0.5};
-    transition.canonical_rootless_active_physical_volume_after = Real{0.0625};
-    transition.canonical_rootless_active_physical_volume_delta = Real{-0.4375};
-    transition.canonical_topology_changed = true;
+    transition.summary.canonical_feature_class_fingerprint_before = 401u;
+    transition.summary.canonical_feature_class_fingerprint_after = 402u;
+    transition.summary.canonical_slave_set_fingerprint_before = 403u;
+    transition.summary.canonical_slave_set_fingerprint_after = 404u;
+    transition.summary.canonical_active_feature_count_before = 411u;
+    transition.summary.canonical_active_feature_count_after = 412u;
+    transition.summary.canonical_features_entered = 413u;
+    transition.summary.canonical_features_exited = 414u;
+    transition.summary.canonical_features_persisted = 415u;
+    transition.summary.canonical_feature_classification_changes = 416u;
+    transition.summary.canonical_features_became_rooted = 417u;
+    transition.summary.canonical_features_became_rootless = 418u;
+    transition.summary.canonical_aggregate_slaves_before = 419u;
+    transition.summary.canonical_aggregate_slaves_after = 420u;
+    transition.summary.canonical_aggregate_slaves_entered = 421u;
+    transition.summary.canonical_aggregate_slaves_left = 422u;
+    transition.summary.canonical_rootless_active_physical_volume_before = Real{0.5};
+    transition.summary.canonical_rootless_active_physical_volume_after = Real{0.0625};
+    transition.summary.canonical_rootless_active_physical_volume_delta = Real{-0.4375};
+    transition.summary.canonical_topology_changed = true;
     transition.canonical_feature_transitions.push_back(
         {.stable_feature_id = 17, .present_before = true});
     report.canonical_topology_transition = std::move(transition);
@@ -5352,55 +5353,61 @@ SmallCutAggregationEvidence distinctEvidence()
     return SmallCutAggregationEvidence{
         .geometry_identity =
             distinctIdentity(IdentityKind::AuthoritativeLevelSetSnapshot, 100u),
-        .canonical_feature_class_fingerprint = 201u,
-        .canonical_slave_set_fingerprint = 202u,
-        .maximum_root_path_length = 9u,
-        .maximum_observed_root_path = 4u,
-        .root_path_guard_rejections = 0u,
-        .maximum_reference_extrapolation_distance = Real{4.0},
-        .maximum_observed_reference_extrapolation = Real{1.25},
-        .extrapolation_guard_rejections = 6u,
-        .maximum_absolute_coefficient = Real{16.0},
-        .maximum_observed_absolute_coefficient = Real{2.5},
-        .maximum_row_l1_norm = Real{32.0},
-        .maximum_observed_row_l1_norm = Real{3.75},
-        .line_guard_rejections = 7u,
-        .canonical_candidate_vertices = 23u,
-        .canonical_rooted_candidate_vertices = 11u,
-        .canonical_rootless_candidate_vertices = 12u,
-        .canonical_owned_aggregate_dofs = 14u,
-        .canonical_owned_pinned_dofs = 15u,
-        .canonical_strong_suppressed_dofs = 16u,
-        .canonical_active_feature_count = 13u,
-        .canonical_rooted_active_feature_count = 5u,
-        .canonical_rootless_active_feature_count = 8u,
-        .canonical_rootless_active_physical_volume = Real{0.0625},
+        .summary =
+            SmallCutAggregationSummary{
+                .canonical_feature_class_fingerprint = 201u,
+                .canonical_slave_set_fingerprint = 202u,
+                .maximum_root_path_length = 9u,
+                .maximum_observed_root_path = 4u,
+                .root_path_guard_rejections = 0u,
+                .maximum_reference_extrapolation_distance = Real{4.0},
+                .maximum_observed_reference_extrapolation = Real{1.25},
+                .extrapolation_guard_rejections = 6u,
+                .maximum_absolute_coefficient = Real{16.0},
+                .maximum_observed_absolute_coefficient = Real{2.5},
+                .maximum_row_l1_norm = Real{32.0},
+                .maximum_observed_row_l1_norm = Real{3.75},
+                .line_guard_rejections = 7u,
+                .canonical_candidate_vertices = 23u,
+                .canonical_rooted_candidate_vertices = 11u,
+                .canonical_rootless_candidate_vertices = 12u,
+                .canonical_owned_aggregate_dofs = 14u,
+                .canonical_owned_pinned_dofs = 15u,
+                .canonical_strong_suppressed_dofs = 16u,
+                .canonical_active_feature_count = 13u,
+                .canonical_rooted_active_feature_count = 5u,
+                .canonical_rootless_active_feature_count = 8u,
+                .canonical_rootless_active_physical_volume = Real{0.0625},
+            },
         .canonical_topology_transition =
             SmallCutAggregationTransitionEvidence{
                 .geometry_identity_before = distinctIdentity(
                     IdentityKind::AuthoritativeLevelSetSnapshot, 300u),
                 .geometry_identity_after = distinctIdentity(
                     IdentityKind::AuthoritativeLevelSetSnapshot, 100u),
-                .canonical_feature_class_fingerprint_before = 401u,
-                .canonical_feature_class_fingerprint_after = 402u,
-                .canonical_slave_set_fingerprint_before = 403u,
-                .canonical_slave_set_fingerprint_after = 404u,
-                .canonical_active_feature_count_before = 411u,
-                .canonical_active_feature_count_after = 412u,
-                .canonical_features_entered = 413u,
-                .canonical_features_exited = 414u,
-                .canonical_features_persisted = 415u,
-                .canonical_feature_classification_changes = 416u,
-                .canonical_features_became_rooted = 417u,
-                .canonical_features_became_rootless = 418u,
-                .canonical_aggregate_slaves_before = 419u,
-                .canonical_aggregate_slaves_after = 420u,
-                .canonical_aggregate_slaves_entered = 421u,
-                .canonical_aggregate_slaves_left = 422u,
-                .canonical_rootless_active_physical_volume_before = Real{0.5},
-                .canonical_rootless_active_physical_volume_after = Real{0.0625},
-                .canonical_rootless_active_physical_volume_delta = Real{-0.4375},
-                .canonical_topology_changed = true,
+                .summary =
+                    SmallCutAggregationTransitionSummary{
+                        .canonical_feature_class_fingerprint_before = 401u,
+                        .canonical_feature_class_fingerprint_after = 402u,
+                        .canonical_slave_set_fingerprint_before = 403u,
+                        .canonical_slave_set_fingerprint_after = 404u,
+                        .canonical_active_feature_count_before = 411u,
+                        .canonical_active_feature_count_after = 412u,
+                        .canonical_features_entered = 413u,
+                        .canonical_features_exited = 414u,
+                        .canonical_features_persisted = 415u,
+                        .canonical_feature_classification_changes = 416u,
+                        .canonical_features_became_rooted = 417u,
+                        .canonical_features_became_rootless = 418u,
+                        .canonical_aggregate_slaves_before = 419u,
+                        .canonical_aggregate_slaves_after = 420u,
+                        .canonical_aggregate_slaves_entered = 421u,
+                        .canonical_aggregate_slaves_left = 422u,
+                        .canonical_rootless_active_physical_volume_before = Real{0.5},
+                        .canonical_rootless_active_physical_volume_after = Real{0.0625},
+                        .canonical_rootless_active_physical_volume_delta = Real{-0.4375},
+                        .canonical_topology_changed = true,
+                    },
             },
     };
 }
@@ -5420,11 +5427,22 @@ std::string compactionOutcome(const SmallCutAggregationRefreshReport& report,
 
 } // namespace
 
-TEST(SmallCutAggregationEvidence, CompactionCopiesEveryMemberOfTheReport)
+TEST(SmallCutAggregationEvidence, EvidenceAndReportHoldOneSummaryBlock)
 {
+    // The report and its evidence hold one block of each ledger, the refresh
+    // summary and the transition summary, and compaction copies each whole.
+    static_assert(std::is_same_v<decltype(SmallCutAggregationRefreshReport::summary),
+                                 decltype(SmallCutAggregationEvidence::summary)>);
+    static_assert(
+        std::is_same_v<decltype(SmallCutAggregationTopologyTransitionReport::summary),
+                       decltype(SmallCutAggregationTransitionEvidence::summary)>);
     const auto report = distinctRefreshReport();
     const auto evidence = compactSmallCutAggregationEvidence(
         report, certifiedRevision(report.geometry_identity), kEvidenceTexts);
+    EXPECT_EQ(evidence.summary, report.summary);
+    ASSERT_TRUE(evidence.canonical_topology_transition.has_value());
+    EXPECT_EQ(evidence.canonical_topology_transition->summary,
+              report.canonical_topology_transition->summary);
     EXPECT_EQ(evidence, distinctEvidence());
     EXPECT_EQ(evidence.geometry_identity, report.geometry_identity);
     ASSERT_TRUE(evidence.canonical_topology_transition.has_value());
@@ -5433,7 +5451,7 @@ TEST(SmallCutAggregationEvidence, CompactionCopiesEveryMemberOfTheReport)
 
     // The comparison sees every member: one changed member makes evidence differ.
     auto changed = distinctEvidence();
-    changed.canonical_topology_transition->canonical_aggregate_slaves_left = 0u;
+    changed.canonical_topology_transition->summary.canonical_aggregate_slaves_left = 0u;
     EXPECT_NE(evidence, changed);
     changed = distinctEvidence();
     changed.geometry_identity.canonical_fingerprint = 0u;
@@ -5447,6 +5465,21 @@ TEST(SmallCutAggregationEvidence, CompactionCopiesEveryMemberOfTheReport)
     EXPECT_EQ(compactSmallCutAggregationEvidence(
                   first, certifiedRevision(first.geometry_identity), kEvidenceTexts),
               expected);
+
+    // A member written in the report's blocks is read by the evidence as it is.
+    auto edited = report;
+    ++edited.summary.canonical_owned_pinned_dofs;
+    ++edited.canonical_topology_transition->summary.canonical_features_entered;
+    const auto edited_evidence = compactSmallCutAggregationEvidence(
+        edited, certifiedRevision(edited.geometry_identity), kEvidenceTexts);
+    EXPECT_EQ(edited_evidence.summary, edited.summary);
+    EXPECT_EQ(edited_evidence.summary.canonical_owned_pinned_dofs, 16u);
+    ASSERT_TRUE(edited_evidence.canonical_topology_transition.has_value());
+    EXPECT_EQ(edited_evidence.canonical_topology_transition->summary,
+              edited.canonical_topology_transition->summary);
+    EXPECT_EQ(edited_evidence.canonical_topology_transition->summary.canonical_features_entered,
+              414u);
+    EXPECT_NE(edited_evidence, evidence);
 }
 
 TEST(SmallCutAggregationEvidence, StripClearsOnlyTheRankLocalLineageAndTheFeatureLists)
@@ -5587,18 +5620,19 @@ TEST(SmallCutAggregationEvidence, CompactionRefusesEachGuardBeyondItsEdge)
         {Real{0}, inf, false},
         {inf, inf, false},
     };
-    const std::array<std::pair<Real Report::*, Real Report::*>, 3> guard_members{{
-        {&Report::maximum_observed_reference_extrapolation,
-         &Report::maximum_reference_extrapolation_distance},
-        {&Report::maximum_observed_absolute_coefficient,
-         &Report::maximum_absolute_coefficient},
-        {&Report::maximum_observed_row_l1_norm, &Report::maximum_row_l1_norm},
+    using Summary = SmallCutAggregationSummary;
+    const std::array<std::pair<Real Summary::*, Real Summary::*>, 3> guard_members{{
+        {&Summary::maximum_observed_reference_extrapolation,
+         &Summary::maximum_reference_extrapolation_distance},
+        {&Summary::maximum_observed_absolute_coefficient,
+         &Summary::maximum_absolute_coefficient},
+        {&Summary::maximum_observed_row_l1_norm, &Summary::maximum_row_l1_norm},
     }};
     for (const auto& [observed, maximum] : guard_members) {
         for (const auto& c : guard_cases) {
             auto report = valid;
-            report.*observed = c.observed;
-            report.*maximum = c.maximum;
+            report.summary.*observed = c.observed;
+            report.summary.*maximum = c.maximum;
             EXPECT_EQ(compactionOutcome(report, revision), c.accepted ? "accepted" : guards)
                 << c.observed << " against " << c.maximum;
         }
@@ -5606,43 +5640,43 @@ TEST(SmallCutAggregationEvidence, CompactionRefusesEachGuardBeyondItsEdge)
 
     const std::vector<std::tuple<const char*, std::function<void(Report&)>, std::string>> edits{
         {"observed root path at its guard",
-         [](Report& r) { r.maximum_observed_root_path = r.maximum_root_path_length; }, "accepted"},
+         [](Report& r) { r.summary.maximum_observed_root_path = r.summary.maximum_root_path_length; }, "accepted"},
         {"observed root path beyond its guard",
-         [](Report& r) { r.maximum_observed_root_path = r.maximum_root_path_length + 1u; }, guards},
-        {"a root path rejection", [](Report& r) { r.root_path_guard_rejections = 1u; }, guards},
-        {"candidates do not add up", [](Report& r) { ++r.canonical_rootless_candidate_vertices; }, guards},
-        {"features do not add up", [](Report& r) { ++r.canonical_rooted_active_feature_count; }, guards},
+         [](Report& r) { r.summary.maximum_observed_root_path = r.summary.maximum_root_path_length + 1u; }, guards},
+        {"a root path rejection", [](Report& r) { r.summary.root_path_guard_rejections = 1u; }, guards},
+        {"candidates do not add up", [](Report& r) { ++r.summary.canonical_rootless_candidate_vertices; }, guards},
+        {"features do not add up", [](Report& r) { ++r.summary.canonical_rooted_active_feature_count; }, guards},
         {"rootless volume -0",
-         [](Report& r) { r.canonical_rootless_active_physical_volume = -Real{0}; }, "accepted"},
+         [](Report& r) { r.summary.canonical_rootless_active_physical_volume = -Real{0}; }, "accepted"},
         {"rootless volume negative",
-         [=](Report& r) { r.canonical_rootless_active_physical_volume = -tiny; }, guards},
+         [=](Report& r) { r.summary.canonical_rootless_active_physical_volume = -tiny; }, guards},
         {"rootless volume NaN",
-         [=](Report& r) { r.canonical_rootless_active_physical_volume = nan; }, guards},
+         [=](Report& r) { r.summary.canonical_rootless_active_physical_volume = nan; }, guards},
         {"rootless volume infinite",
-         [=](Report& r) { r.canonical_rootless_active_physical_volume = inf; }, guards},
+         [=](Report& r) { r.summary.canonical_rootless_active_physical_volume = inf; }, guards},
         {"transition before negative",
          [=](Report& r) {
-             r.canonical_topology_transition->canonical_rootless_active_physical_volume_before = -tiny;
+             r.canonical_topology_transition->summary.canonical_rootless_active_physical_volume_before = -tiny;
          },
          transition},
         {"transition after NaN",
          [=](Report& r) {
-             r.canonical_topology_transition->canonical_rootless_active_physical_volume_after = nan;
+             r.canonical_topology_transition->summary.canonical_rootless_active_physical_volume_after = nan;
          },
          transition},
         {"transition delta infinite",
          [=](Report& r) {
-             r.canonical_topology_transition->canonical_rootless_active_physical_volume_delta = -inf;
+             r.canonical_topology_transition->summary.canonical_rootless_active_physical_volume_delta = -inf;
          },
          transition},
         {"transition delta negative",
          [](Report& r) {
-             r.canonical_topology_transition->canonical_rootless_active_physical_volume_delta = Real{-7};
+             r.canonical_topology_transition->summary.canonical_rootless_active_physical_volume_delta = Real{-7};
          },
          "accepted"},
         {"transition before -0",
          [](Report& r) {
-             r.canonical_topology_transition->canonical_rootless_active_physical_volume_before = -Real{0};
+             r.canonical_topology_transition->summary.canonical_rootless_active_physical_volume_before = -Real{0};
          },
          "accepted"},
         {"transition starts elsewhere",
@@ -5658,18 +5692,18 @@ TEST(SmallCutAggregationEvidence, CompactionRefusesEachGuardBeyondItsEdge)
         {"identity before guards",
          [](Report& r) {
              r.geometry_identity.available = false;
-             r.root_path_guard_rejections = 1u;
+             r.summary.root_path_guard_rejections = 1u;
          },
          geometry},
         {"guards before transition volumes",
          [=](Report& r) {
-             r.root_path_guard_rejections = 1u;
-             r.canonical_topology_transition->canonical_rootless_active_physical_volume_after = nan;
+             r.summary.root_path_guard_rejections = 1u;
+             r.canonical_topology_transition->summary.canonical_rootless_active_physical_volume_after = nan;
          },
          guards},
         {"transition volumes before the end",
          [=](Report& r) {
-             r.canonical_topology_transition->canonical_rootless_active_physical_volume_after = nan;
+             r.canonical_topology_transition->summary.canonical_rootless_active_physical_volume_after = nan;
              ++r.canonical_topology_transition->geometry_identity_after.source_value_revision;
          },
          transition},
@@ -5781,9 +5815,9 @@ TEST(SmallCutAggregationEvidence, SnapshotRefreshesOnSimplexAndQuadColumnsCertif
         EXPECT_TRUE(smallCutAggregationIdentityCertifies(report.geometry_identity, revision));
         const auto evidence = compactSmallCutAggregationEvidence(report, revision, kEvidenceTexts);
         EXPECT_EQ(evidence.geometry_identity, report.geometry_identity);
-        EXPECT_EQ(evidence.canonical_slave_set_fingerprint, report.canonical_slave_set_fingerprint);
-        EXPECT_EQ(evidence.canonical_candidate_vertices, report.canonical_candidate_vertices);
-        EXPECT_GT(evidence.canonical_rooted_candidate_vertices, 0u);
+        EXPECT_EQ(evidence.summary.canonical_slave_set_fingerprint, report.summary.canonical_slave_set_fingerprint);
+        EXPECT_EQ(evidence.summary.canonical_candidate_vertices, report.summary.canonical_candidate_vertices);
+        EXPECT_GT(evidence.summary.canonical_rooted_candidate_vertices, 0u);
         EXPECT_FALSE(evidence.canonical_topology_transition.has_value());
 
         // Stripping the rank-local lineage and the feature lists leaves the evidence.
@@ -5850,7 +5884,7 @@ TEST(SmallCutAggregationEvidence, GeneratedRefreshOfAQuadStripCompactsWithItsTra
     const auto evidence =
         compactSmallCutAggregationEvidence(first, first_revision, kEvidenceTexts);
     EXPECT_EQ(evidence.geometry_identity, first.geometry_identity);
-    EXPECT_EQ(evidence.canonical_candidate_vertices, first.canonical_candidate_vertices);
+    EXPECT_EQ(evidence.summary.canonical_candidate_vertices, first.summary.canonical_candidate_vertices);
     EXPECT_FALSE(evidence.canonical_topology_transition.has_value());
 
     const auto next = refresh(Real{1}, Real{0.4}, 102u);
@@ -5869,8 +5903,8 @@ TEST(SmallCutAggregationEvidence, GeneratedRefreshOfAQuadStripCompactsWithItsTra
     const auto& transition = *next_evidence.canonical_topology_transition;
     EXPECT_EQ(transition.geometry_identity_before, evidence.geometry_identity);
     EXPECT_EQ(transition.geometry_identity_after, next_evidence.geometry_identity);
-    EXPECT_TRUE(transition.canonical_topology_changed);
-    EXPECT_EQ(transition.canonical_feature_classification_changes, 1u);
+    EXPECT_TRUE(transition.summary.canonical_topology_changed);
+    EXPECT_EQ(transition.summary.canonical_feature_classification_changes, 1u);
     EXPECT_EQ(compactionOutcome(next, first_revision), kEvidenceTexts.geometry_mismatch);
 #endif
 }
@@ -5982,10 +6016,10 @@ TEST(SmallCutAggregationProjection, ChecksRootedRowsAndInstalledPinsOnTheState)
     EXPECT_FALSE(projection.present);
     EXPECT_TRUE(projection.neutral);
     EXPECT_FALSE(projection.rootless);
-    refreshes[1].canonical_rootless_active_feature_count = 1u;
+    refreshes[1].summary.canonical_rootless_active_feature_count = 1u;
     EXPECT_TRUE(classifyAcceptedAggregationProjection({}, refreshes, state, kProjectionTexts).rootless);
-    refreshes[1].canonical_rootless_active_feature_count = 0u;
-    refreshes[0].canonical_owned_pinned_dofs = 2u;
+    refreshes[1].summary.canonical_rootless_active_feature_count = 0u;
+    refreshes[0].summary.canonical_owned_pinned_dofs = 2u;
     EXPECT_TRUE(classifyAcceptedAggregationProjection({}, refreshes, state, kProjectionTexts).rootless);
 }
 

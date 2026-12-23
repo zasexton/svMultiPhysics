@@ -2875,21 +2875,21 @@ makeTwoFluidAcceptedStageAggregationReports(
     report.geometry_identity.distributed_numbering_revision =
         state.geometry_revision.numbering_revision;
     report.geometry_identity.canonical_fingerprint = 700u;
-    report.canonical_feature_class_fingerprint = 800u + field;
-    report.canonical_slave_set_fingerprint = 900u + field;
-    report.maximum_root_path_length = 4u;
-    report.maximum_observed_root_path = 2u;
-    report.maximum_reference_extrapolation_distance = FE::Real{1.5};
-    report.maximum_observed_reference_extrapolation = FE::Real{0.25};
-    report.maximum_absolute_coefficient = FE::Real{8.0};
-    report.maximum_observed_absolute_coefficient = FE::Real{1.25};
-    report.maximum_row_l1_norm = FE::Real{12.0};
-    report.maximum_observed_row_l1_norm = FE::Real{2.0};
-    report.canonical_candidate_vertices = candidate_vertices;
-    report.canonical_rooted_candidate_vertices = candidate_vertices;
-    report.canonical_owned_aggregate_dofs = candidate_vertices + 1u;
-    report.canonical_active_feature_count = 1u;
-    report.canonical_rooted_active_feature_count = 1u;
+    report.summary.canonical_feature_class_fingerprint = 800u + field;
+    report.summary.canonical_slave_set_fingerprint = 900u + field;
+    report.summary.maximum_root_path_length = 4u;
+    report.summary.maximum_observed_root_path = 2u;
+    report.summary.maximum_reference_extrapolation_distance = FE::Real{1.5};
+    report.summary.maximum_observed_reference_extrapolation = FE::Real{0.25};
+    report.summary.maximum_absolute_coefficient = FE::Real{8.0};
+    report.summary.maximum_observed_absolute_coefficient = FE::Real{1.25};
+    report.summary.maximum_row_l1_norm = FE::Real{12.0};
+    report.summary.maximum_observed_row_l1_norm = FE::Real{2.0};
+    report.summary.canonical_candidate_vertices = candidate_vertices;
+    report.summary.canonical_rooted_candidate_vertices = candidate_vertices;
+    report.summary.canonical_owned_aggregate_dofs = candidate_vertices + 1u;
+    report.summary.canonical_active_feature_count = 1u;
+    report.summary.canonical_rooted_active_feature_count = 1u;
     return report;
   };
 
@@ -3004,10 +3004,10 @@ TEST(IncompressibleTwoFluidModule,
   EXPECT_EQ(numerics.sides[1].side,
             FE::geometry::CutIntegrationSide::Positive);
   EXPECT_EQ(numerics.sides[0].aggregation[0]
-                .canonical_candidate_vertices,
+                .summary.canonical_candidate_vertices,
             2u);
   EXPECT_EQ(numerics.sides[1].aggregation[1]
-                .canonical_candidate_vertices,
+                .summary.canonical_candidate_vertices,
             7u);
   EXPECT_EQ(numerics.sides[0].stabilization.coefficient,
             FE::Real{2.5});
@@ -3034,7 +3034,7 @@ TEST(IncompressibleTwoFluidModule,
   ASSERT_TRUE(history.front().solve_evidence.has_value());
   EXPECT_EQ(history.front().solve_evidence->solve.linear.iterations, 17);
   EXPECT_EQ(history.front().solve_evidence->sides[1].aggregation[1]
-                .canonical_owned_aggregate_dofs,
+                .summary.canonical_owned_aggregate_dofs,
             8u);
 }
 
@@ -3094,8 +3094,8 @@ TEST(IncompressibleTwoFluidModule,
                    .solve_evidence.has_value());
 
   auto violated_guard = reports;
-  violated_guard.front().maximum_observed_root_path =
-      violated_guard.front().maximum_root_path_length + 1u;
+  violated_guard.front().summary.maximum_observed_root_path =
+      violated_guard.front().summary.maximum_root_path_length + 1u;
   EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
                    solve, violated_guard),
                FE::InvalidArgumentException);
@@ -3104,7 +3104,7 @@ TEST(IncompressibleTwoFluidModule,
                    .solve_evidence.has_value());
 
   auto exhausted_search = reports;
-  exhausted_search.front().root_path_guard_rejections = 1u;
+  exhausted_search.front().summary.root_path_guard_rejections = 1u;
   auto records = FE::level_set::twoSidedStageHistory(fixture.system);
   EXPECT_THROW(records.bindSolveEvidence(solve, exhausted_search),
                FE::InvalidArgumentException);
@@ -4033,7 +4033,7 @@ TEST(IncompressibleTwoFluidModule,
        [](auto&, auto&, auto&, auto& corrected) { corrected = 44u; }},
       {"aggregate_dofs", false, [](auto&, auto&, auto&, auto&) {},
        [](auto& reports) {
-         ++reports.front().canonical_owned_aggregate_dofs;
+         ++reports.front().summary.canonical_owned_aggregate_dofs;
        }},
       {"local_lineage", true, [](auto&, auto&, auto&, auto&) {},
        [](auto& reports) {

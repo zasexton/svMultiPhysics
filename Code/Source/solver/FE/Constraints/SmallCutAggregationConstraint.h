@@ -388,6 +388,38 @@ struct SmallCutAggregationLocalPublicationLineage {
 };
 
 /**
+ * The communicator-canonical scalar ledger of one topology transition: the
+ * feature-class and slave-set fingerprints before and after, the feature and
+ * aggregate-slave counts and changes, the rootless volume before and after
+ * and its delta, and whether the topology changed.  It is written once, by
+ * the transition, and held by the transition report and by its evidence.
+ */
+struct SmallCutAggregationTransitionSummary {
+    std::uint64_t canonical_feature_class_fingerprint_before{0u};
+    std::uint64_t canonical_feature_class_fingerprint_after{0u};
+    std::uint64_t canonical_slave_set_fingerprint_before{0u};
+    std::uint64_t canonical_slave_set_fingerprint_after{0u};
+    std::size_t canonical_active_feature_count_before{0u};
+    std::size_t canonical_active_feature_count_after{0u};
+    std::size_t canonical_features_entered{0u};
+    std::size_t canonical_features_exited{0u};
+    std::size_t canonical_features_persisted{0u};
+    std::size_t canonical_feature_classification_changes{0u};
+    std::size_t canonical_features_became_rooted{0u};
+    std::size_t canonical_features_became_rootless{0u};
+    std::size_t canonical_aggregate_slaves_before{0u};
+    std::size_t canonical_aggregate_slaves_after{0u};
+    std::size_t canonical_aggregate_slaves_entered{0u};
+    std::size_t canonical_aggregate_slaves_left{0u};
+    Real canonical_rootless_active_physical_volume_before{0.0};
+    Real canonical_rootless_active_physical_volume_after{0.0};
+    Real canonical_rootless_active_physical_volume_delta{0.0};
+    bool canonical_topology_changed{false};
+
+    bool operator==(const SmallCutAggregationTransitionSummary&) const = default;
+};
+
+/**
  * Transition report for successive successful publications of one
  * field/marker/side aggregation constraint with no intervening failed
  * refresh.
@@ -415,28 +447,45 @@ struct SmallCutAggregationTopologyTransitionReport {
     SmallCutAggregationCanonicalGeometryIdentity geometry_identity_after{};
     SmallCutAggregationLocalPublicationLineage local_lineage_before{};
     SmallCutAggregationLocalPublicationLineage local_lineage_after{};
-    std::uint64_t canonical_feature_class_fingerprint_before{0u};
-    std::uint64_t canonical_feature_class_fingerprint_after{0u};
-    std::uint64_t canonical_slave_set_fingerprint_before{0u};
-    std::uint64_t canonical_slave_set_fingerprint_after{0u};
-    std::size_t canonical_active_feature_count_before{0u};
-    std::size_t canonical_active_feature_count_after{0u};
-    std::size_t canonical_features_entered{0u};
-    std::size_t canonical_features_exited{0u};
-    std::size_t canonical_features_persisted{0u};
-    std::size_t canonical_feature_classification_changes{0u};
-    std::size_t canonical_features_became_rooted{0u};
-    std::size_t canonical_features_became_rootless{0u};
-    std::size_t canonical_aggregate_slaves_before{0u};
-    std::size_t canonical_aggregate_slaves_after{0u};
-    std::size_t canonical_aggregate_slaves_entered{0u};
-    std::size_t canonical_aggregate_slaves_left{0u};
-    Real canonical_rootless_active_physical_volume_before{0.0};
-    Real canonical_rootless_active_physical_volume_after{0.0};
-    Real canonical_rootless_active_physical_volume_delta{0.0};
-    bool canonical_topology_changed{false};
+    SmallCutAggregationTransitionSummary summary{};
     std::vector<SmallCutAggregationActiveFeatureTransitionReport>
         canonical_feature_transitions{};
+};
+
+/**
+ * The communicator-canonical scalar ledger of one aggregation refresh: the
+ * feature-class and slave-set fingerprints, each guard with its observed
+ * maximum and its rejection count, the candidate, DOF and active-feature
+ * counts and the rootless volume.  It is written once, by the refresh, and
+ * held by the refresh report and by its evidence; what each member counts is
+ * described at SmallCutAggregationRefreshReport.
+ */
+struct SmallCutAggregationSummary {
+    std::uint64_t canonical_feature_class_fingerprint{0u};
+    std::uint64_t canonical_slave_set_fingerprint{0u};
+    std::size_t maximum_root_path_length{0u};
+    std::size_t maximum_observed_root_path{0u};
+    std::size_t root_path_guard_rejections{0u};
+    Real maximum_reference_extrapolation_distance{0.0};
+    Real maximum_observed_reference_extrapolation{0.0};
+    std::size_t extrapolation_guard_rejections{0u};
+    Real maximum_absolute_coefficient{0.0};
+    Real maximum_observed_absolute_coefficient{0.0};
+    Real maximum_row_l1_norm{0.0};
+    Real maximum_observed_row_l1_norm{0.0};
+    std::size_t line_guard_rejections{0u};
+    std::size_t canonical_candidate_vertices{0u};
+    std::size_t canonical_rooted_candidate_vertices{0u};
+    std::size_t canonical_rootless_candidate_vertices{0u};
+    std::size_t canonical_owned_aggregate_dofs{0u};
+    std::size_t canonical_owned_pinned_dofs{0u};
+    std::size_t canonical_strong_suppressed_dofs{0u};
+    std::size_t canonical_active_feature_count{0u};
+    std::size_t canonical_rooted_active_feature_count{0u};
+    std::size_t canonical_rootless_active_feature_count{0u};
+    Real canonical_rootless_active_physical_volume{0.0};
+
+    bool operator==(const SmallCutAggregationSummary&) const = default;
 };
 
 /**
@@ -472,29 +521,7 @@ struct SmallCutAggregationRefreshReport {
     int interface_marker{-1};
     SmallCutAggregationCanonicalGeometryIdentity geometry_identity{};
     SmallCutAggregationLocalPublicationLineage local_lineage{};
-    std::uint64_t canonical_feature_class_fingerprint{0u};
-    std::uint64_t canonical_slave_set_fingerprint{0u};
-    std::size_t maximum_root_path_length{0u};
-    std::size_t maximum_observed_root_path{0u};
-    std::size_t root_path_guard_rejections{0u};
-    Real maximum_reference_extrapolation_distance{0.0};
-    Real maximum_observed_reference_extrapolation{0.0};
-    std::size_t extrapolation_guard_rejections{0u};
-    Real maximum_absolute_coefficient{0.0};
-    Real maximum_observed_absolute_coefficient{0.0};
-    Real maximum_row_l1_norm{0.0};
-    Real maximum_observed_row_l1_norm{0.0};
-    std::size_t line_guard_rejections{0u};
-    std::size_t canonical_candidate_vertices{0u};
-    std::size_t canonical_rooted_candidate_vertices{0u};
-    std::size_t canonical_rootless_candidate_vertices{0u};
-    std::size_t canonical_owned_aggregate_dofs{0u};
-    std::size_t canonical_owned_pinned_dofs{0u};
-    std::size_t canonical_strong_suppressed_dofs{0u};
-    std::size_t canonical_active_feature_count{0u};
-    std::size_t canonical_rooted_active_feature_count{0u};
-    std::size_t canonical_rootless_active_feature_count{0u};
-    Real canonical_rootless_active_physical_volume{0.0};
+    SmallCutAggregationSummary summary{};
     std::vector<SmallCutAggregationActiveFeatureReport>
         canonical_active_features{};
     // Empty on the first successful refresh and after any failed refresh.
@@ -513,69 +540,28 @@ void stripRankLocalLineage(SmallCutAggregationRefreshReport& report) noexcept;
 
 /**
  * The communicator-canonical part of a topology transition report: its two
- * geometry identities and its scalar ledger, without the rank-local lineage
- * and the per-feature transitions.  Members have the report's names and order.
+ * geometry identities and the report's own scalar ledger, without the
+ * rank-local lineage and the per-feature transitions.
  */
 struct SmallCutAggregationTransitionEvidence {
     SmallCutAggregationCanonicalGeometryIdentity geometry_identity_before{};
     SmallCutAggregationCanonicalGeometryIdentity geometry_identity_after{};
-    std::uint64_t canonical_feature_class_fingerprint_before{0u};
-    std::uint64_t canonical_feature_class_fingerprint_after{0u};
-    std::uint64_t canonical_slave_set_fingerprint_before{0u};
-    std::uint64_t canonical_slave_set_fingerprint_after{0u};
-    std::size_t canonical_active_feature_count_before{0u};
-    std::size_t canonical_active_feature_count_after{0u};
-    std::size_t canonical_features_entered{0u};
-    std::size_t canonical_features_exited{0u};
-    std::size_t canonical_features_persisted{0u};
-    std::size_t canonical_feature_classification_changes{0u};
-    std::size_t canonical_features_became_rooted{0u};
-    std::size_t canonical_features_became_rootless{0u};
-    std::size_t canonical_aggregate_slaves_before{0u};
-    std::size_t canonical_aggregate_slaves_after{0u};
-    std::size_t canonical_aggregate_slaves_entered{0u};
-    std::size_t canonical_aggregate_slaves_left{0u};
-    Real canonical_rootless_active_physical_volume_before{0.0};
-    Real canonical_rootless_active_physical_volume_after{0.0};
-    Real canonical_rootless_active_physical_volume_delta{0.0};
-    bool canonical_topology_changed{false};
+    SmallCutAggregationTransitionSummary summary{};
 
     bool operator==(const SmallCutAggregationTransitionEvidence&) const = default;
 };
 
 /**
  * The communicator-canonical evidence of one refresh report: its geometry
- * identity, its two fingerprints, its guard, count and volume ledger and its
- * transition evidence, under the report's names and in its order.  Equal
- * evidence on every rank is what an attempt may record, replay and compare.
- * The report's field, side and marker are not part of it: the caller that
- * matched the report to its slot already holds them.
+ * identity, the report's own scalar ledger (fingerprints, guards, counts and
+ * volume) and its transition evidence.  Equal evidence on every rank is what
+ * an attempt may record, replay and compare.  The report's field, side and
+ * marker are not part of it: the caller that matched the report to its slot
+ * already holds them.
  */
 struct SmallCutAggregationEvidence {
     SmallCutAggregationCanonicalGeometryIdentity geometry_identity{};
-    std::uint64_t canonical_feature_class_fingerprint{0u};
-    std::uint64_t canonical_slave_set_fingerprint{0u};
-    std::size_t maximum_root_path_length{0u};
-    std::size_t maximum_observed_root_path{0u};
-    std::size_t root_path_guard_rejections{0u};
-    Real maximum_reference_extrapolation_distance{0.0};
-    Real maximum_observed_reference_extrapolation{0.0};
-    std::size_t extrapolation_guard_rejections{0u};
-    Real maximum_absolute_coefficient{0.0};
-    Real maximum_observed_absolute_coefficient{0.0};
-    Real maximum_row_l1_norm{0.0};
-    Real maximum_observed_row_l1_norm{0.0};
-    std::size_t line_guard_rejections{0u};
-    std::size_t canonical_candidate_vertices{0u};
-    std::size_t canonical_rooted_candidate_vertices{0u};
-    std::size_t canonical_rootless_candidate_vertices{0u};
-    std::size_t canonical_owned_aggregate_dofs{0u};
-    std::size_t canonical_owned_pinned_dofs{0u};
-    std::size_t canonical_strong_suppressed_dofs{0u};
-    std::size_t canonical_active_feature_count{0u};
-    std::size_t canonical_rooted_active_feature_count{0u};
-    std::size_t canonical_rootless_active_feature_count{0u};
-    Real canonical_rootless_active_physical_volume{0.0};
+    SmallCutAggregationSummary summary{};
     std::optional<SmallCutAggregationTransitionEvidence>
         canonical_topology_transition{};
 

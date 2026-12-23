@@ -3164,7 +3164,7 @@ RecordValues twoSidedStageRecordValues(const TwoSidedStageRecord& record, std::u
                 }
                 const auto& aggregation = evidence->sides[side].aggregation;
                 if (next < aggregation.size()) {
-                    values.set(slot.name + ".aggregate_dofs", aggregation[next].canonical_owned_aggregate_dofs);
+                    values.set(slot.name + ".aggregate_dofs", aggregation[next].summary.canonical_owned_aggregate_dofs);
                 }
                 ++next;
             }

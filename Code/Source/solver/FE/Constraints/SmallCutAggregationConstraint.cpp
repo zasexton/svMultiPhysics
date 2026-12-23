@@ -4323,9 +4323,9 @@ buildCanonicalTopologyTransitionReport(
     };
     if (!valid_features(previous.canonical_active_features) ||
         !valid_features(current.canonical_active_features) ||
-        previous.canonical_active_feature_count !=
+        previous.summary.canonical_active_feature_count !=
             previous.canonical_active_features.size() ||
-        current.canonical_active_feature_count !=
+        current.summary.canonical_active_feature_count !=
             current.canonical_active_features.size() ||
         !std::is_sorted(previous_canonical_slaves.begin(),
                         previous_canonical_slaves.end()) ||
@@ -4337,15 +4337,15 @@ buildCanonicalTopologyTransitionReport(
         std::adjacent_find(current_canonical_slaves.begin(),
                            current_canonical_slaves.end()) !=
             current_canonical_slaves.end() ||
-        previous.canonical_feature_class_fingerprint !=
+        previous.summary.canonical_feature_class_fingerprint !=
             canonicalFeatureClassFingerprint(
                 previous.canonical_active_features) ||
-        current.canonical_feature_class_fingerprint !=
+        current.summary.canonical_feature_class_fingerprint !=
             canonicalFeatureClassFingerprint(
                 current.canonical_active_features) ||
-        previous.canonical_slave_set_fingerprint !=
+        previous.summary.canonical_slave_set_fingerprint !=
             canonicalSlaveSetFingerprint(previous_canonical_slaves) ||
-        current.canonical_slave_set_fingerprint !=
+        current.summary.canonical_slave_set_fingerprint !=
             canonicalSlaveSetFingerprint(current_canonical_slaves)) {
         throw std::logic_error(
             "SmallCutAggregationConstraint: non-canonical refresh history "
@@ -4357,29 +4357,29 @@ buildCanonicalTopologyTransitionReport(
     result.geometry_identity_after = current.geometry_identity;
     result.local_lineage_before = previous.local_lineage;
     result.local_lineage_after = current.local_lineage;
-    result.canonical_feature_class_fingerprint_before =
-        previous.canonical_feature_class_fingerprint;
-    result.canonical_feature_class_fingerprint_after =
-        current.canonical_feature_class_fingerprint;
-    result.canonical_slave_set_fingerprint_before =
-        previous.canonical_slave_set_fingerprint;
-    result.canonical_slave_set_fingerprint_after =
-        current.canonical_slave_set_fingerprint;
-    result.canonical_active_feature_count_before =
+    result.summary.canonical_feature_class_fingerprint_before =
+        previous.summary.canonical_feature_class_fingerprint;
+    result.summary.canonical_feature_class_fingerprint_after =
+        current.summary.canonical_feature_class_fingerprint;
+    result.summary.canonical_slave_set_fingerprint_before =
+        previous.summary.canonical_slave_set_fingerprint;
+    result.summary.canonical_slave_set_fingerprint_after =
+        current.summary.canonical_slave_set_fingerprint;
+    result.summary.canonical_active_feature_count_before =
         previous.canonical_active_features.size();
-    result.canonical_active_feature_count_after =
+    result.summary.canonical_active_feature_count_after =
         current.canonical_active_features.size();
-    result.canonical_aggregate_slaves_before =
+    result.summary.canonical_aggregate_slaves_before =
         previous_canonical_slaves.size();
-    result.canonical_aggregate_slaves_after =
+    result.summary.canonical_aggregate_slaves_after =
         current_canonical_slaves.size();
-    result.canonical_rootless_active_physical_volume_before =
-        previous.canonical_rootless_active_physical_volume;
-    result.canonical_rootless_active_physical_volume_after =
-        current.canonical_rootless_active_physical_volume;
-    result.canonical_rootless_active_physical_volume_delta =
-        result.canonical_rootless_active_physical_volume_after -
-        result.canonical_rootless_active_physical_volume_before;
+    result.summary.canonical_rootless_active_physical_volume_before =
+        previous.summary.canonical_rootless_active_physical_volume;
+    result.summary.canonical_rootless_active_physical_volume_after =
+        current.summary.canonical_rootless_active_physical_volume;
+    result.summary.canonical_rootless_active_physical_volume_delta =
+        result.summary.canonical_rootless_active_physical_volume_after -
+        result.summary.canonical_rootless_active_physical_volume_before;
     result.canonical_feature_transitions.reserve(
         previous.canonical_active_features.size() +
         current.canonical_active_features.size());
@@ -4424,7 +4424,7 @@ buildCanonicalTopologyTransitionReport(
                 before->canonical_cut_cell_count;
             transition.canonical_retained_physical_volume_before =
                 before->canonical_retained_physical_volume;
-            ++result.canonical_features_exited;
+            ++result.summary.canonical_features_exited;
             ++previous_index;
         } else if (after_only) {
             transition.stable_feature_id = after->stable_feature_id;
@@ -4444,7 +4444,7 @@ buildCanonicalTopologyTransitionReport(
                 after->canonical_cut_cell_count;
             transition.canonical_retained_physical_volume_after =
                 after->canonical_retained_physical_volume;
-            ++result.canonical_features_entered;
+            ++result.summary.canonical_features_entered;
             ++current_index;
         } else {
             if (before == nullptr || after == nullptr ||
@@ -4501,16 +4501,16 @@ buildCanonicalTopologyTransitionReport(
                     after->canonical_cut_cell_count;
             transition.disposition_changed =
                 before->disposition != after->disposition;
-            ++result.canonical_features_persisted;
+            ++result.summary.canonical_features_persisted;
             if (transition.cell_classification_changed) {
-                ++result.canonical_feature_classification_changes;
+                ++result.summary.canonical_feature_classification_changes;
             }
             if (transition.disposition_changed) {
                 if (after->disposition ==
                     SmallCutAggregationActiveFeatureDisposition::Rooted) {
-                    ++result.canonical_features_became_rooted;
+                    ++result.summary.canonical_features_became_rooted;
                 } else {
-                    ++result.canonical_features_became_rootless;
+                    ++result.summary.canonical_features_became_rootless;
                 }
             }
             ++previous_index;
@@ -4528,13 +4528,13 @@ buildCanonicalTopologyTransitionReport(
             (previous_slave_index < previous_canonical_slaves.size() &&
              previous_canonical_slaves[previous_slave_index] <
                  current_canonical_slaves[current_slave_index])) {
-            ++result.canonical_aggregate_slaves_left;
+            ++result.summary.canonical_aggregate_slaves_left;
             ++previous_slave_index;
         } else if (
             previous_slave_index >= previous_canonical_slaves.size() ||
             current_canonical_slaves[current_slave_index] <
                 previous_canonical_slaves[previous_slave_index]) {
-            ++result.canonical_aggregate_slaves_entered;
+            ++result.summary.canonical_aggregate_slaves_entered;
             ++current_slave_index;
         } else {
             ++previous_slave_index;
@@ -4542,14 +4542,14 @@ buildCanonicalTopologyTransitionReport(
         }
     }
 
-    result.canonical_topology_changed =
-        result.canonical_features_entered > 0u ||
-        result.canonical_features_exited > 0u ||
-        result.canonical_feature_classification_changes > 0u ||
-        result.canonical_features_became_rooted > 0u ||
-        result.canonical_features_became_rootless > 0u ||
-        result.canonical_aggregate_slaves_entered > 0u ||
-        result.canonical_aggregate_slaves_left > 0u;
+    result.summary.canonical_topology_changed =
+        result.summary.canonical_features_entered > 0u ||
+        result.summary.canonical_features_exited > 0u ||
+        result.summary.canonical_feature_classification_changes > 0u ||
+        result.summary.canonical_features_became_rooted > 0u ||
+        result.summary.canonical_features_became_rootless > 0u ||
+        result.summary.canonical_aggregate_slaves_entered > 0u ||
+        result.summary.canonical_aggregate_slaves_left > 0u;
     return result;
 }
 
@@ -10742,55 +10742,58 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                             prepared_provenance.geometry_identity),
                     .local_lineage =
                         prepared_provenance.local_lineage,
-                    .canonical_feature_class_fingerprint =
-                        next_feature_class_fingerprint,
-                    .canonical_slave_set_fingerprint =
-                        next_slave_set_fingerprint,
-                    .maximum_root_path_length =
-                        guards_.maximum_root_path_length,
-                    .maximum_observed_root_path =
-                        maximum_observed_root_path,
-                    .root_path_guard_rejections =
-                        root_path_guard_rejections,
-                    .maximum_reference_extrapolation_distance =
-                        guards_.maximum_reference_extrapolation_distance,
-                    .maximum_observed_reference_extrapolation =
-                        maximum_observed_reference_extrapolation,
-                    .extrapolation_guard_rejections =
-                        communicator_extrapolation_guard_rejections,
-                    .maximum_absolute_coefficient =
-                        guards_.maximum_absolute_coefficient,
-                    .maximum_observed_absolute_coefficient =
-                        maximum_observed_absolute_coefficient,
-                    .maximum_row_l1_norm =
-                        guards_.maximum_row_l1_norm,
-                    .maximum_observed_row_l1_norm =
-                        maximum_observed_row_l1_norm,
-                    .line_guard_rejections =
-                        communicator_line_guard_rejections,
-                    .canonical_candidate_vertices =
-                        distributed_result.canonical_candidate_vertices,
-                    .canonical_rooted_candidate_vertices =
-                        distributed_result
-                            .canonical_rooted_candidate_vertices,
-                    .canonical_rootless_candidate_vertices =
-                        distributed_result
-                            .canonical_rootless_candidate_vertices,
-                    .canonical_owned_aggregate_dofs =
-                        distributed_result.canonical_owned_aggregate_dofs,
-                    .canonical_owned_pinned_dofs =
-                        distributed_result.canonical_owned_pinned_dofs,
-                    .canonical_strong_suppressed_dofs =
-                        distributed_result
-                            .canonical_strong_suppressed_dofs,
-                    .canonical_active_feature_count =
-                        canonical_active_features.size(),
-                    .canonical_rooted_active_feature_count =
-                        canonical_rooted_active_feature_count,
-                    .canonical_rootless_active_feature_count =
-                        canonical_rootless_active_feature_count,
-                    .canonical_rootless_active_physical_volume =
-                        canonical_rootless_active_physical_volume,
+                    .summary =
+                        SmallCutAggregationSummary{
+                            .canonical_feature_class_fingerprint =
+                                next_feature_class_fingerprint,
+                            .canonical_slave_set_fingerprint =
+                                next_slave_set_fingerprint,
+                            .maximum_root_path_length =
+                                guards_.maximum_root_path_length,
+                            .maximum_observed_root_path =
+                                maximum_observed_root_path,
+                            .root_path_guard_rejections =
+                                root_path_guard_rejections,
+                            .maximum_reference_extrapolation_distance =
+                                guards_.maximum_reference_extrapolation_distance,
+                            .maximum_observed_reference_extrapolation =
+                                maximum_observed_reference_extrapolation,
+                            .extrapolation_guard_rejections =
+                                communicator_extrapolation_guard_rejections,
+                            .maximum_absolute_coefficient =
+                                guards_.maximum_absolute_coefficient,
+                            .maximum_observed_absolute_coefficient =
+                                maximum_observed_absolute_coefficient,
+                            .maximum_row_l1_norm =
+                                guards_.maximum_row_l1_norm,
+                            .maximum_observed_row_l1_norm =
+                                maximum_observed_row_l1_norm,
+                            .line_guard_rejections =
+                                communicator_line_guard_rejections,
+                            .canonical_candidate_vertices =
+                                distributed_result.canonical_candidate_vertices,
+                            .canonical_rooted_candidate_vertices =
+                                distributed_result
+                                    .canonical_rooted_candidate_vertices,
+                            .canonical_rootless_candidate_vertices =
+                                distributed_result
+                                    .canonical_rootless_candidate_vertices,
+                            .canonical_owned_aggregate_dofs =
+                                distributed_result.canonical_owned_aggregate_dofs,
+                            .canonical_owned_pinned_dofs =
+                                distributed_result.canonical_owned_pinned_dofs,
+                            .canonical_strong_suppressed_dofs =
+                                distributed_result
+                                    .canonical_strong_suppressed_dofs,
+                            .canonical_active_feature_count =
+                                canonical_active_features.size(),
+                            .canonical_rooted_active_feature_count =
+                                canonical_rooted_active_feature_count,
+                            .canonical_rootless_active_feature_count =
+                                canonical_rootless_active_feature_count,
+                            .canonical_rootless_active_physical_volume =
+                                canonical_rootless_active_physical_volume,
+                        },
                     .canonical_active_features =
                         canonical_active_features,
                 });
@@ -12196,61 +12199,6 @@ bool smallCutAggregationIdentityCertifies(
 
 namespace {
 
-[[nodiscard]] SmallCutAggregationTransitionEvidence compactTransitionEvidence(
-    const SmallCutAggregationTopologyTransitionReport& source,
-    const SmallCutAggregationEvidenceTexts& texts)
-{
-    FE_THROW_IF(
-        !analysis::numeric::finiteNonnegative(
-            source.canonical_rootless_active_physical_volume_before) ||
-            !analysis::numeric::finiteNonnegative(
-                source.canonical_rootless_active_physical_volume_after) ||
-            !std::isfinite(
-                source.canonical_rootless_active_physical_volume_delta),
-        InvalidArgumentException,
-        std::string(texts.transition_invalid));
-    return SmallCutAggregationTransitionEvidence{
-        .geometry_identity_before = source.geometry_identity_before,
-        .geometry_identity_after = source.geometry_identity_after,
-        .canonical_feature_class_fingerprint_before =
-            source.canonical_feature_class_fingerprint_before,
-        .canonical_feature_class_fingerprint_after =
-            source.canonical_feature_class_fingerprint_after,
-        .canonical_slave_set_fingerprint_before =
-            source.canonical_slave_set_fingerprint_before,
-        .canonical_slave_set_fingerprint_after =
-            source.canonical_slave_set_fingerprint_after,
-        .canonical_active_feature_count_before =
-            source.canonical_active_feature_count_before,
-        .canonical_active_feature_count_after =
-            source.canonical_active_feature_count_after,
-        .canonical_features_entered = source.canonical_features_entered,
-        .canonical_features_exited = source.canonical_features_exited,
-        .canonical_features_persisted = source.canonical_features_persisted,
-        .canonical_feature_classification_changes =
-            source.canonical_feature_classification_changes,
-        .canonical_features_became_rooted =
-            source.canonical_features_became_rooted,
-        .canonical_features_became_rootless =
-            source.canonical_features_became_rootless,
-        .canonical_aggregate_slaves_before =
-            source.canonical_aggregate_slaves_before,
-        .canonical_aggregate_slaves_after =
-            source.canonical_aggregate_slaves_after,
-        .canonical_aggregate_slaves_entered =
-            source.canonical_aggregate_slaves_entered,
-        .canonical_aggregate_slaves_left =
-            source.canonical_aggregate_slaves_left,
-        .canonical_rootless_active_physical_volume_before =
-            source.canonical_rootless_active_physical_volume_before,
-        .canonical_rootless_active_physical_volume_after =
-            source.canonical_rootless_active_physical_volume_after,
-        .canonical_rootless_active_physical_volume_delta =
-            source.canonical_rootless_active_physical_volume_delta,
-        .canonical_topology_changed = source.canonical_topology_changed,
-    };
-}
-
 void appendGeometryIdentityEvidenceTokens(
     CanonicalWords& tokens,
     const SmallCutAggregationCanonicalGeometryIdentity& geometry)
@@ -12283,38 +12231,39 @@ void appendTransitionEvidenceTokens(
         tokens, transition.geometry_identity_before);
     appendGeometryIdentityEvidenceTokens(
         tokens, transition.geometry_identity_after);
+    const auto& summary = transition.summary;
     const std::array<std::uint64_t, 4> fingerprints{
-        transition.canonical_feature_class_fingerprint_before,
-        transition.canonical_feature_class_fingerprint_after,
-        transition.canonical_slave_set_fingerprint_before,
-        transition.canonical_slave_set_fingerprint_after};
+        summary.canonical_feature_class_fingerprint_before,
+        summary.canonical_feature_class_fingerprint_after,
+        summary.canonical_slave_set_fingerprint_before,
+        summary.canonical_slave_set_fingerprint_after};
     for (const auto value : fingerprints) {
         appendCanonicalWord(tokens, value);
     }
     const std::array<std::size_t, 12> counts{
-        transition.canonical_active_feature_count_before,
-        transition.canonical_active_feature_count_after,
-        transition.canonical_features_entered,
-        transition.canonical_features_exited,
-        transition.canonical_features_persisted,
-        transition.canonical_feature_classification_changes,
-        transition.canonical_features_became_rooted,
-        transition.canonical_features_became_rootless,
-        transition.canonical_aggregate_slaves_before,
-        transition.canonical_aggregate_slaves_after,
-        transition.canonical_aggregate_slaves_entered,
-        transition.canonical_aggregate_slaves_left};
+        summary.canonical_active_feature_count_before,
+        summary.canonical_active_feature_count_after,
+        summary.canonical_features_entered,
+        summary.canonical_features_exited,
+        summary.canonical_features_persisted,
+        summary.canonical_feature_classification_changes,
+        summary.canonical_features_became_rooted,
+        summary.canonical_features_became_rootless,
+        summary.canonical_aggregate_slaves_before,
+        summary.canonical_aggregate_slaves_after,
+        summary.canonical_aggregate_slaves_entered,
+        summary.canonical_aggregate_slaves_left};
     for (const auto value : counts) {
         appendCanonicalWord(tokens, static_cast<std::uint64_t>(value));
     }
     appendCanonicalReal(
-        tokens, transition.canonical_rootless_active_physical_volume_before);
+        tokens, summary.canonical_rootless_active_physical_volume_before);
     appendCanonicalReal(
-        tokens, transition.canonical_rootless_active_physical_volume_after);
+        tokens, summary.canonical_rootless_active_physical_volume_after);
     appendCanonicalReal(
-        tokens, transition.canonical_rootless_active_physical_volume_delta);
+        tokens, summary.canonical_rootless_active_physical_volume_delta);
     appendCanonicalWord(
-        tokens, transition.canonical_topology_changed ? 1u : 0u);
+        tokens, summary.canonical_topology_changed ? 1u : 0u);
 }
 
 } // namespace
@@ -12335,71 +12284,50 @@ SmallCutAggregationEvidence compactSmallCutAggregationEvidence(
                analysis::numeric::finiteNonnegative(maximum) &&
                systems::momentBoundHolds(observed, maximum, Real{1024.0});
     };
+    const auto& summary = source.summary;
     FE_THROW_IF(
-        source.root_path_guard_rejections != 0u ||
-            source.maximum_observed_root_path > source.maximum_root_path_length ||
+        summary.root_path_guard_rejections != 0u ||
+            summary.maximum_observed_root_path > summary.maximum_root_path_length ||
             !within_guard(
-                source.maximum_observed_reference_extrapolation,
-                source.maximum_reference_extrapolation_distance) ||
+                summary.maximum_observed_reference_extrapolation,
+                summary.maximum_reference_extrapolation_distance) ||
             !within_guard(
-                source.maximum_observed_absolute_coefficient,
-                source.maximum_absolute_coefficient) ||
+                summary.maximum_observed_absolute_coefficient,
+                summary.maximum_absolute_coefficient) ||
             !within_guard(
-                source.maximum_observed_row_l1_norm,
-                source.maximum_row_l1_norm) ||
-            source.canonical_rooted_candidate_vertices +
-                    source.canonical_rootless_candidate_vertices !=
-                source.canonical_candidate_vertices ||
-            source.canonical_rooted_active_feature_count +
-                    source.canonical_rootless_active_feature_count !=
-                source.canonical_active_feature_count ||
+                summary.maximum_observed_row_l1_norm,
+                summary.maximum_row_l1_norm) ||
+            summary.canonical_rooted_candidate_vertices +
+                    summary.canonical_rootless_candidate_vertices !=
+                summary.canonical_candidate_vertices ||
+            summary.canonical_rooted_active_feature_count +
+                    summary.canonical_rootless_active_feature_count !=
+                summary.canonical_active_feature_count ||
             !analysis::numeric::finiteNonnegative(
-                source.canonical_rootless_active_physical_volume),
+                summary.canonical_rootless_active_physical_volume),
         InvalidArgumentException,
         std::string(texts.guards_invalid));
 
     SmallCutAggregationEvidence evidence{
         .geometry_identity = source.geometry_identity,
-        .canonical_feature_class_fingerprint =
-            source.canonical_feature_class_fingerprint,
-        .canonical_slave_set_fingerprint =
-            source.canonical_slave_set_fingerprint,
-        .maximum_root_path_length = source.maximum_root_path_length,
-        .maximum_observed_root_path = source.maximum_observed_root_path,
-        .root_path_guard_rejections = source.root_path_guard_rejections,
-        .maximum_reference_extrapolation_distance =
-            source.maximum_reference_extrapolation_distance,
-        .maximum_observed_reference_extrapolation =
-            source.maximum_observed_reference_extrapolation,
-        .extrapolation_guard_rejections =
-            source.extrapolation_guard_rejections,
-        .maximum_absolute_coefficient = source.maximum_absolute_coefficient,
-        .maximum_observed_absolute_coefficient =
-            source.maximum_observed_absolute_coefficient,
-        .maximum_row_l1_norm = source.maximum_row_l1_norm,
-        .maximum_observed_row_l1_norm = source.maximum_observed_row_l1_norm,
-        .line_guard_rejections = source.line_guard_rejections,
-        .canonical_candidate_vertices = source.canonical_candidate_vertices,
-        .canonical_rooted_candidate_vertices =
-            source.canonical_rooted_candidate_vertices,
-        .canonical_rootless_candidate_vertices =
-            source.canonical_rootless_candidate_vertices,
-        .canonical_owned_aggregate_dofs = source.canonical_owned_aggregate_dofs,
-        .canonical_owned_pinned_dofs = source.canonical_owned_pinned_dofs,
-        .canonical_strong_suppressed_dofs =
-            source.canonical_strong_suppressed_dofs,
-        .canonical_active_feature_count =
-            source.canonical_active_feature_count,
-        .canonical_rooted_active_feature_count =
-            source.canonical_rooted_active_feature_count,
-        .canonical_rootless_active_feature_count =
-            source.canonical_rootless_active_feature_count,
-        .canonical_rootless_active_physical_volume =
-            source.canonical_rootless_active_physical_volume,
+        .summary = source.summary,
     };
     if (source.canonical_topology_transition.has_value()) {
-        evidence.canonical_topology_transition =
-            compactTransitionEvidence(*source.canonical_topology_transition, texts);
+        const auto& transition = *source.canonical_topology_transition;
+        FE_THROW_IF(
+            !analysis::numeric::finiteNonnegative(
+                transition.summary.canonical_rootless_active_physical_volume_before) ||
+                !analysis::numeric::finiteNonnegative(
+                    transition.summary.canonical_rootless_active_physical_volume_after) ||
+                !std::isfinite(
+                    transition.summary.canonical_rootless_active_physical_volume_delta),
+            InvalidArgumentException,
+            std::string(texts.transition_invalid));
+        evidence.canonical_topology_transition = SmallCutAggregationTransitionEvidence{
+            .geometry_identity_before = transition.geometry_identity_before,
+            .geometry_identity_after = transition.geometry_identity_after,
+            .summary = transition.summary,
+        };
         FE_THROW_IF(
             evidence.canonical_topology_transition->geometry_identity_after !=
                 evidence.geometry_identity,
@@ -12414,34 +12342,35 @@ void appendSmallCutAggregationEvidenceTokens(
     const SmallCutAggregationEvidence& evidence)
 {
     appendGeometryIdentityEvidenceTokens(tokens, evidence.geometry_identity);
-    appendCanonicalWord(tokens, evidence.canonical_feature_class_fingerprint);
-    appendCanonicalWord(tokens, evidence.canonical_slave_set_fingerprint);
+    const auto& summary = evidence.summary;
+    appendCanonicalWord(tokens, summary.canonical_feature_class_fingerprint);
+    appendCanonicalWord(tokens, summary.canonical_slave_set_fingerprint);
     const std::array<std::size_t, 14> counts{
-        evidence.maximum_root_path_length,
-        evidence.maximum_observed_root_path,
-        evidence.root_path_guard_rejections,
-        evidence.extrapolation_guard_rejections,
-        evidence.line_guard_rejections,
-        evidence.canonical_candidate_vertices,
-        evidence.canonical_rooted_candidate_vertices,
-        evidence.canonical_rootless_candidate_vertices,
-        evidence.canonical_owned_aggregate_dofs,
-        evidence.canonical_owned_pinned_dofs,
-        evidence.canonical_strong_suppressed_dofs,
-        evidence.canonical_active_feature_count,
-        evidence.canonical_rooted_active_feature_count,
-        evidence.canonical_rootless_active_feature_count};
+        summary.maximum_root_path_length,
+        summary.maximum_observed_root_path,
+        summary.root_path_guard_rejections,
+        summary.extrapolation_guard_rejections,
+        summary.line_guard_rejections,
+        summary.canonical_candidate_vertices,
+        summary.canonical_rooted_candidate_vertices,
+        summary.canonical_rootless_candidate_vertices,
+        summary.canonical_owned_aggregate_dofs,
+        summary.canonical_owned_pinned_dofs,
+        summary.canonical_strong_suppressed_dofs,
+        summary.canonical_active_feature_count,
+        summary.canonical_rooted_active_feature_count,
+        summary.canonical_rootless_active_feature_count};
     for (const auto value : counts) {
         appendCanonicalWord(tokens, static_cast<std::uint64_t>(value));
     }
     const std::array<Real, 7> scalars{
-        evidence.maximum_reference_extrapolation_distance,
-        evidence.maximum_observed_reference_extrapolation,
-        evidence.maximum_absolute_coefficient,
-        evidence.maximum_observed_absolute_coefficient,
-        evidence.maximum_row_l1_norm,
-        evidence.maximum_observed_row_l1_norm,
-        evidence.canonical_rootless_active_physical_volume};
+        summary.maximum_reference_extrapolation_distance,
+        summary.maximum_observed_reference_extrapolation,
+        summary.maximum_absolute_coefficient,
+        summary.maximum_observed_absolute_coefficient,
+        summary.maximum_row_l1_norm,
+        summary.maximum_observed_row_l1_norm,
+        summary.canonical_rootless_active_physical_volume};
     for (const auto value : scalars) {
         appendCanonicalReal(tokens, value);
     }
@@ -12463,8 +12392,8 @@ AcceptedAggregationProjection classifyAcceptedAggregationProjection(
         refresh_reports.begin(),
         refresh_reports.end(),
         [](const auto& report) {
-            return report.canonical_rootless_active_feature_count != 0u ||
-                   report.canonical_owned_pinned_dofs != 0u;
+            return report.summary.canonical_rootless_active_feature_count != 0u ||
+                   report.summary.canonical_owned_pinned_dofs != 0u;
         });
     for (const auto& report : reports) {
         if (!report) {
@@ -12672,10 +12601,10 @@ void SmallCutAggregationConstraint::publishReusedRefresh(
                     feature.canonical_retained_physical_volume);
             }
         }
-        report.canonical_rootless_active_physical_volume =
+        report.summary.canonical_rootless_active_physical_volume =
             static_cast<Real>(rootless_physical_volume);
-        if (!std::isfinite(report.canonical_rootless_active_physical_volume) ||
-            report.canonical_rootless_active_physical_volume < Real{0.0}) {
+        if (!std::isfinite(report.summary.canonical_rootless_active_physical_volume) ||
+            report.summary.canonical_rootless_active_physical_volume < Real{0.0}) {
             throw std::logic_error(
                 "SmallCutAggregationConstraint: active feature totals are "
                 "inconsistent");
@@ -12689,7 +12618,7 @@ void SmallCutAggregationConstraint::publishReusedRefresh(
             // The small_cut_aggregation record of the rebuild, with the
             // rootless volume and the pruned rules of this refresh.
             FE_LOG_INFO(record->diagnostic_head +
-                        LogRecord::shortestReal(report.canonical_rootless_active_physical_volume) +
+                        LogRecord::shortestReal(report.summary.canonical_rootless_active_physical_volume) +
                         record->diagnostic_middle + " pruned_volume_rules=" +
                         std::to_string(cut_context.generatedPrunedVolumeRuleCount()) +
                         " pruned_volume_measure=" +
@@ -12738,8 +12667,8 @@ void SmallCutAggregationConstraint::publishReusedRefresh(
         next_successful_publication_ordinal =
             successful_publication_ordinal_ + 1u;
         next_feature_class_fingerprint =
-            report.canonical_feature_class_fingerprint;
-        next_slave_set_fingerprint = report.canonical_slave_set_fingerprint;
+            report.summary.canonical_feature_class_fingerprint;
+        next_slave_set_fingerprint = report.summary.canonical_slave_set_fingerprint;
         auto prepared_provenance = prepareRefreshProvenance(
             system,
             cut_context,

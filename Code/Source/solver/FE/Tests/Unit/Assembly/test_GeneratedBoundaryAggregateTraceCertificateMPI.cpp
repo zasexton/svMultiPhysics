@@ -1576,25 +1576,25 @@ TEST(GeneratedBoundaryAggregateTraceCertificateMPI,
     ASSERT_EQ(refresh_reports.size(), 1u);
     const auto& refresh = refresh_reports.front();
     EXPECT_EQ(
-        refresh.canonical_candidate_vertices,
+        refresh.summary.canonical_candidate_vertices,
         1u);
     EXPECT_EQ(
         refresh
-            .canonical_rooted_candidate_vertices,
+            .summary.canonical_rooted_candidate_vertices,
         1u);
     EXPECT_EQ(
         refresh
-            .canonical_rootless_candidate_vertices,
+            .summary.canonical_rootless_candidate_vertices,
         0u);
     EXPECT_EQ(
-        refresh.canonical_owned_aggregate_dofs,
+        refresh.summary.canonical_owned_aggregate_dofs,
         2u);
     EXPECT_EQ(
-        refresh.canonical_owned_pinned_dofs,
+        refresh.summary.canonical_owned_pinned_dofs,
         0u);
     EXPECT_EQ(
         refresh
-            .canonical_strong_suppressed_dofs,
+            .summary.canonical_strong_suppressed_dofs,
         0u);
     ASSERT_EQ(
         refresh.canonical_active_features.size(),

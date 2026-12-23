@@ -1731,17 +1731,17 @@ TEST(SmallCutAggregationConstraintMPI,
     EXPECT_EQ(
         report.active_side,
         geometry::CutIntegrationSide::Negative);
-    EXPECT_EQ(report.canonical_candidate_vertices, 2u);
-    EXPECT_EQ(report.canonical_rooted_candidate_vertices, 2u);
-    EXPECT_EQ(report.canonical_rootless_candidate_vertices, 0u);
-    EXPECT_EQ(report.canonical_owned_aggregate_dofs, 2u);
-    EXPECT_EQ(report.canonical_owned_pinned_dofs, 0u);
-    EXPECT_EQ(report.canonical_strong_suppressed_dofs, 0u);
-    EXPECT_EQ(report.canonical_active_feature_count, 1u);
-    EXPECT_EQ(report.canonical_rooted_active_feature_count, 1u);
-    EXPECT_EQ(report.canonical_rootless_active_feature_count, 0u);
+    EXPECT_EQ(report.summary.canonical_candidate_vertices, 2u);
+    EXPECT_EQ(report.summary.canonical_rooted_candidate_vertices, 2u);
+    EXPECT_EQ(report.summary.canonical_rootless_candidate_vertices, 0u);
+    EXPECT_EQ(report.summary.canonical_owned_aggregate_dofs, 2u);
+    EXPECT_EQ(report.summary.canonical_owned_pinned_dofs, 0u);
+    EXPECT_EQ(report.summary.canonical_strong_suppressed_dofs, 0u);
+    EXPECT_EQ(report.summary.canonical_active_feature_count, 1u);
+    EXPECT_EQ(report.summary.canonical_rooted_active_feature_count, 1u);
+    EXPECT_EQ(report.summary.canonical_rootless_active_feature_count, 0u);
     EXPECT_DOUBLE_EQ(
-        report.canonical_rootless_active_physical_volume, 0.0);
+        report.summary.canonical_rootless_active_physical_volume, 0.0);
     ASSERT_EQ(report.canonical_active_features.size(), 1u);
     const auto& feature = report.canonical_active_features.front();
     EXPECT_EQ(feature.stable_feature_id, 0);
