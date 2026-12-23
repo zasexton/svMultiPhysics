@@ -280,7 +280,9 @@ def parse_perf_stat(path):
             if value is None:
                 continue
             unit = parts[1].strip()
-            event = parts[2].strip()
+            # perf names an event with its modifiers ("task-clock:u" when only
+            # user space may be counted, kernel.perf_event_paranoid >= 2).
+            event = parts[2].strip().split(":")[0]
             data[event] = value
             if event == "task-clock" and unit == "msec":
                 data["task_clock_ms"] = value
@@ -490,10 +492,17 @@ for (mode, case_name), group in sorted(groups.items()):
     linear_ok = median([r.get("linear_all_converged") for r in group])
     newton_iters = median([r.get("newton_iters_total") for r in group])
     linear_iters = median([r.get("linear_iters_total") for r in group])
-    task_s = task_ms / 1000.0 if task_ms != "" else 0.0
-    asm_pct = 100.0 * asm_s / task_s if task_s else 0.0
-    cell_pct = 100.0 * cell_s / asm_s if asm_s else 0.0
-    print(f"{mode},{case_name},{len(group)},{wall_s:.3f},{task_s:.3f},{asm_s:.3f},{asm_pct:.1f},{cell_pct:.1f},{cache_pct:.2f},{l1_pct:.2f},{cache_mpki:.2f},{nonlinear_ok},{linear_ok},{newton_iters},{linear_iters}")
+    task_s = task_ms / 1000.0 if task_ms != "" else ""
+    asm_pct = 100.0 * asm_s / task_s if task_s and asm_s != "" else ""
+    cell_pct = 100.0 * cell_s / asm_s if asm_s and cell_s != "" else ""
+
+    def fmt(value, digits):
+        # Counters the host does not expose (hardware events in a VM) are missing, not zero.
+        return f"{value:.{digits}f}" if isinstance(value, (int, float)) else "n/a"
+
+    print(f"{mode},{case_name},{len(group)},{fmt(wall_s, 3)},{fmt(task_s, 3)},{fmt(asm_s, 3)},{fmt(asm_pct, 1)},"
+          f"{fmt(cell_pct, 1)},{fmt(cache_pct, 2)},{fmt(l1_pct, 2)},{fmt(cache_mpki, 2)},{nonlinear_ok},{linear_ok},"
+          f"{newton_iters},{linear_iters}")
 PY
 
 echo "complete: $RESULTS_DIR"
