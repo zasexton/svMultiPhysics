@@ -20,6 +20,9 @@ RUNNER_PATH = (
 MATRIX_PATH = RUNNER_PATH.with_name(
     "free_surface_wp10_pressure_jump_matrix.json"
 )
+# Each rank reports the initializer coefficients it owns: all 75 on one rank,
+# 45 and 30 on two (as the solver prints them).
+OWNED_INITIALIZER_DOFS = {1: (75,), 2: (45, 30)}
 
 
 def load_runner():
@@ -34,19 +37,21 @@ def load_runner():
     return module
 
 
-def passing_output(target=3.0, ranks=(0,)):
+def passing_output(target=3.0, ranks=(0,), initialized_dofs=None):
+    if initialized_dofs is None:
+        initialized_dofs = OWNED_INITIALIZER_DOFS[len(ranks)]
     initializer_lines = []
-    for rank in ranks:
+    for rank, count in zip(ranks, initialized_dofs, strict=True):
         initializer_lines.extend(
             [
                 (
                     f"[R{rank}] mesh-field initialization "
-                    "diagnostic=mesh_field_initialization initialized_dofs=75 "
+                    f"diagnostic=mesh_field_initialization initialized_dofs={count} "
                     "velocity_field='u_negative' pressure_field='p_negative'"
                 ),
                 (
                     f"[R{rank}] mesh-field initialization "
-                    "diagnostic=mesh_field_initialization initialized_dofs=75 "
+                    f"diagnostic=mesh_field_initialization initialized_dofs={count} "
                     "velocity_field='u_positive' pressure_field='p_positive'"
                 ),
             ]
@@ -391,7 +396,7 @@ def test_gate_rejects_pressure_or_stress_jump_error(field, replacement):
     assert result["passed"] is False
 
 
-def test_two_rank_gate_requires_both_rank_initializers():
+def test_two_rank_gate_sums_the_owned_initializer_counts():
     runner = load_runner()
     matrix = runner.load_matrix(MATRIX_PATH)
     case = dict(matrix["cases"][0])
@@ -407,23 +412,29 @@ def test_two_rank_gate_requires_both_rank_initializers():
         }
     )
 
-    incomplete = runner.evaluate_case(
-        case,
-        matrix,
-        runner.parse_case_output(passing_output(ranks=(0,))),
-        return_code=0,
-    )
-    assert incomplete["passed"] is False
-    assert "negative_phase_initializer" in incomplete["failed_checks"]
-    assert "positive_phase_initializer" in incomplete["failed_checks"]
+    for ranks, initialized_dofs in (((0,), (45,)), ((0, 1), (75, 75))):
+        incomplete = runner.evaluate_case(
+            case,
+            matrix,
+            runner.parse_case_output(
+                passing_output(ranks=ranks, initialized_dofs=initialized_dofs)
+            ),
+            return_code=0,
+        )
+        assert incomplete["passed"] is False
+        assert sorted(incomplete["failed_checks"]) == [
+            "negative_phase_initializer",
+            "positive_phase_initializer",
+        ]
 
-    complete = runner.evaluate_case(
-        case,
-        matrix,
-        runner.parse_case_output(passing_output(ranks=(0, 1))),
-        return_code=0,
-    )
-    assert complete["passed"] is True
+    for ranks in ((0,), (0, 1)):
+        complete = runner.evaluate_case(
+            case,
+            matrix,
+            runner.parse_case_output(passing_output(ranks=ranks)),
+            return_code=0,
+        )
+        assert complete["passed"] is True, complete["failed_checks"]
 
 
 def test_validation_cli_reports_frozen_case_and_pair_counts():

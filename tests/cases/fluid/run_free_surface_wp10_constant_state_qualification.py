@@ -655,6 +655,11 @@ def evaluate_case(
         "at least one rank-zero accepted-step record",
     )
 
+    # Each rank initializes and reports only the coefficients it owns, and a
+    # rank that owns none of them prints no record.  The reported counts
+    # therefore partition the phase's coefficients at any rank count: no rank
+    # reports twice, every record is positive and readable, every reporting
+    # rank is one of the case's ranks, and the counts sum to the matrix total.
     expected_initializer_dofs = matrix["mesh"][
         "expected_phase_initializer_dofs"
     ]
@@ -671,36 +676,46 @@ def evaluate_case(
             == (f"u_{phase}", f"p_{phase}")
         ]
         initialized_by_rank: dict[int, int] = {}
+        initialized_total = 0
         duplicate_rank = False
+        nonpositive_record = False
+        unreadable_records = 0
         for record in records:
             try:
                 rank = _integer(record, "log_rank")
                 initialized = _integer(record, "initialized_dofs")
             except (TypeError, ValueError):
+                unreadable_records += 1
                 continue
             duplicate_rank = duplicate_rank or rank in initialized_by_rank
+            nonpositive_record = nonpositive_record or initialized <= 0
             initialized_by_rank[rank] = initialized
+            initialized_total += initialized
+        ranks_outside_case = sorted(set(initialized_by_rank) - expected_ranks)
         initializer_passed = (
             not duplicate_rank
-            and set(initialized_by_rank) == expected_ranks
-            and all(
-                initialized == expected_initializer_dofs
-                for initialized in initialized_by_rank.values()
-            )
+            and not nonpositive_record
+            and unreadable_records == 0
+            and not ranks_outside_case
+            and initialized_total == expected_initializer_dofs
         )
         check(
             name,
             initializer_passed,
             {
                 "initialized_dofs_by_rank": initialized_by_rank,
+                "initialized_dofs_total": initialized_total,
                 "duplicate_rank": duplicate_rank,
+                "nonpositive_record": nonpositive_record,
+                "unreadable_records": unreadable_records,
+                "ranks_outside_case": ranks_outside_case,
             },
             {
-                "initialized_dofs_by_rank": {
-                    rank: expected_initializer_dofs
-                    for rank in sorted(expected_ranks)
-                },
+                "initialized_dofs_total": expected_initializer_dofs,
                 "duplicate_rank": False,
+                "nonpositive_record": False,
+                "unreadable_records": 0,
+                "ranks_outside_case": [],
             },
         )
 

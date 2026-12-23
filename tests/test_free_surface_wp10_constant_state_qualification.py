@@ -328,39 +328,116 @@ def test_gate_rejects_nonzero_flux_and_missing_initializer():
     assert "positive_phase_initializer" in result["failed_checks"]
 
 
-def test_two_rank_gate_requires_initializer_evidence_from_both_ranks():
+def output_with_initializers(records):
+    """passing_output() whose initializer records are one per (rank, count) and phase."""
+    lines = [
+        f"[R{rank}] mesh-field initialization "
+        f"diagnostic=mesh_field_initialization {count} "
+        f"velocity_field='u_{phase}' pressure_field='p_{phase}'"
+        for rank, count in records
+        for phase in ("negative", "positive")
+    ]
+    return "\n".join(lines + passing_output().splitlines()[2:])
+
+
+@pytest.mark.parametrize(
+    ("mpi_ranks", "records", "violated"),
+    [
+        # Each rank reports the coefficients it owns (45 and 30 of the 75
+        # on two ranks, as the solver prints them).
+        (2, [(0, "initialized_dofs=45"), (1, "initialized_dofs=30")], None),
+        # A rank that owns none of them prints no record.
+        (2, [(0, "initialized_dofs=75")], None),
+        (
+            4,
+            [
+                (0, "initialized_dofs=20"),
+                (1, "initialized_dofs=20"),
+                (3, "initialized_dofs=35"),
+            ],
+            None,
+        ),
+        # A count of every coefficient on every rank counts them twice.
+        (
+            2,
+            [(0, "initialized_dofs=75"), (1, "initialized_dofs=75")],
+            "initialized_dofs_total",
+        ),
+        (2, [(0, "initialized_dofs=45")], "initialized_dofs_total"),
+        (
+            2,
+            [(0, "initialized_dofs=45"), (0, "initialized_dofs=30")],
+            "duplicate_rank",
+        ),
+        (
+            2,
+            [(0, "initialized_dofs=75"), (1, "initialized_dofs=0")],
+            "nonpositive_record",
+        ),
+        (
+            2,
+            [
+                (0, "initialized_dofs=45"),
+                (1, "initialized_dofs=30"),
+                (1, "initialized_dofs_missing=1"),
+            ],
+            "unreadable_records",
+        ),
+        (
+            2,
+            [(0, "initialized_dofs=45"), (2, "initialized_dofs=30")],
+            "ranks_outside_case",
+        ),
+    ],
+    ids=[
+        "owned_split",
+        "one_rank_owns_all",
+        "four_ranks_one_owns_none",
+        "replicated_total",
+        "short_total",
+        "duplicate_rank",
+        "nonpositive_record",
+        "unreadable_record",
+        "rank_outside_case",
+    ],
+)
+def test_multi_rank_gate_sums_the_owned_initializer_counts(
+    mpi_ranks, records, violated
+):
     runner = load_runner()
     matrix = runner.load_matrix(MATRIX_PATH)
     case = dict(matrix["cases"][0])
     case.update(
         {
-            "mpi_ranks": 2,
+            "mpi_ranks": mpi_ranks,
             "negative_density": 1000.0,
             "positive_density": 1.0,
         }
     )
 
-    missing_rank = runner.evaluate_case(
+    result = runner.evaluate_case(
         case,
         matrix,
-        runner.parse_case_output(passing_output()),
+        runner.parse_case_output(output_with_initializers(records)),
         return_code=0,
     )
-    assert missing_rank["passed"] is False
-    assert "negative_phase_initializer" in missing_rank["failed_checks"]
-    assert "positive_phase_initializer" in missing_rank["failed_checks"]
-
-    initializer_lines = passing_output().splitlines()[:2]
-    complete_output = passing_output() + "\n" + "\n".join(
-        line.replace("[R0]", "[R1]") for line in initializer_lines
-    )
-    complete = runner.evaluate_case(
-        case,
-        matrix,
-        runner.parse_case_output(complete_output),
-        return_code=0,
-    )
-    assert complete["passed"] is True
+    names = ("negative_phase_initializer", "positive_phase_initializer")
+    checks = {
+        check["name"]: check for check in result["checks"] if check["name"] in names
+    }
+    assert set(checks) == set(names)
+    if violated is None:
+        assert result["passed"] is True, result["failed_checks"]
+        return
+    assert result["passed"] is False
+    assert sorted(result["failed_checks"]) == sorted(names)
+    for check in checks.values():
+        differing = {
+            key
+            for key, value in check["expected"].items()
+            if check["actual"][key] != value
+        }
+        assert differing == {violated}
 
 
 def test_reversal_pair_gate_exchanges_phase_quantities():

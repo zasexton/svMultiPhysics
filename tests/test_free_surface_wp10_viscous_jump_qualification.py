@@ -20,6 +20,9 @@ RUNNER_PATH = (
 MATRIX_PATH = RUNNER_PATH.with_name(
     "free_surface_wp10_viscous_jump_matrix.json"
 )
+# Each rank reports the initializer coefficients it owns: all 75 on one rank,
+# 45 and 30 on two (as the solver prints them).
+OWNED_INITIALIZER_DOFS = {1: (75,), 2: (45, 30)}
 
 
 def load_runner():
@@ -46,21 +49,24 @@ def passing_output(
     reconciliation_diagnostic="stationary_geometry_equilibrium_projection",
     reconciliation_initial_residual_norm=1.0e-6,
     nonlinear_initial_residual_norm=1.0e-12,
+    initialized_dofs=None,
 ):
     expected = runner.expected_case_observables(case, matrix)
     geometry = runner.PRESSURE.COMMON.analytic_planar_geometry(case)
+    if initialized_dofs is None:
+        initialized_dofs = OWNED_INITIALIZER_DOFS[len(ranks)]
     initializer_lines = []
-    for rank in ranks:
+    for rank, count in zip(ranks, initialized_dofs, strict=True):
         initializer_lines.extend(
             [
                 (
                     f"[R{rank}] mesh-field initialization "
-                    "diagnostic=mesh_field_initialization initialized_dofs=75 "
+                    f"diagnostic=mesh_field_initialization initialized_dofs={count} "
                     "velocity_field='u_negative' pressure_field='p_negative'"
                 ),
                 (
                     f"[R{rank}] mesh-field initialization "
-                    "diagnostic=mesh_field_initialization initialized_dofs=75 "
+                    f"diagnostic=mesh_field_initialization initialized_dofs={count} "
                     "velocity_field='u_positive' pressure_field='p_positive'"
                 ),
             ]
@@ -720,28 +726,42 @@ def test_gate_rejects_traction_bulk_or_applicability_error(field, replacement):
     assert result["passed"] is False
 
 
-def test_two_rank_gate_requires_both_rank_initializers():
+def test_two_rank_gate_sums_the_owned_initializer_counts():
     runner = load_runner()
     matrix = runner.load_matrix(MATRIX_PATH)
     case = next(case for case in matrix["cases"] if case["mpi_ranks"] == 2)
 
-    incomplete = runner.evaluate_case(
-        case,
-        matrix,
-        runner.parse_case_output(passing_output(runner, matrix, case, ranks=(0,))),
-        return_code=0,
-    )
-    assert incomplete["passed"] is False
-    assert "negative_phase_initializer" in incomplete["failed_checks"]
-    assert "positive_phase_initializer" in incomplete["failed_checks"]
+    for ranks, initialized_dofs in (((0,), (45,)), ((0, 1), (75, 75))):
+        incomplete = runner.evaluate_case(
+            case,
+            matrix,
+            runner.parse_case_output(
+                passing_output(
+                    runner,
+                    matrix,
+                    case,
+                    ranks=ranks,
+                    initialized_dofs=initialized_dofs,
+                )
+            ),
+            return_code=0,
+        )
+        assert incomplete["passed"] is False
+        assert sorted(incomplete["failed_checks"]) == [
+            "negative_phase_initializer",
+            "positive_phase_initializer",
+        ]
 
-    complete = runner.evaluate_case(
-        case,
-        matrix,
-        runner.parse_case_output(passing_output(runner, matrix, case, ranks=(0, 1))),
-        return_code=0,
-    )
-    assert complete["passed"] is True
+    for ranks in ((0,), (0, 1)):
+        complete = runner.evaluate_case(
+            case,
+            matrix,
+            runner.parse_case_output(
+                passing_output(runner, matrix, case, ranks=ranks)
+            ),
+            return_code=0,
+        )
+        assert complete["passed"] is True, complete["failed_checks"]
 
 
 def test_side_reversal_swaps_bulk_phases_and_signed_individual_tractions():

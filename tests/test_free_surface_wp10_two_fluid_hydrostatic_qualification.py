@@ -21,6 +21,9 @@ RUNNER_PATH = (
 MATRIX_PATH = RUNNER_PATH.with_name(
     "free_surface_wp10_two_fluid_hydrostatic_matrix.json"
 )
+# Each rank reports the initializer coefficients it owns: all 75 on one rank,
+# 45 and 30 on two (as the solver prints them).
+OWNED_INITIALIZER_DOFS = {1: (75,), 2: (45, 30)}
 
 
 def load_runner():
@@ -211,9 +214,11 @@ def hydrostatic_interface_record(runner, matrix, case, gauge_shift=7.25):
     return record
 
 
-def passing_output(runner, matrix, case, ranks=None):
+def passing_output(runner, matrix, case, ranks=None, initialized_dofs=None):
     if ranks is None:
         ranks = tuple(range(case["mpi_ranks"]))
+    if initialized_dofs is None:
+        initialized_dofs = OWNED_INITIALIZER_DOFS[len(ranks)]
     geometry = runner.common_geometry(case)
     negative_volume = geometry["negative_volume"]
     gauge_shift = runner.pressure_gauge_shift(matrix, case)
@@ -245,11 +250,11 @@ def passing_output(runner, matrix, case, ranks=None):
         }
     )
     initializer_lines = []
-    for rank in ranks:
+    for rank, count in zip(ranks, initialized_dofs, strict=True):
         for phase in ("negative", "positive"):
             initializer_lines.append(
                 f"[R{rank}] mesh-field initialization "
-                "diagnostic=mesh_field_initialization initialized_dofs=75 "
+                f"diagnostic=mesh_field_initialization initialized_dofs={count} "
                 f"velocity_field='u_{phase}' pressure_field='p_{phase}'"
             )
     interface_fields = " ".join(
@@ -601,27 +606,39 @@ def test_exact_hydrostatic_output_passes_complete_case_gate(runner, matrix):
     assert "negative_hydrostatic_residual_sq" in rejected["failed_checks"]
 
 
-def test_two_rank_case_requires_complete_initializer_evidence(runner, matrix):
+def test_two_rank_case_sums_the_owned_initializer_counts(runner, matrix):
     case = next(case for case in matrix["cases"] if case["mpi_ranks"] == 2)
-    incomplete = runner.evaluate_case(
-        case,
-        matrix,
-        runner.parse_case_output(passing_output(runner, matrix, case, ranks=(0,))),
-        return_code=0,
-    )
-    assert not incomplete["passed"]
-    assert "negative_phase_initializer" in incomplete["failed_checks"]
-    assert "positive_phase_initializer" in incomplete["failed_checks"]
+    for ranks, initialized_dofs in (((0,), (45,)), ((0, 1), (75, 75))):
+        incomplete = runner.evaluate_case(
+            case,
+            matrix,
+            runner.parse_case_output(
+                passing_output(
+                    runner,
+                    matrix,
+                    case,
+                    ranks=ranks,
+                    initialized_dofs=initialized_dofs,
+                )
+            ),
+            return_code=0,
+        )
+        assert not incomplete["passed"]
+        assert sorted(incomplete["failed_checks"]) == [
+            "negative_phase_initializer",
+            "positive_phase_initializer",
+        ]
 
-    complete = runner.evaluate_case(
-        case,
-        matrix,
-        runner.parse_case_output(
-            passing_output(runner, matrix, case, ranks=(0, 1))
-        ),
-        return_code=0,
-    )
-    assert complete["passed"], complete["failed_checks"]
+    for ranks in ((0,), (0, 1)):
+        complete = runner.evaluate_case(
+            case,
+            matrix,
+            runner.parse_case_output(
+                passing_output(runner, matrix, case, ranks=ranks)
+            ),
+            return_code=0,
+        )
+        assert complete["passed"], complete["failed_checks"]
 
 
 def test_complete_synthetic_matrix_passes_case_and_reversal_gates(runner, matrix):
