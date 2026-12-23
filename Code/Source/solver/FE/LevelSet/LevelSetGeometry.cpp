@@ -79,16 +79,14 @@ const interfaces::LevelSetGeometrySnapshot& agreedInterfaceSnapshot(
   if (systems::collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) != 1.0) {
     fail(texts.storage_incomplete);
   }
-  if (!texts.stale.empty()) {
-    bool local_snapshots_current = true;
-    try {
-      context.assertAllLevelSetGeometrySnapshotsCurrent(mesh);
-    } catch (const std::exception&) {
-      local_snapshots_current = false;
-    }
-    if (systems::collectiveMinDouble(local_snapshots_current ? 1.0 : 0.0, comm) != 1.0) {
-      fail(texts.stale);
-    }
+  bool local_snapshots_current = true;
+  try {
+    context.assertAllLevelSetGeometrySnapshotsCurrent(mesh);
+  } catch (const std::exception&) {
+    local_snapshots_current = false;
+  }
+  if (systems::collectiveMinDouble(local_snapshots_current ? 1.0 : 0.0, comm) != 1.0) {
+    fail(texts.stale);
   }
   return *found;
 }

@@ -209,8 +209,7 @@ struct InterfaceSnapshotAgreementTexts {
     bool revision_detail{false};
     /// The agreed revision's snapshot is not stored on some rank.
     std::string_view storage_incomplete{};
-    /// Some registered snapshot is not current on some rank.  Empty: the
-    /// caller checks the currency of the snapshots itself.
+    /// Some registered snapshot is not current on some rank.
     std::string_view stale{};
 };
 
@@ -221,10 +220,10 @@ struct InterfaceSnapshotAgreementTexts {
  * In order: the marker has a snapshot on every rank (texts.missing); its
  * snapshot revision is the same on every rank (texts.revision_differs); the
  * snapshot of that revision is stored on every rank
- * (texts.storage_incomplete); and, when texts.stale is not empty, every
- * snapshot of @p context is current for @p mesh on every rank.  Presence,
- * storage and currency agree on the collective minimum of a flag, the
- * revision on its minimum and maximum.  Collective over @p comm.
+ * (texts.storage_incomplete); and every snapshot of @p context is current
+ * for @p mesh on every rank (texts.stale).  Presence, storage and currency
+ * agree on the collective minimum of a flag, the revision on its minimum and
+ * maximum.  Collective over @p comm.
  */
 [[nodiscard]] const interfaces::LevelSetGeometrySnapshot& agreedInterfaceSnapshot(
     const assembly::CutIntegrationContext& context,

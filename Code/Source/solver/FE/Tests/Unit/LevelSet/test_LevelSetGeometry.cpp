@@ -1857,8 +1857,8 @@ TEST(ConstantModeWork, TheKernelCertifiesBoundStagesOnlyAndCarriesTheOwnersNames
 #endif // SVMP_FE_WITH_MESH && FE_HAS_EIGEN
 
 // The agreed snapshot of an interface on one rank: the marker's snapshot, or
-// the caller's texts with the marker, in order; the currency step only when
-// the caller gives its text.  On a simplex and on a quadrilateral parent.
+// the caller's texts with the marker, in order, the currency of every snapshot
+// last.  On a simplex and on a quadrilateral parent.
 TEST(InterfaceSnapshotAgreement, ReturnsTheMarkersSnapshotOrThrowsTheCallersTexts)
 {
   namespace quad_cut = svmp::FE::testing::quad_cut;
@@ -1869,8 +1869,6 @@ TEST(InterfaceSnapshotAgreement, ReturnsTheMarkersSnapshotOrThrowsTheCallersText
       .storage_incomplete = "marker {} is not stored",
       .stale = "marker {} is stale",
   };
-  InterfaceSnapshotAgreementTexts unchecked_currency = texts;
-  unchecked_currency.stale = {};
   const systems::CollectiveCommunicator serial;
   const auto check = [&](quad_cut::SingleQuadBoundaryMesh& mesh,
                          const std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>& snapshot,
@@ -1885,7 +1883,7 @@ TEST(InterfaceSnapshotAgreement, ReturnsTheMarkersSnapshotOrThrowsTheCallersText
     } catch (const std::runtime_error& error) {
       EXPECT_EQ(std::string(error.what()), "marker " + std::to_string(interface_marker + 1000) + " has no snapshot");
     }
-    // A mesh whose revisions moved after the snapshot: stale, unless the caller checks currency itself.
+    // A mesh whose revisions moved after the snapshot: stale.
     mesh.enableRevisionTracking(99u, 98u, 97u, 96u);
     try {
       (void)agreedInterfaceSnapshot(context, mesh, interface_marker, serial, texts);
@@ -1893,8 +1891,6 @@ TEST(InterfaceSnapshotAgreement, ReturnsTheMarkersSnapshotOrThrowsTheCallersText
     } catch (const std::runtime_error& error) {
       EXPECT_EQ(std::string(error.what()), "marker " + std::to_string(interface_marker) + " is stale");
     }
-    EXPECT_EQ(&agreedInterfaceSnapshot(context, mesh, interface_marker, serial, unchecked_currency),
-              snapshot.get());
   };
   {
     SCOPED_TRACE("Quad4");
