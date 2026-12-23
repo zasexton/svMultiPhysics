@@ -3601,6 +3601,7 @@ void StandardAssembler::ensureCellDofTables(const IMeshAccess& mesh)
     }
     const auto n_cells = mesh.numCells();
     bool invalid = (cached_cell_dof_mesh_ != &mesh || cached_cell_dof_count_ != n_cells);
+    bool attached_fields_changed = false;
 
     if (mesh.revisionTrackingAvailable()) {
         const auto topology_revision = mesh.topologyRevision();
@@ -3611,8 +3612,13 @@ void StandardAssembler::ensureCellDofTables(const IMeshAccess& mesh)
                   !cached_cell_dof_mesh_revisions_valid_ ||
                   cached_cell_dof_topology_revision_ != topology_revision ||
                   cached_cell_dof_ownership_revision_ != ownership_revision ||
-                  cached_cell_dof_numbering_revision_ != numbering_revision ||
-                  cached_cell_dof_field_layout_revision_ != field_layout_revision;
+                  cached_cell_dof_numbering_revision_ != numbering_revision;
+        // The field layout revision counts changes of the data fields attached
+        // to the mesh.  The cell DOF tables do not read them: they follow the
+        // DOF maps (keyed by their own layout revisions) over this cell set, so
+        // such a change keeps them and the tables and plans built on them.
+        attached_fields_changed = cached_cell_dof_mesh_revisions_valid_ &&
+                                  cached_cell_dof_field_layout_revision_ != field_layout_revision;
         cached_cell_dof_topology_revision_ = topology_revision;
         cached_cell_dof_ownership_revision_ = ownership_revision;
         cached_cell_dof_numbering_revision_ = numbering_revision;
@@ -3634,6 +3640,11 @@ void StandardAssembler::ensureCellDofTables(const IMeshAccess& mesh)
         field_access_plans_.clear();
         ++field_access_plans_revision_;
         cell_constrained_flags_valid_ = false;
+        coloring_valid_ = false;
+    } else if (attached_fields_changed) {
+        // The coloring and the fused insertion scratch start again on such a
+        // change, as they did before the tables were kept.
+        clearFusedResolvedScratch();
         coloring_valid_ = false;
     }
 }

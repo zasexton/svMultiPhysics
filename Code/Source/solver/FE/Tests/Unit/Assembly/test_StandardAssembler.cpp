@@ -9725,6 +9725,68 @@ TEST(StandardAssemblerResolvedEntries, OwnedRowFilteringResolvesTheWholeSharedLa
     expectGatheredFeValues(kernel, fe, n_cell);
 }
 
+namespace {
+
+// Mock cells whose topology and attached-field revisions are tracked.
+class RevisionTrackedMockMeshAccess final : public MockMeshAccess {
+public:
+    [[nodiscard]] bool revisionTrackingAvailable() const override { return true; }
+    [[nodiscard]] std::uint64_t topologyRevision() const override { return topology_revision_; }
+    [[nodiscard]] std::uint64_t fieldLayoutRevision() const override { return field_layout_revision_; }
+    void bumpTopologyRevision() noexcept { ++topology_revision_; }
+    void bumpFieldLayoutRevision() noexcept { ++field_layout_revision_; }
+
+private:
+    std::uint64_t topology_revision_{0};
+    std::uint64_t field_layout_revision_{0};
+};
+
+} // namespace
+
+TEST(StandardAssemblerCaches, CellTablesOutliveChangesOfMeshAttachedFields)
+{
+    // The cell DOF tables follow the DOF maps over the mesh's cells.  A change
+    // of the data fields attached to the mesh (its field layout revision)
+    // keeps them and the resolved tables built on them; a topology change
+    // rebuilds them.
+    spaces::H1Space space(ElementType::Tetra4, /*order=*/1);
+    constexpr GlobalIndex n_cell = 4;
+    auto dof_map = createTwoCellDisjointDofMap(n_cell);
+    StandardAssembler assembler;
+    assembler.setDofMap(dof_map);
+    assembler.initialize();
+    TrackingLayoutSystemView system(2 * n_cell);
+    IdentityKernel kernel;
+    RevisionTrackedMockMeshAccess mesh;
+    std::vector<Real> reference;
+    const auto assemble = [&]() {
+        system.zero();
+        const auto result = assembler.assembleBoth(mesh, space, space, kernel, system, system);
+        EXPECT_TRUE(result.success);
+        if (reference.empty()) {
+            reference = system.vectorData();
+        }
+        EXPECT_EQ(system.vectorData(), reference);
+    };
+
+    assemble();
+    const int matrix_once = system.matrixResolveCalls();
+    const int vector_once = system.vectorResolveCalls();
+    EXPECT_GT(matrix_once, 0);
+    EXPECT_GT(vector_once, 0);
+    mesh.bumpFieldLayoutRevision();
+    assemble();
+    mesh.bumpFieldLayoutRevision();
+    assemble();
+    EXPECT_EQ(system.matrixResolveCalls(), matrix_once);
+    EXPECT_EQ(system.vectorResolveCalls(), vector_once);
+
+    mesh.bumpTopologyRevision();
+    assemble();
+    EXPECT_GT(system.matrixResolveCalls(), matrix_once);
+    EXPECT_GT(system.vectorResolveCalls(), vector_once);
+}
+
 // ============================================================================
 // Basis Hessian transforms: the signed-zero rule reproduces the sums
 // ============================================================================
