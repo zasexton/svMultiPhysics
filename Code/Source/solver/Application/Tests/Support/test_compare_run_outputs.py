@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Tests of compare_run_outputs.py on synthetic run directories: identical runs pass whatever their host
 measurements, and each compared output (a record family, a Transient solve: line, a manifest line, a number
-in a timing block other than a duration or its share, a VTK array value by its bits, the effective
-configuration, a file or a case on one side only) fails on a one-value change and is named in the report.
-A moved source line in a failure text passes while its file, function or message still fail; the host's core
-counts in the threading line pass while every other value of that line, and the same counts on any other line,
-still fail; a stream an MPI_Abort cut short passes only where both launchers report the same abort, the stream
-is not the aborting rank's and another rank's streams are the same in both runs.  Also tests
-free_surface_rank_consistency.vtk_arrays, the VTK reader it uses."""
+in a timing block other than a duration or its share, a VTK array value, the effective configuration, a file or
+a case on one side only) fails on a change beyond the tolerance and is named in the report.  The tolerance mode:
+numbers inside the tolerance (relative, and absolute near zero) agree and are listed by file apart from the
+failures, beyond it they fail; texts, keys, integers and other tokens stay exact; identifiers agree only when
+renamed consistently; VTK floating-point values agree within the tolerance and integer arrays stay exact.  --exact
+compares bytes: a one-ulp change and a VTK value's bits fail there.  A moved source line in a failure text passes
+while its file, function or message still fail; the host's core counts in the threading line pass while every
+other value of that line, and the same counts on any other line, still fail; a stream an MPI_Abort cut short
+passes only where both launchers report the same abort, the stream is not the aborting rank's and another rank's
+streams are the same in both runs.  Also tests free_surface_rank_consistency.vtk_arrays, the VTK reader it
+uses."""
 from __future__ import annotations
 
 import contextlib
@@ -69,11 +73,12 @@ def abort_notice(rank=0, errorcode=1):
             "see output from other processes, depending on\nexactly when Open MPI kills them.\n" + "-" * 74 + "\n")
 
 
-def vtu(values, ghost=0, extra=()):
-    """A one-piece appended-raw VTU (UInt64 headers) with a FieldData ascii array, two point arrays and points;
-    @p extra adds point arrays, each (name, VTK type, components, raw little-endian payload)."""
+def vtu(values, ghost=0, extra=(), ids=(7, 9), time="0.5"):
+    """A one-piece appended-raw VTU (UInt64 headers) with two FieldData ascii arrays (an Int32 and a Float64 of
+    text @p time), two point arrays (Float64 @p values and Int64 @p ids) and points; @p extra adds point arrays,
+    each (name, VTK type, components, raw little-endian payload)."""
     arrays = [("PointData", "Velocity", "Float64", 2, struct.pack("<4d", *values)),
-              ("PointData", "GlobalNodeID", "Int64", 1, struct.pack("<2q", 7, 9)),
+              ("PointData", "GlobalNodeID", "Int64", 1, struct.pack("<2q", *ids)),
               *(("PointData",) + tuple(array) for array in extra),
               ("Points", "Points", "Float64", 3, struct.pack("<6d", 0, 0, 0, 1, 0, 0))]
     blocks, offset, tags = b"", 0, {"PointData": [], "Points": []}
@@ -85,7 +90,9 @@ def vtu(values, ghost=0, extra=()):
         offset += len(block)
     head = ('<?xml version="1.0"?>\n<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian" '
             'header_type="UInt64"><UnstructuredGrid><FieldData><DataArray type="Int32" Name="Ghost" '
-            f'NumberOfComponents="1" NumberOfTuples="1" format="ascii">\n {ghost}\n </DataArray></FieldData>'
+            f'NumberOfComponents="1" NumberOfTuples="1" format="ascii">\n {ghost}\n </DataArray><DataArray '
+            f'type="Float64" Name="Time" NumberOfComponents="1" NumberOfTuples="1" format="ascii">\n {time}\n '
+            '</DataArray></FieldData>'
             '<Piece NumberOfPoints="2" NumberOfCells="0"><PointData>' + "".join(tags["PointData"]) +
             '</PointData><Points>' + "".join(tags["Points"]) + '</Points></Piece></UnstructuredGrid>'
             '<AppendedData encoding="raw">\n_')
@@ -137,7 +144,9 @@ class CompareRunOutputsTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = compare_run_outputs.main([str(self.base), str(self.new)])
         self.assertEqual(rc, 1)
-        self.assertIn("harness/command.txt: bytes differ", out.getvalue())
+        # A text file is compared line by line; the first difference is named by its line and column.
+        self.assertIn("harness/command.txt: line 1 of 2/2, column 2:\n    base: /base/bin/svmultiphysics solver.xml\n"
+                      "    new:  /new/bin/svmultiphysics solver.xml", out.getvalue())
 
     def test_the_run_location_and_masked_names_are_not_compared(self):
         for side in (self.base, self.new):
@@ -180,12 +189,132 @@ class CompareRunOutputsTest(unittest.TestCase):
         self.assertIn("vtk_files=2", out)
 
     def test_a_record_value_names_its_family(self):
-        self.edit("decks/a/rank_output/1/rank.1/stdout", "value=0.25", "value=0.25000000000000006")
+        self.edit("decks/a/rank_output/1/rank.1/stdout", "value=0.25", "value=0.26")
         rc, out = self.compare()
         self.assertEqual(rc, 1)
-        self.assertIn("decks/a: DIFFERS", out)
-        self.assertIn("rank.1/stdout R2.6 line 1", out)
+        self.assertIn("decks/a: DIFFERS\n  rank.1/stdout R2.6 line 1 of 1/1, column 149 (beyond the tolerance: base "
+                      "0.25 new 0.26, relative difference 3.8e-02):", out)
         self.assertIn("decks/b: identical", out)
+        self.assertIn("identical=1/2 within_tolerance=0/2 agree=1/2 (rtol=1e-10 atol=1e-14)", out)
+
+    def test_a_number_inside_the_tolerance_agrees_and_is_listed_by_file(self):
+        self.edit("decks/a/rank_output/1/rank.1/stdout", "value=0.25", "value=0.25000000000000006")
+        self.edit("decks/a/rank_output/1/rank.0/stdout", "interface_area=1.5", "interface_area=1.50000000003")
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("decks/a: within the tolerance\ndecks/b: identical\n", out)
+        self.assertIn("differences inside the tolerance (rtol=1e-10 atol=1e-14), by file: 2\n"
+                      "  decks/a rank.0/stdout: 1 value inside the tolerance, largest relative difference 2.00e-11 at "
+                      "line 2 (R1.9): base 1.5 new 1.50000000003\n"
+                      "  decks/a rank.1/stdout: 1 value inside the tolerance, largest relative difference 2.22e-16 at "
+                      "line 1 (R2.6): base 0.25 new 0.25000000000000006\n", out)
+        self.assertIn("identical=1/2 within_tolerance=1/2 agree=2/2 (rtol=1e-10 atol=1e-14)", out)
+        # The byte comparison still tells them apart, and reports as before.
+        rc, out = self.compare("--exact")
+        self.assertEqual(rc, 1)
+        self.assertIn("decks/a: DIFFERS\n  rank.0/stdout R1.9 line 1 of 1/1, column 149:", out)
+        self.assertIn("  rank.1/stdout R2.6 line 1 of 1/1, column 153:", out)
+        self.assertNotIn("tolerance", out)
+        self.assertTrue(out.endswith(f"runs {self.new} vs {self.base}: identical=1/2\n"), out)
+
+    def record_value(self, base: str, new: str, *extra):
+        """The comparison of decks/b when its interface area is @p base in the base run and @p new in the new."""
+        for side, value in ((self.base, base), (self.new, new)):
+            self.edit_side(side, "decks/b/rank_output/1/rank.0/stdout", "interface_area=1.5", f"interface_area={value}")
+        rc, out = self.compare(*extra)
+        for side, value in ((self.base, base), (self.new, new)):
+            self.edit_side(side, "decks/b/rank_output/1/rank.0/stdout", f"interface_area={value}", "interface_area=1.5")
+        return rc, out
+
+    def test_the_tolerance_is_relative_with_an_absolute_floor_near_zero(self):
+        # (base, new, agrees, listed as)
+        for base, new, agrees, listed in (
+                ("1.0", "1.00000000005", True, "largest relative difference 5.00e-11"),
+                ("1.0", "1.0000000002", False, "relative difference 2.0e-10"),
+                ("-2.5e+20", "-2.500000000001e+20", True, "largest relative difference 4.00e-13"),
+                ("3.0e-300", "3.0000000001e-300", True, "largest relative difference 3.33e-11"),
+                ("0", "1e-15", True, "within atol only, largest absolute difference 1.00e-15"),
+                ("-4e-15", "5e-15", True, "within atol only, largest absolute difference 9.00e-15"),
+                ("0", "1e-13", False, "relative difference 1.0e+00"),
+                ("1.5", "1.50", True, "largest relative difference 0.00e+00"),
+                ("-0.0", "0", True, "largest relative difference 0.00e+00"),
+                ("1e-3", "0.001", True, "largest relative difference 0.00e+00"),
+                ("1.5", "1e400", False, "relative difference nan")):
+            with self.subTest(base=base, new=new):
+                rc, out = self.record_value(base, new)
+                self.assertEqual(rc, 0 if agrees else 1, out)
+                self.assertIn(listed, out)
+                self.assertIn("decks/b: within the tolerance" if agrees else "decks/b: DIFFERS\n  rank.0/stdout R1.9 "
+                              "line 1 of 1/1, column 146 (beyond the tolerance", out)
+        # --rtol and --atol set the tolerance.
+        self.assertEqual(self.record_value("1.0", "1.00000000005", "--rtol", "1e-11")[0], 1)
+        self.assertEqual(self.record_value("0", "1e-15", "--atol", "0")[0], 1)
+        self.assertEqual(self.record_value("1.0", "1.0001", "--rtol", "1e-3")[0], 0)
+        rc, out = self.record_value("1.0", "1.0", "--rtol", "-1")
+        self.assertEqual(rc, 2)
+
+    def test_texts_keys_integers_and_other_tokens_stay_exact(self):
+        line = ("[01:02:03.459] [R0] [INFO] Owner: message diagnostic=probe flag=true name=x86_64 id=abc1.5 "
+                "count=4096 value=0.25 point=(1,2) version=1.2.3 state=nan\n")
+        for side in (self.base, self.new):
+            self.write(side / "decks/b/rank_output/1/rank.0/stderr", line)
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+        # (old, new, the column of the first difference in the line without its time stamp)
+        for old, new, column in (("message", "massage", 21), ("flag=", "flags=", 49), ("true", "false", 50),
+                                 ("x86_64", "x86_65", 65), ("abc1.5", "abc1.5000000000001", 76),
+                                 ("count=4096", "count=4097", 83), ("value=0.25", "value=0.25 0", 99),
+                                 ("value=0.25", "value= 0.25", 94), ("0.25", "nan", 94), ("(1,2)", "(1;2)", 107),
+                                 ("1.2.3", "1.2.4", 123), ("=nan", "=-nan", 131), ("\n", " \n", 134)):
+            with self.subTest(changed=new):
+                self.write(self.new / "decks/b/rank_output/1/rank.0/stderr", line.replace(old, new, 1))
+                rc, out = self.compare()
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"decks/b: DIFFERS\n  rank.0/stderr other line 1 of 1/1, column {column}", out)
+        self.assertIn("(integers differ: base 4096 new 4097)", self.compare_with(
+            "decks/b/rank_output/1/rank.0/stderr", line.replace("count=4096", "count=4097"))[1])
+
+    def compare_with(self, rel: str, text: str):
+        """The comparison when the new run's file @p rel holds @p text."""
+        self.write(self.new / rel, text)
+        return self.compare()
+
+    def identifiers(self, base_text: str, new_text: str, base_more: str = "", new_more: str = ""):
+        """The comparison when decks/b's rank 1 stdout prints @p base_text and @p new_text and its rank 0 stderr
+        @p base_more and @p new_more (each a few lines with identifiers)."""
+        for side, text, more in ((self.base, base_text, base_more), (self.new, new_text, new_more)):
+            self.write(side / "decks/b/rank_output/1/rank.1/stdout", text)
+            self.write(side / "decks/b/rank_output/1/rank.1/stderr", more)
+        return self.compare()
+
+    def test_identifiers_agree_when_the_new_run_renames_them_consistently(self):
+        a, b, c, d = "6810151593096978994", "17606058410150985909", "12345678901", "16060246948861973758"
+        records = "revision={} step=1 value=0.5\nrevision={} step=2 value=0.5\nrevision={} key={}\n"
+        # Each base identifier is one new identifier wherever it is printed, on another stream too.
+        rc, out = self.identifiers(records.format(a, a, c, a), records.format(b, b, d, b), f"seen={a}\n",
+                                   f"seen={b}\n")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("decks/b: within the tolerance", out)
+        self.assertIn("decks/b rank.1/stderr: 1 identifier renamed\n  decks/b rank.1/stdout: 4 identifiers renamed\n",
+                      out)
+        # Integers of ten digits or fewer are counts: a change is a difference.
+        rc, out = self.identifiers("count=1234567890\n", "count=1234567891\n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("(integers differ: base 1234567890 new 1234567891)", out)
+        for name, base, new, base_more, new_more, message in (
+                ("one base identifier as two new ones", records.format(a, a, c, a), records.format(b, d, c, b), "", "",
+                 f"identifier {a} is {b} at rank.1/stdout line 1 (other) and {d} at rank.1/stdout line 2 (other)"),
+                ("two base identifiers as one new one", records.format(a, a, c, a), records.format(b, b, b, b), "", "",
+                 f"identifier {b} renames {a} at rank.1/stdout line 1 (other) and {c} at rank.1/stdout line 3"),
+                ("renamed on one stream, kept on a line equal in both runs", records.format(a, a, c, a),
+                 records.format(b, b, c, b), f"seen={a}\n", f"seen={a}\n",
+                 f"identifier {a} is {b} at rank.1/stdout line 1 (other) and {a} at rank.1/stderr line 1"),
+                ("renamed on one line, kept beside it", records.format(a, a, c, a), records.format(b, a, c, a), "", "",
+                 f"identifier {a} is {b} at rank.1/stdout line 1 (other) and {a} at rank.1/stdout line 2")):
+            with self.subTest(name):
+                rc, out = self.identifiers(base, new, base_more, new_more)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("decks/b: DIFFERS\n  " + message, out)
 
     def test_each_log_family_is_compared(self):
         for old, new, family in (("interface_area=1.5", "interface_area=1.25", "R1.9"),
@@ -351,23 +480,87 @@ class CompareRunOutputsTest(unittest.TestCase):
             return [("Flag", "Float32", 1, struct.pack("<2I", 0x3F800000, bits))]
         (self.base / "decks/a/result_001.vtu").write_bytes(vtu([1.0, 2.0, 3.0, 4.0], extra=flags(0x7F800001)))
         (self.new / "decks/a/result_001.vtu").write_bytes(vtu([1.0, 2.0, 3.0, 4.0], extra=flags(0x7FC00001)))
-        rc, out = self.compare()
+        rc, out = self.compare("--exact")
         self.assertEqual(rc, 1)
         self.assertIn("result_001.vtu: PointData/Flag differs in 1 of 2 values; first at tuple 1 component 0: "
                       "base nan (bits 7f800001) new nan (bits 7fc00001)", out)
+        # Two NaNs agree within the tolerance; the difference of their bits is listed.
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("decks/a result_001.vtu: 1 value inside the tolerance, largest relative difference 0.00e+00 at "
+                      "PointData/Flag tuple 1 component 0: base nan new nan", out)
 
     def test_a_vtk_value_is_compared_bitwise(self):
         (self.new / "decks/a/result_001.vtu").write_bytes(vtu([1.0, 2.0, -0.0 + 3.0, 4.000000000000001]))
-        rc, out = self.compare()
+        rc, out = self.compare("--exact")
         self.assertEqual(rc, 1)
         self.assertIn("result_001.vtu: PointData/Velocity differs in 1 of 4 values; first at tuple 1 component 1", out)
 
     def test_a_signed_zero_in_a_vtk_array_is_a_difference(self):
         (self.base / "decks/a/result_001.vtu").write_bytes(vtu([0.0, 2.0, 3.0, 4.0]))
         (self.new / "decks/a/result_001.vtu").write_bytes(vtu([-0.0, 2.0, 3.0, 4.0]))
-        rc, out = self.compare()
+        rc, out = self.compare("--exact")
         self.assertEqual(rc, 1)
         self.assertIn("first at tuple 0 component 0: base 0.0 new -0.0", out)
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("largest relative difference 0.00e+00 at PointData/Velocity tuple 0 component 0: base 0.0 new "
+                      "-0.0", out)
+
+    def test_a_vtk_array_is_compared_within_the_tolerance(self):
+        (self.new / "decks/a/result_001.vtu").write_bytes(vtu([1.0, 2.0, 3.0, 4.000000000004], time="0.50000000001"))
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("decks/a: within the tolerance", out)
+        self.assertIn("decks/a result_001.vtu: 2 values inside the tolerance, largest relative difference 2.00e-11 at "
+                      "FieldData/Time tuple 0 component 0: base 0.5 new 0.50000000001", out)
+        self.assertIn("vtk_files=2", out)
+        for name, data, message in (
+                ("a value beyond the tolerance", vtu([1.0, 2.0, 3.1, 4.000000000004]),
+                 "PointData/Velocity differs beyond the tolerance in 1 of 4 values; first at tuple 1 component 0: "
+                 "base 3.0 new 3.1 (relative difference 3.2e-02)"),
+                ("an ascii value beyond the tolerance", vtu([1.0, 2.0, 3.0, 4.0], time="0.6"),
+                 "FieldData/Time differs beyond the tolerance in 1 of 1 values; first at tuple 0 component 0: base "
+                 "0.5 new 0.6"),
+                ("an integer array", vtu([1.0, 2.0, 3.0, 4.0], ids=(7, 10)),
+                 "PointData/GlobalNodeID differs in 1 of 2 values; first at tuple 1 component 0: base 9 new 10"),
+                ("an ascii integer array", vtu([1.0, 2.0, 3.0, 4.0], ghost=1),
+                 "FieldData/Ghost differs in 1 of 1 values; first at tuple 0 component 0: base 0 new 1"),
+                ("the array list", vtu([1.0, 2.0, 3.0, 4.0], extra=[("Flag", "Float64", 1, struct.pack("<2d", 0, 0))]),
+                 "differs in its array list"),
+                ("outside the arrays", vtu([1.0, 2.0, 3.0, 4.000000000004]).replace(b'version="0.1"',
+                                                                                    b'version="0.2"'),
+                 "differs outside its data arrays")):
+            with self.subTest(name):
+                (self.new / "decks/a/result_001.vtu").write_bytes(data)
+                rc, out = self.compare()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("decks/a: DIFFERS\n  result_001.vtu: " + message, out)
+
+    def test_a_text_file_is_compared_line_by_line_within_the_tolerance(self):
+        for side, value in ((self.base, "3.513196529949991"), (self.new, "3.5131965299499917")):
+            self.write(side / "decks/a/pressure_gauge.csv", f"node_id,pressure\n25,{value}\n")
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("decks/a pressure_gauge.csv: 1 value inside the tolerance, largest relative difference 1.26e-16 "
+                      "at line 2: base 3.513196529949991 new 3.5131965299499917", out)
+        text = (self.new / "decks/a/pressure_gauge.csv").read_bytes()
+        for old, new, message in ((b"node_id", b"node", "line 1 of 3/3, column 5:"),
+                                  (b"3.5131965299499917", b"3.6", "line 2 of 3/3, column 4 (beyond the tolerance"),
+                                  (b"3.5131965299499917\n", b"3.5131965299499917", "line 3 of 3/2, column 1:"),
+                                  (b"\n25,", b"\r\n25,", "line 1 of 3/3, column 17:")):
+            with self.subTest(changed=new):
+                (self.new / "decks/a/pressure_gauge.csv").write_bytes(text.replace(old, new))
+                rc, out = self.compare()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("decks/a: DIFFERS\n  pressure_gauge.csv: " + message, out)
+        (self.new / "decks/a/pressure_gauge.csv").write_bytes(text)
+        # A file that is not UTF-8 text is compared byte for byte.
+        for side, data in ((self.base, b"\xff\x00\x01"), (self.new, b"\xff\x00\x02")):
+            (side / "decks/a/state.bin").write_bytes(data)
+        rc, out = self.compare()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("decks/a: DIFFERS\n  state.bin: bytes differ", out)
 
     def test_a_vtk_field_data_change_is_named(self):
         (self.new / "decks/b/result_001.vtu").write_bytes(vtu([1.0, 2.0, 3.0, 4.0], ghost=1))
@@ -381,7 +574,7 @@ class CompareRunOutputsTest(unittest.TestCase):
         (self.base / "decks/b/result_001.vtu").rename(self.base / "decks/b/result_002.vtu")
         rc, out = self.compare()
         self.assertEqual(rc, 1)
-        self.assertIn("effective_configuration.json: bytes differ", out)
+        self.assertIn("effective_configuration.json: line 1 of 2/2, column 7 (integers differ: base 1 new 2):", out)
         self.assertIn("extra.csv: only in new", out)
         self.assertIn("result_002.vtu: only in base", out)
         self.assertIn("result_001.vtu: only in new", out)
@@ -422,11 +615,12 @@ class CompareRunOutputsTest(unittest.TestCase):
         arrays = vtk_arrays(path)
         self.assertEqual([(s, n, t, c, f) for s, n, t, c, f, _ in arrays],
                          [("FieldData", "Ghost", "Int32", 1, "ascii"),
+                          ("FieldData", "Time", "Float64", 1, "ascii"),
                           ("PointData", "Velocity", "Float64", 2, "appended"),
                           ("PointData", "GlobalNodeID", "Int64", 1, "appended"),
                           ("Points", "Points", "Float64", 3, "appended")])
-        self.assertEqual(arrays[0][5], b"0")
-        self.assertEqual(struct.unpack("<4d", arrays[1][5]), (1.0, 2.0, 3.0, 4.0))
+        self.assertEqual((arrays[0][5], arrays[1][5]), (b"0", b"0.5"))
+        self.assertEqual(struct.unpack("<4d", arrays[2][5]), (1.0, 2.0, 3.0, 4.0))
         self.assertEqual(read_vtu(path, ("Velocity",)),
                          {"Velocity": [(1.0, 2.0), (3.0, 4.0)], "GlobalNodeID": [(7,), (9,)]})
 
