@@ -36,9 +36,12 @@
 #include "TimeStepping/TimeLoop.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <string>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -382,18 +385,25 @@ TEST(DiscreteEnergyIdentity, EndpointTrapezoidalLawReadsTheThetaStepWeights)
 }
 
 // The two statements of where the starting theta step of a BDF2 run
-// evaluates its spatial terms agree: the integration source's two samples
-// have the time fractions of the step's energy law's two pairing terms, and
-// their weights are those terms' weights divided by the step, bit for bit
-// (both read the theta step's weight functions).  Every later step's level
-// carries no samples.
+// evaluates its spatial terms agree, both read from the one integration
+// source of the run: its two samples have the time fractions of the two
+// pairing terms of the energy law it issues for that step, and their weights
+// are those terms' weights divided by the step, bit for bit (both read the
+// theta step's weight functions).  Every later step's level carries no
+// samples.
 TEST(DiscreteEnergyIdentity, TheStartingStepsSamplesAreItsEnergyLawsPairingTerms)
 {
     const auto options = schemeOptions(SchemeKind::BDF2);
     const auto source = stepIntegrationSource(options);
     for (const double dt : {0.1, 0.05, 1.0}) {
         SCOPED_TRACE(::testing::Message() << "dt = " << dt);
-        const auto law = energyLawForStep(options, 0, dt, dt);
+        // The starting step's attempt [0, dt] as the history holds it at the attempt's start.
+        TimeHistory history;
+        history.setAttemptInterval(dt, dt);
+        history.setPrevDt(dt);
+        const auto issued = source.energyLaw(history);
+        ASSERT_TRUE(issued.has_value());
+        const auto& law = *issued;
         const auto level = endpointTimeLevel(operatorStageCapabilities(options, 1), operatorStageRecordName(options), 1,
                                              1u, 0u, 0.0, dt, dt);
         const auto samples = source.samples(level, 0);
@@ -510,6 +520,173 @@ TEST(DiscreteEnergyIdentity, CarriedRateGeneralizedAlphaHoldsOnTheTimeLoopSequen
                         *wrong.max_balance_defect);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The one loop over a law's samples (analysis::lawSampleSum) and the
+// endpoint-difference form (energyLawIsEndpointDifference)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+[[nodiscard]] std::uint64_t realBits(double value)
+{
+    return std::bit_cast<std::uint64_t>(value);
+}
+
+/// The laws this file evaluates: backward Euler, BDF2's start and its one-leg step, generalized-alpha.
+[[nodiscard]] std::vector<DiscreteEnergyLaw> fileLaws(double step)
+{
+    return {energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), 0, step, step),
+            energyLawForStep(schemeOptions(SchemeKind::BDF2), 0, step, step),
+            energyLawForStep(schemeOptions(SchemeKind::BDF2), 1, step, step),
+            energyLawForStep(schemeOptions(SchemeKind::GeneralizedAlpha, 0.5), 1, step, step)};
+}
+
+/// The value function of the step-sum comparisons: smooth in time, distinct per term, never -0.0.
+[[nodiscard]] Real sampleOf(const EnergyPairingTerm& term, double time)
+{
+    return std::sin(3.0 * time) + 0.25 * term.time_fraction + 1.5;
+}
+
+} // namespace
+
+// StepSum is the stage-work loop as it was written before lawSampleSum (a sum from 0.0 in pairing order of w_t v_t,
+// and of |w_t v_t| for the magnitude), bit for bit, on the four laws of this file.
+TEST(LawSampleSum, StepSumIsTheStageWorkLoopBitForBit)
+{
+    for (const double step : {1e-3, 0.05, 0.1, 1.0 / 3.0, 7.0}) {
+        for (const auto& law : fileLaws(step)) {
+            const double start = 0.75;
+            Real total = 0.0;
+            Real absolute = 0.0;
+            for (const auto& term : law.pairing) {
+                const Real value = sampleOf(term, start + static_cast<double>(term.time_fraction) * law.step);
+                total += term.weight * value;
+                absolute += std::abs(term.weight * value);
+            }
+            Real magnitude = -1.0;
+            const Real sum = analysis::lawSampleSum(law, start, analysis::LawSampleWeighting::StepSum, sampleOf,
+                                                    &magnitude);
+            EXPECT_EQ(realBits(sum), realBits(total)) << law.name << " step " << step;
+            EXPECT_EQ(realBits(magnitude), realBits(absolute)) << law.name << " step " << step;
+        }
+    }
+}
+
+// The step mean of backward Euler's law is the value at the end of the step, bit for bit, read once.
+TEST(LawSampleSum, StepMeanOfBackwardEulersLawIsTheEndValue)
+{
+    for (const double step : {1e-3, 0.05, 0.1, 1.0 / 3.0, 7.0}) {
+        const auto law = energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), 0, step, step);
+        for (const double value : {0.0, -0.0, 1e-310, -2.5, 3.14, 1.7e308}) {
+            int calls = 0;
+            double read_at = std::numeric_limits<double>::quiet_NaN();
+            const Real mean = analysis::lawSampleSum(law, 2.0, analysis::LawSampleWeighting::StepMean,
+                                                     [&](const EnergyPairingTerm&, double time) {
+                                                         ++calls;
+                                                         read_at = time;
+                                                         return value;
+                                                     });
+            EXPECT_EQ(realBits(mean), realBits(value)) << step << " " << value;
+            EXPECT_EQ(calls, 1);
+            EXPECT_EQ(realBits(read_at), realBits(2.0 + step));
+        }
+    }
+}
+
+// A one-term product of -0.0 stays -0.0, a law without pairing terms gives +0.0; the step means of BDF2's start and
+// of the generalized-alpha law; the two refusals.
+TEST(LawSampleSum, SignedZerosEmptyLawsOtherLawsAndRefusals)
+{
+    const auto backward_euler = energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), 0, 0.1, 0.1);
+    const auto minus_zero = [](const EnergyPairingTerm&, double) { return -0.0; };
+    EXPECT_TRUE(std::signbit(
+        analysis::lawSampleSum(backward_euler, 0.0, analysis::LawSampleWeighting::StepSum, minus_zero)));
+    EXPECT_TRUE(std::signbit(
+        analysis::lawSampleSum(backward_euler, 0.0, analysis::LawSampleWeighting::StepMean, minus_zero)));
+    DiscreteEnergyLaw empty;
+    empty.step = 0.1;
+    for (const auto weighting : {analysis::LawSampleWeighting::StepSum, analysis::LawSampleWeighting::StepMean}) {
+        const Real sum = analysis::lawSampleSum(empty, 0.0, weighting, minus_zero);
+        EXPECT_EQ(sum, 0.0);
+        EXPECT_FALSE(std::signbit(sum));
+    }
+
+    const double k = 0.2;
+    const double start = 1.0;
+    const auto linear = [](const EnergyPairingTerm&, double time) { return 3.0 * time - 1.0; };
+    const auto starter = energyLawForStep(schemeOptions(SchemeKind::BDF2), 0, k, k);
+    EXPECT_NEAR(analysis::lawSampleSum(starter, start, analysis::LawSampleWeighting::StepMean, linear),
+                0.5 * (3.0 * start - 1.0) + 0.5 * (3.0 * (start + k) - 1.0), 1e-14);
+    const auto params = utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
+    const auto alpha = energyLawForStep(schemeOptions(SchemeKind::GeneralizedAlpha, 0.5), 1, k, k);
+    EXPECT_NEAR(analysis::lawSampleSum(alpha, start, analysis::LawSampleWeighting::StepMean, linear),
+                3.0 * (start + params.alpha_f * k) - 1.0, 1e-14);
+
+    try {
+        (void)analysis::lawSampleSum(backward_euler, 0.0, analysis::LawSampleWeighting::StepSum, {});
+        ADD_FAILURE() << "an empty value function is accepted";
+    } catch (const InvalidArgumentException& error) {
+        EXPECT_NE(std::string(error.what()).find("lawSampleSum: no value function"), std::string::npos)
+            << error.what();
+    }
+    for (const double step : {0.0, -0.1, std::numeric_limits<double>::infinity(),
+                              std::numeric_limits<double>::quiet_NaN()}) {
+        auto law = backward_euler;
+        law.step = step;
+        try {
+            (void)analysis::lawSampleSum(law, 0.0, analysis::LawSampleWeighting::StepMean, minus_zero);
+            ADD_FAILURE() << "a step mean over the step " << step << " is accepted";
+        } catch (const InvalidArgumentException& error) {
+            EXPECT_NE(std::string(error.what()).find("lawSampleSum: the step mean needs a finite positive step"),
+                      std::string::npos)
+                << error.what();
+        }
+        EXPECT_NO_THROW((void)analysis::lawSampleSum(law, 0.0, analysis::LawSampleWeighting::StepSum, minus_zero));
+    }
+}
+
+// The endpoint-difference form holds for backward Euler's law over steps and step ratios, and for no other issued
+// law nor for any of six edits of backward Euler's.
+TEST(EnergyLaw, TheEndpointDifferenceFormIsBackwardEulersLaw)
+{
+    for (const double step : {1e-3, 0.05, 0.1, 1.0 / 3.0, 7.0}) {
+        for (const double ratio : {1.0, 0.5, 2.0}) {
+            for (const int index : {0, 1, 2}) {
+                EXPECT_TRUE(energyLawIsEndpointDifference(
+                    energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), index, step, ratio * step)))
+                    << step << " " << ratio << " " << index;
+            }
+        }
+        EXPECT_FALSE(energyLawIsEndpointDifference(
+            energyLawForStep(schemeOptions(SchemeKind::BDF2), 0, step, step)));
+        EXPECT_FALSE(energyLawIsEndpointDifference(
+            energyLawForStep(schemeOptions(SchemeKind::BDF2), 1, step, step)));
+        EXPECT_FALSE(energyLawIsEndpointDifference(
+            energyLawForStep(schemeOptions(SchemeKind::GeneralizedAlpha, 0.5), 1, step, step)));
+    }
+
+    const auto law = energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), 0, 0.1, 0.1);
+    ASSERT_TRUE(energyLawIsEndpointDifference(law));
+    const auto edited = [&](auto edit) {
+        auto copy = law;
+        edit(copy);
+        return energyLawIsEndpointDifference(copy);
+    };
+    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) {
+        l.pairing.front().weight = std::nextafter(l.pairing.front().weight, 1.0);
+    }));
+    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) {
+        l.pairing.front().time_fraction = 1.0 - std::numeric_limits<double>::epsilon();
+    }));
+    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) { l.pairing.front().state.front().level.lag = 1; }));
+    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) { l.pairing.push_back(l.pairing.front()); }));
+    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) { l.pairing.front().rate.front().level.kind = EnergyLevelKind::Rate; }));
+    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) {
+        auto& remainder = l.remainder.front().combination;
+        remainder[1].coefficient = -remainder[0].coefficient * (1.0 + std::numeric_limits<double>::epsilon());
+    }));
 }
 
 } // namespace svmp::FE::timestepping::test

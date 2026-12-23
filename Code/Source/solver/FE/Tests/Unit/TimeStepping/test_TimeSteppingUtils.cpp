@@ -11,6 +11,7 @@
 
 #include "Assembly/TimeIntegrationContext.h"
 #include "Systems/OperatorStageMetadata.h"
+#include "TimeStepping/DiscreteEnergyLaw.h"
 #include "TimeStepping/GeneralizedAlpha.h"
 #include "TimeStepping/MultiStageScheme.h"
 #include "TimeStepping/StepIntegration.h"
@@ -1243,6 +1244,147 @@ TEST(TimeLevel, EndpointWorkLevelIsTheEligibleEndpointOfAFinitePositiveStep)
         l.state_time = -0.0;
         l.step_end_time = 0.0;
     }));
+}
+
+// The source of a run's integrator issues the energy law of the attempt the
+// history holds: energyLawForStep of the run's options at the history's step,
+// step and previous step where that records one, std::nullopt exactly where it
+// refuses, never a throw; a default source issues none.
+TEST(StepIntegrationSource, EnergyLawIsTheLawOfTheStepWhereOneIsRecorded)
+{
+    const auto same = [](const ts::DiscreteEnergyLaw& a, const ts::DiscreteEnergyLaw& b) {
+        const auto same_combination = [](const ts::EnergyLevelCombination& x, const ts::EnergyLevelCombination& y) {
+            return std::equal(x.begin(), x.end(), y.begin(), y.end(), [](const auto& p, const auto& q) {
+                return p.level.kind == q.level.kind && p.level.lag == q.level.lag &&
+                       bits(p.coefficient) == bits(q.coefficient);
+            });
+        };
+        const auto same_squares = [&](const auto& x, const auto& y) {
+            return std::equal(x.begin(), x.end(), y.begin(), y.end(), [&](const auto& p, const auto& q) {
+                return bits(p.weight) == bits(q.weight) && same_combination(p.combination, q.combination);
+            });
+        };
+        return a.name == b.name && bits(a.step) == bits(b.step) &&
+               std::equal(a.pairing.begin(), a.pairing.end(), b.pairing.begin(), b.pairing.end(),
+                          [&](const auto& p, const auto& q) {
+                              return bits(p.weight) == bits(q.weight) && same_combination(p.rate, q.rate) &&
+                                     same_combination(p.state, q.state) &&
+                                     bits(p.time_fraction) == bits(q.time_fraction);
+                          }) &&
+               same_squares(a.energy, b.energy) && same_squares(a.remainder, b.remainder);
+    };
+    std::size_t issued = 0u;
+    std::size_t refused = 0u;
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        for (const int step : {0, 1, 2}) {
+            for (const double ratio : {1.0, 0.5, 2.0}) {
+                const double dt = 0.1;
+                ts::TimeHistory history = historyAt(1.0, step, dt, 1.0 + dt);
+                history.setPrevDt(ratio * dt);
+                const auto options = ts_test::schemeOptions(scheme, 0.5);
+                const auto source = ts::stepIntegrationSource(options);
+                std::optional<ts::DiscreteEnergyLaw> law;
+                EXPECT_NO_THROW(law = source.energyLaw(history)) << static_cast<int>(scheme);
+                try {
+                    const auto expected = ts::energyLawForStep(options, step, dt, ratio * dt);
+                    ASSERT_TRUE(law.has_value()) << static_cast<int>(scheme) << " " << step << " " << ratio;
+                    EXPECT_TRUE(same(*law, expected)) << static_cast<int>(scheme) << " " << step << " " << ratio;
+                    ++issued;
+                } catch (const svmp::FE::FEException&) {
+                    EXPECT_FALSE(law.has_value()) << static_cast<int>(scheme) << " " << step << " " << ratio;
+                    ++refused;
+                }
+            }
+        }
+    }
+    EXPECT_GT(issued, 0u);
+    EXPECT_GT(refused, 0u);
+    ts::TimeHistory zero_step = historyAt(1.0, 0, 0.0, 1.0);
+    EXPECT_FALSE(ts::stepIntegrationSource(ts_test::schemeOptions(ts::SchemeKind::BackwardEuler))
+                     .energyLaw(zero_step)
+                     .has_value());
+    EXPECT_FALSE(ts::StepIntegrationSource{}.energyLaw(historyAt(1.0, 1, 0.1, 1.1)).has_value());
+    // A source that issues no evaluation samples still issues its energy law, so it is not the default source.
+    EXPECT_FALSE(ts::stepIntegrationSource(ts_test::schemeOptions(ts::SchemeKind::BackwardEuler)) ==
+                 ts::StepIntegrationSource{});
+}
+
+// The law replaces the capability bit: energyLawSampledAtObservedEnd holds
+// for backward Euler's law of the level's step at its observed end, and
+// answers every case of the endpoint-work level's table
+// (EndpointWorkLevelIsTheEligibleEndpointOfAFinitePositiveStep), with the
+// bit itself no longer read.
+TEST(TimeLevel, TheEnergyLawSampledAtTheObservedEndAnswersTheEndpointWorkTable)
+{
+    const auto lawOf = [](ts::SchemeKind scheme, double step, double rho_inf = 1.0) {
+        return ts::energyLawForStep(ts_test::schemeOptions(scheme, rho_inf), 1, step, step);
+    };
+    const auto backward_euler = lawOf(ts::SchemeKind::BackwardEuler, 0.1);
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto level = ts_test::issuedEndpointLevel(scheme);
+        EXPECT_EQ(ts::energyLawSampledAtObservedEnd(backward_euler, level), scheme == ts::SchemeKind::BackwardEuler)
+            << static_cast<int>(scheme);
+        const auto own = ts::stepIntegrationSource(ts_test::schemeOptions(scheme))
+                             .energyLaw(historyAt(1.0, 0, level.dt, level.step_end_time));
+        if (own.has_value()) {
+            EXPECT_EQ(ts::energyLawSampledAtObservedEnd(*own, level), scheme == ts::SchemeKind::BackwardEuler)
+                << static_cast<int>(scheme);
+        }
+    }
+    for (const double rho_inf : {1.0, 0.5, 0.0}) {
+        const auto level = ts_test::issuedParameterLevel(rho_inf);
+        EXPECT_FALSE(ts::energyLawSampledAtObservedEnd(backward_euler, level)) << rho_inf;
+        EXPECT_FALSE(ts::energyLawSampledAtObservedEnd(lawOf(ts::SchemeKind::GeneralizedAlpha, 0.1, rho_inf), level))
+            << rho_inf;
+    }
+
+    const auto eligible = ts_test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler);
+    ASSERT_TRUE(ts::energyLawSampledAtObservedEnd(backward_euler, eligible));
+    const auto sampled = [&](auto change) {
+        auto level = eligible;
+        change(level);
+        return ts::energyLawSampledAtObservedEnd(backward_euler, level);
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    EXPECT_FALSE(sampled([](Level& l) { l.capabilities.observation_available = false; }));
+    EXPECT_FALSE(sampled([](Level& l) { l.capabilities.endpoint_stage = false; }));
+    // The capability bit is not read: the law replaces it.
+    EXPECT_TRUE(sampled([](Level& l) { l.capabilities.endpoint_work_eligible = false; }));
+    // A level of a system of another temporal order carries the row its integrator answers for that order.
+    for (const int temporal_order : {0, 2}) {
+        EXPECT_FALSE(sampled([&](Level& l) {
+            l.temporal_order = temporal_order;
+            l.capabilities = ts_test::issuedRow(ts::SchemeKind::BackwardEuler, temporal_order).capabilities;
+        })) << temporal_order;
+    }
+    EXPECT_FALSE(sampled([](Level& l) { l.integrator_parameters.emplace_back("dt", l.dt); }));
+    EXPECT_FALSE(sampled([](Level& l) { l.dt = 0.0; }));
+    EXPECT_FALSE(sampled([](Level& l) { l.dt = -0.1; }));
+    EXPECT_FALSE(sampled([&](Level& l) { l.dt = inf; }));
+    EXPECT_FALSE(sampled([&](Level& l) { l.dt = nan; }));
+    EXPECT_FALSE(sampled([&](Level& l) { l.state_time = l.step_end_time = inf; }));
+    EXPECT_FALSE(sampled([&](Level& l) { l.state_time = l.step_end_time = nan; }));
+    EXPECT_FALSE(sampled([](Level& l) { l.state_time = std::nextafter(l.step_end_time, 0.0); }));
+    EXPECT_TRUE(sampled([&](Level& l) {
+        l.step_start_time = nan;
+        l.rate_time = nan;
+        l.stage_fraction = nan;
+        l.rate_fraction = nan;
+        l.rate_stencil_time = nan;
+    }));
+    EXPECT_TRUE(sampled([](Level& l) {
+        l.state_time = 0.0;
+        l.step_end_time = -0.0;
+    }));
+    EXPECT_TRUE(sampled([](Level& l) {
+        l.state_time = -0.0;
+        l.step_end_time = 0.0;
+    }));
+    // The law's step one ulp off the level's step.
+    auto off = backward_euler;
+    off.step = std::nextafter(off.step, 1.0);
+    EXPECT_FALSE(ts::energyLawSampledAtObservedEnd(off, eligible));
 }
 
 // Resolution of the current attempt's level from the capabilities: an

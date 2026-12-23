@@ -1387,6 +1387,15 @@ std::size_t catalogueRowSize(const RecordCatalogue& catalogue, bool instance_row
         [&](const ChannelDeclaration& channel) { return isInstanceChannel(channel) == instance_row; }));
 }
 
+std::vector<std::size_t> catalogueRowChannels(const RecordCatalogue& catalogue, bool instance_row)
+{
+    std::vector<std::size_t> positions;
+    for (const ChannelDeclaration* channel : rowChannels(catalogue, instance_row)) {
+        positions.push_back(static_cast<std::size_t>(channel - catalogue.channels.data()));
+    }
+    return positions;
+}
+
 namespace {
 
 /// The one body of both setRowValues entries: RecordValues::set enters a
@@ -1734,7 +1743,7 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
                 (!combination && (!identity.terms.empty() || !identity.signs.empty())) ||
                 identity.tolerance != ChannelTolerance{} || identity.components != 0u ||
                 !identity.failure.empty() || !identity.when.empty() || !identity.when_not.empty() ||
-                identity.separate_run || identity.replaces) {
+                identity.separate_run || identity.replaces || channel.step_mean) {
                 throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
                                             "' declares a member the ledger does not evaluate.");
             }

@@ -42,6 +42,7 @@
 #include "Core/Types.h"
 #include "TimeStepping/DiscreteEnergyLaw.h"
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
@@ -93,11 +94,35 @@ struct EnergyIdentityReport {
                                               const EnergyStateSequence& sequence,
                                               int step);
 
+/// How lawSampleSum weights the value at a pairing term: by the term's weight w_t, which sums a quantity over the
+/// step (stageWork), or by w_t / law.step, which gives the quantity's step mean.
+enum class LawSampleWeighting : std::uint8_t { StepSum, StepMean };
+
+/// The value of a quantity at one pairing term of a law: its stage state is the term's state combination, and
+/// @p time is t_n + term.time_fraction * law.step.
+using LawSampleFunction = std::function<Real(const timestepping::EnergyPairingTerm& term, double time)>;
+
+/**
+ * @brief sum_t c_t * value(term_t, t_n + f_t k) over the pairing terms of @p law in order, with c_t = w_t (StepSum)
+ *        or c_t = w_t / k (StepMean), t_n = @p step_start_time and k = law.step.
+ *
+ * The products c_t * v_t are formed in pairing order and summed by systems::sumInOrder, the one order-preserving
+ * sum: the first product, then each later one added.  So a law of one term gives that product exactly, -0.0
+ * included, and a law without pairing terms gives +0.0.  @p magnitude, when given, receives systems::sumInOrder of
+ * the |c_t * v_t| in the same order.  Throws InvalidArgumentException for an empty @p value and, with StepMean, a
+ * law.step that is not finite and positive.
+ */
+[[nodiscard]] Real lawSampleSum(const timestepping::DiscreteEnergyLaw& law, double step_start_time,
+                                LawSampleWeighting weighting, const LawSampleFunction& value,
+                                Real* magnitude = nullptr);
+
 /**
  * @brief sum_t w_t * work(t_n + f_t k, R_t): the right side of step @p step
- *        from a spatial work function, with t_n = @p step_start_time.
+ *        from a spatial work function, with t_n = @p step_start_time
+ *        (lawSampleSum with StepSum, the value at a term being @p work at the
+ *        term's stage state R_t of @p sequence).
  *
- * @p magnitude, when given, receives sum_t |w_t| * |work(...)|.
+ * @p magnitude, when given, receives sum_t |w_t * work(...)|.
  */
 [[nodiscard]] Real stageWork(const timestepping::DiscreteEnergyLaw& law,
                              const EnergyStateSequence& sequence,

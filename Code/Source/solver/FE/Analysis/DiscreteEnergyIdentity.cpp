@@ -8,11 +8,13 @@
 #include "Analysis/DiscreteEnergyIdentity.h"
 
 #include "Core/FEException.h"
+#include "Systems/EnergyBalanceLedger.h"
 
 #include <algorithm>
 #include <cmath>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace svmp {
 namespace FE {
@@ -109,6 +111,33 @@ std::vector<Real> combineLevels(const EnergyLevelCombination& combination,
     return combine(combination, sequence, step + 1);
 }
 
+Real lawSampleSum(const timestepping::DiscreteEnergyLaw& law, double step_start_time, LawSampleWeighting weighting,
+                  const LawSampleFunction& value, Real* magnitude)
+{
+    FE_THROW_IF(!value, InvalidArgumentException, "lawSampleSum: no value function");
+    const bool mean = weighting == LawSampleWeighting::StepMean;
+    FE_THROW_IF(mean && !(std::isfinite(law.step) && law.step > 0.0), InvalidArgumentException,
+                "lawSampleSum: the step mean needs a finite positive step");
+    std::vector<double> products;
+    products.reserve(law.pairing.size());
+    std::vector<double> magnitudes;
+    if (magnitude != nullptr) {
+        magnitudes.reserve(law.pairing.size());
+    }
+    for (const auto& term : law.pairing) {
+        const Real sample = value(term, step_start_time + static_cast<double>(term.time_fraction) * law.step);
+        const Real coefficient = mean ? term.weight / static_cast<Real>(law.step) : term.weight;
+        products.push_back(coefficient * sample);
+        if (magnitude != nullptr) {
+            magnitudes.push_back(std::abs(products.back()));
+        }
+    }
+    if (magnitude != nullptr) {
+        *magnitude = systems::sumInOrder(magnitudes);
+    }
+    return systems::sumInOrder(products);
+}
+
 Real stageWork(const timestepping::DiscreteEnergyLaw& law,
                const EnergyStateSequence& sequence,
                int step,
@@ -117,18 +146,12 @@ Real stageWork(const timestepping::DiscreteEnergyLaw& law,
                Real* magnitude)
 {
     FE_THROW_IF(!work, InvalidArgumentException, "stageWork: no work function");
-    Real total = 0.0;
-    Real absolute = 0.0;
-    for (const auto& term : law.pairing) {
-        const auto paired = combine(term.state, sequence, step + 1);
-        const Real value = work(step_start_time + static_cast<double>(term.time_fraction) * law.step, paired);
-        total += term.weight * value;
-        absolute += std::abs(term.weight * value);
-    }
-    if (magnitude != nullptr) {
-        *magnitude = absolute;
-    }
-    return total;
+    return lawSampleSum(
+        law, step_start_time, LawSampleWeighting::StepSum,
+        [&](const timestepping::EnergyPairingTerm& term, double time) {
+            return work(time, combine(term.state, sequence, step + 1));
+        },
+        magnitude);
 }
 
 EnergyIdentityStep evaluateEnergyIdentity(const timestepping::DiscreteEnergyLaw& law,

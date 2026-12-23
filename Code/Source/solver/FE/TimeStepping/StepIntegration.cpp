@@ -90,10 +90,28 @@ StepIntegrationSource::samples(const systems::OperatorStageMeasurementMetadata& 
     };
 }
 
+std::optional<DiscreteEnergyLaw> StepIntegrationSource::energyLaw(const TimeHistory& history) const
+{
+    if (!scheme_and_radius_.has_value()) {
+        return std::nullopt;
+    }
+    TimeLoopOptions options;
+    options.scheme = scheme_and_radius_->first;
+    options.generalized_alpha_rho_inf = scheme_and_radius_->second;
+    try {
+        return energyLawForStep(options, history.stepIndex(), history.dt(), history.dtPrev());
+    } catch (const InvalidArgumentException&) {
+        return std::nullopt;
+    } catch (const NotImplementedException&) {
+        return std::nullopt;
+    }
+}
+
 StepIntegrationSource stepIntegrationSource(const TimeLoopOptions& options) noexcept
 {
     StepIntegrationSource source;
     source.starting_theta_ = startingStepTheta(options);
+    source.scheme_and_radius_ = std::pair<SchemeKind, double>{options.scheme, options.generalized_alpha_rho_inf};
     return source;
 }
 
@@ -303,6 +321,12 @@ bool timeLevelObservesAttemptEnd(const systems::OperatorStageMeasurementMetadata
 bool timeLevelCertifiesEndpointWork(const systems::OperatorStageMeasurementMetadata& level) noexcept
 {
     return timeLevelObservesAttemptEnd(level) && level.capabilities.endpoint_work_eligible;
+}
+
+bool energyLawSampledAtObservedEnd(const DiscreteEnergyLaw& law,
+                                   const systems::OperatorStageMeasurementMetadata& level) noexcept
+{
+    return energyLawIsEndpointDifference(law) && law.step == level.dt && timeLevelObservesAttemptEnd(level);
 }
 
 AttemptTimeLevel resolveAttemptTimeLevel(const systems::OperatorStageCapabilities& capabilities,

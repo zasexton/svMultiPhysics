@@ -27,6 +27,7 @@
 #include "Systems/OperatorStageMetadata.h"
 #include "Systems/StageEndpointMap.h"
 #include "Systems/TimeIntegrator.h"
+#include "TimeStepping/DiscreteEnergyLaw.h"
 #include "TimeStepping/TimeLoop.h"
 #include "TimeStepping/TimeSteppingUtils.h"
 
@@ -35,6 +36,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace svmp {
@@ -97,6 +99,10 @@ struct StepIntegration {
  * together.  For an issued level the list is empty exactly when the operator evaluated the attempt's residual at
  * the level's own stage alone.  Whether a level has samples, and how many, depends only on the run's options and
  * the step index, never on a value of the level, so every rank of a run gets the same count.
+ *
+ * For the attempt a run's history holds at the attempt's start, the source also issues the attempt's energy law
+ * (energyLaw), as energyLawForStep states it for that step.  A default-constructed source issues none and reads
+ * nothing from the history it is given.
  */
 class StepIntegrationSource {
 public:
@@ -111,12 +117,21 @@ public:
     [[nodiscard]] std::vector<systems::OperatorStageSample>
     samples(const systems::OperatorStageMeasurementMetadata& level, int step_index) const;
 
+    /// The energy law of the attempt @p history holds at its start (TimeHistory::stepIndex(), dt() and dtPrev() as
+    /// the time loop sets them before on_step_start): energyLawForStep(options, history.stepIndex(), history.dt(),
+    /// history.dtPrev()).  std::nullopt for a default source, which reads nothing from @p history, and wherever
+    /// energyLawForStep records no law for that step (it refuses the scheme or the step).  A refusal is never thrown.
+    [[nodiscard]] std::optional<DiscreteEnergyLaw> energyLaw(const TimeHistory& history) const;
+
     [[nodiscard]] friend bool operator==(const StepIntegrationSource&, const StepIntegrationSource&) = default;
 
 private:
     friend StepIntegrationSource stepIntegrationSource(const TimeLoopOptions& options) noexcept;
     /// startingStepTheta of the run's options; absent in a default source.
     std::optional<double> starting_theta_{};
+    /// The two options energyLawForStep reads (the scheme and the generalized-alpha spectral radius); absent in a
+    /// default source.
+    std::optional<std::pair<SchemeKind, double>> scheme_and_radius_{};
 };
 
 /// The source of what the integrator of a run with @p options issues for each attempt.
@@ -271,6 +286,12 @@ struct StagePath {
 /// Whether @p level is an endpoint-work level: it observes its attempt's end state (timeLevelObservesAttemptEnd)
 /// and its integrator also certifies endpoint work (endpoint_work_eligible).
 [[nodiscard]] bool timeLevelCertifiesEndpointWork(const systems::OperatorStageMeasurementMetadata& level) noexcept;
+
+/// Whether @p law, the energy law of an attempt, is sampled at that attempt's observed end @p level: the law has the
+/// endpoint-difference form (energyLawIsEndpointDifference), its step is the level's step (law.step == level.dt)
+/// and the level observes its attempt's end state (timeLevelObservesAttemptEnd).
+[[nodiscard]] bool energyLawSampledAtObservedEnd(const DiscreteEnergyLaw& law,
+                                                 const systems::OperatorStageMeasurementMetadata& level) noexcept;
 
 /// The outcome of resolveAttemptTimeLevel.
 enum class AttemptTimeLevelStatus : std::uint8_t {

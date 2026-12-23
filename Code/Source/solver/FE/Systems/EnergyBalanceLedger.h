@@ -378,6 +378,11 @@ struct ChannelDeclaration {
     ChannelPresence presence{ChannelPresence::Always};
     std::optional<ChannelReadout> readout{};
     std::optional<DeclaredChannelSource> source{};
+    /// The value is a rate that a record holds as its step mean under the
+    /// energy law of the attempt it records (analysis::lawSampleSum,
+    /// StepMean); a record of a state that no attempt produced holds the rate
+    /// at that state.
+    bool step_mean{false};
 
     bool operator==(const ChannelDeclaration&) const = default;
 };
@@ -537,6 +542,12 @@ struct RecordCatalogue {
  *        row the others, each in declared order.
  */
 [[nodiscard]] std::size_t catalogueRowSize(const RecordCatalogue& catalogue, bool instance_row = false) noexcept;
+
+/// The positions in catalogue.channels of the channels of one row form of
+/// @p catalogue, in the row's order: the table row, or an instance row
+/// (catalogueRowSize counts it).
+[[nodiscard]] std::vector<std::size_t> catalogueRowChannels(const RecordCatalogue& catalogue,
+                                                            bool instance_row = false);
 
 /**
  * @brief Enters each entry of the positional row @p row of @p catalogue into

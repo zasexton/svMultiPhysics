@@ -1023,6 +1023,7 @@ TEST(EnergyBalanceLedger, CatalogueRefusesMembersTheLedgerDoesNotEvaluate)
         {"tolerance", {.name = "n", .identity = {.tolerance = {.kind = Tolerance::Agree, .factor = 1.0}}}},
         {"identity components", {.name = "n", .identity = {.components = 3u}}},
         {"failure", {.name = "n", .identity = {.failure = "text"}}},
+        {"step mean", {.name = "n", .step_mean = true}},
     };
     for (const auto& [member, channel] : cases) {
         EXPECT_EQ(declare(channel), refused) << member;
@@ -2883,6 +2884,30 @@ TEST(RecordCatalogueRows, ATableRowAndAnInstanceRowRoundTripByName)
     RecordValues direct;
     direct.set("v", RecordValue(std::uint64_t{7}));
     EXPECT_EQ(std::get<std::uint64_t>(*direct.find("v")), 7u);
+}
+
+// catalogueRowChannels: each row form lists its channels' catalogue positions in declared order, as many as
+// catalogueRowSize counts, and the two forms partition the channels.
+TEST(RecordCatalogueRows, EachRowFormListsItsChannelsInDeclaredOrder)
+{
+    const auto catalogue = rowCatalogue();
+    const auto table = systems::catalogueRowChannels(catalogue);
+    const auto instance = systems::catalogueRowChannels(catalogue, true);
+    EXPECT_EQ(table, (std::vector<std::size_t>{0u, 2u, 4u}));
+    EXPECT_EQ(instance, (std::vector<std::size_t>{1u, 3u}));
+    EXPECT_EQ(table.size(), systems::catalogueRowSize(catalogue));
+    EXPECT_EQ(instance.size(), systems::catalogueRowSize(catalogue, true));
+    std::vector<std::size_t> both(table.begin(), table.end());
+    both.insert(both.end(), instance.begin(), instance.end());
+    std::sort(both.begin(), both.end());
+    EXPECT_EQ(both, (std::vector<std::size_t>{0u, 1u, 2u, 3u, 4u}));
+    for (const auto position : table) {
+        EXPECT_FALSE(systems::isInstanceChannel(catalogue.channels[position]));
+    }
+    for (const auto position : instance) {
+        EXPECT_TRUE(systems::isInstanceChannel(catalogue.channels[position]));
+    }
+    EXPECT_TRUE(systems::catalogueRowChannels(systems::RecordCatalogue{}).empty());
 }
 
 TEST(RecordCatalogueRows, ReplayEqualityComparesEveryEntryButTheExcluded)

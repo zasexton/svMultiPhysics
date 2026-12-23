@@ -108,6 +108,19 @@ struct DiscreteEnergyLaw {
 };
 
 /**
+ * @brief Whether @p law has the endpoint-difference form: one pairing term
+ *        whose weight is law.step (finite and positive), whose state
+ *        combination is the end state alone (State level, lag 0, coefficient
+ *        1) at time fraction 1, and whose rate combination reads State levels
+ *        only; one energy term over the end state alone; one remainder term
+ *        over the end state and the state one level earlier, with
+ *        coefficients c and -c (c != 0); no Rate level in any term.
+ *
+ * Reads only @p law.
+ */
+[[nodiscard]] bool energyLawIsEndpointDifference(const DiscreteEnergyLaw& law) noexcept;
+
+/**
  * @brief The G-norm identity of a consistent one-leg stencil of at most two
  *        history levels, scaled by @p step
  *
