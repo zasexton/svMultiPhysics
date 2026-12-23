@@ -416,12 +416,12 @@ def test_wp6_production_source_contract_is_fail_closed(tmp_path):
         )
 
     local_graph_stamp = (
-        "  appendMaintenanceScheduleWord("
-        "words, graph->geometry_revision);\n"
+        "  appendCanonicalWord("
+        "words, graph.geometry_revision);\n"
     )
     replicated_graph_layout = (
-        "  appendMaintenanceScheduleWord("
-        "words, graph->dof_layout_revision);"
+        "  appendCanonicalWord("
+        "words, graph.dof_layout_revision);"
     )
     schedule_source = MAINTENANCE_REQUEST_SCHEDULE_SOURCE_PATH.read_text(
         encoding="utf-8"
@@ -445,11 +445,59 @@ def test_wp6_production_source_contract_is_fail_closed(tmp_path):
             maintenance_schedule_source_path=graph_stamp_source
         )
 
+    # The wrapper holds the optional graph: a stamp read through it is
+    # refused as well.
+    graph_wrapper_call = (
+        "  appendCanonicalOptional(words, graph, "
+        "appendMaintenanceScheduleGraphWords);"
+    )
+    assert schedule_source.count(graph_wrapper_call) == 1
+    wrapper_graph_stamp_source = (
+        tmp_path / "LevelSetMaintenanceRequestSchedule-wrapper-graph-stamp.cpp"
+    )
+    wrapper_graph_stamp_source.write_text(
+        schedule_source.replace(
+            graph_wrapper_call,
+            "  if (graph) {\n"
+            "    appendCanonicalWord(words, graph->geometry_revision);\n"
+            "  }\n" + graph_wrapper_call,
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ValueError, match="partition-local graph mesh cache stamps"
+    ):
+        runner.validate_wp6_production_source_contract(
+            maintenance_schedule_source_path=wrapper_graph_stamp_source
+        )
+
+    # A wrapper that no longer hands the graph to the helper drops the
+    # FE-layout identity from the request words.
+    unforwarded_graph_source = (
+        tmp_path / "LevelSetMaintenanceRequestSchedule-unforwarded-graph.cpp"
+    )
+    unforwarded_graph_source.write_text(
+        schedule_source.replace(
+            graph_wrapper_call,
+            "  appendCanonicalBool(words, graph.has_value());",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ValueError,
+        match="FE-layout identity in exact request consensus: missing",
+    ):
+        runner.validate_wp6_production_source_contract(
+            maintenance_schedule_source_path=unforwarded_graph_source
+        )
+
     operator_source = CONSERVATIVE_PHASE_OPERATOR_SOURCE_PATH.read_text(
         encoding="utf-8"
     )
     dof_revision_reduction = (
-        "        const auto dof_revision_min = allReduceUnsigned64Min("
+        "        const auto [dof_revision_min, dof_revision_max] ="
     )
     assert operator_source.count(dof_revision_reduction) == 1
     reduced_graph_stamp_source = (
@@ -473,6 +521,33 @@ def test_wp6_production_source_contract_is_fail_closed(tmp_path):
             APPLICATION_DRIVER_SOURCE_PATH,
             TIME_LOOP_SOURCE_PATH,
             reduced_graph_stamp_source,
+        )
+
+    # The collective min/max helper takes the value first; a stamp reduced
+    # that way is refused too.
+    value_first_graph_stamp_source = (
+        tmp_path / "LevelSetConservativePhaseOperator-value-first-stamp.cpp"
+    )
+    value_first_graph_stamp_source.write_text(
+        operator_source.replace(
+            dof_revision_reduction,
+            "        const auto [geometry_low, geometry_high] =\n"
+            "            systems::collectiveMinMaxUint64(\n"
+            "                result.geometry_revision, collective);\n"
+            + dof_revision_reduction,
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ValueError,
+        match="collective normalization of rank-local graph stamp "
+        "geometry_revision",
+    ):
+        runner.validate_wp6_production_source_contract(
+            APPLICATION_DRIVER_SOURCE_PATH,
+            TIME_LOOP_SOURCE_PATH,
+            value_first_graph_stamp_source,
         )
 
     required_call = (

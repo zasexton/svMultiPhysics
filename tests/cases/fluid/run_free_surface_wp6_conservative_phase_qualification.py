@@ -315,7 +315,7 @@ def validate_wp6_production_source_contract(
         current_graph_helper,
         (
             "const bool local_graph_is_current = graph_is_current();",
-            "const auto comm = activeFESystemCommunicator(system);",
+            "const auto comm = systems::activeCollectiveCommunicator(system);",
             "const bool graph_rebuild_required =",
             "globalAnyBool(!local_graph_is_current, comm);",
             "if (graph_rebuild_required) {",
@@ -336,9 +336,11 @@ def validate_wp6_production_source_contract(
         )
 
     # The request schedule words live in the FE maintenance request
-    # schedule; the driver's schedule calls them.
+    # schedule; the driver's schedule calls them.  A file-local helper
+    # appends the graph's words from a reference (graph.), and the wrapper
+    # hands it the optional graph (graph->), so the slice holds both.
     graph_metadata_start = maintenance_schedule_source.find(
-        "void appendMaintenanceScheduleGraphMetadata("
+        "void appendMaintenanceScheduleGraphWords("
     )
     graph_metadata_end = maintenance_schedule_source.find(
         "std::uint64_t levelSetMaintenanceRequestActionBits(",
@@ -353,6 +355,10 @@ def validate_wp6_production_source_contract(
         graph_metadata_start:graph_metadata_end
     ]
     partition_local_graph_stamps = (
+        "graph.geometry_revision",
+        "graph.topology_revision",
+        "graph.ownership_revision",
+        "graph.numbering_revision",
         "graph->geometry_revision",
         "graph->topology_revision",
         "graph->ownership_revision",
@@ -365,11 +371,21 @@ def validate_wp6_production_source_contract(
             "WP-6 production source contract forbids partition-local graph "
             "mesh cache stamps in exact request consensus"
         )
-    if "graph->dof_layout_revision" not in graph_metadata:
+    if "graph.dof_layout_revision" not in graph_metadata:
         raise ValueError(
             "WP-6 production source contract requires the replicated graph "
             "FE-layout identity in exact request consensus"
         )
+    _require_tokens_in_order(
+        graph_metadata,
+        (
+            "appendCanonicalWord(words, graph.dof_layout_revision);",
+            "void appendMaintenanceScheduleGraphMetadata(",
+            "appendCanonicalOptional(words, graph, "
+            "appendMaintenanceScheduleGraphWords);",
+        ),
+        "replicated graph FE-layout identity in exact request consensus",
+    )
 
     for revision in (
         "geometry_revision",
@@ -389,6 +405,7 @@ def validate_wp6_production_source_contract(
             )
         for reduction in (
             f"collective, result.{revision}",
+            f"result.{revision}, collective",
             f"result.{revision} = {revision}_min",
         ):
             if reduction in conservative_phase_operator_source:
@@ -399,9 +416,9 @@ def validate_wp6_production_source_contract(
     _require_tokens_in_order(
         conservative_phase_operator_source,
         (
-            "const auto dof_revision_min = allReduceUnsigned64Min(",
-            "collective, result.dof_layout_revision",
-            "const auto dof_revision_max = allReduceUnsigned64Max(",
+            "const auto [dof_revision_min, dof_revision_max] =",
+            "systems::collectiveMinMaxUint64(",
+            "result.dof_layout_revision, collective);",
             "if (dof_revision_min != dof_revision_max)",
             "result.dof_layout_revision = dof_revision_min;",
         ),
