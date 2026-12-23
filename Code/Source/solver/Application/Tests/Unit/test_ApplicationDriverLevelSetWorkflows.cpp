@@ -15034,6 +15034,14 @@ namespace ts = svmp::FE::timestepping;
 using svmp::FE::Real;
 using svmp::FE::geometry::CutIntegrationSide;
 
+/// The energy participant: FE's step participant of the energy-balance ledger,
+/// built with the free-surface formulation's sources, as the driver builds it.
+using EnergyParticipant = svmp::FE::level_set::EnergyBalanceStepParticipant;
+[[nodiscard]] const svmp::FE::level_set::EnergyBalanceStepSources& energySources()
+{
+  return svmp::Physics::formulations::navier_stokes::post::freeSurfaceEnergyStepSources();
+}
+
 /// The operator of the one produced residual-work channel.
 constexpr const char* kWorkOperator = "energy_golden_work";
 
@@ -15437,9 +15445,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
   using energy_golden::linesFromDefaultPrecision;
   energy_golden::CompleteEnergyGoldenRun run;
   auto& h = run.history();
-  fs::EnergyParticipant energy(
-      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
-  ASSERT_TRUE(energy.complete_free_surface_energy_connector_available);
+  energy_golden::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
+  ASSERT_TRUE(energy.complete_balance_available);
   const auto observation = [&](int attempt_index) {
     return energy_golden::backwardEulerObservation(*run.sim.fe_system, h, 1,
                                                    attempt_index);
@@ -15460,7 +15468,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
     energy.recordRejectedAttempt(
         h, ts::StepRejectReason::NonlinearSolveFailed);
   });
-  EXPECT_EQ(energy.free_surface_energy_ledger.rejectedAttempts().size(), 1u);
+  EXPECT_EQ(energy.ledger.rejectedAttempts().size(), 1u);
   energy.requireNoResidualWorkStageAtStepStart();
   energy.beginAttempt(h);
   const auto restaged = linesFromDefaultPrecision(
@@ -15477,7 +15485,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   });
   const auto published =
       linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h); });
-  EXPECT_EQ(energy.free_surface_energy_ledger.acceptedAttempts().size(), 1u);
+  EXPECT_EQ(energy.ledger.acceptedAttempts().size(), 1u);
 
   const std::vector<std::string> expected_baseline{
       "[INFO] FunctionalRecords: accepted free-surface functionals "
@@ -15853,9 +15861,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
     SCOPED_TRACE(notified ? "one support installation" : "no support installation");
     energy_golden::CompleteEnergyGoldenRun run;
     auto& h = run.history();
-    fs::EnergyParticipant energy(
-        run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
-    const auto* const built = energy.free_surface_residual_work_scratch.get();
+    energy_golden::EnergyParticipant energy(
+        run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
+    const auto* const built = energy.residual_work_scratch.get();
     ASSERT_NE(built, nullptr);
     const auto observation = [&](int attempt_index) {
       return energy_golden::backwardEulerObservation(*run.sim.fe_system, h, 1,
@@ -15870,7 +15878,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
     scatterFeOrderedSolution(h.u(), run.solution);
     const auto staged = linesFromDefaultPrecision(
         [&] { energy.onCandidateStage(observation(0)); });
-    const auto* const first = energy.free_surface_residual_work_scratch.get();
+    const auto* const first = energy.residual_work_scratch.get();
     ASSERT_NE(first, nullptr);
     EXPECT_EQ(first->size(), run.sim.fe_system->dofHandler().getNumDofs());
     EXPECT_EQ(first == built, !notified);
@@ -15882,7 +15890,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
     energy.beginAttempt(h);
     const auto restaged = linesFromDefaultPrecision(
         [&] { energy.onCandidateStage(observation(1)); });
-    EXPECT_EQ(energy.free_surface_residual_work_scratch.get(), first);
+    EXPECT_EQ(energy.residual_work_scratch.get(), first);
     EXPECT_EQ(staged, (std::vector<std::string>{
                           staged_line(0), svmp::FE::test::kConsoleLineAfterPrecisionChange}));
     EXPECT_EQ(restaged, (std::vector<std::string>{
@@ -15912,9 +15920,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
   using energy_golden::linesFromDefaultPrecision;
   energy_golden::CompleteEnergyGoldenRun run;
   auto& h = run.history();
-  fs::EnergyParticipant energy(
-      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
-  ASSERT_TRUE(energy.complete_free_surface_energy_connector_available);
+  energy_golden::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
+  ASSERT_TRUE(energy.complete_balance_available);
 
   (void)linesFromDefaultPrecision([&] { energy.recordInitialBaseline(h); });
   energy.requireNoResidualWorkStageAtStepStart();
@@ -15923,7 +15931,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_NO_THROW(rejected = linesFromDefaultPrecision([&] {
     energy.recordRejectedAttempt(h, ts::StepRejectReason::LinearSolveFailed);
   }));
-  const auto& ledger = energy.free_surface_energy_ledger;
+  const auto& ledger = energy.ledger;
   ASSERT_EQ(ledger.rejectedAttempts().size(), 1u);
   const auto& row = ledger.rejectedAttempts().back();
   EXPECT_EQ(row.rejection_reason,
@@ -16003,19 +16011,19 @@ TEST(ApplicationDriverLevelSetWorkflows,
   energy_golden::CompleteEnergyGoldenRun run;
   auto& h = run.history();
   const auto not_evaluated = linesFromDefaultPrecision([&] {
-    const fs::EnergyParticipant generalized_alpha(
-        run.context(ts::SchemeKind::GeneralizedAlpha, "generalized_alpha"));
-    EXPECT_FALSE(generalized_alpha.evaluate_free_surface_residual_work);
+    const energy_golden::EnergyParticipant generalized_alpha(
+        run.context(ts::SchemeKind::GeneralizedAlpha, "generalized_alpha"), energy_golden::energySources());
+    EXPECT_FALSE(generalized_alpha.evaluate_residual_work);
   });
-  fs::EnergyParticipant energy(
-      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
+  energy_golden::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
   energy.beginAttempt(h);
   scatterFeOrderedSolution(h.u(), run.solution);
   h.acceptStep(h.dt());
   energy.bindAcceptedEndpoint(h);
   const auto published =
       linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h); });
-  EXPECT_FALSE(energy.free_surface_energy_history_contiguous);
+  EXPECT_FALSE(energy.history_contiguous);
   energy.beginAttempt(h);
   const auto rejected = linesFromDefaultPrecision([&] {
     energy.recordRejectedAttempt(h, ts::StepRejectReason::CutTopologyChanged);
@@ -16103,10 +16111,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
   using energy_golden::linesFromDefaultPrecision;
   energy_golden::ResidualWorkGoldenRun run;
   auto& h = run.history();
-  fs::EnergyParticipant energy(
-      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
-  ASSERT_FALSE(energy.has_free_surface_functional);
-  ASSERT_TRUE(energy.evaluate_free_surface_residual_work);
+  energy_golden::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
+  ASSERT_FALSE(energy.has_functional);
+  ASSERT_TRUE(energy.evaluate_residual_work);
   energy.requireNoResidualWorkStageAtStepStart();
   energy.beginAttempt(h);
   scatterFeOrderedSolution(h.u(), run.accepted);
@@ -16119,7 +16127,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   energy.requireAcceptedResidualWorkStage(h);
   const auto published =
       linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h); });
-  EXPECT_FALSE(energy.pending_free_surface_residual_work_stage.has_value());
+  EXPECT_FALSE(energy.pending_residual_work.has_value());
 
   const std::vector<std::string> expected_staged{
       "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
@@ -16165,9 +16173,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
         ts::SchemeKind::GeneralizedAlpha, ts::SchemeKind::BDF2,
         ts::SchemeKind::VSVO_BDF, ts::SchemeKind::ThetaMethod}) {
     const auto name = ts::test::issuedRow(scheme).record_name;
-    const fs::EnergyParticipant energy(run.context(scheme, name));
+    const energy_golden::EnergyParticipant energy(run.context(scheme, name), energy_golden::energySources());
     const bool evaluated = scheme == ts::SchemeKind::BackwardEuler;
-    EXPECT_EQ(energy.evaluate_free_surface_residual_work, evaluated) << name;
+    EXPECT_EQ(energy.evaluate_residual_work, evaluated) << name;
     EXPECT_TRUE(energy.hooks() ==
                 (evaluated ? ts::StepHook::CandidateStage | ts::StepHook::SupportInstalled
                            : ts::StepHook::None))
@@ -16198,9 +16206,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
   using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
   energy_golden::ResidualWorkGoldenRun run;
   auto& h = run.history();
-  fs::EnergyParticipant energy(
-      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
-  ASSERT_TRUE(energy.evaluate_free_surface_residual_work);
+  energy_golden::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
+  ASSERT_TRUE(energy.evaluate_residual_work);
   scatterFeOrderedSolution(h.u(), run.accepted);
   const auto stamp =
       svmp::FE::systems::record_support::captureOperatorStageGeometry(
@@ -16311,13 +16319,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
   energy.beginAttempt(h);
   for (const auto& [name, observation] : refused) {
     EXPECT_EQ(stage(observation), not_ready) << name;
-    EXPECT_FALSE(energy.pending_free_surface_residual_work_stage.has_value())
+    EXPECT_FALSE(energy.pending_residual_work.has_value())
         << name;
   }
 
   ASSERT_EQ(stage(ready), "staged");
-  ASSERT_TRUE(energy.pending_free_surface_residual_work_stage.has_value());
-  const auto& staged = *energy.pending_free_surface_residual_work_stage;
+  ASSERT_TRUE(energy.pending_residual_work.has_value());
+  const auto& staged = *energy.pending_residual_work;
   EXPECT_EQ(staged.step, 1u);
   EXPECT_EQ(staged.attempt_index, 0);
   EXPECT_EQ(staged.time, attempt.end);
@@ -16346,11 +16354,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
     const auto name = ts::test::issuedRow(scheme).record_name;
     energy_golden::CompleteEnergyGoldenRun run;
     auto& h = run.history();
-    fs::EnergyParticipant energy(run.context(scheme, name));
+    energy_golden::EnergyParticipant energy(run.context(scheme, name), energy_golden::energySources());
     energy.recordInitialBaseline(h);
     energy.beginAttempt(h);
     energy.recordRejectedAttempt(h, ts::StepRejectReason::NonlinearSolveFailed);
-    const auto& rejected = energy.free_surface_energy_ledger.rejectedAttempts();
+    const auto& rejected = energy.ledger.rejectedAttempts();
     if (scheme != ts::SchemeKind::BackwardEuler) {
       EXPECT_TRUE(rejected.empty()) << name;
       continue;
@@ -16392,7 +16400,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
     const auto name = ts::test::issuedRow(scheme).record_name;
     energy_golden::CompleteEnergyGoldenRun run;
     auto& h = run.history();
-    fs::EnergyParticipant energy(run.context(scheme, name));
+    energy_golden::EnergyParticipant energy(run.context(scheme, name), energy_golden::energySources());
     const auto baseline =
         linesFromDefaultPrecision([&] { energy.recordInitialBaseline(h); });
     energy.beginAttempt(h);
@@ -16829,10 +16837,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
     group.push_back(run.state(marker));
   }
   svmp::Physics::test::recordFunctionalGroups(*run.sim.fe_system, 7u, 0.35, 0.05, 61u, 61u, group);
-  fs::EnergyParticipant energy(
-      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
-  ASSERT_TRUE(energy.has_free_surface_functional);
-  ASSERT_FALSE(energy.evaluate_free_surface_residual_work);
+  energy_golden::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
+  ASSERT_TRUE(energy.has_functional);
+  ASSERT_FALSE(energy.evaluate_residual_work);
   auto& h = run.history();
   h.setStepIndex(8);
   h.setDt(0.05);
@@ -16848,12 +16856,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto lines = energy_golden::linesFromDefaultPrecision([&] {
     energy.recordAcceptedStepMaintenanceAccount(h, maintenance, 0u, 0u, 2u);
   });
-  ASSERT_TRUE(energy.pending_accepted_step_physical_endpoint_channels
+  ASSERT_TRUE(energy.pending_step_endpoint_channels
                   .has_value());
   // The post-transport surface and wall energies are 3 and -0.25.  With the
   // preceding sum per interface, 3.5, the change is -0.75; the per-channel
   // sum of the same terms, 2, would give 0.75.
-  EXPECT_EQ(energy.pending_accepted_step_physical_endpoint_channels
+  EXPECT_EQ(energy.pending_step_endpoint_channels
                 ->real("surface_wall_energy_change"),
             std::optional<double>{-0.75});
   const std::vector<std::string> expected_lines{
@@ -17079,11 +17087,18 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const std::array<std::pair<std::string, std::optional<svmp::FE::Real>>, 2> preceding{{
       {"preceding_gravitational_energy", std::nullopt}, {"preceding_surface_wall_energy", std::nullopt}}};
   const auto channels = application::core::maintenanceStepEndpointChannels(*svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema(), *account, preceding);
+  // The preceding group's surface and wall energy as the log is handed it,
+  // without an owner.
+  auto logged = channels;
+  logged.set("preceding_surface_wall_energy", svmp::FE::Real{1.25}).setAbsent("owner_interface_marker");
+  const svmp::FE::systems::EnergyBalanceEndpoint preceding_group{
+      .accepted_step = 2u, .accepted_time = 0.1, .state_revision = 61u, .snapshot_set_revision = 62u,
+      .mesh_topology_set_revision = 63u, .cut_topology_set_revision = 64u,
+      .extension_map_revision = std::uint64_t{7u}};
   const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-    fs::logLevelSetMaintenancePhysicalEndpointChannels(
-        *account, channels, 2u, 0.1, 61u, 62u, 63u, 64u,
-        std::optional<std::uint64_t>{7u}, 1u, 1.25, std::nullopt,
-        std::nullopt);
+    svmp::FE::level_set::logAccountEndpointChannels(
+        svmp::Physics::formulations::navier_stokes::post::freeSurfaceEnergyStepSources(), *account, logged,
+        preceding_group, 1u);
   });
   const std::vector<std::string> expected{
       "[INFO] LevelSetEnergyBalance: maintenance physical endpoint channels "
@@ -17141,12 +17156,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
     group.push_back(run.state(marker));
   }
   svmp::Physics::test::recordFunctionalGroups(*run.sim.fe_system, 7u, 0.35, 0.05, 61u, 61u, group, 59u);
-  fs::EnergyParticipant energy(
-      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
-  ASSERT_TRUE(energy.has_free_surface_functional);
-  energy.evaluate_free_surface_residual_work = true;
-  energy.pending_free_surface_residual_work_stage.emplace(
-      fs::EnergyParticipant::FreeSurfaceResidualWorkStage{
+  energy_golden::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
+  ASSERT_TRUE(energy.has_functional);
+  energy.evaluate_residual_work = true;
+  energy.pending_residual_work.emplace(
+      energy_golden::EnergyParticipant::StagedResidualWork{
           .step = 8u,
           .attempt_index = 1,
           .time = 0.4,

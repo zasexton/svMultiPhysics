@@ -921,12 +921,14 @@ TEST(FunctionalRecords, HistoryRecordKeepsItsBytes)
 }
 
 // The maintenance ledger reads a record through its schema's record source
-// (NavierStokesPostProcessing.h): the record's named values, the source's two
+// (NavierStokesPostProcessing.h): the record's named values, the source's three
 // derive rows, the source row, then the sixteen interface readouts.  A derive
 // row's name is never a name the record's values hold (deriveChannels would
 // refuse it), and the sixteen values are those the producer copied from the
-// recorder's states, in its operand order.  The second golden step's owner has
-// every optional group.
+// recorder's states, in its operand order.  The third derive row, each
+// record's surface plus wall energy, is the per-record term the energy
+// participant sums over the preceding accepted group.  The second golden
+// step's owner has every optional group.
 TEST(FunctionalRecords, MaintenanceRecordSourceDerivesNameNoRecordedValue)
 {
     namespace post = svmp::Physics::formulations::navier_stokes::post;
@@ -960,8 +962,13 @@ TEST(FunctionalRecords, MaintenanceRecordSourceDerivesNameNoRecordedValue)
             EXPECT_EQ(named.find(channel.name), nullptr) << channel.name;
         }
     }
-    EXPECT_EQ(derives, 2u);
+    EXPECT_EQ(derives, 3u);
     systems::deriveChannels(schema.record_source.channels, named);
+    const auto surface_wall = named.real("surface_wall_energy");
+    ASSERT_TRUE(surface_wall.has_value());
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(*surface_wall),
+              std::bit_cast<std::uint64_t>(static_cast<double>(rowValue<Real>(owner, Group::liquid_gas_surface_energy)) +
+                                           static_cast<double>(rowValue<Real>(owner, Group::young_wall_energy))));
     std::vector<std::vector<std::optional<Real>>> rows;
     rows.push_back(systems::rowFromValues<std::optional<Real>>(schema.record_source, named));
     std::vector<std::optional<Real>> values(post::MaintenanceLedgerInterfaceChannel::count);

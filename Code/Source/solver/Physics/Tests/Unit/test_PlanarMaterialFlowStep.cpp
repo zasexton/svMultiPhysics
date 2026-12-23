@@ -3,8 +3,8 @@
  */
 #include <gtest/gtest.h>
 #if SVMP_FE_WITH_MESH && FE_HAS_EIGEN
-#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "FE/Assembly/CutIntegrationContext.h"
 #include "FE/Assembly/MeshAccess.h"
 #include "FE/Constraints/SystemConstraint.h"
@@ -27,7 +27,6 @@
 namespace svmp::Physics::test {
 namespace {
 namespace ns = formulations::navier_stokes;
-namespace flow = ns::free_surface;
 namespace ts = FE::timestepping;
 using Carried = FE::level_set::PlanarMaterialStepParticipant;
 
@@ -977,7 +976,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
             EXPECT_EQ(h.dtPrev(), last_dt);
             EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.u(), comm), state);
         }
-        std::optional<flow::EnergyParticipant> energy;
+        std::optional<FE::level_set::EnergyBalanceStepParticipant> energy;
         if (mode == ConflictRun::Adaptive) {
             MeshComm energy_comm;
 #if FE_HAS_MPI
@@ -988,8 +987,9 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
                     .stage_capabilities=ts::operatorStageCapabilities(options, transient.system().temporalOrder()),
                     .stage_record_name=ts::operatorStageRecordName(options),
                     .integration_source=ts::stepIntegrationSource(options)}, .active_comm=energy_comm,
-                .current_extension_map_revision=[] { return std::optional<std::uint64_t>{}; }});
-            ASSERT_TRUE(energy->complete_free_surface_energy_connector_available);
+                .current_extension_map_revision=[] { return std::optional<std::uint64_t>{}; }},
+                ns::post::freeSurfaceEnergyStepSources());
+            ASSERT_TRUE(energy->complete_balance_available);
             energy->recordInitialBaseline(h);
         }
         int rejected = 0, accepted = 0, completed = 0;
@@ -1024,16 +1024,16 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
         }
         callbacks.on_step_candidate_ready = [&](ts::TimeHistory& history, const ts::NewtonReport&)
             -> std::optional<ts::StepRejectReason> {
-            if (energy) energy->requireStagedResidualWorkForAcceptance(history, energy->free_surface_energy_attempt);
+            if (energy) energy->requireStagedResidualWorkForAcceptance(history, energy->attempt);
             return {};
         };
         callbacks.on_step_accepted = [&](const ts::TimeHistory& history) {
             ++accepted;
             if (energy) {
                 energy->requireAcceptedResidualWorkStage(history);
-                ASSERT_TRUE(energy->pending_free_surface_residual_work_stage);
-                EXPECT_EQ(energy->pending_free_surface_residual_work_stage->attempt_index, 1);
-                EXPECT_EQ(energy->free_surface_energy_attempt, 2u);
+                ASSERT_TRUE(energy->pending_residual_work);
+                EXPECT_EQ(energy->pending_residual_work->attempt_index, 1);
+                EXPECT_EQ(energy->attempt, 2u);
             }
         };
         callbacks.on_step_rejected = [&](const ts::TimeHistory& history, auto reason, const auto&) {
@@ -1104,7 +1104,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
         if (adaptive) EXPECT_EQ(starts, (std::vector<double>{dt, dt/2}));
         else EXPECT_EQ(starts, (std::vector<double>{direct || shortened ? dt/2 : dt}));
         if (energy) {
-            const auto& rejected_energy = energy->free_surface_energy_ledger.rejectedAttempts();
+            const auto& rejected_energy = energy->ledger.rejectedAttempts();
             ASSERT_EQ(rejected_energy.size(), 1u);
             const auto& metadata = rejected_energy.front().metadata;
             EXPECT_EQ(metadata.step, 4u);

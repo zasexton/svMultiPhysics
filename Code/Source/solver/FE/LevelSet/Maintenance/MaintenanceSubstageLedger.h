@@ -401,12 +401,15 @@ void logMaintenanceLedgerAttempts(const MaintenanceLedgerSchema& schema,
 /// Logs an account (schema.account_layout; rank 0 prints it).
 void logMaintenanceStepAccount(const MaintenanceLedgerSchema& schema, const MaintenanceStepAccount& account);
 
+/// The names of the residual works of the schema's records: "<channel><suffix>" for each channel of
+/// schema.residual_work_record, in the record's order (suffix schema.residual_work_suffix).
+[[nodiscard]] std::vector<std::string> residualWorkValueNames(const MaintenanceLedgerSchema& schema);
+
 /**
  * @brief The channels an account's endpoint gives against the preceding
  *        accepted group: the account's values (maintenanceStepAccountValues),
- *        @p preceding by name, the work "<channel><suffix>" of each channel
- *        of schema.residual_work_record (suffix schema.residual_work_suffix)
- *        as the absent value, those names in the record's order listed under
+ *        @p preceding by name, each name of residualWorkValueNames as the
+ *        absent value, those names in the record's order listed under
  *        schema.residual_work_list, and the channels
  *        schema.endpoint_channels derives from them, in order.
  *

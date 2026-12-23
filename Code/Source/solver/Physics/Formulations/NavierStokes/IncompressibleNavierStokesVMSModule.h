@@ -1105,8 +1105,8 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
 
 // ---------------------------------------------------------------------------
 // Record layouts of the free-surface energy participant (map entries R2.131,
-// R2.132), printed from FE::systems::energyBalanceRecordValues and the
-// participant's own values
+// R2.132, R2.133, R2.145, R2.146), printed from
+// FE::systems::energyBalanceRecordValues and the participant's own values
 // ---------------------------------------------------------------------------
 
 /// R2.132 of an accepted balance.
@@ -1257,6 +1257,113 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
             FE::recordField("time_loop_rejection_reason"), FE::recordLiteral("accepted_history_contiguous", "false"),
             FE::recordLiteral("missing_requirements", "preceding_complete_energy_history"),
             FE::recordLiteral("complete_energy_attempt_connected", "false")}};
+    return layout;
+}
+
+/// R2.133 of a run that evaluates no residual work.
+[[nodiscard]] inline const FE::RecordLayout& residualWorkStageNotEvaluatedRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "residual work stage",
+        .diagnostic = "free_surface_residual_work_stage",
+        .entries = {FE::recordLiteral("status", "not_evaluated"), FE::recordField("scheme"),
+                    FE::recordField("temporal_order"),
+                    FE::recordLiteral("reason", "backward_euler_temporal_order_one_required")}};
+    return layout;
+}
+
+/// R2.133 of a staged residual work: each work of the list "residual_work" ("<channel>_work").
+[[nodiscard]] inline const FE::RecordLayout& residualWorkStageStagedRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "residual work stage",
+        .diagnostic = "free_surface_residual_work_stage",
+        .entries = {FE::recordLiteral("status", "staged"), FE::recordField("step"), FE::recordField("attempt_index"),
+                    FE::recordField("time"), FE::recordField("dt"), FE::recordField("algebraic_state_revision"),
+                    FE::recordListInstances("residual_work", {FE::recordField("{}")}),
+                    FE::recordLiteral("accepted_state_contribution", "staged_not_published")}};
+    return layout;
+}
+
+/// R2.133 of a discarded residual work: no accepted-state work.
+[[nodiscard]] inline const FE::RecordLayout& residualWorkStageDiscardedRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "residual work stage",
+        .diagnostic = "free_surface_residual_work_stage",
+        .entries = {FE::recordLiteral("status", "discarded"), FE::recordField("step"),
+                    FE::recordField("attempt_index"),
+                    FE::recordListInstances("residual_work", {FE::recordLiteral("accepted_state_{}", "0")})}};
+    return layout;
+}
+
+/// R2.133 of an accepted residual work.
+[[nodiscard]] inline const FE::RecordLayout& residualWorkStageAcceptedRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "residual work stage",
+        .diagnostic = "free_surface_residual_work_stage",
+        .entries = {FE::recordLiteral("status", "accepted"), FE::recordField("step"), FE::recordField("attempt_index"),
+                    FE::recordField("time"), FE::recordField("dt"), FE::recordField("algebraic_state_revision"),
+                    FE::recordField("maintenance_chain_start_available"),
+                    FE::recordField("maintenance_chain_start_matches"),
+                    FE::recordField("physical_channel_connection_complete"),
+                    FE::recordListInstances("residual_work",
+                                            {FE::recordField("accepted_state_{}", FE::RecordFormat::ByType, "{}")}),
+                    FE::recordField("complete_energy_record_connected")}};
+    return layout;
+}
+
+/// R2.145: the maintenance end against the accepted endpoint's algebraic state revision.
+[[nodiscard]] inline const FE::RecordLayout& maintenanceAcceptedEndpointConnectionRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "maintenance-to-accepted endpoint connection",
+        .diagnostic = "level_set_maintenance_accepted_endpoint_connection",
+        .entries = {FE::recordField("step"), FE::recordField("attempt"),
+                    FE::recordField("maintenance_endpoint_available"),
+                    FE::recordField("maintenance_endpoint_algebraic_state_revision"),
+                    FE::recordField("accepted_endpoint_algebraic_state_revision"),
+                    FE::recordField("accepted_endpoint_matches_maintenance_end"),
+                    FE::recordLiteral("accepted_endpoint_match_scope", "algebraic_state_revision_only"),
+                    FE::recordField("subsequent_state_change_requires_separate_work"),
+                    FE::recordLiteral("complete_energy_record_connected", "false")}};
+    return layout;
+}
+
+/// R2.146: the maintenance end against the current accepted group, each energy change with its presence.
+[[nodiscard]] inline const FE::RecordLayout& maintenanceCurrentFunctionalEndpointRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "maintenance-to-current functional endpoint",
+        .diagnostic = "level_set_maintenance_current_functional_endpoint",
+        .entries = {
+            FE::recordField("step"), FE::recordField("attempt"), FE::recordField("maintenance_algebraic_state_revision"),
+            FE::recordField("current_algebraic_state_revision"), FE::recordField("algebraic_revision_matches"),
+            FE::recordField("maintenance_snapshot_set_revision"), FE::recordField("current_snapshot_set_revision"),
+            FE::recordField("snapshot_revision_matches"), FE::recordField("maintenance_mesh_topology_set_revision"),
+            FE::recordField("current_mesh_topology_set_revision"), FE::recordField("mesh_topology_revision_matches"),
+            FE::recordField("maintenance_cut_topology_set_revision"),
+            FE::recordField("current_cut_topology_set_revision"), FE::recordField("cut_topology_revision_matches"),
+            FE::recordLiteral("cut_topology_source", "accepted_functional_state"),
+            FE::recordPresence("maintenance_extension_map_revision_available", "maintenance_extension_map_revision"),
+            FE::recordPresence("current_extension_map_revision_available", "current_extension_map_revision"),
+            FE::recordFieldOr("maintenance_extension_map_revision", std::uint64_t{0}),
+            FE::recordFieldOr("current_extension_map_revision", std::uint64_t{0}),
+            FE::recordField("extension_revision_matches"), FE::recordField("kinetic_energy_change_available"),
+            FE::recordField("kinetic_energy_change"), FE::recordField("gravitational_energy_change_available"),
+            FE::recordField("gravitational_energy_change"), FE::recordField("liquid_gas_surface_energy_change"),
+            FE::recordField("solid_liquid_wall_energy_change"),
+            FE::recordField("modeled_stored_energy_change_available"), FE::recordField("modeled_stored_energy_change"),
+            FE::recordField("unclassified_post_maintenance_work_required"),
+            FE::recordField("stored_energy_endpoint_match_available"), FE::recordField("stored_energy_endpoint_match"),
+            FE::recordLiteral("complete_energy_record_connected", "false")}};
     return layout;
 }
 
@@ -1503,8 +1610,9 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
                             "post_transport.cut_topology_set_revision"),
             FE::recordFieldOr("post_transport_extension_map_revision", std::uint64_t{0}, FE::RecordFormat::ByType,
                               "post_transport.extension_map_revision"),
-            FE::recordPresence("active_volume_owner_available", "active_volume_owner_interface_marker"),
-            FE::recordFieldOr("active_volume_owner_interface_marker", std::int64_t{-1}),
+            FE::recordPresence("active_volume_owner_available", "owner_interface_marker"),
+            FE::recordFieldOr("active_volume_owner_interface_marker", std::int64_t{-1}, FE::RecordFormat::ByType,
+                              "owner_interface_marker"),
             FE::recordInstances({"preceding_gravitational_energy", "surface_wall_energy_change",
                                  "surface_transport_coupling_work", "gravitational_energy_change",
                                  "gravitational_transport_coupling_work", "bulk_viscous_dissipation_rate",

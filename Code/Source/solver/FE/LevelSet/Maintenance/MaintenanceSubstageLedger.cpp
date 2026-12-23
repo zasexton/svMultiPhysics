@@ -1098,6 +1098,16 @@ void logMaintenanceStepAccount(const MaintenanceLedgerSchema& schema, const Main
     logRecord(renderRecord(schema.account_layout, maintenanceStepAccountValues(schema, account), true));
 }
 
+std::vector<std::string> residualWorkValueNames(const MaintenanceLedgerSchema& schema)
+{
+    std::vector<std::string> names;
+    names.reserve(schema.residual_work_record.channels.size());
+    for (const auto& channel : schema.residual_work_record.channels) {
+        names.push_back(channel.name + schema.residual_work_suffix);
+    }
+    return names;
+}
+
 RecordValues maintenanceStepEndpointChannels(const MaintenanceLedgerSchema& schema,
                                              const MaintenanceStepAccount& account,
                                              std::span<const std::pair<std::string, std::optional<Real>>> preceding)
@@ -1106,11 +1116,9 @@ RecordValues maintenanceStepEndpointChannels(const MaintenanceLedgerSchema& sche
     for (const auto& [name, value] : preceding) {
         values.set(name, value);
     }
-    std::vector<std::string> work_names;
-    work_names.reserve(schema.residual_work_record.channels.size());
-    for (const auto& channel : schema.residual_work_record.channels) {
-        work_names.push_back(channel.name + schema.residual_work_suffix);
-        values.setAbsent(work_names.back());
+    auto work_names = residualWorkValueNames(schema);
+    for (const auto& name : work_names) {
+        values.setAbsent(name);
     }
     values.setNames(schema.residual_work_list, std::move(work_names));
     if (const auto failure = systems::firstChannelCheckFailure(schema.endpoint_inputs, {}, values,

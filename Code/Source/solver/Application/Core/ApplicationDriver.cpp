@@ -95,7 +95,6 @@
 #include "Mesh/Topology/CellTopology.h"
 #include "Mesh/Topology/DistributedTopology.h"
 #include "Physics/Core/PhysicsModule.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.h"
 #include "FE/LevelSet/LevelSetVolumeConstrainedMinimizer.h"
 #include "Parameters.h"
 #include "tinyxml2.h"
@@ -156,7 +155,6 @@ namespace application::core {
 using svmp::Physics::formulations::navier_stokes::post::freeSurfaceEnergyBalanceCatalogue;
 using svmp::FE::level_set::acceptedGroupBalanceEndpoint;
 using svmp::FE::level_set::logMaintenancePublishedSince;
-using svmp::Physics::formulations::navier_stokes::free_surface::logLevelSetMaintenancePhysicalEndpointChannels;
 
 } // namespace application::core
 
@@ -7912,24 +7910,26 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   auto& two_fluid_stage = *two_fluid_stage_participant;
   const bool reconcile_two_fluid_momentum =
       two_fluid_stage.auditsPhaseIntegrals();
-  // Free-surface energy account: FE step participant
-  // (Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.h).
+  // Free-surface energy account: FE's step participant of the energy-balance
+  // ledger (FE/LevelSet/EnergyBalanceStepParticipant.h) with the formulation's
+  // sources (Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h).
   const auto energy_participant =
-      std::make_shared<svmp::Physics::formulations::navier_stokes::free_surface::EnergyParticipant>(
-          free_surface_step_context);
+      std::make_shared<svmp::FE::level_set::EnergyBalanceStepParticipant>(
+          free_surface_step_context,
+          svmp::Physics::formulations::navier_stokes::post::freeSurfaceEnergyStepSources());
   auto& energy = *energy_participant;
   if (restart) {
-    energy.free_surface_energy_transaction_sequence = restart->energy_sequence;
-    energy.free_surface_energy_history_contiguous = restart->energy_history_contiguous;
+    energy.transaction_sequence = restart->energy_sequence;
+    energy.history_contiguous = restart->energy_history_contiguous;
   }
-  const auto& free_surface_declarations = energy.free_surface_declarations;
-  const bool& has_dynamic_contact_stage = energy.has_dynamic_contact_stage;
+  const auto& free_surface_declarations = energy.declarations;
+  const bool& has_dynamic_contact_stage = energy.has_stage_evaluated_group;
   const bool& evaluate_free_surface_residual_work =
-      energy.evaluate_free_surface_residual_work;
+      energy.evaluate_residual_work;
   const std::optional<svmp::FE::timestepping::DiscreteEnergyLaw>& attempt_energy_law =
       energy.attempt_energy_law;
   const std::uint64_t& free_surface_energy_attempt =
-      energy.free_surface_energy_attempt;
+      energy.attempt;
   // Accepted contact stages: FE's attempt-stage participant
   // (FE/TimeStepping/StepParticipants.h) with the capture context of the
   // declared functional groups; their pending stages are the functional group
@@ -10288,8 +10288,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
               opts.step_controller ? opts.step_controller->checkpointSignature() : std::string{"fixed"}, budget_origin};
           accepted.initial_wet_volume = initial_wet_volume_by_key;
           accepted.maintenance_sequence = level_set_maintenance_transaction_sequence;
-          accepted.energy_sequence = energy.free_surface_energy_transaction_sequence;
-          accepted.energy_history_contiguous = energy.free_surface_energy_history_contiguous;
+          accepted.energy_sequence = energy.transaction_sequence;
+          accepted.energy_history_contiguous = energy.history_contiguous;
           if (scalar_history) {
             accepted.scalar_history = scalar_history->acceptedPrefix().value();
             accepted.scalar_endpoint = PlanarMaterialStepTime{history.stepIndex(), history.time()};

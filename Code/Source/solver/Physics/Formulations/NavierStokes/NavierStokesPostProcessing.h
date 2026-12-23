@@ -3044,6 +3044,9 @@ inline constexpr const char* kMaintenanceLedgerValuesInvalid =
                           .terms = {term("active_volume_total_energy"), term("liquid_gas_surface_energy"),
                                     term("young_wall_energy")}},
              .presence = kOptional},
+            {.name = "surface_wall_energy",
+             .identity = {.rule = Rule::LinearCombination,
+                          .terms = {term("liquid_gas_surface_energy"), term("young_wall_energy")}}},
         },
     };
 }
@@ -3501,21 +3504,6 @@ struct FreeSurfaceKineticWorkRecordChannel {
     return requirements;
 }
 
-/// The catalogues and texts of an accepted group's energy endpoint: one row per record of the maintenance ledger's
-/// record source, read into the endpoint and kinetic-work records.
-[[nodiscard]] inline const FE::level_set::EnergyBalanceStepSources& freeSurfaceEnergyStepSources()
-{
-    static const FE::level_set::EnergyBalanceStepSources sources{
-        .group_source = &maintenanceLedgerSchema()->record_source,
-        .endpoint_record = &freeSurfaceEnergyEndpointRecord(),
-        .endpoint_work_record = &freeSurfaceKineticWorkRecord(),
-        .texts = {.empty_group = kFreeSurfaceEnergyEndpointEmpty,
-                  .inconsistent_record = kFreeSurfaceEnergyEndpointInconsistent,
-                  .inadmissible_value = kFreeSurfaceEnergyEndpointInadmissible},
-    };
-    return sources;
-}
-
 /// The texts of the aggregation classification of the accepted state
 /// (FE::constraints::classifyAcceptedAggregationProjection).
 inline constexpr FE::constraints::AcceptedAggregationProjectionTexts kAcceptedAggregationProjectionTexts{
@@ -3524,6 +3512,199 @@ inline constexpr FE::constraints::AcceptedAggregationProjectionTexts kAcceptedAg
     .master_outside = "Accepted aggregation energy classification has a master outside the FE-ordered state.",
     .residual_not_finite = "Accepted aggregation constraint residual is not finite.",
 };
+
+/// The texts of a preceding accepted group that fails its provenance or holds a second or non-finite owner value,
+/// of a current one that cannot be paired with the maintenance end, holds a second or non-finite owner value or a
+/// coverage the maintenance end does not, and of a preceding surface and wall energy sum that is not finite.
+inline constexpr const char* kPrecedingGroupInconsistent =
+    "[svMultiPhysics::Application] The preceding accepted functional group has inconsistent ownership, order, "
+    "provenance, or energy values.";
+inline constexpr const char* kPrecedingGroupOwner = "[svMultiPhysics::Application] Physical maintenance endpoint "
+                                                    "channels require at most one finite active-volume energy owner.";
+inline constexpr const char* kPrecedingSurfaceWallNotFinite =
+    "[svMultiPhysics::Application] The preceding accepted surface and wall energy sum is not finite.";
+inline constexpr const char* kCurrentGroupUnpaired = "[svMultiPhysics::Application] The current accepted functional "
+                                                     "group cannot be paired with the maintenance endpoint.";
+inline constexpr const char* kCurrentGroupOwner =
+    "[svMultiPhysics::Application] The current accepted endpoint requires at most one finite active-volume energy "
+    "owner.";
+inline constexpr const char* kCurrentGroupCoverage = "[svMultiPhysics::Application] The current accepted endpoint "
+                                                     "and maintenance endpoint have inconsistent stored-energy "
+                                                     "coverage.";
+
+/// The preceding accepted group's energies the step's maintenance account reads (one row per group): the
+/// active-volume owner's gravitational energy, and each interface's surface and wall energy summed, interface by
+/// interface.
+[[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfacePrecedingGroupRecord()
+{
+    using Reduction = FE::systems::ChannelReadout::Reduction;
+    constexpr const char* kSource = "level-set maintenance interface source";
+    static const FE::systems::RecordCatalogue record{
+        .subject = "free-surface preceding accepted group",
+        .channels = {
+            {.name = "preceding_gravitational_energy", .presence = FE::systems::ChannelPresence::Optional,
+             .readout = FE::systems::ChannelReadout{.record = kSource, .channel = "gravitational_energy",
+                                                    .reduction = Reduction::OwnerValue,
+                                                    .failure = kPrecedingGroupOwner}},
+            {.name = "preceding_surface_wall_energy",
+             .readout = FE::systems::ChannelReadout{.record = kSource, .channel = "surface_wall_energy",
+                                                    .reduction = Reduction::SumOverRows,
+                                                    .failure = kPrecedingGroupInconsistent,
+                                                    .non_finite = kPrecedingSurfaceWallNotFinite}}}};
+    return record;
+}
+
+/// The current accepted group's energies compared with the maintenance end's (one row per group), each named as
+/// the maintenance endpoint channel it is compared with: the active-volume owner's kinetic and gravitational
+/// energies, the surface and wall energies summed over the interfaces, and their modeled total in the order
+/// ((kinetic + gravitational) + surface) + wall.
+[[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfaceCurrentGroupRecord()
+{
+    using Reduction = FE::systems::ChannelReadout::Reduction;
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    constexpr const char* kSource = "level-set maintenance interface source";
+    const auto owner = [&](const char* channel) {
+        return FE::systems::ChannelReadout{.record = kSource, .channel = channel, .reduction = Reduction::OwnerValue,
+                                           .failure = kCurrentGroupOwner};
+    };
+    const auto sum = [&](const char* channel) {
+        return FE::systems::ChannelReadout{.record = kSource, .channel = channel, .reduction = Reduction::SumOverRows,
+                                           .failure = kCurrentGroupUnpaired, .non_finite = kCurrentGroupCoverage};
+    };
+    const auto term = [](const char* channel) { return FE::systems::ChannelTerm{.factors = {{channel}}}; };
+    static const FE::systems::RecordCatalogue record{
+        .subject = "free-surface current accepted group",
+        .channels = {
+            {.name = "kinetic_energy", .presence = kOptional, .readout = owner("kinetic_energy")},
+            {.name = "gravitational_energy", .presence = kOptional, .readout = owner("gravitational_energy")},
+            {.name = "liquid_gas_surface_energy", .readout = sum("liquid_gas_surface_energy")},
+            {.name = "solid_liquid_wall_energy", .readout = sum("young_wall_energy")},
+            {.name = "modeled_stored_energy",
+             .identity = {.rule = Rule::LinearCombination,
+                          .terms = {term("kinetic_energy"), term("gravitational_energy"),
+                                    term("liquid_gas_surface_energy"), term("solid_liquid_wall_energy")}},
+             .presence = kOptional}}};
+    return record;
+}
+
+/// The catalogues, layouts and texts of the free-surface energy step: an accepted group's energy endpoint (one row
+/// per record of the maintenance ledger's record source, read into the endpoint and kinetic-work records), the
+/// balance, the residual-work record, the preceding and current groups' readers, and the participant's texts.
+[[nodiscard]] inline const FE::level_set::EnergyBalanceStepSources& freeSurfaceEnergyStepSources()
+{
+    constexpr const char* kApp = "[svMultiPhysics::Application] ";
+    const auto app = [&](const char* text) { return std::string(kApp) + text; };
+    static const FE::level_set::EnergyBalanceStepSources sources{
+        .group_source = &maintenanceLedgerSchema()->record_source,
+        .endpoint_record = &freeSurfaceEnergyEndpointRecord(),
+        .endpoint_work_record = &freeSurfaceKineticWorkRecord(),
+        .texts =
+            {
+                .empty_group = kFreeSurfaceEnergyEndpointEmpty,
+                .inconsistent_record = kFreeSurfaceEnergyEndpointInconsistent,
+                .inadmissible_value = kFreeSurfaceEnergyEndpointInadmissible,
+                .residual_count_differs = app("Free-surface residual-work declaration count differs across the "
+                                              "active FE communicator."),
+                .residual_count_invalid = app("The connected free-surface residual-work set must contain exactly "
+                                              "seven channel declarations."),
+                .residual_declarations_differ =
+                    app("Free-surface residual-work declarations differ across the active FE communicator."),
+                .coverage_presence_differs = app("Free-surface external-boundary energy declaration presence "
+                                                 "differs across the active FE communicator."),
+                .coverage_differs = app("Free-surface external-boundary energy declaration differs across the "
+                                        "active FE communicator."),
+                .scratch_allocation = app("Could not allocate the free-surface residual-work vector."),
+                .stage_scratch_phase = "create material stage residual vector",
+                .stage_not_ready = app("Free-surface residual work requires one fresh backward-Euler "
+                                       "operator-stage state with matching live mesh revisions."),
+                .stage_not_ready_elsewhere = app("Another active FE communicator rank rejected free-surface "
+                                                 "residual-work stage readiness."),
+                .assembly_view = "Free-surface residual-work assembly could not create a vector view.",
+                .operator_assembly = "Free-surface residual-work operator",
+                .assembly_phase = "free_surface_residual_work_operator_assembly",
+                .pairing_not_finite = "Free-surface residual/state pairing is not finite.",
+                .pairing_phase = "free_surface_residual_work_operator_pairing",
+                .pairing_differs =
+                    app("Free-surface residual/state pairing differs across the active FE communicator."),
+                .stage_not_live =
+                    app("Free-surface residual work was not evaluated on the live converged candidate state."),
+                .stage_survived_attempt =
+                    app("A free-surface residual-work stage survived into a new solve/retry attempt."),
+                .attempt_overflow = app("Free-surface energy attempt index overflowed."),
+                .baseline_step_negative =
+                    app("An initial free-surface functional baseline requires a nonnegative step index."),
+                .acceptance_stage_missing = app("Free-surface acceptance requires one staged residual-work record "
+                                                "on every active FE rank."),
+                .acceptance_stage_mismatch = app("Staged free-surface residual work does not match the prospective "
+                                                 "accepted-step transaction."),
+                .commit_ready_stage_mismatch = app("Free-surface residual work reached commit-ready without one "
+                                                   "matching staged record on every active FE rank."),
+                .accepted_stage_mismatch =
+                    app("Accepted free-surface step does not match its staged residual-work record."),
+                .account_attempts_outside =
+                    app("Accepted-step maintenance account start is outside the accepted-attempt history."),
+                .account_rows_outside =
+                    app("Accepted-step maintenance account start is outside the accepted-row history."),
+                .account_mismatch = app("Accepted-step maintenance energy account does not match the accepted "
+                                        "time-step transaction."),
+                .preceding_group_incomplete = app("Physical maintenance endpoint channels require a complete "
+                                                  "preceding accepted functional group."),
+                .preceding_interval_mismatch = app("The preceding accepted functional endpoint does not match the "
+                                                   "physical maintenance interval."),
+                .preceding_record_inconsistent = kPrecedingGroupInconsistent,
+                .preceding_owner = kPrecedingGroupOwner,
+                .residual_chain_missing = app("Accepted residual work requires the staged operator endpoint and "
+                                              "maintenance-chain start."),
+                .residual_chain_mismatch =
+                    app("Accepted residual-work stage does not match the physical maintenance-chain start."),
+                .endpoint_channels_unavailable =
+                    app("Physical endpoint channel logging requires a post-Transport endpoint."),
+                .previous_state_missing =
+                    app("Backward-Euler free-surface kinetic work requires two accepted-history slots."),
+                .current_group_incomplete = app("The accepted maintenance endpoint comparison requires a complete "
+                                                "current functional group."),
+                .current_record_unpaired = kCurrentGroupUnpaired,
+                .current_owner = kCurrentGroupOwner,
+                .current_coverage_inconsistent = kCurrentGroupCoverage,
+                .current_change_not_finite = app("The maintenance-to-current endpoint energy change is not finite."),
+                .aggregation_differs =
+                    app("Accepted aggregation energy classification differs across the active FE communicator."),
+                .rejected_endpoint_missing = app("A rejected free-surface energy attempt requires one complete "
+                                                 "accepted functional endpoint."),
+                .rejected_provenance = app("Rejected free-surface energy provenance does not match the restored "
+                                           "accepted endpoint and solve attempt."),
+                .transaction_overflow = app("Free-surface energy transaction identifier overflowed."),
+                .rejection_reason_unknown = "Free-surface energy rejection received an unknown time-loop reason.",
+            },
+        .catalogue = &freeSurfaceEnergyBalanceCatalogue(),
+        .residual_work_record = &freeSurfaceResidualWorkRecord(),
+        .preceding_group = &freeSurfacePrecedingGroupRecord(),
+        .current_group = &freeSurfaceCurrentGroupRecord(),
+        .group_record_channels = {"liquid_gas_surface_energy", "young_wall_energy"},
+        .owner_switch = active_volume_energy_switch,
+        .maintenance = maintenanceLedgerSchema(),
+        .requirements = &freeSurfaceEnergyBalanceRequirements(),
+        .aggregation_texts = &kAcceptedAggregationProjectionTexts,
+        .coverage_texts = &free_surface::functionalGroupCoverageTexts,
+        .layouts =
+            {
+                .residual_work_not_evaluated = &residualWorkStageNotEvaluatedRecordLayout(),
+                .residual_work_staged = &residualWorkStageStagedRecordLayout(),
+                .residual_work_discarded = &residualWorkStageDiscardedRecordLayout(),
+                .residual_work_accepted = &residualWorkStageAcceptedRecordLayout(),
+                .account_endpoint_channels = &levelSetMaintenancePhysicalEndpointChannelsRecordLayout(),
+                .endpoint_connection = &maintenanceAcceptedEndpointConnectionRecordLayout(),
+                .current_endpoint = &maintenanceCurrentFunctionalEndpointRecordLayout(),
+                .balance_accepted = &energyBalanceAcceptedRecordLayout(),
+                .balance_sources = &energyBalanceChannelSourcesRecordLayout(),
+                .balance_rejected = &energyBalanceRejectedRecordLayout(),
+                .balance_unpublished = &energyBalanceUnpublishedRecordLayout(),
+                .rejection_unpublished = &energyBalanceUnpublishedRejectionRecordLayout(),
+            },
+    };
+    return sources;
+}
 
 } // namespace post
 } // namespace navier_stokes

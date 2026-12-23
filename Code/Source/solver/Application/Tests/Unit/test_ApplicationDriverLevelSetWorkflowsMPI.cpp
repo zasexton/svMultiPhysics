@@ -6192,15 +6192,21 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
 
   const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange(
       [&] {
-        fs::EnergyParticipant energy(context);
-        EXPECT_FALSE(energy.evaluate_free_surface_residual_work);
-        energy.pending_free_surface_residual_work_stage.emplace(
-            fs::EnergyParticipant::FreeSurfaceResidualWorkStage{
+        svmp::FE::level_set::EnergyBalanceStepParticipant energy(
+            context, svmp::Physics::formulations::navier_stokes::post::freeSurfaceEnergyStepSources());
+        EXPECT_FALSE(energy.evaluate_residual_work);
+        energy.pending_residual_work.emplace(
+            svmp::FE::level_set::EnergyBalanceStepParticipant::StagedResidualWork{
                 .step = 3u, .attempt_index = 1});
         energy.discardCandidate();
-        fs::logLevelSetMaintenancePhysicalEndpointChannels(
-            *account, channels, 2u, 0.1, 61u, 62u, 63u, 64u, std::nullopt,
-            1u, 1.25, std::nullopt, std::nullopt);
+        auto logged = channels;
+        logged.setAbsent("owner_interface_marker");
+        svmp::FE::level_set::logAccountEndpointChannels(
+            svmp::Physics::formulations::navier_stokes::post::freeSurfaceEnergyStepSources(), *account, logged,
+            svmp::FE::systems::EnergyBalanceEndpoint{
+                .accepted_step = 2u, .accepted_time = 0.1, .state_revision = 61u, .snapshot_set_revision = 62u,
+                .mesh_topology_set_revision = 63u, .cut_topology_set_revision = 64u},
+            1u);
       },
       svmp::FE::test::kDefaultConsolePrecision);
   std::vector<std::string> expected;
@@ -6294,14 +6300,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const auto two_fluid = std::make_shared<svmp::FE::level_set::TwoSidedStageParticipant>(
       candidate_stage_context,
       svmp::Physics::formulations::navier_stokes::kTwoFluidStageParticipantTexts);
-  const auto energy = std::make_shared<
-      svmp::Physics::formulations::navier_stokes::free_surface::EnergyParticipant>(
-      context);
+  const auto energy = std::make_shared<svmp::FE::level_set::EnergyBalanceStepParticipant>(
+      context, svmp::Physics::formulations::navier_stokes::post::freeSurfaceEnergyStepSources());
   const auto contact = std::make_shared<svmp::FE::timestepping::AttemptStageParticipant>(
       svmp::FE::level_set::stageCaptureContext(
           *context.sim.fe_system, ts::candidateStageRun(context),
-          energy->has_dynamic_contact_stage,
-          energy->free_surface_declarations,
+          energy->has_stage_evaluated_group,
+          energy->declarations,
           fitted_ale->fitted_ale_operator_stage_state_size));
   EXPECT_EQ(contact->hooks(), ts::StepHook::None);
   EXPECT_EQ(fitted_ale->hooks(), ts::StepHook::None);
