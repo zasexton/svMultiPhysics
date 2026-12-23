@@ -211,6 +211,21 @@ double collectiveMaxDouble(double local, const CollectiveCommunicator& comm)
   return local;
 }
 
+void collectiveMaxDoubles(std::span<double> values, const CollectiveCommunicator& comm)
+{
+#if FE_HAS_MPI
+  int initialized = 0;
+  MPI_Initialized(&initialized);
+  if (initialized && comm.size() > 1 && !values.empty()) {
+    MPI_Allreduce(MPI_IN_PLACE, values.data(), static_cast<int>(values.size()), MPI_DOUBLE, MPI_MAX,
+                  comm.native());
+  }
+#else
+  (void)values;
+  (void)comm;
+#endif
+}
+
 std::pair<std::uint64_t, std::uint64_t> collectiveMinMaxUint64(
     std::uint64_t local,
     const CollectiveCommunicator& comm)

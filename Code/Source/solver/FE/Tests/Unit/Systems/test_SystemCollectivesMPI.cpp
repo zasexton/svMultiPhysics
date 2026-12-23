@@ -346,6 +346,18 @@ TEST(SystemCollectivesMPI, MaximaAndIndexUnionCoverEveryRank)
     const int size = worldSize();
     EXPECT_EQ(systems::collectiveMaxDouble(0.5 + rank, comm), 0.5 + (size - 1));
 
+    // The span form, in place: each value's maximum over the ranks, with one
+    // reduction; -infinity where no rank has a larger value.
+    const double infinity = std::numeric_limits<double>::infinity();
+    std::vector<double> values = {0.5 + rank, -0.5 - rank, -infinity, rank == size - 1 ? 7.0 : -infinity};
+    systems::collectiveMaxDoubles(values, comm);
+    EXPECT_EQ(values, (std::vector<double>{0.5 + (size - 1), -0.5, -infinity, 7.0}));
+    // None, and a single rank: nothing is communicated, the values stay.
+    systems::collectiveMaxDoubles(std::span<double>{}, comm);
+    std::vector<double> own = {0.5 + rank, -infinity};
+    systems::collectiveMaxDoubles(own, systems::CollectiveCommunicator(MPI_COMM_SELF));
+    EXPECT_EQ(own, (std::vector<double>{0.5 + rank, -infinity}));
+
     const std::vector<svmp::FE::Real> left = {1.0, 2.0, 3.0};
     std::vector<svmp::FE::Real> right = left;
     right[1] += 0.25 * (rank + 1);

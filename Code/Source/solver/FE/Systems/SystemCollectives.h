@@ -120,6 +120,13 @@ private:
 /// Maximum of @p local over all ranks.
 [[nodiscard]] double collectiveMaxDouble(double local, const CollectiveCommunicator& comm);
 
+/// collectiveMaxDouble of each of @p values, in place, with one reduction for
+/// all; every rank passes the same number of values, and nothing is
+/// communicated on a single rank or for none.  The maximum of values that are
+/// not NaN does not depend on the reduction order, so it is the same at every
+/// rank count; a NaN value has no such maximum.
+void collectiveMaxDoubles(std::span<double> values, const CollectiveCommunicator& comm);
+
 /// Largest |left[i] - right[i]| over all ranks; the local sizes must match.
 [[nodiscard]] double collectiveMaxAbsDifference(
     std::span<const Real> left,
