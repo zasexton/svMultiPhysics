@@ -300,9 +300,20 @@ EXPECTED_SOURCE_CHECKS = {
             "preflightAndPreRegisterMaterialInterfaceDependencies(",
             "requireTwoFluidMaterialInterfaceSolverEnvelope(",
             "preRegisterIncompressibleTwoFluidDependencyFields(",
-            "registeredFieldCount() != 6u",
-            "isTwoBlockPartition(layout, 2 + 2 * dimension, 2)",
+            "unknownFieldOrderHolds(",
+            "layout.isSaddlePartition(",
             "requireTwoFluidMaterialInterfaceSolverLayout(",
+        ],
+        "forbidden_fragments": [],
+    },
+    "two_fluid_application_builder_field_order": {
+        "path": (
+            "Code/Source/solver/Physics/Formulations/NavierStokes/"
+            "IncompressibleNavierStokesVMSModule.h"
+        ),
+        "required_fragments": [
+            "kTwoFluidUnknownFieldOrder{{{1}, {1}, {0}, {0},",
+            "{1, FE::systems::SolverRole::Constraint}, {1, FE::systems::SolverRole::Constraint}}};",
         ],
         "forbidden_fragments": [],
     },

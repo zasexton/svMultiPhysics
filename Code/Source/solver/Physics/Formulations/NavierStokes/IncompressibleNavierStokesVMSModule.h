@@ -58,6 +58,7 @@
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
 #include "FE/Systems/SystemCollectives.h"
+#include "FE/Systems/SystemSetup.h"
 #include "FE/Systems/TimeSeries.h"
 #include "FE/TimeStepping/TimeHistoryCheckpoint.h"
 
@@ -1654,6 +1655,20 @@ struct TwoFluidStageSlot {
 /// The names of the group's field slots, in TwoFluidStageSlot order.
 inline constexpr std::array<std::string_view, 4> kTwoFluidStageSlotNames{
     "negative_velocity", "negative_pressure", "positive_velocity", "positive_pressure"};
+
+/// The unknown fields of a two-fluid system in solver order (the builder's
+/// solver-layout contract): the level set, the phase indicator, the two
+/// velocities and the two pressures.
+struct TwoFluidUnknownField {
+    enum : FE::FieldId {
+        level_set, phase_indicator, negative_velocity, positive_velocity, negative_pressure, positive_pressure, count
+    };
+};
+/// The components and solver role of each unknown field, in
+/// TwoFluidUnknownField order (0 components: the spatial dimension).
+inline constexpr std::array<FE::systems::UnknownFieldOrderEntry, TwoFluidUnknownField::count>
+    kTwoFluidUnknownFieldOrder{{{1}, {1}, {0}, {0},
+                                {1, FE::systems::SolverRole::Constraint}, {1, FE::systems::SolverRole::Constraint}}};
 
 /// The staging texts of a supplied interface state and of its phases and
 /// prescribed-target errors (the record's provenance check and the record

@@ -10,10 +10,12 @@
 
 #include "Core/Types.h"
 #include "Dofs/DofHandler.h"
+#include "Systems/FieldRegistry.h"
 
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
@@ -55,6 +57,30 @@ struct BlockLayoutRequest {
  */
 [[nodiscard]] backends::BlockLayout deriveBlockLayout(const FESystem& system,
                                                       const BlockLayoutRequest& request);
+
+/// One position of an unknown-field order: the components of the field
+/// registered at that position (0: the spatial dimension) and its part in a
+/// split solve.
+struct UnknownFieldOrderEntry {
+    int components{1};
+    SolverRole role{SolverRole::Primary};
+};
+
+/**
+ * @brief Whether the registered fields of @p system are exactly @p order:
+ *        one field per entry, the field of id i in the unknown vector with
+ *        the components of entry i (0: @p dimension).  The roles are not
+ *        read (deriveBlockLayout reads the fields' own).
+ */
+[[nodiscard]] bool unknownFieldOrderHolds(const FESystem& system,
+                                          std::span<const UnknownFieldOrderEntry> order,
+                                          int dimension);
+
+/// The total components of the entries of @p order whose role is @p role
+/// (0 components: @p dimension).
+[[nodiscard]] int unknownFieldOrderComponents(std::span<const UnknownFieldOrderEntry> order,
+                                              SolverRole role,
+                                              int dimension) noexcept;
 
 struct SetupInputs {
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH

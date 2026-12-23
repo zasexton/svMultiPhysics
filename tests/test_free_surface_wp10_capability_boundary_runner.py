@@ -149,8 +149,15 @@ def test_canonical_boundary_is_strict_and_explicitly_open(tmp_path):
     assert checks["two_fluid_application_builder_block_names"]["path"] == (
         "Code/Source/solver/Physics/Options/NavierStokesRegistration.cpp"
     )
-    assert "isTwoBlockPartition(layout, 2 + 2 * dimension, 2)" in (
-        checks["two_fluid_application_builder"]["required_fragments"]
+    # The six-field layout contract is the module's unknown-field order,
+    # checked by the FE predicates the builder calls.
+    for fragment in ("unknownFieldOrderHolds(", "layout.isSaddlePartition("):
+        assert fragment in (
+            checks["two_fluid_application_builder"]["required_fragments"]
+        )
+    assert checks["two_fluid_application_builder_field_order"]["path"] == (
+        "Code/Source/solver/Physics/Formulations/NavierStokes/"
+        "IncompressibleNavierStokesVMSModule.h"
     )
     # The group freezes the shared-boundary test under the name it took when
     # shared nonhomogeneous velocity data on an exterior marker became
@@ -447,7 +454,7 @@ def test_validate_only_reports_boundary_without_claiming_closure():
 
     assert summary["outcome"] == "PASS"
     assert summary["requested_claim"] == "staged_two_fluid_capability_boundary"
-    assert summary["source_check_count"] == 23
+    assert summary["source_check_count"] == 24
     assert summary["group_count"] == 5
     assert summary["test_count"] == 38
     assert summary["staged_wp10_capability_count"] == 8

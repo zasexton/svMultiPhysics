@@ -1027,6 +1027,46 @@ TEST(FESystem, BlockLayoutFollowsDeclaredSolverRoles)
               "phi(0:1:0) LevelSetAdvectionVelocity(1:2:0) pair=0/-");
 }
 
+// The unknown-field order: one field per entry, field i in the unknown vector
+// with entry i's components, 0 meaning the spatial dimension; the components
+// of a role are the sum over its entries.
+TEST(FESystem, UnknownFieldOrderHoldsForExactlyTheDeclaredFieldsInOrder)
+{
+    using svmp::FE::systems::SolverRole;
+    using svmp::FE::systems::UnknownFieldOrderEntry;
+    using svmp::FE::systems::unknownFieldOrderComponents;
+    using svmp::FE::systems::unknownFieldOrderHolds;
+    auto mesh = build_single_quad_mesh();
+    auto scalar_space = std::make_shared<H1Space>(ElementType::Quad4, /*order=*/1);
+    auto vector_space = std::make_shared<ProductSpace>(scalar_space, 2);
+    const auto fields = [&](FieldSourceKind last) {
+        auto sys = std::make_unique<FESystem>(mesh);
+        (void)sys->addField(FieldSpec{.name = "s", .space = scalar_space, .components = 1});
+        (void)sys->addField(FieldSpec{.name = "v", .space = vector_space, .components = 2});
+        (void)sys->addField(FieldSpec{.name = "q", .space = scalar_space, .components = 1, .source_kind = last});
+        return sys;
+    };
+    const auto unknowns = fields(FieldSourceKind::Unknown);
+    const std::array<UnknownFieldOrderEntry, 3> order{{{1}, {0}, {1, SolverRole::Constraint}}};
+    EXPECT_TRUE(unknownFieldOrderHolds(*unknowns, order, 2));
+    EXPECT_FALSE(unknownFieldOrderHolds(*unknowns, order, 3));
+    const std::array<UnknownFieldOrderEntry, 3> stated{{{1}, {2}, {1}}};
+    EXPECT_TRUE(unknownFieldOrderHolds(*unknowns, stated, 3));
+    const std::array<UnknownFieldOrderEntry, 2> fewer{{{1}, {0}}};
+    EXPECT_FALSE(unknownFieldOrderHolds(*unknowns, fewer, 2));
+    const std::array<UnknownFieldOrderEntry, 4> more{{{1}, {0}, {1}, {1}}};
+    EXPECT_FALSE(unknownFieldOrderHolds(*unknowns, more, 2));
+    const std::array<UnknownFieldOrderEntry, 3> reordered{{{0}, {1}, {1}}};
+    EXPECT_FALSE(unknownFieldOrderHolds(*unknowns, reordered, 2));
+    // A prescribed field is not in the unknown vector.
+    EXPECT_FALSE(unknownFieldOrderHolds(*fields(FieldSourceKind::PrescribedData), order, 2));
+
+    EXPECT_EQ(unknownFieldOrderComponents(order, SolverRole::Primary, 2), 3);
+    EXPECT_EQ(unknownFieldOrderComponents(order, SolverRole::Primary, 3), 4);
+    EXPECT_EQ(unknownFieldOrderComponents(order, SolverRole::Constraint, 3), 1);
+    EXPECT_EQ(unknownFieldOrderComponents(stated, SolverRole::Constraint, 3), 0);
+}
+
 TEST(FESystem, ReusedFieldTakesTheStatedSolverRole)
 {
     using svmp::FE::systems::SolverRole;

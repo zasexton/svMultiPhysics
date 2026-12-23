@@ -169,6 +169,40 @@ TEST(BlockLayout, InvalidSaddlePointIndices)
     EXPECT_FALSE(layout.hasSaddlePoint());
 }
 
+// A saddle partition: exactly a primary field block from component 0 and a
+// constraint field block after it, each of its stated size, named as the pair.
+TEST(BlockLayout, IsSaddlePartitionOfExactlyTwoRoleBlocksNamedAsThePair)
+{
+    BlockLayout layout{};
+    layout.blocks.push_back({"primary", 0, 6, BlockRole::PrimaryField});
+    layout.blocks.push_back({"constraints", 6, 2, BlockRole::ConstraintField});
+    layout.primary_block = 0;
+    layout.constraint_block = 1;
+    EXPECT_TRUE(layout.isSaddlePartition(6, 2));
+    EXPECT_FALSE(layout.isSaddlePartition(8, 2));
+    EXPECT_FALSE(layout.isSaddlePartition(6, 1));
+
+    auto unnamed = layout;
+    unnamed.constraint_block = std::nullopt;
+    EXPECT_FALSE(unnamed.isSaddlePartition(6, 2));
+    auto swapped = layout;
+    swapped.primary_block = 1;
+    swapped.constraint_block = 0;
+    EXPECT_FALSE(swapped.isSaddlePartition(6, 2));
+    auto generic = layout;
+    generic.blocks[1].role = BlockRole::Generic;
+    EXPECT_FALSE(generic.isSaddlePartition(6, 2));
+    auto gap = layout;
+    gap.blocks[1].start_component = 7;
+    EXPECT_FALSE(gap.isSaddlePartition(6, 2));
+    auto offset = layout;
+    offset.blocks[0].start_component = 1;
+    EXPECT_FALSE(offset.isSaddlePartition(6, 2));
+    auto three = layout;
+    three.blocks.push_back({"extra", 8, 1, BlockRole::Generic});
+    EXPECT_FALSE(three.isSaddlePartition(6, 2));
+}
+
 TEST(BlockLayout, SolverOptionsBlockLayout)
 {
     SolverOptions opts{};

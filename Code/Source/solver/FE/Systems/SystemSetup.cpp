@@ -8838,6 +8838,32 @@ backends::BlockLayout deriveBlockLayout(const FESystem& system, const BlockLayou
     return layout;
 }
 
+bool unknownFieldOrderHolds(const FESystem& system, std::span<const UnknownFieldOrderEntry> order, int dimension)
+{
+    if (system.registeredFieldCount() != order.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < order.size(); ++index) {
+        const auto field = static_cast<FieldId>(index);
+        const int components = order[index].components == 0 ? dimension : order[index].components;
+        if (!system.fieldParticipatesInUnknownVector(field) || system.fieldRecord(field).components != components) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int unknownFieldOrderComponents(std::span<const UnknownFieldOrderEntry> order, SolverRole role, int dimension) noexcept
+{
+    int total = 0;
+    for (const auto& entry : order) {
+        if (entry.role == role) {
+            total += entry.components == 0 ? dimension : entry.components;
+        }
+    }
+    return total;
+}
+
 namespace {
 
 /// The reason of the lowest rank that has one, on every rank (empty when no

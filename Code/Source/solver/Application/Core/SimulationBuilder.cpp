@@ -1091,30 +1091,27 @@ SimulationComponents::~SimulationComponents() = default;
 
 namespace {
 
-// The unknown order of the two-fluid solver contract: the level set, the
-// phase indicator, the two velocities and the two pressures, with the
-// declarations naming those fields.
+// The unknown order of the two-fluid solver contract (the module's
+// kTwoFluidUnknownFieldOrder: the level set, the phase indicator, the two
+// velocities and the two pressures), with the declarations naming those
+// fields.
 bool twoFluidMaterialInterfaceFieldContractHolds(
     const svmp::FE::systems::FESystem& system)
 {
+  namespace ns = svmp::Physics::formulations::navier_stokes;
   const auto& material =
       system.materialInterfaceTransportVelocityDeclarations();
   const auto diagnostics =
       svmp::FE::level_set::twoSidedStageHistory(system).declarations();
-  using Slot = svmp::Physics::formulations::navier_stokes::TwoFluidStageSlot;
+  using Slot = ns::TwoFluidStageSlot;
+  using Field = ns::TwoFluidUnknownField;
   if (material.size() != 1u || diagnostics.size() != 1u ||
-      diagnostics.front().fields.size() != Slot::count ||
-      system.registeredFieldCount() != 6u) {
+      diagnostics.front().fields.size() != Slot::count) {
     return false;
   }
 
   const auto& velocity = material.front();
   const auto& diagnostic = diagnostics.front();
-  constexpr svmp::FE::FieldId level_set = 0;
-  constexpr svmp::FE::FieldId negative_velocity = 2;
-  constexpr svmp::FE::FieldId positive_velocity = 3;
-  constexpr svmp::FE::FieldId negative_pressure = 4;
-  constexpr svmp::FE::FieldId positive_pressure = 5;
   if (velocity.dimension != 2 && velocity.dimension != 3) {
     return false;
   }
@@ -1122,44 +1119,20 @@ bool twoFluidMaterialInterfaceFieldContractHolds(
     return diagnostic.fields[slot].requirement.field;
   };
   if (velocity.interface_marker != diagnostic.interface.interface_marker ||
-      velocity.level_set_field != level_set ||
-      diagnostic.interface.level_set_field != level_set ||
-      velocity.negative_velocity_field != negative_velocity ||
-      velocity.positive_velocity_field != positive_velocity ||
-      slot_field(Slot::negative_velocity) != negative_velocity ||
-      slot_field(Slot::positive_velocity) != positive_velocity ||
-      slot_field(Slot::negative_pressure) != negative_pressure ||
-      slot_field(Slot::positive_pressure) != positive_pressure ||
+      velocity.level_set_field != Field::level_set ||
+      diagnostic.interface.level_set_field != Field::level_set ||
+      velocity.negative_velocity_field != Field::negative_velocity ||
+      velocity.positive_velocity_field != Field::positive_velocity ||
+      slot_field(Slot::negative_velocity) != Field::negative_velocity ||
+      slot_field(Slot::positive_velocity) != Field::positive_velocity ||
+      slot_field(Slot::negative_pressure) != Field::negative_pressure ||
+      slot_field(Slot::positive_pressure) != Field::positive_pressure ||
       velocity.geometry_domain_id != diagnostic.interface.domain_id ||
       velocity.level_set_isovalue != diagnostic.interface.isovalue) {
     return false;
   }
-
-  const std::array<int, 6> expected_components{
-      1, 1, velocity.dimension, velocity.dimension, 1, 1};
-  for (std::size_t index = 0u; index < expected_components.size(); ++index) {
-    const auto field = static_cast<svmp::FE::FieldId>(index);
-    if (!system.fieldParticipatesInUnknownVector(field) ||
-        system.fieldRecord(field).components != expected_components[index]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool isTwoBlockPartition(const svmp::FE::backends::BlockLayout& layout,
-                         int primary_components,
-                         int constraint_components)
-{
-  using svmp::FE::backends::BlockRole;
-  return layout.blocks.size() == 2u &&
-         layout.blocks[0].start_component == 0 &&
-         layout.blocks[0].n_components == primary_components &&
-         layout.blocks[0].role == BlockRole::PrimaryField &&
-         layout.blocks[1].start_component == primary_components &&
-         layout.blocks[1].n_components == constraint_components &&
-         layout.blocks[1].role == BlockRole::ConstraintField &&
-         layout.primary_block == 0 && layout.constraint_block == 1;
+  return svmp::FE::systems::unknownFieldOrderHolds(
+      system, ns::kTwoFluidUnknownFieldOrder, velocity.dimension);
 }
 
 } // namespace
@@ -1190,7 +1163,14 @@ void detail::requireTwoFluidMaterialInterfaceSolverLayout(
   }
   const int dimension =
       system.materialInterfaceTransportVelocityDeclarations().front().dimension;
-  if (!isTwoBlockPartition(layout, 2 + 2 * dimension, 2)) {
+  namespace ns = svmp::Physics::formulations::navier_stokes;
+  using svmp::FE::systems::SolverRole;
+  using svmp::FE::systems::unknownFieldOrderComponents;
+  if (!layout.isSaddlePartition(
+          unknownFieldOrderComponents(ns::kTwoFluidUnknownFieldOrder,
+                                      SolverRole::Primary, dimension),
+          unknownFieldOrderComponents(ns::kTwoFluidUnknownFieldOrder,
+                                      SolverRole::Constraint, dimension))) {
     throw std::invalid_argument(
         "[svMultiPhysics::Application] two_fluid_material_interface_solver_layout_contract_mismatch");
   }

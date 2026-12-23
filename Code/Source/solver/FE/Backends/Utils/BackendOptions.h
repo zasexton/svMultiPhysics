@@ -197,6 +197,17 @@ struct BlockLayout {
             && *primary_block >= 0 && *primary_block < static_cast<int>(blocks.size())
             && *constraint_block >= 0 && *constraint_block < static_cast<int>(blocks.size());
     }
+
+    /// Whether the layout is exactly two blocks named as the saddle-point
+    /// pair: a primary field block of @p primary_components components from
+    /// component 0, then a constraint field block of @p constraint_components.
+    [[nodiscard]] bool isSaddlePartition(int primary_components, int constraint_components) const noexcept {
+        return blocks.size() == 2u && blocks[0].start_component == 0 &&
+               blocks[0].n_components == primary_components && blocks[0].role == BlockRole::PrimaryField &&
+               blocks[1].start_component == primary_components &&
+               blocks[1].n_components == constraint_components && blocks[1].role == BlockRole::ConstraintField &&
+               primary_block == 0 && constraint_block == 1;
+    }
 };
 
 enum class MixedBlockKind : std::uint8_t {
