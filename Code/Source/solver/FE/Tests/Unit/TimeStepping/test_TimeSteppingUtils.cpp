@@ -1635,6 +1635,42 @@ TEST(TimeLevel, TheEnergyLawMatchesTheLevelTheIntegratorIssues)
                                               ts_test::issuedEndpointLevel(ts::SchemeKind::BDF2)));
 }
 
+// The state of a level is its attempt's end state exactly when its stage
+// fraction is one bit for bit and its row rebuilds the stage from the endpoint
+// states (no exact capture): the endpoint level of every row that does not
+// require exact capture and the own sample of the BDF2 starter's level, but
+// not a generalized-alpha stage (at alpha_f = 1 either, a captured stage), the
+// starter's start sample, or a fraction one ulp below one.  Only the level is
+// read: its record name, times and order are not.
+TEST(TimeLevel, TheStateIsTheAttemptsEndStateAtFractionOneWithoutExactCapture)
+{
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto level = ts_test::issuedEndpointLevel(scheme);
+        EXPECT_EQ(ts::timeLevelStateIsAttemptEnd(level), !level.capabilities.exact_capture_required)
+            << static_cast<int>(scheme);
+        auto moved = level;
+        moved.stage_fraction = std::nextafter(1.0, 0.0);
+        EXPECT_FALSE(ts::timeLevelStateIsAttemptEnd(moved)) << static_cast<int>(scheme);
+        auto unnamed = level;
+        unnamed.scheme_name.clear();
+        unnamed.temporal_order = 0;
+        unnamed.state_time = std::numeric_limits<double>::quiet_NaN();
+        EXPECT_EQ(ts::timeLevelStateIsAttemptEnd(unnamed), ts::timeLevelStateIsAttemptEnd(level));
+    }
+    for (const double rho_inf : {1.0, 0.5, 0.0}) {
+        const auto level = ts_test::issuedParameterLevel(rho_inf);
+        EXPECT_FALSE(ts::timeLevelStateIsAttemptEnd(level)) << rho_inf;
+    }
+    ASSERT_EQ(ts_test::issuedParameterLevel(0.0).stage_fraction, 1.0) << "the captured stage at alpha_f = 1";
+    auto starter = ts_test::issuedEndpointLevel(ts::SchemeKind::BDF2);
+    starter.evaluation_samples =
+        ts::stepIntegrationSource(ts_test::schemeOptions(ts::SchemeKind::BDF2)).samples(starter, 0);
+    ASSERT_EQ(starter.evaluation_samples.size(), 2u);
+    EXPECT_FALSE(ts::timeLevelStateIsAttemptEnd(systems::operatorStageSampleLevel(starter, 0)));
+    EXPECT_TRUE(ts::timeLevelStateIsAttemptEnd(systems::operatorStageSampleLevel(starter, 1)));
+    EXPECT_EQ(systems::ownStageSampleIndex(starter), std::optional<std::size_t>{1u});
+}
+
 // Resolution of the current attempt's level from the capabilities: an
 // endpoint stage resolves to the attempt interval's endpoint level without a
 // captured level, and to the captured level when that level belongs to the

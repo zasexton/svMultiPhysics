@@ -324,6 +324,12 @@ bool timeLevelObservesAttemptEnd(const systems::OperatorStageMeasurementMetadata
            std::isfinite(level.state_time) && level.state_time == level.step_end_time;
 }
 
+bool timeLevelStateIsAttemptEnd(const systems::OperatorStageMeasurementMetadata& level) noexcept
+{
+    return std::bit_cast<std::uint64_t>(level.stage_fraction) == std::bit_cast<std::uint64_t>(Real{1.0}) &&
+           !level.capabilities.exact_capture_required;
+}
+
 bool energyLawSampledAtObservedEnd(const DiscreteEnergyLaw& law,
                                    const systems::OperatorStageMeasurementMetadata& level) noexcept
 {

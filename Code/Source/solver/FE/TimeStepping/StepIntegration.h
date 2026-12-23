@@ -289,6 +289,12 @@ struct StagePath {
 /// finite positive step, with the state at the step's end (state_time == step_end_time).
 [[nodiscard]] bool timeLevelObservesAttemptEnd(const systems::OperatorStageMeasurementMetadata& level) noexcept;
 
+/// Whether the state of @p level is its attempt's end state: its stage fraction is one bit for bit, and its row
+/// rebuilds the stage from the accepted endpoint states (no exact_capture_required: a captured stage is the converged
+/// operator's state, not the accepted end state, even at fraction one).  @p level is an issued level or the level of
+/// one of its evaluation samples (systems::operatorStageSampleLevel).  Reads only @p level.
+[[nodiscard]] bool timeLevelStateIsAttemptEnd(const systems::OperatorStageMeasurementMetadata& level) noexcept;
+
 /// Whether @p law, the energy law of an attempt, is sampled at that attempt's observed end @p level: the law has the
 /// endpoint-difference form (energyLawIsEndpointDifference), its step is the level's step (law.step == level.dt)
 /// and the level observes its attempt's end state (timeLevelObservesAttemptEnd).

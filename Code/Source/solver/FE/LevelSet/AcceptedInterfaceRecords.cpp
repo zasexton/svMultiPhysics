@@ -31,6 +31,7 @@
 #include "TimeStepping/StepIntegration.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <exception>
@@ -1232,11 +1233,18 @@ void FunctionalGroupHistory::record(const FunctionalGroupEndpoint& endpoint,
                     !systems::catalogueRowsEqualForReplay(catalogue, kept.values, replayed.values) ||
                     !sameBoundaryRows(catalogue, kept.boundaries, replayed.boundaries) ||
                     kept.stages.size() != replayed.stages.size() ||
+                    kept.law_samples.size() != replayed.law_samples.size() ||
                     kept.centroid_secants != replayed.centroid_secants) {
                     return false;
                 }
                 for (std::size_t s = 0; s < kept.stages.size(); ++s) {
                     if (!sameStage(stageCatalogueOf(declarations[i]), kept.stages[s], replayed.stages[s])) {
+                        return false;
+                    }
+                }
+                // The law-sample blocks are rows of the record catalogue.
+                for (std::size_t s = 0; s < kept.law_samples.size(); ++s) {
+                    if (!sameStage(catalogue, kept.law_samples[s], replayed.law_samples[s])) {
                         return false;
                     }
                 }
@@ -1313,12 +1321,14 @@ void FunctionalGroupHistory::bindPendingStagesToEndpoint(std::span<const Real> e
         return point == points.end() ? std::span<const Real>{} : std::span<const Real>(point->state);
     };
     for (const auto& record : store_->groups.pending) {
-        for (const auto& block : record.stages) {
-            if (std::none_of(points.begin(), points.end(), [&](const timestepping::AttemptStageState& at) {
-                    return at.sample_index == block.sample_index;
-                })) {
-                throw std::logic_error("FunctionalGroupHistory::bindPendingStagesToEndpoint: a pending stage block "
-                                       "has no evaluation point of its sample index.");
+        for (const auto* blocks : {&record.stages, &record.law_samples}) {
+            for (const auto& block : *blocks) {
+                if (std::none_of(points.begin(), points.end(), [&](const timestepping::AttemptStageState& at) {
+                        return at.sample_index == block.sample_index;
+                    })) {
+                    throw std::logic_error("FunctionalGroupHistory::bindPendingStagesToEndpoint: a pending stage "
+                                           "block has no evaluation point of its sample index.");
+                }
             }
         }
     }
@@ -1326,6 +1336,10 @@ void FunctionalGroupHistory::bindPendingStagesToEndpoint(std::span<const Real> e
         std::span<FunctionalGroupRecord>(store_->groups.pending),
         [](FunctionalGroupRecord& record) { return std::span<AcceptedInterfaceStage>(record.stages); }, state_of,
         endpoint_revision, comm, texts.binding);
+    systems::bindAcceptedStagesToEndpointRevision(
+        std::span<FunctionalGroupRecord>(store_->groups.pending),
+        [](FunctionalGroupRecord& record) { return std::span<AcceptedInterfaceStage>(record.law_samples); },
+        state_of, endpoint_revision, comm, texts.binding);
 }
 
 // ---------------------------------------------------------------------------
@@ -3762,12 +3776,77 @@ DeclaredFunctionalMass groupMass(std::string_view prefix, const std::string& nam
     return DeclaredFunctionalMass{.name = name, .quantity = word ? name.substr(prefix.size()) : name, .absolute_mass = mass};
 }
 
-/// The step mean, under @p law, of each channel of one row of @p catalogue declared a step mean: the value the
-/// row holds in @p values (the table row, or the instance row @p instance), its one sample.  An absent value stays
-/// absent.  @p law has the endpoint-difference form (asserted): its one pairing term samples the end state at which
-/// the value was evaluated.
+/// The text of a pairing term of an attempt's law at which a record holds no value.
+constexpr const char* kNoTermValue = "lawSampleSum: no value for a pairing term of the attempt's law";
+
+/// Where a record's step means read the value at each pairing term of the attempt's law: @p level, the level the
+/// record's own values were evaluated at (null for a record whose caller admits only laws sampled at the record's
+/// own state alone), and the blocks at the law's other samples (FunctionalGroupRecord::law_samples), rows of the
+/// record's catalogue.
+struct LawSamplePoints {
+    const systems::OperatorStageMeasurementMetadata* level{nullptr};
+    std::span<const AcceptedInterfaceStage> blocks{};
+};
+
+/// Whether pairing term @p t of the law reads the record's own value: its point is the attempt's end state
+/// (timestepping::timeLevelStateIsAttemptEnd) of the record's level, or of the level of the term's sample when the
+/// level lists evaluation samples (in the law's term order).
+bool termReadsOwnValue(const LawSamplePoints& points, std::size_t t)
+{
+    if (points.level == nullptr) {
+        return true;
+    }
+    const auto& level = *points.level;
+    if (level.evaluation_samples.empty()) {
+        return timestepping::timeLevelStateIsAttemptEnd(level);
+    }
+    return t < level.evaluation_samples.size() &&
+           timestepping::timeLevelStateIsAttemptEnd(systems::operatorStageSampleLevel(level, t));
+}
+
+/// The block of @p blocks whose level's stage fraction is @p fraction bit for bit; null when none is.
+const AcceptedInterfaceStage* blockAtFraction(std::span<const AcceptedInterfaceStage> blocks, Real fraction)
+{
+    const auto at = std::find_if(blocks.begin(), blocks.end(), [&](const AcceptedInterfaceStage& block) {
+        return std::bit_cast<std::uint64_t>(block.stage_level.stage_fraction) ==
+               std::bit_cast<std::uint64_t>(fraction);
+    });
+    return at == blocks.end() ? nullptr : &*at;
+}
+
+/// The value of @p channel of @p catalogue in @p block: its table row, or for an instance channel the row of the
+/// boundary @p marker; empty when the block holds none.
+std::optional<Real> blockValue(const RecordCatalogue& catalogue, const AcceptedInterfaceStage& block,
+                               const systems::ChannelDeclaration& channel, std::optional<int> marker)
+{
+    if (!marker.has_value()) {
+        RecordValues table;
+        systems::setRowValues(table, catalogue, block.values);
+        return table.real(channel.name);
+    }
+    const auto row = std::find_if(block.boundaries.begin(), block.boundaries.end(),
+                                  [&](const GroupBoundaryRow& candidate) { return candidate.marker == *marker; });
+    if (row == block.boundaries.end()) {
+        return std::nullopt;
+    }
+    RecordValues boundary;
+    systems::setRowValues(boundary, catalogue, row->values, {}, "");
+    return boundary.real(RecordValues::instanceText(channel.name, std::string_view{}));
+}
+
+/// The position of pairing term @p term in @p law.
+std::size_t termIndex(const timestepping::DiscreteEnergyLaw& law, const timestepping::EnergyPairingTerm& term)
+{
+    return static_cast<std::size_t>(&term - law.pairing.data());
+}
+
+/// The step mean, under @p law, of each channel of one row of @p catalogue declared a step mean (the table row, or
+/// the instance row @p instance of the boundary @p marker): at each pairing term, the value the row holds in
+/// @p values where the term reads the record's own value (termReadsOwnValue), else the value of the block of
+/// @p points at the term's stage fraction (kNoTermValue when there is none).  An absent own value stays absent.
 void enterStepMeans(RecordValues& values, const RecordCatalogue& catalogue, std::optional<std::string_view> instance,
-                    const timestepping::DiscreteEnergyLaw& law, double step_start_time)
+                    std::optional<int> marker, const timestepping::DiscreteEnergyLaw& law, double step_start_time,
+                    const LawSamplePoints& points)
 {
     for (const std::size_t j : systems::catalogueRowChannels(catalogue, instance.has_value())) {
         const auto& channel = catalogue.channels[j];
@@ -3781,37 +3860,165 @@ void enterStepMeans(RecordValues& values, const RecordCatalogue& catalogue, std:
             continue;
         }
         values.set(name, analysis::lawSampleSum(law, step_start_time, analysis::LawSampleWeighting::StepMean,
-                                                [&](const timestepping::EnergyPairingTerm&, double) {
-                                                    FE_ASSERT(timestepping::energyLawIsEndpointDifference(law));
-                                                    return *value;
+                                                [&](const timestepping::EnergyPairingTerm& term, double) {
+                                                    if (termReadsOwnValue(points, termIndex(law, term))) {
+                                                        return *value;
+                                                    }
+                                                    const auto* block = blockAtFraction(points.blocks,
+                                                                                        term.time_fraction);
+                                                    const auto sampled =
+                                                        block != nullptr ? blockValue(catalogue, *block, channel,
+                                                                                      marker)
+                                                                         : std::nullopt;
+                                                    if (!sampled) {
+                                                        throw std::logic_error(kNoTermValue);
+                                                    }
+                                                    return *sampled;
                                                 }));
     }
 }
 
-/// The step means of the stage blocks of @p record whose level observes its attempt's end, through the one row
-/// conversion (systems::setRowValues, enterStepMeans, systems::rowFromValues).
+/// Whether @p identity reads a channel of @p catalogue declared a step mean.
+bool readsStepMean(const RecordCatalogue& catalogue, const systems::ChannelIdentity& identity)
+{
+    const auto step_mean = [&](const std::string& name) {
+        return std::any_of(catalogue.channels.begin(), catalogue.channels.end(),
+                           [&](const systems::ChannelDeclaration& channel) {
+                               return channel.step_mean && channel.name == name;
+                           });
+    };
+    for (const auto& term : identity.terms) {
+        for (const auto* factors : {&term.factors, &term.divisors}) {
+            if (std::any_of(factors->begin(), factors->end(),
+                            [&](const systems::ChannelFactor& factor) { return step_mean(factor.name); })) {
+                return true;
+            }
+        }
+    }
+    return std::any_of(identity.operands.begin(), identity.operands.end(), step_mean);
+}
+
+/// The step means of the stage rates of @p record across its stage blocks: each block keeps its own sample, and the
+/// record's own stage block (ownStage) takes the mean of each step-mean channel over the law's pairing terms, each
+/// term reading the block at its stage fraction (kNoTermValue when there is none); the totals of the declaration's
+/// stage data (when it has any) that read a step mean and are none are derived again from the means.  A value the
+/// own block lacks stays absent.
 void enterStageStepMeans(FunctionalGroupRecord& record, const timestepping::DiscreteEnergyLaw& law,
                          double step_start_time)
 {
-    if (!record.declaration.stage_catalogue) {
+    if (!record.declaration.stage_catalogue || record.stages.empty()) {
         return;
     }
     const auto& stage_catalogue = *record.declaration.stage_catalogue;
-    for (auto& stage : record.stages) {
-        if (!timestepping::timeLevelObservesAttemptEnd(stage.stage_level)) {
-            continue;
+    const std::span<const AcceptedInterfaceStage> blocks(record.stages);
+    const auto mean = [&](RecordValues& row_values, const std::string& name,
+                          const systems::ChannelDeclaration& channel, std::optional<int> marker) {
+        if (!row_values.real(name)) {
+            return false;
         }
-        RecordValues table;
-        systems::setRowValues(table, stage_catalogue, stage.values);
-        enterStepMeans(table, stage_catalogue, std::nullopt, law, step_start_time);
-        stage.values = systems::rowFromValues<RecordValue>(stage_catalogue, table);
-        for (auto& row : stage.boundaries) {
-            RecordValues boundary;
-            systems::setRowValues(boundary, stage_catalogue, row.values, {}, "");
-            enterStepMeans(boundary, stage_catalogue, std::string_view{}, law, step_start_time);
-            row.values = systems::rowFromValues<RecordValue>(stage_catalogue, boundary, {}, "");
+        row_values.set(name, analysis::lawSampleSum(law, step_start_time, analysis::LawSampleWeighting::StepMean,
+                                                    [&](const timestepping::EnergyPairingTerm& term, double) {
+                                                        const auto* block = blockAtFraction(blocks,
+                                                                                            term.time_fraction);
+                                                        const auto sampled =
+                                                            block != nullptr
+                                                                ? blockValue(stage_catalogue, *block, channel, marker)
+                                                                : std::nullopt;
+                                                        if (!sampled) {
+                                                            throw std::logic_error(kNoTermValue);
+                                                        }
+                                                        return *sampled;
+                                                    }));
+        return true;
+    };
+    auto& own = record.stages.back();
+    RecordValues table;
+    systems::setRowValues(table, stage_catalogue, own.values);
+    bool entered = false;
+    for (const std::size_t j : systems::catalogueRowChannels(stage_catalogue, false)) {
+        const auto& channel = stage_catalogue.channels[j];
+        if (channel.step_mean) {
+            entered = mean(table, channel.name, channel, std::nullopt) || entered;
         }
     }
+    if (entered && record.declaration.stage_evaluation) {
+        // The totals of the stage data that read a mean, derived again from the means.
+        std::vector<systems::ChannelDeclaration> totals;
+        for (const auto& total : record.declaration.stage_evaluation->totals) {
+            const auto declared = std::find_if(stage_catalogue.channels.begin(), stage_catalogue.channels.end(),
+                                               [&](const systems::ChannelDeclaration& channel) {
+                                                   return channel.name == total.name;
+                                               });
+            const bool is_mean = declared != stage_catalogue.channels.end() && declared->step_mean;
+            if (!is_mean && readsStepMean(stage_catalogue, total.identity)) {
+                totals.push_back(total);
+                totals.back().identity.replaces = true;
+            }
+        }
+        systems::deriveChannels(totals, table, {});
+    }
+    own.values = systems::rowFromValues<RecordValue>(stage_catalogue, table);
+    for (auto& row : own.boundaries) {
+        RecordValues boundary;
+        systems::setRowValues(boundary, stage_catalogue, row.values, {}, "");
+        for (const std::size_t j : systems::catalogueRowChannels(stage_catalogue, true)) {
+            const auto& channel = stage_catalogue.channels[j];
+            if (channel.step_mean) {
+                (void)mean(boundary, RecordValues::instanceText(channel.name, std::string_view{}), channel,
+                           row.marker);
+            }
+        }
+        row.values = systems::rowFromValues<RecordValue>(stage_catalogue, boundary, {}, "");
+    }
+}
+
+/// Whether the declared quantity @p quantity of @p evaluation writes a channel of @p catalogue declared a step mean:
+/// a table channel of the group's quantities, or for a per-boundary quantity an instance channel of its passes.
+bool quantityWritesStepMean(const FunctionalGroupEvaluation& evaluation, const RecordCatalogue& catalogue,
+                            std::string_view quantity, bool per_boundary)
+{
+    const auto step_mean = [&](const std::string& name) {
+        return std::any_of(catalogue.channels.begin(), catalogue.channels.end(),
+                           [&](const systems::ChannelDeclaration& channel) {
+                               return channel.step_mean && channel.name == name;
+                           });
+    };
+    const auto writes = [&](const DeclaredQuantityChannels& entry) {
+        return entry.quantity == quantity && std::any_of(entry.channels.begin(), entry.channels.end(), step_mean);
+    };
+    if (!per_boundary) {
+        return std::any_of(evaluation.quantities.begin(), evaluation.quantities.end(), writes);
+    }
+    return std::any_of(evaluation.boundary_passes.begin(), evaluation.boundary_passes.end(),
+                       [&](const auto& pass) { return std::any_of(pass.begin(), pass.end(), writes); });
+}
+
+/// The absolute mass of the step mean of the declared functional of @p own under @p law: sum_t |c_t| m_t over the
+/// pairing terms (lawSampleSum's magnitude), with m_t @p own's mass where the term reads the record's own value
+/// (termReadsOwnValue) and the mass of the same functional (name and boundary) in the block of @p points at the
+/// term's stage fraction otherwise (kNoTermValue when there is none).
+Real stepMeanMass(const timestepping::DiscreteEnergyLaw& law, double step_start_time, const LawSamplePoints& points,
+                  const DeclaredFunctionalMass& own)
+{
+    Real magnitude = 0.0;
+    (void)analysis::lawSampleSum(
+        law, step_start_time, analysis::LawSampleWeighting::StepMean,
+        [&](const timestepping::EnergyPairingTerm& term, double) {
+            if (termReadsOwnValue(points, termIndex(law, term))) {
+                return own.absolute_mass;
+            }
+            const auto* block = blockAtFraction(points.blocks, term.time_fraction);
+            if (block != nullptr) {
+                for (const auto& mass : block->declared_functional_masses) {
+                    if (mass.name == own.name && mass.boundary == own.boundary) {
+                        return mass.absolute_mass;
+                    }
+                }
+            }
+            throw std::logic_error(kNoTermValue);
+        },
+        &magnitude);
+    return magnitude;
 }
 
 /// The absolute masses of the declared functionals a record evaluated.
@@ -3819,14 +4026,16 @@ using DeclaredMasses = std::vector<DeclaredFunctionalMass>;
 
 /// The record's declared quantities: each declared functional "<prefix><quantity>" evaluated on the record's snapshot
 /// at (@p time, @p dt) on @p state into its channels, the endpoint-difference group's quantity on @p previous and on
-/// the difference of the states, the step means under @p law when given, and the derive rows (collective).  Returns
-/// each record's absolute masses.
+/// the difference of the states, the step means under @p law when given (the record's own values at the points of
+/// @p level that are its own state, its law-sample blocks elsewhere) with the absolute masses of the means, and the
+/// derive rows (collective).  Returns each record's absolute masses.
 std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& system,
                                                        const FunctionalGroupEvaluation& evaluation,
                                                        std::span<const Real> state, std::span<const Real> previous,
                                                        std::span<FunctionalGroupRecord> records, Real time, Real dt,
                                                        const timestepping::DiscreteEnergyLaw* law,
-                                                       double step_start_time)
+                                                       double step_start_time,
+                                                       const systems::OperatorStageMeasurementMetadata* level)
 {
     std::vector<DeclaredMasses> out;
     const auto declared = systems::functionalForms(system);
@@ -4010,9 +4219,16 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
             masses.push_back(groupMass(prefix, prefix + difference.difference_mass, loss.front().absolute_mass));
         }
         if (law != nullptr) {
-            enterStepMeans(table, catalogue, std::nullopt, *law, step_start_time);
-            for (const auto& instance : instances) {
-                enterStepMeans(table, catalogue, instance, *law, step_start_time);
+            const LawSamplePoints points{.level = level, .blocks = record.law_samples};
+            enterStepMeans(table, catalogue, std::nullopt, std::nullopt, *law, step_start_time, points);
+            for (std::size_t i = 0; i < instances.size(); ++i) {
+                enterStepMeans(table, catalogue, instances[i], record.boundaries[i].marker, *law, step_start_time,
+                               points);
+            }
+            for (auto& mass : masses) {
+                if (quantityWritesStepMean(evaluation, catalogue, mass.quantity, mass.boundary.has_value())) {
+                    mass.absolute_mass = stepMeanMass(*law, step_start_time, points, mass);
+                }
             }
         }
         const std::vector<std::string_view> instance_names(instances.begin(), instances.end());
@@ -4124,8 +4340,9 @@ std::vector<FunctionalGroupRecord> evaluateFunctionalGroups(const systems::FESys
         }
     }
     const bool law_evaluated = law != nullptr && timestepping::energyLawIsEndpointDifference(*law) && law->step == dt;
+    // The records are at the attempt's end state (or a maintenance edit of it), the one point of the law admitted.
     (void)evaluateDeclaredQuantities(system, evaluation, state, {}, records, time, dt, law_evaluated ? law : nullptr,
-                                     time - dt);
+                                     time - dt, /*level=*/nullptr);
     return records;
 }
 
@@ -4272,7 +4489,8 @@ std::vector<FunctionalGroupRecord> recordAcceptedFunctionalGroups(
     const double step_start_time = endpoint.level != nullptr ? endpoint.level->step_start_time : 0.0;
     const auto masses =
         evaluateDeclaredQuantities(system, evaluation, endpoint_state, previous, records, endpoint.stamp.time,
-                                   endpoint.stamp.dt, law_evaluated ? endpoint.law : nullptr, step_start_time);
+                                   endpoint.stamp.dt, law_evaluated ? endpoint.law : nullptr, step_start_time,
+                                   endpoint.level);
     const auto failure = endpointWorkBindingFailure(endpoint.stamp.step, endpoint.stamp.dt, records, history,
                                                     declarations, evaluation.endpoint_difference, evaluation.binding);
     const bool bound = collectiveMinDouble(failure.empty() ? 1.0 : 0.0, comm) == 1.0;

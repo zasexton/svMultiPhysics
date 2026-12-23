@@ -222,8 +222,9 @@ struct DeclaredFunctionalMass {
 
 /**
  * @brief One accepted stage of an interface: its provenance, a table row of
- *        its stage catalogue, its boundary rows (the boundaries evaluated at
- *        a stage, ascending) and the absolute masses of the declared
+ *        the catalogue of the list that holds it (the stage catalogue for a
+ *        record's stages, the record catalogue for its law samples), its
+ *        boundary rows (ascending) and the absolute masses of the declared
  *        functionals it evaluated.
  */
 struct AcceptedInterfaceStage : systems::AcceptedStageProvenance {
@@ -241,7 +242,11 @@ struct AcceptedInterfaceStage : systems::AcceptedStageProvenance {
  * row of the declaration's catalogue (an absent optional channel holds the
  * absent value); @p stages is empty, or holds the record's stage blocks in
  * evaluation order, one per evaluation point of its level (the last one the
- * record's own stage, ownStage).
+ * record's own stage, ownStage).  @p law_samples holds the record's blocks at
+ * the accepted attempt's law samples whose state is not the record's own, in
+ * the law's term order, rows of the record catalogue with its step-mean
+ * channels (ChannelDeclaration::step_mean): the record's step means read them
+ * at those samples (empty when every sample is the record's own state).
  */
 struct FunctionalGroupRecord {
     systems::AcceptedGroupStamp stamp{};
@@ -255,6 +260,7 @@ struct FunctionalGroupRecord {
     std::vector<RecordValue> values{};
     std::vector<GroupBoundaryRow> boundaries{};
     std::vector<AcceptedInterfaceStage> stages{};
+    std::vector<AcceptedInterfaceStage> law_samples{};
     std::vector<interfaces::CentroidSecantKinematics> centroid_secants{};
 };
 
@@ -941,10 +947,11 @@ public:
      * algebraic state revision, then the owner's
      * texts.pending_stages.endpoint_changed), then
      * systems::bindAcceptedStagesToEndpointRevision of every pending
-     * record's blocks to @p endpoint_revision, each with the state of the
-     * evaluation point whose sample index is the block's (the evidence's one
-     * point when no block carries one), with texts.pending_stages.binding.  A
-     * block without such a point is a defect (std::logic_error).
+     * record's stage blocks, and then of its law-sample blocks, to
+     * @p endpoint_revision, each with the state of the evaluation point whose
+     * sample index is the block's (the evidence's one point when no block
+     * carries one), with texts.pending_stages.binding.  A block without such
+     * a point is a defect (std::logic_error).
      */
     void bindPendingStagesToEndpoint(std::span<const Real> endpoint_state,
                                      std::uint64_t endpoint_revision,

@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -509,14 +510,17 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
             systems::requireCollectivePhasePreparation(local_pairing_failure, comm, texts.pairing_phase);
             systems::requireCoefficientWordConsensus(std::span<const Real>(&residual_state_pairing, 1u), comm,
                                                      texts.pairing_differs);
-            // The pairing's step mean under the attempt's energy law; the law of the endpoint-difference form
-            // samples the converged end state alone.
-            const double end_state_pairing = residual_state_pairing;
+            // The pairing's step mean under the attempt's energy law: each pairing term reads the pairing at its
+            // stage; this attempt computed it at the observed level's own stage.
+            const double stage_pairing = residual_state_pairing;
             residual_state_pairing = analysis::lawSampleSum(
                 law, level.step_start_time, analysis::LawSampleWeighting::StepMean,
-                [&](const timestepping::EnergyPairingTerm&, double) {
-                    FE_ASSERT(timestepping::energyLawIsEndpointDifference(law));
-                    return end_state_pairing;
+                [&](const timestepping::EnergyPairingTerm& term, double) {
+                    if (std::bit_cast<std::uint64_t>(term.time_fraction) !=
+                        std::bit_cast<std::uint64_t>(level.stage_fraction)) {
+                        throw std::logic_error("lawSampleSum: no value for a pairing term of the attempt's law");
+                    }
+                    return stage_pairing;
                 });
         }
         pairings.push_back(systems::ResidualWorkPairing{
