@@ -72,6 +72,28 @@ def run_one(spec: dict[str, Any], solver: Path, output_dir: Path) -> dict[str, A
         check=False,
     )
     stdout_log.write_text(completed.stdout, encoding="utf-8")
+    return result_record(
+        name=name,
+        kind=spec["kind"],
+        command=command,
+        returncode=completed.returncode,
+        qualification_log=qualification_log,
+        stdout_log=stdout_log,
+    )
+
+
+def result_record(*,
+                  name: str,
+                  kind: str,
+                  command: list[str],
+                  returncode: int,
+                  qualification_log: Path,
+                  stdout_log: Path) -> dict[str, Any]:
+    """The matrix's record of one finished run, read from its qualification log.
+
+    The benchmark-set runner builds the records of separately run specs with
+    this function, so both judge a run as converged by the same rule.
+    """
     payload: dict[str, Any] = {}
     if qualification_log.exists():
         try:
@@ -82,13 +104,13 @@ def run_one(spec: dict[str, Any], solver: Path, output_dir: Path) -> dict[str, A
     probe = probes[-1] if probes and isinstance(probes[-1], dict) else {}
     return {
         "name": name,
-        "kind": spec["kind"],
+        "kind": kind,
         "command": command,
-        "returncode": completed.returncode,
+        "returncode": returncode,
         "qualification_log": str(qualification_log),
         "stdout_log": str(stdout_log),
         "production_solve_converged": bool(
-            completed.returncode == 0 and probe.get("passed") is True),
+            returncode == 0 and probe.get("passed") is True),
         "probe": probe,
     }
 
