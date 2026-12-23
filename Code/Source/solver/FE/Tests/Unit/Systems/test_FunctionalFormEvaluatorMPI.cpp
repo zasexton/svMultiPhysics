@@ -554,8 +554,127 @@ TEST(FunctionalFormEvaluatorMPI, ValuesAreTheSameAtEveryRankCount)
         MPI_Allreduce(MPI_IN_PLACE, &high, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         EXPECT_EQ(low, high);
     }
+
+    // The point counts and the largest integrands: those of the one-rank
+    // points, bit for bit, at every rank count and on every rank.
+    for (std::size_t i = 0; i < serial_forms.size(); ++i) {
+        SCOPED_TRACE("form " + std::to_string(i));
+        std::uint64_t points = 0;
+        Real largest = -std::numeric_limits<Real>::infinity();
+        for (const auto& term : serial_terms[i]) {
+            for (const auto& point : fixture::recordQuadraturePoints(serial.assembler, serial.cut_context.get(),
+                                                                     term.measure, term.marker, term.side,
+                                                                     term.integrand)) {
+                ++points;
+                largest = std::max(largest, term.sign * point.value);
+            }
+        }
+        EXPECT_EQ(one_rank[i].point_count, points);
+        EXPECT_EQ(distributed[i].point_count, points);
+        const bool single = serial_terms[i].size() == 1u;
+        ASSERT_EQ(one_rank[i].maximum.has_value(), single);
+        ASSERT_EQ(distributed[i].maximum.has_value(), single);
+        std::uint64_t words[2] = {points, 0u};
+        if (single) {
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(*one_rank[i].maximum), std::bit_cast<std::uint64_t>(largest));
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(*distributed[i].maximum), std::bit_cast<std::uint64_t>(largest))
+                << *distributed[i].maximum << " vs " << largest;
+            words[1] = std::bit_cast<std::uint64_t>(*distributed[i].maximum);
+        }
+        words[0] = distributed[i].point_count;
+        std::uint64_t low[2] = {words[0], words[1]};
+        std::uint64_t high[2] = {words[0], words[1]};
+        MPI_Allreduce(MPI_IN_PLACE, low, 2, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, high, 2, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+        EXPECT_EQ(low[0], high[0]);
+        EXPECT_EQ(low[1], high[1]);
+    }
     if (rank == 0) {
         RecordProperty("mpi_rank_count", size);
+    }
+}
+
+TEST(FunctionalFormEvaluatorMPI, ANaNPointOnOneRankAndZerosOfBothSignsGiveTheSameMaximumAtEveryRankCount)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    CapView parallel(rank, size, worldCollective(rank, size));
+    CapView serial(0, 1, {});
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    const auto x = FormExpr::coordinate().component(0);
+    const auto y = FormExpr::coordinate().component(1);
+
+    // The point of the largest x + y, alone (in the last cell, on the rank
+    // that owns it): halfway between the two largest values of x + y.
+    auto sums = fixture::recordQuadraturePoints(serial.assembler, nullptr, Measure::Cell, -1, negative, x + y);
+    ASSERT_GE(sums.size(), 2u);
+    std::sort(sums.begin(), sums.end(), [](const auto& a, const auto& b) { return a.value < b.value; });
+    ASSERT_LT(sums[sums.size() - 2].value, sums.back().value);
+    const Real threshold = Real{0.5} * (sums[sums.size() - 2].value + sums.back().value);
+    const auto nan = FormExpr::constant(std::numeric_limits<Real>::quiet_NaN());
+    // -0 on the even cells and +0 on the odd ones, so at two ranks the local
+    // largest value is -0 on rank 0 and +0 on rank 1.
+    const Real width = kExtent / static_cast<Real>(kCellCount);
+    FormExpr parity = FormExpr::constant(-0.0);
+    for (GlobalIndex cell = 1; cell < kCellCount; ++cell) {
+        parity = conditional(gt(x, static_cast<Real>(cell) * width),
+                             FormExpr::constant(cell % 2 == 1 ? 0.0 : -0.0), parity);
+    }
+    const auto local_zeros = fixture::recordQuadraturePoints(parallel.assembler, nullptr, Measure::Cell, -1, negative,
+                                                             parity);
+    ASSERT_FALSE(local_zeros.empty());
+    if (size == 2 || size == 4) {
+        for (const auto& point : local_zeros) {
+            EXPECT_EQ(point.value, Real{0.0});
+            EXPECT_EQ(std::signbit(point.value), rank % 2 == 0);
+        }
+    }
+
+    const auto build = [&](const CapView& view) {
+        const auto at_one_point = conditional(gt(x + y, threshold), nan, view.u());
+        return std::vector<FormExpr>{at_one_point.dx(), -(at_one_point.dx()), parity.dx(), -(parity.dx()),
+                                     at_one_point.dx() + view.u().dx()};
+    };
+    const auto distributed = systems::evaluateFunctionalForms(
+        parallel.assembler, build(parallel), parallel.cut_context.get(), systems::CollectiveCommunicator(MPI_COMM_WORLD));
+    const auto one_rank = systems::evaluateFunctionalForms(
+        serial.assembler, build(serial), serial.cut_context.get(), systems::CollectiveCommunicator{});
+    ASSERT_EQ(distributed.size(), 5u);
+    ASSERT_EQ(one_rank.size(), 5u);
+    const auto cell_points = static_cast<std::uint64_t>(sums.size());
+    for (std::size_t i = 0; i < distributed.size(); ++i) {
+        SCOPED_TRACE("form " + std::to_string(i));
+        EXPECT_EQ(distributed[i].point_count, one_rank[i].point_count);
+        EXPECT_EQ(distributed[i].point_count, i == 4u ? 2u * cell_points : cell_points);
+    }
+    // A NaN at one point of one rank: the largest value and the value are NaN on every rank.
+    for (std::size_t i : {0u, 1u}) {
+        SCOPED_TRACE("form " + std::to_string(i));
+        ASSERT_TRUE(distributed[i].maximum.has_value());
+        EXPECT_TRUE(std::isnan(*distributed[i].maximum));
+        EXPECT_TRUE(std::isnan(distributed[i].value));
+        ASSERT_TRUE(one_rank[i].maximum.has_value());
+        EXPECT_TRUE(std::isnan(*one_rank[i].maximum));
+    }
+    // Zeros of both signs: +0 on every rank.
+    for (std::size_t i : {2u, 3u}) {
+        SCOPED_TRACE("form " + std::to_string(i));
+        ASSERT_TRUE(distributed[i].maximum.has_value());
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(*distributed[i].maximum), std::uint64_t{0});
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(*one_rank[i].maximum), std::uint64_t{0});
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(distributed[i].value), std::uint64_t{0});
+    }
+    EXPECT_FALSE(distributed[4].maximum.has_value());
+    EXPECT_TRUE(std::isnan(distributed[4].value));
+    // Every rank: a NaN maximum (forms 0 and 1) and +0 (forms 2 and 3).
+    int local[4] = {std::isnan(*distributed[0].maximum) ? 1 : 0, std::isnan(*distributed[1].maximum) ? 1 : 0,
+                    std::bit_cast<std::uint64_t>(*distributed[2].maximum) == 0u ? 1 : 0,
+                    std::bit_cast<std::uint64_t>(*distributed[3].maximum) == 0u ? 1 : 0};
+    MPI_Allreduce(MPI_IN_PLACE, local, 4, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    for (const int holds : local) {
+        EXPECT_EQ(holds, 1);
     }
 }
 

@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -231,10 +232,22 @@ void appendIntegralTerms(const std::shared_ptr<forms::FormExprNode>& node,
                        });
 }
 
+/// The local totals of the terms of one form.
+struct FormTotals {
+    ExactAccumulator value;
+    ExactAccumulator absolute_mass;
+    std::uint64_t points{0};
+    /// The points whose integrand value is NaN.
+    std::uint64_t nan_points{0};
+    /// The largest signed integrand value that is not NaN.
+    Real maximum{-std::numeric_limits<Real>::infinity()};
+};
+
 /**
  * The integrand of one term, interpreted, adding each weighted quadrature
- * value w_q f_q (with the term's sign) and |w_q f_q| to exact accumulators.
- * The totals it returns to the assembler are zero.
+ * value w_q f_q (with the term's sign) and |w_q f_q| to exact accumulators,
+ * counting the points and taking the largest signed value of f_q.  The
+ * totals it returns to the assembler are zero.
  */
 class ExactTermKernel final : public assembly::FunctionalKernel {
 public:
@@ -247,11 +260,16 @@ public:
     {
     }
 
-    void mergeInto(ExactAccumulator& value, ExactAccumulator& absolute_mass) const
+    void mergeInto(FormTotals& totals) const
     {
         for (const auto& part : partials_) {
-            value += part.value;
-            absolute_mass += part.absolute_mass;
+            totals.value += part.value;
+            totals.absolute_mass += part.absolute_mass;
+            totals.points += part.points;
+            totals.nan_points += part.nan_points;
+            if (part.maximum > totals.maximum) {
+                totals.maximum = part.maximum;
+            }
         }
     }
 
@@ -281,7 +299,8 @@ public:
     {
         auto& sums = workerSums();
         for (LocalIndex q = 0; q < minus.numQuadraturePoints(); ++q) {
-            add(sums, integrand_->evaluateInterfaceFace(minus, plus, q, marker) * minus.integrationWeight(q));
+            const Real f = integrand_->evaluateInterfaceFace(minus, plus, q, marker);
+            add(sums, f, f * minus.integrationWeight(q));
         }
         return Real{0.0};
     }
@@ -295,7 +314,8 @@ public:
     {
         auto& sums = workerSums();
         for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
-            add(sums, integrand_->evaluateCell(ctx, q) * ctx.integrationWeight(q));
+            const Real f = integrand_->evaluateCell(ctx, q);
+            add(sums, f, f * ctx.integrationWeight(q));
         }
         return Real{0.0};
     }
@@ -312,8 +332,8 @@ public:
     {
         auto& sums = workerSums();
         for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
-            add(sums, integrand_->evaluateBoundaryFace(ctx, q, boundary_marker) *
-                ctx.integrationWeight(q));
+            const Real f = integrand_->evaluateBoundaryFace(ctx, q, boundary_marker);
+            add(sums, f, f * ctx.integrationWeight(q));
         }
         return Real{0.0};
     }
@@ -324,6 +344,9 @@ private:
     struct Sums {
         ExactAccumulator value;
         ExactAccumulator absolute_mass;
+        std::uint64_t points{0};
+        std::uint64_t nan_points{0};
+        Real maximum{-std::numeric_limits<Real>::infinity()};
     };
 
     Sums& workerSums() noexcept
@@ -337,10 +360,20 @@ private:
         return partials_.front();
     }
 
-    void add(Sums& sums, Real term) const noexcept
+    /// One point: its integrand value @p f and its weighted term w_q f_q.
+    void add(Sums& sums, Real f, Real term) const noexcept
     {
         sums.value.add(negated_ ? -term : term);
         sums.absolute_mass.add(std::abs(term));
+        ++sums.points;
+        if (std::isnan(f)) {
+            ++sums.nan_points;
+        }
+        // A NaN compares false and is not taken.
+        const Real signed_f = negated_ ? -f : f;
+        if (signed_f > sums.maximum) {
+            sums.maximum = signed_f;
+        }
     }
 
     std::shared_ptr<assembly::FunctionalKernel> integrand_;
@@ -481,14 +514,14 @@ std::vector<FunctionalFormValue> evaluateMeasures(
         term.generated_interface = term.measure == Measure::Interface;
     }
 
-    // values[form] and then absolute masses[form], for one reduction.
-    std::vector<ExactAccumulator> sums(2u * forms.size());
+    const std::size_t count = forms.size();
+    std::vector<FormTotals> totals(count);
     std::exception_ptr local_failure;
     try {
         std::vector<std::unique_ptr<ExactTermKernel>> kernels(terms.size());
         evaluateTermsLocally(assembler, terms, cut_context, kernels);
         for (std::size_t t = 0; t < terms.size(); ++t) {
-            kernels[t]->mergeInto(sums[terms[t].form], sums[forms.size() + terms[t].form]);
+            kernels[t]->mergeInto(totals[terms[t].form]);
         }
     } catch (...) {
         local_failure = std::current_exception();
@@ -498,11 +531,45 @@ std::vector<FunctionalFormValue> evaluateMeasures(
                            "failed the local evaluation of collective phase",
                            "functional_form_evaluation");
 
+    // values[form], absolute masses[form], point counts[form] and NaN point
+    // counts[form], for one reduction.  A count is an exact integer as a
+    // double below 2^53, so its exact sum is the count.
+    std::vector<ExactAccumulator> sums(4u * count);
+    for (std::size_t form = 0; form < count; ++form) {
+        sums[form] = totals[form].value;
+        sums[count + form] = totals[form].absolute_mass;
+        sums[2u * count + form].add(static_cast<double>(totals[form].points));
+        sums[3u * count + form].add(static_cast<double>(totals[form].nan_points));
+    }
     const auto reduced = collectiveExactSums(sums, comm);
-    std::vector<FunctionalFormValue> values(forms.size());
-    for (std::size_t form = 0; form < forms.size(); ++form) {
+
+    // The largest values of the forms of one integral, for one reduction (the
+    // same forms on every rank, so every rank calls it or none does).
+    std::vector<std::size_t> single;
+    std::vector<double> maxima;
+    for (std::size_t form = 0; form < count; ++form) {
+        if (isSingleIntegral(forms[form])) {
+            single.push_back(form);
+            maxima.push_back(static_cast<double>(totals[form].maximum));
+        }
+    }
+    if (!single.empty()) {
+        collectiveMaxDoubles(maxima, comm);
+    }
+
+    std::vector<FunctionalFormValue> values(count);
+    for (std::size_t form = 0; form < count; ++form) {
         values[form].value = static_cast<Real>(reduced[form]);
-        values[form].absolute_mass = static_cast<Real>(reduced[forms.size() + form]);
+        values[form].absolute_mass = static_cast<Real>(reduced[count + form]);
+        values[form].point_count = static_cast<std::uint64_t>(reduced[2u * count + form]);
+    }
+    for (std::size_t k = 0; k < single.size(); ++k) {
+        const std::size_t form = single[k];
+        const Real largest = static_cast<Real>(maxima[k]);
+        // max(-0, +0) depends on the order, so a zero is +0.
+        values[form].maximum = reduced[3u * count + form] != 0.0
+                                   ? std::numeric_limits<Real>::quiet_NaN()
+                                   : (largest == Real{0.0} ? Real{0.0} : largest);
     }
     return values;
 }

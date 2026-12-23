@@ -22,9 +22,15 @@
  *   ds(m), full-physical ds      the boundary faces of marker m (all markers
  *                                for m = -1) of locally owned cells;
  *   dCutVolume(m, side)          the cut context's volume rules of (m, side);
- *   dI(m), dL(contact line),     the cut context's interface rules of marker
- *   generated-active-boundary ds   m: a level-set interface, a contact line
- *                                or a generated active boundary;
+ *                                a volume rule marked full-cell equivalent,
+ *                                whose measure is its parent cell's, is
+ *                                integrated with the cell rule of the primary
+ *                                field at no minimum order
+ *                                (QuadratureFactory::cell_rule);
+ *   dI(m), dL(m),                the cut context's interface rules of marker
+ *   generated-active-boundary ds   m: a level-set interface, the intersection
+ *                                of an interface with a boundary (dL) or a
+ *                                generated active boundary;
  *
  * the cut rules on locally owned parent cells.  dS, and dI and dCutVolume
  * without a marker, are rejected.  For a generated interface the cut rules are those
@@ -38,6 +44,14 @@
  * the number of ranks.  The absolute mass, the sum of |w_q f_q|, is reduced
  * the same way; it bounds the round-off of any other summation of the same
  * terms.
+ *
+ * Over the same quadrature points the evaluator also counts the points of
+ * every integral of a form (a point of two integrals counts once for each)
+ * and, for a form that is one integral (isSingleIntegral), takes the largest
+ * value of its integrand, the integral's sign applied.  The counts, and the
+ * counts of the points whose integrand is NaN, are reduced exactly with the
+ * sums; the largest values with one collectiveMaxDoubles.  Both are the same
+ * at every rank count.
  *
  * Every function here is collective over its communicator: every rank passes
  * the same forms in the same order.  A rank-local failure is rethrown on that
@@ -75,6 +89,17 @@ struct FunctionalFormValue {
     Real value{0.0};
     /// The sum of |w_q f_q| over the same terms, correctly rounded.
     Real absolute_mass{0.0};
+    /// The number of quadrature points at which the form's integrands are
+    /// evaluated, over every integral of the form on every rank (a point of
+    /// two integrals counts once for each), exact.
+    std::uint64_t point_count{0};
+    /// For a form that is one integral (isSingleIntegral): the largest value
+    /// of its integrand, its sign applied, over its quadrature points on
+    /// every rank; -infinity when there is none, NaN when the integrand is
+    /// NaN at any of them, and +0 when the largest value is a zero.  Empty
+    /// for a form of more than one integral, whose integrands are not one
+    /// function.  The same at every rank count.
+    std::optional<Real> maximum{};
 };
 
 /**
@@ -102,8 +127,9 @@ struct FunctionalFormValue {
 /**
  * @brief Evaluates @p forms on a set-up @p system at @p state.
  *
- * Every volume and global unknown field of the system is bound (the first
- * non-global one in DOF-map order gives the cell quadrature), as for the
+ * Every volume and global unknown field of the system is bound (the primary
+ * field, the first non-global one in DOF-map order with a scalar basis, or the
+ * first non-global one when none has, gives the cell quadrature), as for the
  * system's boundary functionals.  The ghost values of the state's backend
  * vectors are refreshed first.  A null @p cut_context means the system's
  * published cut integration context. A dI(marker) term visits the physical
@@ -122,7 +148,8 @@ struct FunctionalFormValue {
  * @brief evaluateFunctionalForms with the quadrature of @p quadrature_field
  *
  * The volume field @p quadrature_field is the primary field: its element's
- * rule integrates the cells, and the face rule of its order the faces.  The
+ * rule integrates the cells of dx, its cell rule (QuadratureFactory::cell_rule)
+ * the whole cells of dCutVolume, and the face rule of its order the faces.  The
  * rows of a global test function use the field of the largest quadrature
  * order, whose rule the global space binds on the cells.
  */

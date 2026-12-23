@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -283,7 +284,162 @@ TEST(FunctionalFormEvaluator, AFormOfOneIntegralIsOneTermUnderAnyNumberOfUnaryMi
     }
 }
 
-TEST(FunctionalFormEvaluator, ThreadedCellEvaluationPreservesTheExactValueAndAbsoluteMass)
+TEST(FunctionalFormEvaluator, CountsThePointsAndTakesTheLargestIntegrandOfAFormOfOneIntegral)
+{
+    PlanarCut cut;
+    const auto u = cut.u();
+    const auto x = coordinateX();
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    const auto positive = svmp::FE::geometry::CutIntegrationSide::Positive;
+    using fixture::Measure;
+
+    struct Case {
+        const char* name;
+        Measure measure;
+        int marker;
+        svmp::FE::geometry::CutIntegrationSide side;
+        FormExpr integrand;
+        bool negated;
+    };
+    const std::vector<Case> cases{
+        {"u over the strip", Measure::Cell, -1, negative, u, false},
+        {"-u over the strip", Measure::Cell, -1, negative, u, true},
+        {"x over the boundary", Measure::Boundary, fixture::kWallMarker, negative, x, false},
+        {"u over the negative side", Measure::CutVolume, fixture::kInterfaceMarker, negative, u, false},
+        {"-u over the positive side", Measure::CutVolume, fixture::kInterfaceMarker, positive, u, true},
+        {"u over the interface", Measure::Interface, fixture::kInterfaceMarker, negative, u, false},
+        {"x at the interface-boundary point", Measure::Interface, fixture::kContactMarker, negative, x, false},
+        {"-x over the active boundary subset", Measure::Interface, fixture::kWettedWallMarker, negative, x, true},
+    };
+    std::vector<FormExpr> forms;
+    for (const auto& item : cases) {
+        const auto integral = fixture::integralOver(item.measure, item.marker, item.side, item.integrand);
+        forms.push_back(item.negated ? -integral : integral);
+    }
+    // Both traces at each interface point, and two forms of more than one integral.
+    forms.push_back((u.minus() + Real{2.0} * u.plus()).dI(fixture::kInterfaceMarker));
+    forms.push_back(u.dx() + x.ds(fixture::kWallMarker));
+    forms.push_back(u.dI(fixture::kInterfaceMarker) - u.dI(fixture::kInterfaceMarker));
+
+    const auto values = cut.evaluate(forms);
+    ASSERT_EQ(values.size(), forms.size());
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        SCOPED_TRACE(cases[i].name);
+        const auto points = fixture::recordQuadraturePoints(cut.assembler, cut.cut_context.get(), cases[i].measure,
+                                                            cases[i].marker, cases[i].side, cases[i].integrand);
+        ASSERT_TRUE(cut.assembler.getLastResult().success) << cut.assembler.getLastResult().error_message;
+        ASSERT_FALSE(points.empty());
+        Real largest = -std::numeric_limits<Real>::infinity();
+        for (const auto& point : points) {
+            largest = std::max(largest, cases[i].negated ? -point.value : point.value);
+        }
+        // The points the evaluator integrates, and the largest signed value at them, bit for bit.
+        EXPECT_EQ(values[i].point_count, points.size());
+        ASSERT_TRUE(values[i].maximum.has_value());
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(*values[i].maximum), std::bit_cast<std::uint64_t>(largest))
+            << *values[i].maximum << " vs " << largest;
+    }
+    // Every cell's own rule integrates dx.
+    const auto rule = cut.space.element().quadrature();
+    ASSERT_NE(rule, nullptr);
+    EXPECT_EQ(values[0].point_count, static_cast<std::uint64_t>(kCellCount) * rule->num_points());
+    EXPECT_EQ(values[1].point_count, values[0].point_count);
+    // u = 1 + 2x + 3y is largest near (4, 1) and smallest near (0, 0).
+    EXPECT_GT(*values[0].maximum, Real{9.0});
+    EXPECT_LT(*values[0].maximum, Real{12.0});
+    EXPECT_GT(*values[1].maximum, Real{-4.0});
+    EXPECT_LT(*values[1].maximum, Real{-1.0});
+    // One interface-boundary point, at x = kInterfaceX.
+    EXPECT_EQ(values[6].point_count, 1u);
+    EXPECT_NEAR(*values[6].maximum, kInterfaceX, Real{1.0e-12});
+
+    // The traces at the interface points: one point each, the same points.
+    EXPECT_EQ(values[8].point_count, values[5].point_count);
+    ASSERT_TRUE(values[8].maximum.has_value());
+    EXPECT_NEAR(*values[8].maximum, Real{3.0} * *values[5].maximum, Real{1.0e-12});
+    // More than one integral: the points of each, and no largest value.
+    EXPECT_EQ(values[9].point_count, values[0].point_count + values[2].point_count);
+    EXPECT_FALSE(values[9].maximum.has_value());
+    EXPECT_EQ(values[10].point_count, 2u * values[5].point_count);
+    EXPECT_FALSE(values[10].maximum.has_value());
+}
+
+TEST(FunctionalFormEvaluator, TheLargestIntegrandIsNaNAfterANaNPointPlusZeroForZerosAndMinusInfinityWithoutPoints)
+{
+    PlanarCut cut;
+    const auto u = cut.u();
+    const auto x = coordinateX();
+    const auto y = coordinateY();
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    using fixture::Measure;
+    constexpr int kNoFaceMarker = 999;
+
+    // The point of the largest x + y, alone: halfway between the two largest values of x + y.
+    auto sums = fixture::recordQuadraturePoints(cut.assembler, nullptr, Measure::Cell, -1, negative, x + y);
+    ASSERT_GE(sums.size(), 2u);
+    std::sort(sums.begin(), sums.end(), [](const auto& a, const auto& b) { return a.value < b.value; });
+    ASSERT_LT(sums[sums.size() - 2].value, sums.back().value);
+    const Real threshold = Real{0.5} * (sums[sums.size() - 2].value + sums.back().value);
+    const auto at_one_point =
+        conditional(gt(x + y, threshold), FormExpr::constant(std::numeric_limits<Real>::quiet_NaN()), u);
+    // -0 left of x = 2 and +0 right of it; -0 everywhere.
+    const auto both_zeros = conditional(gt(x, Real{2.0}), FormExpr::constant(0.0), FormExpr::constant(-0.0));
+    const auto negative_zero = conditional(gt(x, Real{-1.0}), FormExpr::constant(-0.0), FormExpr::constant(0.0));
+
+    const auto nan_points = fixture::recordQuadraturePoints(cut.assembler, nullptr, Measure::Cell, -1, negative,
+                                                            at_one_point);
+    EXPECT_EQ(std::count_if(nan_points.begin(), nan_points.end(), [](const auto& p) { return std::isnan(p.value); }),
+              1);
+    const auto zero_points = fixture::recordQuadraturePoints(cut.assembler, nullptr, Measure::Cell, -1, negative,
+                                                             both_zeros);
+    EXPECT_TRUE(std::any_of(zero_points.begin(), zero_points.end(),
+                            [](const auto& p) { return p.value == Real{0.0} && std::signbit(p.value); }));
+    EXPECT_TRUE(std::any_of(zero_points.begin(), zero_points.end(),
+                            [](const auto& p) { return p.value == Real{0.0} && !std::signbit(p.value); }));
+
+    const std::vector<FormExpr> forms{
+        at_one_point.dx(),
+        -(at_one_point.dx()),
+        both_zeros.dx(),
+        negative_zero.dx(),
+        -(both_zeros.dx()),
+        one().ds(kNoFaceMarker),
+        -(one().ds(kNoFaceMarker)),
+        at_one_point.dx() + u.dx(),
+    };
+    const auto values = cut.evaluate(forms);
+    ASSERT_EQ(values.size(), forms.size());
+    const auto cell_points = static_cast<std::uint64_t>(nan_points.size());
+    for (std::size_t i : {0u, 1u}) {
+        SCOPED_TRACE(i);
+        ASSERT_TRUE(values[i].maximum.has_value());
+        EXPECT_TRUE(std::isnan(*values[i].maximum));
+        EXPECT_TRUE(std::isnan(values[i].value));
+        EXPECT_EQ(values[i].point_count, cell_points);
+    }
+    for (std::size_t i : {2u, 3u, 4u}) {
+        SCOPED_TRACE(i);
+        ASSERT_TRUE(values[i].maximum.has_value());
+        EXPECT_EQ(*values[i].maximum, Real{0.0});
+        EXPECT_FALSE(std::signbit(*values[i].maximum));
+        EXPECT_EQ(values[i].value, Real{0.0});
+        EXPECT_FALSE(std::signbit(values[i].value));
+        EXPECT_EQ(values[i].point_count, cell_points);
+    }
+    for (std::size_t i : {5u, 6u}) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(values[i].point_count, 0u);
+        ASSERT_TRUE(values[i].maximum.has_value());
+        EXPECT_EQ(*values[i].maximum, -std::numeric_limits<Real>::infinity());
+        EXPECT_EQ(values[i].value, Real{0.0});
+        EXPECT_EQ(values[i].absolute_mass, Real{0.0});
+    }
+    EXPECT_FALSE(values[7].maximum.has_value());
+    EXPECT_TRUE(std::isnan(values[7].value));
+    EXPECT_EQ(values[7].point_count, 2u * cell_points);
+}
+
+TEST(FunctionalFormEvaluator, ThreadedCellEvaluationPreservesTheExactValueMassPointCountAndMaximum)
 {
     constexpr GlobalIndex cells = 256;
     fixture::QuadStripMeshAccess mesh(0, 1, cells, static_cast<Real>(cells));
@@ -292,7 +448,8 @@ TEST(FunctionalFormEvaluator, ThreadedCellEvaluationPreservesTheExactValueAndAbs
     const auto u = fixture::nodalValues(mesh, [](Real x, Real) { return 2.0 * x - cells; });
     svmp::FE::assembly::FunctionalAssembler assembler;
     fixture::configureQuadStripAssembler(assembler, mesh, dofs, space, u);
-    const std::vector<FormExpr> integrals{one().dx(), FormExpr::discreteField(fixture::kField, space, "u").dx()};
+    const auto u_field = FormExpr::discreteField(fixture::kField, space, "u");
+    const std::vector<FormExpr> integrals{one().dx(), u_field.dx(), -(u_field.dx())};
     const auto evaluate = [&](int workers) {
         auto options = assembler.getOptions();
         options.num_threads = workers;
@@ -301,16 +458,26 @@ TEST(FunctionalFormEvaluator, ThreadedCellEvaluationPreservesTheExactValueAndAbs
         return systems::evaluateFunctionalForms(assembler, integrals, nullptr, systems::CollectiveCommunicator{});
     };
     const auto serial = evaluate(1);
-    ASSERT_EQ(serial.size(), 2u);
+    ASSERT_EQ(serial.size(), 3u);
     EXPECT_NEAR(serial[0].value, cells, 1e-11);
     EXPECT_NEAR(serial[1].value, 0.0, 1e-10);
     EXPECT_NEAR(serial[1].absolute_mass, cells * cells / 2.0, 1e-9);
+    // u = 2x - cells: largest near x = cells, smallest near x = 0.
+    EXPECT_GT(*serial[1].maximum, static_cast<Real>(cells - 1));
+    EXPECT_LT(*serial[1].maximum, static_cast<Real>(cells));
+    EXPECT_GT(*serial[2].maximum, static_cast<Real>(cells - 1));
+    EXPECT_LT(*serial[2].maximum, static_cast<Real>(cells));
+    EXPECT_EQ(serial[0].point_count, static_cast<std::uint64_t>(cells) * space.element().quadrature()->num_points());
     for (int workers : {2, 4, 4}) {
         const auto parallel = evaluate(workers);
         ASSERT_EQ(parallel.size(), serial.size());
         for (std::size_t i = 0; i < serial.size(); ++i) {
             EXPECT_EQ(parallel[i].value, serial[i].value);
             EXPECT_EQ(parallel[i].absolute_mass, serial[i].absolute_mass);
+            EXPECT_EQ(parallel[i].point_count, serial[i].point_count);
+            ASSERT_TRUE(parallel[i].maximum.has_value());
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(*parallel[i].maximum),
+                      std::bit_cast<std::uint64_t>(*serial[i].maximum));
         }
     }
 }
@@ -522,7 +689,27 @@ TEST(FunctionalFormEvaluator, EvaluatesAtTheClockOfAnIssuedLevelOnSimplexAndQuad
             EXPECT_EQ(std::bit_cast<std::uint64_t>(values[i].value), std::bit_cast<std::uint64_t>(direct[i].value));
             EXPECT_EQ(std::bit_cast<std::uint64_t>(values[i].absolute_mass),
                       std::bit_cast<std::uint64_t>(direct[i].absolute_mass));
+            EXPECT_EQ(values[i].point_count, direct[i].point_count);
+            // Each declared functional on one boundary is one integral.
+            ASSERT_TRUE(values[i].maximum.has_value());
+            ASSERT_TRUE(direct[i].maximum.has_value());
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(*values[i].maximum),
+                      std::bit_cast<std::uint64_t>(*direct[i].maximum));
         }
+        // The points and the largest values on the snapshot: the interface-
+        // boundary intersection is one point, where the clock is the state
+        // time; the step and the measure of the active boundary subset take
+        // the same points.
+        EXPECT_EQ(values[1].point_count, 1u);
+        EXPECT_EQ(values[0].point_count, 1u);
+        EXPECT_EQ(values[2].point_count, 1u);
+        EXPECT_EQ(*values[0].maximum, level.state_time);
+        EXPECT_EQ(*values[1].maximum, Real{1.0});
+        EXPECT_NEAR(*values[2].maximum, expected_point_u, Real{1.0e-12});
+        EXPECT_GT(values[4].point_count, 0u);
+        EXPECT_EQ(values[3].point_count, values[4].point_count);
+        EXPECT_EQ(*values[3].maximum, step_length);
+        EXPECT_EQ(*values[4].maximum, Real{1.0});
         // The clock is the state time and the step (powers of two scale the
         // exact sums exactly).
         EXPECT_EQ(values[0].value, level.state_time * values[1].value);
