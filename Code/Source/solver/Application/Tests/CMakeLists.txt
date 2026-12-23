@@ -89,6 +89,18 @@ if(Python3_Interpreter_FOUND AND Python3_VERSION VERSION_GREATER_EQUAL 3.7)
   set_tests_properties(Application_RunOutputComparison PROPERTIES TIMEOUT 120)
 endif()
 
+# Self-test of the benchmark-set mode of the open-vessel probe runner
+# (tests/cases/fluid/open_vessel_free_surface/unfitted_level_set/run_validation_matrix.py,
+# set file tests/cases/fluid/free_surface_benchmarks/benchmark_sets.json) on stub
+# generators and canned results (standard library only).
+set(_benchmark_set_selftest "${CMAKE_SOURCE_DIR}/../tests/test_benchmark_set_runner.py")
+if(Python3_Interpreter_FOUND AND Python3_VERSION VERSION_GREATER_EQUAL 3.7 AND
+   EXISTS "${_benchmark_set_selftest}")
+  add_test(NAME Application_BenchmarkSetRunner
+    COMMAND ${Python3_EXECUTABLE} -B ${_benchmark_set_selftest})
+  set_tests_properties(Application_BenchmarkSetRunner PROPERTIES TIMEOUT 120)
+endif()
+
 if(FE_ENABLE_MPI AND MPIEXEC_EXECUTABLE)
   add_executable(test_application_mpi
     Unit/test_ApplicationDriverLevelSetWorkflowsMPI.cpp

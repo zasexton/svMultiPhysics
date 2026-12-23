@@ -5936,6 +5936,1057 @@ def run_probe(
     return summary
 
 
+# ---------------------------------------------------------------------------
+# Benchmark sets.
+#
+# A set file (for example
+# tests/cases/fluid/free_surface_benchmarks/benchmark_sets.json) names cases,
+# the studies that read them and the sets that group the studies.  The probe
+# runner renders every case with the repository's own generators and runners,
+# runs the cases slot-packed through one MPI launcher, applies each study's
+# verifier and writes one report with the values later gates compare with.
+#
+#   --benchmark-sets FILE --set NAME --benchmark-action list
+#   ... --benchmark-action render --set-output DIR [--max-steps N]
+#   ... --benchmark-action run --set-output DIR --bin-dir DIR --slots N
+#   ... --benchmark-action verify --set-output DIR
+#   ... --benchmark-action report --set-output DIR [--baseline FILE]
+#   ... --benchmark-action prune --set-output DIR
+#
+# Cases are rendered and run from --source-root (default: this checkout), so
+# the decks, the copied cases and the qualification runners are those of the
+# commit the binaries were built from.  Verifiers always come from this
+# checkout.  Case kinds:
+#   solver  a deck from a benchmark generator ("generator", "args"), a copied
+#           case directory ("copy", optional "copy_only" and "generate", which
+#           runs the copy's own generate_case.py in place) or a frozen WP-10
+#           runner's case ("wp10": [runner, case id]); deck edits ("edits",
+#           each a [pattern, replacement] that must match once, or the name of
+#           an entry of the file's "edits" table) and a step cap ("steps").
+#           Run as <launcher> <preflags> -n <ranks> svmultiphysics solver.xml;
+#           rank 0's output is kept as solver_run.log.gz, the file the
+#           benchmark verifiers read.
+#   fs16    run_test05_velocity_growth_smoke.py with the arguments of the
+#           FS-16 matrix spec "spec" at mesh "mesh" (default 16), followed by
+#           "extra_args", or with "args" given directly.
+#   script  a repository command ("command", a list with the placeholders
+#           {python} {solver} {bin_dir} {launcher} {case_dir} {source_root}
+#           {out} {ranks}); "clean_slurm_env" drops the SLURM_*, PMI_* and PMIX_*
+#           variables for a command that starts an MPI-linked binary bare.
+#   wp10    a frozen WP-10 runner ("runner") over its whole matrix.
+#   gtest   a test binary ("binary") with a test filter from the source root;
+#           "gtest_group" writes groups/<id>/gtest.json for the evidence
+#           evaluator.
+# Study kinds (each writes verify/<study>.json with one row per judged value):
+#   commands        a benchmark verifier ("benchmark_verifier") over the
+#                   study's cases, or a list of command templates; "metrics"
+#                   names the per-run values to keep and their frozen limits
+#   probe_verifier  each copied case's own verify_expected_results.py
+#   fs16_refinement FS-16 records judged by the matrix's own refinement
+#                   functions, read group by group
+#   pair            two runs of one problem that must agree metric by metric
+#   summary_json    a runner's own summary file (and its matrix entries)
+#   gtest_evidence  frozen quantitative evidence of named tests, read by the
+#                   shared evaluator of the WP-2 runner
+#   energy_decay    the energy history of each run's outputs and its decay rate
+#   returncode      a check whose run is the verdict
+# A limit that a tolerance file applies only at another level is given as a
+# drift band ("band_limit") instead; report applies the owner's drift rule
+# (drift_verdict) to every gate value against a gate_baseline.json.
+# ---------------------------------------------------------------------------
+
+BENCHMARK_SET_FORMAT = "benchmark-sets/1"
+FLUID_SUBDIR = Path("tests/cases/fluid")
+BENCHMARK_SUBDIR = FLUID_SUBDIR / "free_surface_benchmarks"
+OPEN_VESSEL_SUBDIR = FLUID_SUBDIR / "open_vessel_free_surface"
+SET_CASE_KINDS = ("solver", "fs16", "script", "wp10", "gtest")
+SET_STUDY_KINDS = (
+    "commands",
+    "probe_verifier",
+    "fs16_refinement",
+    "pair",
+    "summary_json",
+    "gtest_evidence",
+    "energy_decay",
+    "returncode",
+)
+SLURM_ENVIRONMENT_PREFIXES = ("SLURM_", "PMI_", "PMIX_")
+STEP_COUNT_RE = re.compile(r"<Number_of_time_steps>\s*(\d+)\s*</Number_of_time_steps>")
+SET_LOG_GZIP_BYTES = 1 << 20
+DRIFT_RELATIVE_BAND = 0.10
+DRIFT_LIMIT_BAND = 0.01
+
+
+@dataclass(frozen=True)
+class SetContext:
+    """What every benchmark-set action needs besides the output directory."""
+
+    data: dict[str, Any]
+    source_root: Path
+    own_root: Path
+    python: str
+    launcher: str
+    launcher_preflags: tuple[str, ...]
+    reference_dir: Path | None = None
+
+
+def load_module_from_path(name: str, path: Path):
+    """Load a repository script as a module, once per name."""
+    import importlib.util
+
+    module = sys.modules.get(name)
+    if module is not None and Path(getattr(module, "__file__", "")) == path:
+        return module
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_benchmark_sets(path: Path) -> dict[str, Any]:
+    """Read a set file and check that every reference in it resolves."""
+    data = json.loads(path.read_text())
+    if data.get("format") != BENCHMARK_SET_FORMAT:
+        raise ValueError(f"{path}: format must be {BENCHMARK_SET_FORMAT!r}")
+    cases = data.get("cases")
+    studies = data.get("studies")
+    sets = data.get("sets")
+    if not isinstance(cases, dict) or not isinstance(studies, dict) or not isinstance(sets, dict):
+        raise ValueError(f"{path}: cases, studies and sets must be objects")
+    edits = data.get("edits", {})
+    for case_id, case in cases.items():
+        if case.get("kind") not in SET_CASE_KINDS:
+            raise ValueError(f"case {case_id}: unknown kind {case.get('kind')!r}")
+        for edit in case.get("edits", []):
+            if isinstance(edit, str) and edit not in edits:
+                raise ValueError(f"case {case_id}: unknown edit {edit!r}")
+    for study_id, study in studies.items():
+        if study.get("kind") not in SET_STUDY_KINDS:
+            raise ValueError(f"study {study_id}: unknown kind {study.get('kind')!r}")
+        unknown = [case_id for case_id in study.get("cases", []) if case_id not in cases]
+        if unknown:
+            raise ValueError(f"study {study_id}: unknown cases {unknown}")
+    for set_name, members in sets.items():
+        unknown = [study_id for study_id in members if study_id not in studies]
+        if unknown:
+            raise ValueError(f"set {set_name}: unknown studies {unknown}")
+    return data
+
+
+def selected_set_studies(data: dict[str, Any], set_name: str | None,
+                         study_ids: list[str] | None) -> list[str]:
+    if study_ids:
+        unknown = [study_id for study_id in study_ids if study_id not in data["studies"]]
+        if unknown:
+            raise SystemExit("unknown studies: " + " ".join(unknown))
+        return list(study_ids)
+    if set_name is None:
+        raise SystemExit("--set or --studies is required")
+    if set_name not in data["sets"]:
+        raise SystemExit(f"unknown set {set_name!r}; sets: {', '.join(sorted(data['sets']))}")
+    return list(data["sets"][set_name])
+
+
+def selected_set_cases(data: dict[str, Any], study_ids: list[str],
+                       case_ids: list[str] | None = None) -> list[str]:
+    """The cases the studies read, in first-use order (or the named cases)."""
+    if case_ids:
+        unknown = [case_id for case_id in case_ids if case_id not in data["cases"]]
+        if unknown:
+            raise SystemExit("unknown cases: " + " ".join(unknown))
+        return list(case_ids)
+    ordered: list[str] = []
+    for study_id in study_ids:
+        for case_id in data["studies"][study_id].get("cases", []):
+            if case_id not in ordered:
+                ordered.append(case_id)
+    return ordered
+
+
+def resolve_set_edits(data: dict[str, Any], edits: list[Any]) -> list[tuple[str, str]]:
+    resolved: list[tuple[str, str]] = []
+    for edit in edits:
+        if isinstance(edit, str):
+            resolved.extend(resolve_set_edits(data, data["edits"][edit]))
+        else:
+            pattern, replacement = edit
+            resolved.append((str(pattern), str(replacement)))
+    return resolved
+
+
+def apply_deck_edits(text: str, edits: list[tuple[str, str]], where: str) -> str:
+    """Apply regular-expression deck edits; each must match exactly once."""
+    for pattern, replacement in edits:
+        text, count = re.subn(pattern, replacement, text)
+        if count != 1:
+            raise RuntimeError(f"{where}: deck edit {pattern!r} matched {count} times")
+    return text
+
+
+def set_deck_step_count(text: str, steps: int) -> str:
+    text, count = STEP_COUNT_RE.subn(f"<Number_of_time_steps>{steps}</Number_of_time_steps>", text)
+    if count != 1:
+        raise RuntimeError("the deck has no single Number_of_time_steps")
+    return text
+
+
+def fs16_matrix_spec(source_root: Path, spec_name: str, mesh: int) -> tuple[list[str], str]:
+    """The arguments and matrix kind of one FS-16 spec at one mesh."""
+    module = load_module_from_path(
+        "fs16_physical_matrix", source_root / OPEN_VESSEL_SUBDIR / "run_fs16_physical_matrix.py")
+    for item in module.matrix_specs([mesh], quick=False):
+        if item["name"] == spec_name:
+            return [str(value) for value in item["args"]], str(item["kind"])
+    raise RuntimeError(f"no FS-16 spec {spec_name} at mesh {mesh}")
+
+
+def run_checked(command: list[str], *, cwd: Path, where: str) -> str:
+    completed = subprocess.run(command, cwd=cwd, text=True, capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(f"{where}: {' '.join(command)} failed ({completed.returncode})\n"
+                           f"{completed.stdout[-4000:]}\n{completed.stderr[-4000:]}")
+    return completed.stdout
+
+
+def render_set_case(ctx: SetContext, out: Path, case_id: str, max_steps: int | None = None) -> dict[str, Any]:
+    """Render one case into out/<case id>/ and write its run.json."""
+    case = copy.deepcopy(ctx.data["cases"][case_id])
+    case_dir = out.resolve() / case_id
+    if case_dir.exists():
+        shutil.rmtree(case_dir)
+    kind = case["kind"]
+    case.setdefault("ranks", 1)
+    if kind == "solver":
+        steps = max_steps or case.get("steps")
+        if "generator" in case:
+            case_dir.mkdir(parents=True)
+            generator = ctx.source_root / BENCHMARK_SUBDIR / case["generator"] / "generate_case.py"
+            command = [ctx.python, str(generator), *map(str, case.get("args", [])),
+                       "--output-dir", str(case_dir)]
+            if steps:
+                command += ["--max-steps", str(steps)]
+            stdout = run_checked(command, cwd=case_dir, where=case_id)
+            (case_dir / "generator.txt").write_text(" ".join(command[1:]) + "\n" + stdout)
+        elif "wp10" in case:
+            case_dir.mkdir(parents=True)
+            runner_name, wp10_case_id = case["wp10"]
+            module = load_module_from_path("wp10_runner", ctx.source_root / FLUID_SUBDIR / runner_name)
+            matrix = module.load_matrix()
+            (entry,) = [item for item in matrix["cases"] if item["case_id"] == wp10_case_id]
+            (case_dir / "mesh.vtu").write_text(module.render_mesh(matrix, entry))
+            (case_dir / "solver.xml").write_text(module.render_solver(matrix, entry))
+        else:
+            source = ctx.source_root / FLUID_SUBDIR / case["copy"]
+            if "copy_only" in case:
+                case_dir.mkdir(parents=True)
+                for name in case["copy_only"]:
+                    entry = source / name
+                    if entry.is_dir():
+                        shutil.copytree(entry, case_dir / name)
+                    else:
+                        shutil.copy2(entry, case_dir / name)
+            else:
+                copy_case(source, case_dir)
+            if "generate" in case:
+                stdout = run_checked([ctx.python, "generate_case.py", *map(str, case["generate"])],
+                                     cwd=case_dir, where=case_id)
+                (case_dir / "generator.txt").write_text(
+                    "generate_case.py " + " ".join(map(str, case["generate"])) + "\n" + stdout)
+        xml = case_dir / "solver.xml"
+        text = xml.read_text()
+        if "generator" not in case and steps:
+            match = STEP_COUNT_RE.search(text)
+            if match is None:
+                raise RuntimeError(f"{case_id}: the deck has no Number_of_time_steps")
+            if steps < int(match.group(1)):
+                text = set_deck_step_count(text, steps)
+        text = apply_deck_edits(text, resolve_set_edits(ctx.data, case.get("edits", [])), case_id)
+        xml.write_text(text)
+        match = STEP_COUNT_RE.search(text)
+        case["steps"] = int(match.group(1)) if match else None
+    elif kind == "fs16":
+        case_dir.mkdir(parents=True)
+        if "spec" in case:
+            args, matrix_kind = fs16_matrix_spec(ctx.source_root, case["spec"], int(case.get("mesh", 16)))
+            case["args"] = args + [str(value) for value in case.get("extra_args", [])]
+            case["matrix_kind"] = matrix_kind
+        else:
+            case["args"] = [str(value) for value in case["args"]]
+    elif kind in ("script", "wp10", "gtest"):
+        case_dir.mkdir(parents=True)
+    case["id"] = case_id
+    (case_dir / "run.json").write_text(json.dumps(case, indent=1, sort_keys=True) + "\n")
+    return case
+
+
+def set_case_slots(case: dict[str, Any], slots: int) -> int:
+    return max(1, min(slots, int(case.get("slots", case.get("ranks", 1)))))
+
+
+def without_slurm_environment(env: dict[str, str]) -> dict[str, str]:
+    return {key: value for key, value in env.items()
+            if not key.startswith(SLURM_ENVIRONMENT_PREFIXES)}
+
+
+def gzip_file(path: Path, target: Path | None = None) -> Path:
+    import gzip
+
+    target = target or path.with_name(path.name + ".gz")
+    with path.open("rb") as source, gzip.GzipFile(str(target), "wb", mtime=0) as sink:
+        shutil.copyfileobj(source, sink)
+    return target
+
+
+def set_case_command(ctx: SetContext, case: dict[str, Any], case_dir: Path,
+                     bin_dir: Path) -> tuple[list[str], Path, dict[str, str]]:
+    """The command, working directory and environment overrides of one case."""
+    kind = case["kind"]
+    solver = bin_dir / "svmultiphysics"
+    ranks = str(case.get("ranks", 1))
+    launch = [ctx.launcher, *ctx.launcher_preflags, *map(str, case.get("mpi_preflags", [])), "-n", ranks]
+    extra_env: dict[str, str] = {}
+    if kind == "solver":
+        return [*launch, str(solver), "solver.xml"], case_dir, extra_env
+    if kind == "fs16":
+        tmp = case_dir / "tmp"
+        tmp.mkdir(exist_ok=True)
+        extra_env["TMPDIR"] = str(tmp)
+        command = [ctx.python, str(ctx.source_root / OPEN_VESSEL_SUBDIR / "run_test05_velocity_growth_smoke.py"),
+                   "--solver", str(solver), "--qualification-log", str(case_dir / "fs16.json"),
+                   "--preserve-run-dir", *case["args"], "--mpi-ranks", "1", "--mpiexec", ctx.launcher]
+        return command, ctx.source_root, extra_env
+    if kind == "wp10":
+        command = [ctx.python, str(ctx.source_root / FLUID_SUBDIR / case["runner"]), "--solver", str(solver),
+                   "--launcher", ctx.launcher, "--output-dir", str(case_dir / "runner")]
+        return command, ctx.source_root, extra_env
+    if kind == "gtest":
+        tmp = case_dir / "tmp"
+        tmp.mkdir(exist_ok=True)
+        extra_env["TMPDIR"] = str(tmp)
+        command = [*launch, str(bin_dir / case["binary"]), "--gtest_filter=" + case["filter"],
+                   "--gtest_color=no"]
+        if case.get("gtest_group"):
+            group_dir = case_dir / "groups" / case["gtest_group"]
+            group_dir.mkdir(parents=True, exist_ok=True)
+            command.append("--gtest_output=json:" + str(group_dir / "gtest.json"))
+        return command, ctx.source_root, extra_env
+    values = {
+        "python": ctx.python,
+        "solver": str(solver),
+        "bin_dir": str(bin_dir),
+        "launcher": ctx.launcher,
+        "case_dir": str(case_dir),
+        "source_root": str(ctx.source_root),
+        "out": str(case_dir.parent),
+        "ranks": ranks,
+    }
+    command = [str(item).format(**values) for item in case["command"]]
+    cwd = case_dir if case.get("cwd") == "case_dir" else ctx.source_root
+    return command, cwd, extra_env
+
+
+def run_set_case(ctx: SetContext, out: Path, case_id: str, bin_dir: Path, timeout: float,
+                 env_base: dict[str, str]) -> dict[str, Any]:
+    case_dir = out / case_id
+    case = json.loads((case_dir / "run.json").read_text())
+    command, cwd, extra_env = set_case_command(ctx, case, case_dir, bin_dir)
+    env = dict(env_base)
+    env.update(extra_env)
+    env.update({key: str(value) for key, value in case.get("env", {}).items()})
+    if case.get("clean_slurm_env"):
+        env = without_slurm_environment(env)
+    (case_dir / "command.txt").write_text(shlex.join(command) + "\n")
+    start = time.time()
+    with (case_dir / "launch.out").open("w") as stdout, (case_dir / "launch.err").open("w") as stderr:
+        try:
+            returncode: int | str = subprocess.run(
+                command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                timeout=float(case.get("timeout", timeout))).returncode
+        except subprocess.TimeoutExpired:
+            returncode = "timeout"
+    seconds = time.time() - start
+    if case["kind"] == "solver":
+        rank0 = case_dir / "rank_output" / "1" / "rank.0" / "stdout"
+        gzip_file(rank0 if rank0.is_file() else case_dir / "launch.out", case_dir / "solver_run.log.gz")
+    if case["kind"] == "fs16":
+        runs = sorted((case_dir / "tmp").glob("dam_break_*/*"))
+        if len(runs) == 1:
+            runs[0].rename(case_dir / "run")
+            shutil.rmtree(case_dir / "tmp", ignore_errors=True)
+    if case["kind"] == "gtest":
+        shutil.rmtree(case_dir / "tmp", ignore_errors=True)
+    return {"id": case_id, "kind": case["kind"], "ranks": case.get("ranks", 1), "steps": case.get("steps"),
+            "rc": returncode, "seconds": round(seconds, 1), "host": platform_node()}
+
+
+def platform_node() -> str:
+    import platform
+
+    return platform.node()
+
+
+def run_set_cases(ctx: SetContext, out: Path, case_ids: list[str], bin_dir: Path, slots: int,
+                  timeout: float) -> int:
+    """Run the rendered cases, longest first, each on its share of the slots."""
+    import concurrent.futures
+    import threading
+
+    env = dict(os.environ)
+    env.setdefault("SVMP_JIT_CACHE_DIR", str(out / "jitcache"))
+    env["OMP_NUM_THREADS"] = env.get("OMP_NUM_THREADS", "1")
+    cases = {case_id: json.loads((out / case_id / "run.json").read_text()) for case_id in case_ids}
+    order = sorted(case_ids, key=lambda case_id: -float(cases[case_id].get("est", 30)))
+    condition = threading.Condition()
+    free = [slots]
+    # Test binaries and runners that write relative paths share the source
+    # root, so those run one at a time.
+    source_root_lock = threading.Lock()
+
+    def job(case_id: str) -> dict[str, Any]:
+        need = set_case_slots(cases[case_id], slots)
+        with condition:
+            condition.wait_for(lambda: free[0] >= need)
+            free[0] -= need
+        try:
+            if cases[case_id]["kind"] == "gtest" or cases[case_id].get("serialize"):
+                with source_root_lock:
+                    result = run_set_case(ctx, out, case_id, bin_dir, timeout, env)
+            else:
+                result = run_set_case(ctx, out, case_id, bin_dir, timeout, env)
+        finally:
+            with condition:
+                free[0] += need
+                condition.notify_all()
+        # Recorded as each case ends, so a job stopped at its time limit keeps the cases it finished.
+        merge_set_runs(out, [result])
+        print(json.dumps(result), flush=True)
+        return result
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, slots)) as pool:
+        results = list(pool.map(job, order))
+    return 0 if all(item["rc"] == 0 for item in results) else 1
+
+
+def merge_set_runs(out: Path, results: list[dict[str, Any]]) -> None:
+    """Add run records to out/runs.json; several jobs may run disjoint cases of one set."""
+    import fcntl
+
+    runs_path = out / "runs.json"
+    # flock serializes the threads of one run and the jobs sharing the directory alike.
+    with (out / ".runs.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        merged = {item["id"]: item for item in (json.loads(runs_path.read_text()) if runs_path.exists() else [])}
+        merged.update({item["id"]: item for item in results})
+        temporary = runs_path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(list(merged.values()), indent=1) + "\n")
+        temporary.replace(runs_path)
+
+
+def prune_set_output(out: Path) -> None:
+    """gzip logs above 1 MiB (every reader takes .gz) and drop the JIT cache."""
+    for path in out.rglob("*"):
+        if (path.is_file() and path.suffix != ".gz" and path.stat().st_size > SET_LOG_GZIP_BYTES and
+                (path.name in ("stdout", "stderr", "launch.out", "launch.err", "solver_run.log")
+                 or path.suffix == ".log")):
+            gzip_file(path)
+            path.unlink()
+    shutil.rmtree(out / "jitcache", ignore_errors=True)
+
+
+def study_case_dirs(out: Path, study: dict[str, Any]) -> list[Path]:
+    subdir = study.get("case_subdir")
+    return [out / case_id / subdir if subdir else out / case_id for case_id in study.get("cases", [])]
+
+
+def numeric_value(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def dotted_value(document: Any, path: str) -> Any:
+    for key in path.split("."):
+        if isinstance(document, dict):
+            document = document.get(key)
+        elif isinstance(document, list) and key.lstrip("-").isdigit():
+            index = int(key)
+            document = document[index] if -len(document) <= index < len(document) else None
+        else:
+            return None
+    return document
+
+
+def relation_holds(value: float, limit: float, relation: str) -> bool:
+    if relation == "le":
+        return value <= limit
+    if relation == "ge":
+        return value >= limit
+    if relation == "abs_le":
+        return abs(value) <= limit
+    raise ValueError(f"unknown relation {relation!r}")
+
+
+def metric_row(case_id: str | None, name: str, value: Any, spec: dict[str, Any] | None = None,
+               **extra: Any) -> dict[str, Any]:
+    """One measured value with the frozen limit it is judged against, if any."""
+    spec = spec or {}
+    number = float(value) if isinstance(value, bool) else numeric_value(value)
+    limit = numeric_value(spec.get("limit"))
+    relation = spec.get("relation", "abs_le")
+    passed = None
+    if limit is not None:
+        passed = number is not None and relation_holds(number, limit, relation)
+    row = {"case": case_id, "metric": name, "value": number, "limit": limit, "relation": relation,
+           "band_limit": numeric_value(spec.get("band_limit", spec.get("limit"))), "passed": passed}
+    row.update(extra)
+    return row
+
+
+def per_run_records(document: Any, found: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+    """Every object of a benchmark verifier's JSON that names its run directory."""
+    found = {} if found is None else found
+    if isinstance(document, dict):
+        if isinstance(document.get("run"), str):
+            found.setdefault(Path(document["run"]).name, document)
+        for value in document.values():
+            per_run_records(value, found)
+    elif isinstance(document, list):
+        for value in document:
+            per_run_records(value, found)
+    return found
+
+
+def verifier_criteria(document: Any, found: list[dict[str, Any]] | None = None, path: str = "") -> list[dict[str, Any]]:
+    """The criterion verdicts (objects with an id and a boolean passed) of a verifier's JSON."""
+    found = [] if found is None else found
+    if isinstance(document, dict):
+        if isinstance(document.get("id"), str) and isinstance(document.get("passed"), bool):
+            found.append({"where": path, "id": document["id"], "passed": document["passed"],
+                          "evaluated": document.get("evaluated", True)})
+        for key, value in document.items():
+            verifier_criteria(value, found, f"{path}.{key}" if path else key)
+    elif isinstance(document, list):
+        for index, value in enumerate(document):
+            verifier_criteria(value, found, f"{path}[{index}]")
+    return found
+
+
+def run_study_commands(ctx: SetContext, out: Path, study_id: str, study: dict[str, Any],
+                       verify_dir: Path) -> dict[str, Any]:
+    case_dirs = study_case_dirs(out, study)
+    json_path = verify_dir / f"{study_id}.out.json"
+    if "benchmark_verifier" in study:
+        verifier = ctx.own_root / BENCHMARK_SUBDIR / study["benchmark_verifier"] / "verify.py"
+        templates = [["{python}", str(verifier), "{cases}", *study.get("args", []), "--json", "{json}"]]
+    else:
+        templates = study["commands"]
+    values = {
+        "python": ctx.python,
+        "own_root": str(ctx.own_root),
+        "source_root": str(ctx.source_root),
+        "out": str(out),
+        "verify_dir": str(verify_dir),
+        "study": study_id,
+        "json": str(json_path),
+        "reference_dir": str(ctx.reference_dir) if ctx.reference_dir else "",
+        "case_dir": {case_id: str(out / case_id) for case_id in study.get("cases", [])},
+    }
+    commands, returncodes = [], []
+    with (verify_dir / f"{study_id}.txt").open("w") as log:
+        for template in templates:
+            command: list[str] = []
+            for item in template:
+                if item == "{cases}":
+                    command.extend(str(path) for path in case_dirs)
+                else:
+                    command.append(str(item).format(**values))
+            commands.append(command)
+            log.write("$ " + shlex.join(command) + "\n")
+            log.flush()
+            completed = subprocess.run(command, cwd=out, stdout=log, stderr=subprocess.STDOUT, check=False)
+            returncodes.append(completed.returncode)
+            if completed.returncode != 0:
+                break
+    document = json.loads(json_path.read_text()) if json_path.is_file() else None
+    rows: list[dict[str, Any]] = []
+    records = per_run_records(document) if document is not None else {}
+    for case_id in study.get("cases", []):
+        record = records.get(case_id, {})
+        for name, spec in study.get("metrics", {}).items():
+            rows.append(metric_row(case_id, name, record.get(name), spec))
+    for name, spec in study.get("document_metrics", {}).items():
+        rows.append(metric_row(None, name, dotted_value(document, spec["path"]), spec))
+    return {
+        "commands": commands,
+        "returncodes": returncodes,
+        "json": str(json_path) if document is not None else None,
+        "verifier_passed": len(returncodes) == len(templates) and returncodes[-1] == 0,
+        "criteria": verifier_criteria(document) if document is not None else [],
+        "rows": rows,
+    }
+
+
+def run_study_probe_verifier(out: Path, study: dict[str, Any]) -> dict[str, Any]:
+    """The copied case's own verify_expected_results.py on its latest (or named) result."""
+    rows, verifiers = [], []
+    for case_id, case_dir in zip(study.get("cases", []), study_case_dirs(out, study)):
+        result_name = resolve_probe_result_name(case_dir, study.get("result", LATEST_RESULT_NAME))
+        if result_name is None:
+            verifiers.append({"case": case_id, "pass": False, "error": "no result file"})
+            for name, spec in study.get("metrics", {}).items():
+                rows.append(metric_row(case_id, name, None, spec))
+            continue
+        verifier, _ = run_verifier(case_dir, result_name)
+        verifier["case"] = case_id
+        verifiers.append(verifier)
+        metrics = verifier.get("metrics") or {}
+        for name, spec in study.get("metrics", {}).items():
+            rows.append(metric_row(case_id, name, metrics.get(name), spec))
+    return {"verifiers": verifiers, "verifier_passed": all(item.get("pass") for item in verifiers),
+            "rows": rows}
+
+
+def fs16_records(ctx: SetContext, out: Path, case_ids: list[str]) -> list[dict[str, Any]]:
+    """FS-16 result records of separately run cases, built by the matrix's own record function."""
+    module = load_module_from_path(
+        "fs16_physical_matrix_verify", ctx.own_root / OPEN_VESSEL_SUBDIR / "run_fs16_physical_matrix.py")
+    records = []
+    for case_id in case_ids:
+        case_dir = out / case_id
+        run = json.loads((case_dir / "run.json").read_text())
+        runs = json.loads((out / "runs.json").read_text()) if (out / "runs.json").is_file() else []
+        returncode = next((item["rc"] for item in runs if item["id"] == case_id), None)
+        records.append(module.result_record(
+            name=run.get("spec", case_id),
+            kind=run.get("matrix_kind", run.get("spec_kind", "unknown")),
+            command=(case_dir / "command.txt").read_text().split() if (case_dir / "command.txt").is_file() else [],
+            returncode=returncode if isinstance(returncode, int) else -1,
+            qualification_log=case_dir / "fs16.json",
+            stdout_log=case_dir / "launch.out",
+        ))
+    return records
+
+
+def fs16_group_verdicts(acceptance: dict[str, Any], groups: list[str]) -> dict[str, Any]:
+    """The frozen rate rule read group by group from refinement_acceptance's own messages."""
+    verdicts = {}
+    for group in groups:
+        errors = [error for error in acceptance.get("errors", [])
+                  if error.startswith(f"{group}/") or error == f"missing refinement group {group}"]
+        rates = [rate for rate in acceptance.get("accepted_rates", [])
+                 if str(rate.get("metric", "")).startswith(f"{group}/")]
+        verdicts[group] = {"passed": not errors, "errors": errors, "accepted_rates": rates}
+    return verdicts
+
+
+def run_study_fs16(ctx: SetContext, out: Path, study: dict[str, Any]) -> dict[str, Any]:
+    module = load_module_from_path(
+        "fs16_physical_matrix_verify", ctx.own_root / OPEN_VESSEL_SUBDIR / "run_fs16_physical_matrix.py")
+    records = fs16_records(ctx, out, study.get("cases", []))
+    convergence = module.refinement_summary(records)
+    acceptance = module.refinement_acceptance(convergence)
+    groups = fs16_group_verdicts(acceptance, study.get("groups", []))
+    rows = []
+    for case_id, record in zip(study.get("cases", []), records):
+        rows.append(metric_row(case_id, "production_solve_converged",
+                               1.0 if record["production_solve_converged"] else 0.0,
+                               {"limit": 1.0, "relation": "ge"}))
+        for name, spec in study.get("metrics", {}).items():
+            if spec.get("kinds") and record["kind"] not in spec["kinds"]:
+                continue  # a metric of the other kind of spec in a mixed study
+            rows.append(metric_row(case_id, name, record["probe"].get(name), spec))
+    # Every rate of the study's rate metrics, failing ones included, so later gates can follow each one; a
+    # rate whose finer error is at the matrix's exactness floor passes as the matrix accepts it.
+    for group in study.get("groups", []):
+        rows.append(metric_row(None, f"group:{group}", 1.0 if groups[group]["passed"] else 0.0,
+                               {"limit": 1.0, "relation": "ge"}))
+        for name in study.get("rate_metrics", []):
+            record = convergence.get(group, {}).get(name)
+            if not isinstance(record, dict):  # not a metric of this group (its verdict row says if one is missing)
+                continue
+            by_resolution = {sample["resolution"]: sample for sample in record.get("samples", [])}
+            for rate in record.get("rates", []):
+                fine = by_resolution.get(rate["fine_resolution"], {}).get("absolute_value")
+                exact = isinstance(fine, (int, float)) and fine <= module.REFINEMENT_EXACTNESS_FLOOR
+                row = metric_row(None, f"rate:{group}/{name} {rate['coarse_resolution']}->{rate['fine_resolution']}",
+                                 rate.get("observed_rate"),
+                                 {"limit": module.MIN_ACCEPTED_REFINEMENT_RATE, "relation": "ge"},
+                                 numerically_exact=exact)
+                if exact:
+                    row["passed"] = True
+                rows.append(row)
+    return {
+        "runs": [{"case": case_id, "name": record["name"], "kind": record["kind"],
+                  "returncode": record["returncode"],
+                  "production_solve_converged": record["production_solve_converged"],
+                  "errors": record["probe"].get("errors", [])}
+                 for case_id, record in zip(study.get("cases", []), records)],
+        "refinement": convergence,
+        "refinement_acceptance": acceptance,
+        "groups": groups,
+        "matrix_verdict": {
+            "passed": False if study.get("matrix_unattainable") else acceptance["passed"],
+            "reason": study.get("matrix_unattainable"),
+        },
+        "verifier_passed": all(record["production_solve_converged"] for record in records)
+        and all(verdict["passed"] for verdict in groups.values()),
+        "rows": rows,
+    }
+
+
+def last_fs16_probe(case_dir: Path) -> dict[str, Any]:
+    try:
+        payload = json.loads((case_dir / "fs16.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+    probes = payload.get("probes", []) if isinstance(payload, dict) else []
+    return probes[-1] if probes and isinstance(probes[-1], dict) else {}
+
+
+def run_study_pair(ctx: SetContext, out: Path, study: dict[str, Any]) -> dict[str, Any]:
+    """Two runs of one problem that must agree metric by metric (a mirrored input, for example)."""
+    first, second = study["cases"]
+    probes = [last_fs16_probe(out / first), last_fs16_probe(out / second)]
+    extractor = None
+    rows = []
+    rtol = float(study["rtol"])
+    for spec in study["metrics"]:
+        name = spec["name"]
+        if spec.get("source") == "extract_metric":
+            if extractor is None:
+                extractor = load_module_from_path(
+                    "wp4_balanced_capillary_v2",
+                    ctx.own_root / FLUID_SUBDIR / "run_free_surface_wp4_balanced_capillary_matrix_v2.py")
+            values = []
+            for probe in probes:
+                try:
+                    values.append(extractor.extract_metric(spec.get("extract", name), probe, study["case_record"]))
+                except Exception:  # an unavailable metric is reported, not raised
+                    values.append(None)
+        else:
+            values = [probe.get(name) for probe in probes]
+        a, b = (numeric_value(value) for value in values)
+        floor = float(spec.get("floor", 1.0e-14))
+        allowed = None if a is None or b is None else max(rtol * max(abs(a), abs(b)), floor)
+        difference = None if allowed is None else abs(a - b)
+        rows.append({"case": f"{first}|{second}", "metric": name, "value": difference, "limit": allowed,
+                     "relation": "le", "band_limit": allowed, "values": [a, b],
+                     "passed": allowed is not None and difference <= allowed})
+    return {"probes_passed": [probe.get("passed") for probe in probes],
+            "verifier_passed": all(row["passed"] for row in rows), "rows": rows}
+
+
+def run_study_summary_json(out: Path, study: dict[str, Any]) -> dict[str, Any]:
+    """A runner's own summary file: its verdict key, selected values and, for a
+    runner over a matrix ("entries"), the verdict and failed checks of each entry."""
+    rows, verdicts = [], []
+    entries = study.get("entries")
+    for case_id, case_dir in zip(study.get("cases", []), study_case_dirs(out, study)):
+        path = case_dir / study["path"]
+        document = json.loads(path.read_text()) if path.is_file() else None
+        verdict = dotted_value(document, study.get("passed_key", "passed")) if document is not None else None
+        verdicts.append({"case": case_id, "summary": str(path), "verdict": verdict,
+                         "passed": document is not None and verdict == study.get("passed_value", True)})
+        for name, spec in study.get("metrics", {}).items():
+            rows.append(metric_row(case_id, name, dotted_value(document, spec.get("path", name)), spec))
+        if entries and document is not None:
+            for entry in dotted_value(document, entries["list"]) or []:
+                entry_id = f"{case_id}:{entry.get(entries.get('id', 'id'))}"
+                failed = entry.get(entries.get("failed", "failed_checks")) or []
+                rows.append(metric_row(entry_id, "passed", 1.0 if entry.get(entries.get("passed", "passed")) is True
+                                       else 0.0, {"limit": 1.0, "relation": "ge"}, failed_checks=failed))
+                for name, spec in entries.get("metrics", {}).items():
+                    rows.append(metric_row(entry_id, name, dotted_value(entry, spec.get("path", name)), spec))
+    return {"summaries": verdicts, "verifier_passed": all(item["passed"] for item in verdicts), "rows": rows}
+
+
+def run_study_returncode(out: Path, study: dict[str, Any]) -> dict[str, Any]:
+    """A check whose run is the verdict: each case's return code must be 0."""
+    runs = json.loads((out / "runs.json").read_text()) if (out / "runs.json").is_file() else []
+    returncodes = {item["id"]: item["rc"] for item in runs}
+    rows = [metric_row(case_id, "returncode", returncodes.get(case_id), {"limit": 0.0, "relation": "abs_le"})
+            for case_id in study.get("cases", [])]
+    return {"verifier_passed": all(row["passed"] for row in rows), "rows": rows}
+
+
+def run_study_gtest_evidence(ctx: SetContext, out: Path, study: dict[str, Any]) -> dict[str, Any]:
+    """Frozen quantitative evidence of the named tests, read by the shared evaluator."""
+    evaluator = load_module_from_path(
+        "wp2_geometry_qualification", ctx.own_root / FLUID_SUBDIR / "run_free_surface_wp2_geometry_qualification.py")
+    rows, outcomes = [], []
+    for entry in study["groups"]:
+        matrix = json.loads((ctx.own_root / FLUID_SUBDIR / entry["matrix"]).read_text())
+        tests = set(entry["tests"])
+        if entry.get("evidence") == "promotions":
+            declared = [row for promotion in matrix["promotions"] for row in promotion["quantitative_evidence"]]
+        else:
+            declared = matrix["quantitative_evidence"]
+        evidence = [row for row in declared if row["test"] in tests and row["type"] == "real"
+                    and row["relation"] != "equal"]
+        registry = {"groups": [{"id": entry["group"], "tests": sorted(tests)}], "quantitative_evidence": evidence}
+        result = evaluator.evaluate_quantitative_evidence(registry, out / entry["case"])
+        outcomes.append({"group": entry["group"], "matrix": entry["matrix"], "outcome": result["outcome"],
+                         "declared": result["declared_check_count"], "passed": result["passed_check_count"]})
+        relation_names = {"less_than": "le", "less_than_or_equal": "le",
+                          "greater_than": "ge", "greater_than_or_equal": "ge"}
+        for check in result["checks"]:
+            rows.append(metric_row(entry["case"], f"{check['test']}:{check['property']}", check["actual"],
+                                   {"limit": check["threshold"], "relation": relation_names[check["relation"]]},
+                                   diagnostic=check["diagnostic"], evaluator_passed=check["passed"]))
+    return {"groups": outcomes, "verifier_passed": all(item["outcome"] == "PASS" for item in outcomes),
+            "rows": rows}
+
+
+def run_study_energy_decay(ctx: SetContext, out: Path, study: dict[str, Any]) -> dict[str, Any]:
+    """Energy history of each run's outputs and its fitted decay rate (reported, not gated)."""
+    energy = load_module_from_path(
+        "free_surface_energy_verify", ctx.own_root / OPEN_VESSEL_SUBDIR / "free_surface_energy.py")
+    rows, histories = [], []
+    for case_id, case_dir in zip(study.get("cases", []), study_case_dirs(out, study)):
+        try:
+            case = json.loads((case_dir / "case.json").read_text())
+            history = energy.output_energy_history(
+                case_dir, density=float(case["density"]), surface_tension=float(case["surface_tension"]))
+            summary = energy.summarize_energy_history(history)
+            fit = energy.fit_energy_decay([item["time"] for item in history],
+                                          [item["total_energy_proxy"] for item in history])
+        except Exception as exc:  # a missing output is reported per run
+            histories.append({"case": case_id, "error": str(exc)})
+            rows.append(metric_row(case_id, "energy_decay_rate", None))
+            continue
+        reference_key = study.get("reference_damping_key")
+        reference = numeric_value(case.get(reference_key)) if reference_key else None
+        histories.append({"case": case_id, "states": len(history), "summary": summary, "fit": fit,
+                          "reference_damping_rate": reference})
+        rows.append(metric_row(case_id, "energy_decay_rate", fit.get("rate")))
+        if reference:
+            rows.append(metric_row(case_id, "energy_decay_rate_over_twice_reference_damping",
+                                   None if fit.get("rate") is None else fit["rate"] / (2.0 * reference)))
+        rows.append(metric_row(case_id, "max_energy_above_initial_relative_proxy",
+                               summary["max_energy_above_initial_relative_proxy"]))
+    return {"histories": histories, "verifier_passed": None, "rows": rows}
+
+
+def verify_set_study(ctx: SetContext, out: Path, study_id: str) -> dict[str, Any]:
+    study = ctx.data["studies"][study_id]
+    verify_dir = out / "verify"
+    verify_dir.mkdir(parents=True, exist_ok=True)
+    kind = study["kind"]
+    try:
+        if kind == "commands":
+            result = run_study_commands(ctx, out, study_id, study, verify_dir)
+        elif kind == "probe_verifier":
+            result = run_study_probe_verifier(out, study)
+        elif kind == "fs16_refinement":
+            result = run_study_fs16(ctx, out, study)
+        elif kind == "pair":
+            result = run_study_pair(ctx, out, study)
+        elif kind == "summary_json":
+            result = run_study_summary_json(out, study)
+        elif kind == "gtest_evidence":
+            result = run_study_gtest_evidence(ctx, out, study)
+        elif kind == "returncode":
+            result = run_study_returncode(out, study)
+        else:
+            result = run_study_energy_decay(ctx, out, study)
+    except Exception as exc:  # one broken study must not hide the others
+        result = {"error": f"{type(exc).__name__}: {exc}", "verifier_passed": False, "rows": []}
+    runs = json.loads((out / "runs.json").read_text()) if (out / "runs.json").is_file() else []
+    returncodes = {item["id"]: item["rc"] for item in runs}
+    result.update({
+        "study": study_id,
+        "kind": kind,
+        "gate": study.get("gate"),
+        "description": study.get("description"),
+        "gated": study.get("gated", True),
+        "partial": study.get("partial", False),
+        "case_returncodes": {case_id: returncodes.get(case_id) for case_id in study.get("cases", [])},
+    })
+    (verify_dir / f"{study_id}.json").write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+    return result
+
+
+def drift_verdict(row: dict[str, Any], baseline: dict[str, Any], known_fail: str | None = None) -> dict[str, Any]:
+    """Owner rule OD-V1-3 (a): PASS while a metric is within its frozen limit and
+    within 10% of the baseline value or 1% of the limit, whichever is larger;
+    a bigger change within the limit is DRIFT; a metric that already failed at
+    the baseline reads KNOWN FAIL <item> and is judged by the drift band alone.
+    A known failure whose value is unavailable stays KNOWN FAIL while it was
+    unavailable at the baseline too, and reads DRIFT (KNOWN FAIL <item>) when it
+    had a value there."""
+    value = row.get("value")
+    reference = baseline.get("value")
+    band_limit = baseline.get("band_limit")
+    if value is None:
+        if known_fail:
+            verdict = f"KNOWN FAIL {known_fail}" if reference is None else f"DRIFT (KNOWN FAIL {known_fail})"
+            return {"verdict": verdict, "reason": "value unavailable"}
+        return {"verdict": "FAIL", "reason": "value unavailable"}
+    band = DRIFT_RELATIVE_BAND * abs(reference) if reference is not None else 0.0
+    if band_limit is not None:
+        band = max(band, DRIFT_LIMIT_BAND * abs(band_limit))
+    within_band = reference is not None and abs(value - reference) <= band
+    if known_fail:
+        return {"verdict": f"KNOWN FAIL {known_fail}" if within_band else f"DRIFT (KNOWN FAIL {known_fail})",
+                "band": band}
+    if row.get("passed") is False:
+        return {"verdict": "FAIL", "reason": "outside the frozen limit", "band": band}
+    return {"verdict": "PASS" if within_band else "DRIFT", "band": band}
+
+
+def row_key(study_id: str, row: dict[str, Any]) -> str:
+    return f"{study_id}/{row.get('case') or '-'}/{row['metric']}"
+
+
+def set_run_identity(ctx: SetContext, out: Path, bin_dir: Path | None) -> dict[str, Any]:
+    import hashlib
+    import platform
+
+    def git_head(root: Path) -> str | None:
+        completed = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
+        return completed.stdout.strip() if completed.returncode == 0 else None
+
+    identity: dict[str, Any] = {
+        "source_root": str(ctx.source_root),
+        "source_commit": git_head(ctx.source_root),
+        "verifier_root": str(ctx.own_root),
+        "verifier_commit": git_head(ctx.own_root),
+        "host": platform.node(),
+        "machine": platform.machine(),
+        "python": sys.version.split()[0],
+        "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+        "date_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "jit_cpu": os.environ.get("SVMP_JIT_CPU"),
+    }
+    try:
+        identity["cpu"] = next(line.split(":", 1)[1].strip() for line in
+                               Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name"))
+    except (OSError, StopIteration):
+        identity["cpu"] = None
+    if bin_dir is not None:
+        identity["solver_metadata"] = collect_solver_metadata(bin_dir / "svmultiphysics")
+        identity["binaries_sha256"] = {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(bin_dir.iterdir()) if path.is_file() and os.access(path, os.X_OK)}
+    runs_path = out / "runs.json"
+    identity["runs"] = json.loads(runs_path.read_text()) if runs_path.is_file() else []
+    return identity
+
+
+def report_set(ctx: SetContext, out: Path, study_ids: list[str], bin_dir: Path | None,
+               baseline_path: Path | None, set_name: str | None) -> int:
+    """report.json, gate_baseline.json (the gate studies' values and limits) and, with
+    --baseline, the drift verdict of every gate value against that baseline."""
+    studies = {}
+    for study_id in study_ids:
+        path = out / "verify" / f"{study_id}.json"
+        studies[study_id] = json.loads(path.read_text()) if path.is_file() else {
+            "study": study_id, "error": "not verified", "rows": []}
+    known = ctx.data.get("known_failures", {})
+    baseline_entries: dict[str, Any] = {}
+    for study_id, result in studies.items():
+        if not result.get("gate"):
+            continue
+        for row in result.get("rows", []):
+            key = row_key(study_id, row)
+            baseline_entries[key] = {
+                "gate": result["gate"], "value": row.get("value"), "limit": row.get("limit"),
+                "relation": row.get("relation"), "band_limit": row.get("band_limit"),
+                "passed": row.get("passed"),
+                "known_fail": known.get(key) or known.get(f"{study_id}/*"),
+            }
+    report: dict[str, Any] = {
+        "format": "benchmark-set-report/1",
+        "set": set_name,
+        "identity": set_run_identity(ctx, out, bin_dir),
+        "studies": studies,
+    }
+    if baseline_path is not None:
+        baseline = json.loads(baseline_path.read_text())["entries"]
+        comparison = {}
+        for study_id, result in studies.items():
+            for row in result.get("rows", []):
+                key = row_key(study_id, row)
+                if key in baseline:
+                    comparison[key] = {"value": row.get("value"), "baseline": baseline[key].get("value"),
+                                       **drift_verdict(row, baseline[key], baseline[key].get("known_fail"))}
+        report["drift"] = comparison
+    (out / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
+    (out / "gate_baseline.json").write_text(json.dumps(
+        {"format": "benchmark-gate-baseline/1", "set": set_name, "identity": {
+            key: report["identity"].get(key) for key in ("source_commit", "verifier_commit", "host", "cpu",
+                                                          "slurm_job_id", "date_utc", "binaries_sha256")},
+         "entries": baseline_entries}, indent=1, sort_keys=True) + "\n")
+    lines = [f"# Benchmark set {set_name or ''}".rstrip(), "",
+             "| study | gate | verdict | failed rows |", "|---|---|---|---|"]
+    for study_id, result in studies.items():
+        failed = [f"{row.get('case') or '-'}:{row['metric']}" for row in result.get("rows", [])
+                  if row.get("passed") is False]
+        returncodes = result.get("returncodes") or []
+        if result.get("error"):
+            verdict = "ERROR: " + result["error"]
+        elif result.get("verifier_passed") is None or not result.get("gated", True):
+            verdict = "reported"
+        elif returncodes and returncodes[-1] == 2:
+            verdict = "DATA ERROR"
+        elif result.get("partial"):
+            verdict = "partial study: judged by its rows"
+        else:
+            verdict = "PASS" if result.get("verifier_passed") else "FAIL"
+        lines.append(f"| {study_id} | {result.get('gate') or ''} | {verdict} | {', '.join(failed[:6])} |")
+    (out / "report.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    return 0
+
+
+def benchmark_set_main(args: argparse.Namespace) -> int:
+    data = load_benchmark_sets(args.benchmark_sets.resolve())
+    ctx = SetContext(
+        data=data,
+        source_root=(args.source_root or ROOT).resolve(),
+        own_root=ROOT,
+        python=args.set_python or sys.executable,
+        launcher=args.set_launcher,
+        launcher_preflags=tuple(shlex.split(args.set_launcher_preflags)),
+        reference_dir=args.set_reference_dir.resolve() if args.set_reference_dir else None,
+    )
+    study_ids = selected_set_studies(data, args.set, args.studies)
+    case_ids = selected_set_cases(data, study_ids, args.cases)
+    action = args.benchmark_action
+    if action == "list":
+        for study_id in study_ids:
+            study = data["studies"][study_id]
+            print(f"{study_id} [{study['kind']}] gate={study.get('gate') or '-'}: {' '.join(study.get('cases', []))}")
+        return 0
+    if args.set_output is None:
+        raise SystemExit("--set-output is required")
+    out = args.set_output.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if action == "render":
+        for case_id in case_ids:
+            case = render_set_case(ctx, out, case_id, args.max_steps)
+            print(case_id, case["kind"], f"ranks={case.get('ranks', 1)}", f"steps={case.get('steps')}", flush=True)
+        return 0
+    if action == "run":
+        if args.bin_dir is None:
+            raise SystemExit("--bin-dir is required")
+        return run_set_cases(ctx, out, case_ids, args.bin_dir.resolve(), args.slots, args.timeout_per_case)
+    if action == "verify":
+        results = [verify_set_study(ctx, out, study_id) for study_id in study_ids]
+        for result in results:
+            print(result["study"], "error" if result.get("error") else result.get("verifier_passed"), flush=True)
+        return 0
+    if action == "report":
+        return report_set(ctx, out, study_ids, args.bin_dir.resolve() if args.bin_dir else None,
+                          args.baseline, args.set)
+    prune_set_output(out)
+    return 0
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list-probes", action="store_true", help="List available probes and exit.")
@@ -5973,12 +7024,43 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Always exit 0 after producing the summary, even if a probe misses its expected outcome.",
     )
+    sets = parser.add_argument_group("benchmark sets (see the \"Benchmark sets\" comment in this file)")
+    sets.add_argument("--benchmark-sets", type=Path, help="Set file of cases, studies and sets.")
+    sets.add_argument(
+        "--benchmark-action",
+        choices=("list", "render", "run", "verify", "report", "prune"),
+        default="list",
+    )
+    sets.add_argument("--set", help="Name of the set whose studies to act on.")
+    sets.add_argument("--studies", nargs="*", help="Act on these studies instead of a whole set.")
+    sets.add_argument("--cases", nargs="*", help="Render or run only these cases of the selected studies.")
+    sets.add_argument("--set-output", type=Path, help="Output directory of the rendered and run cases.")
+    sets.add_argument(
+        "--source-root",
+        type=Path,
+        help="Checkout whose generators, cases and runners render and run the cases (default: this one).",
+    )
+    sets.add_argument("--bin-dir", type=Path, help="Directory of svmultiphysics and the test binaries.")
+    sets.add_argument("--slots", type=int, default=8, help="CPUs shared by the concurrent cases.")
+    sets.add_argument("--max-steps", type=int, help="Cap every solver case at this many steps (smoke runs).")
+    sets.add_argument("--timeout-per-case", type=float, default=4 * 3600.0)
+    sets.add_argument("--set-python", help="Interpreter for generators, runners and verifiers.")
+    sets.add_argument("--set-launcher", default="mpiexec", help="MPI launcher executable.")
+    sets.add_argument(
+        "--set-launcher-preflags",
+        default="--bind-to none",
+        help="Launcher flags placed before -n for solver and test-binary cases.",
+    )
+    sets.add_argument("--set-reference-dir", type=Path, help="External reference data a study reads.")
+    sets.add_argument("--baseline", type=Path, help="gate_baseline.json to judge the gate values against.")
     return parser.parse_args()
 
 
 def main() -> int:
     start_epoch_seconds = time.time()
     args = parse_args()
+    if args.benchmark_sets is not None:
+        return benchmark_set_main(args)
     if args.list_probes:
         for name in sorted(PROBES):
             probe = PROBES[name]
