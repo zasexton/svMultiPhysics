@@ -26,7 +26,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include "FE/Systems/PlanarMaterialP1Field.h"
 #include <exception>
 #include <iomanip>
 #include <iostream>
@@ -289,11 +288,11 @@ EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& 
       evaluate_free_surface_residual_work &&
       free_surface_boundary_energy_declaration.has_value();
   if (evaluate_free_surface_residual_work) {
-    if (!sim.fe_system->findAttachment<svmp::FE::systems::PlanarMaterialRegion>()) {
-      free_surface_residual_work_scratch = sim.backend->createVector(sim.fe_system->dofHandler().getNumDofs());
-      if (!free_surface_residual_work_scratch)
-        throw std::runtime_error("[svMultiPhysics::Application] Could not allocate the free-surface residual-work vector.");
-    }
+    // For the support the host holds now; a support installed for an attempt
+    // marks it stale (onSupportInstalled).
+    free_surface_residual_work_scratch = sim.backend->createVector(sim.fe_system->dofHandler().getNumDofs());
+    if (!free_surface_residual_work_scratch)
+      throw std::runtime_error("[svMultiPhysics::Application] Could not allocate the free-surface residual-work vector.");
   } else if (maximum_residual_work_declaration_count != 0u) {
     // Map entry R2.133; rank 0 prints it.
     logRecord(LogRecord("LevelSetEnergyParticipant", "residual work stage")
@@ -311,8 +310,14 @@ EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& 
 svmp::FE::timestepping::StepHook EnergyParticipant::hooks() const noexcept
 {
   return evaluate_free_surface_residual_work
-             ? svmp::FE::timestepping::StepHook::CandidateStage
+             ? svmp::FE::timestepping::StepHook::CandidateStage |
+                   svmp::FE::timestepping::StepHook::SupportInstalled
              : svmp::FE::timestepping::StepHook::None;
+}
+
+void EnergyParticipant::onSupportInstalled(const svmp::FE::timestepping::SupportInstallation&)
+{
+  residual_work_scratch_stale = true;
 }
 
 void EnergyParticipant::onCandidateStage(
@@ -320,13 +325,14 @@ void EnergyParticipant::onCandidateStage(
 {
   const auto expected_size =
       sim.fe_system->dofHandler().getNumDofs();
-  if (sim.fe_system->findAttachment<svmp::FE::systems::PlanarMaterialRegion>()) {
-    // The candidate owns a new permutation and partition even when the
-    // number of regional coefficients happens to match the previous step.
+  if (residual_work_scratch_stale) {
+    // A support installed for the attempt replaced the layout the scratch is
+    // sized to, even when the new layout happens to have the same size.
     std::exception_ptr failure;
     try { free_surface_residual_work_scratch = sim.backend->createVector(expected_size); }
     catch (...) { failure = std::current_exception(); }
     requireCollectivePhasePreparation(failure, active_comm, "create material stage residual vector");
+    residual_work_scratch_stale = false;
   }
   // The level certifies endpoint work and is the endpoint of a nonempty
   // step; the observation holds the state and its stage stamp.

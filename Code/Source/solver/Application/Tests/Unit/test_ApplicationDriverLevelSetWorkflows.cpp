@@ -15827,6 +15827,75 @@ TEST(ApplicationDriverLevelSetWorkflows,
 #endif
 }
 
+// The energy participant creates its residual-work scratch for the support it
+// is built on, and re-creates it only at the first candidate stage after the
+// time loop reports a support installation (OD-P1E-1 (b)).  The retry
+// sequence of the golden above runs twice, each time on a fresh run with a
+// fresh participant: without a notice the scratch is the construction's vector
+// at both stages; with one notice before the first attempt the first stage
+// re-creates it (a new vector of the system's DOF count, created while the old
+// one still lives) and the second stage keeps that vector.  Both runs print
+// the golden's staged and restaged lines.
+TEST(ApplicationDriverLevelSetWorkflows,
+     EnergyParticipantRecreatesItsScratchOnlyAfterASupportInstallation)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  using energy_golden::linesFromDefaultPrecision;
+  const auto staged_line = [](int attempt_index) {
+    return "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+           "status=staged step=1 attempt_index=" +
+           std::to_string(attempt_index) +
+           " time=0.05 dt=0.05 algebraic_state_revision=9137140031915180080 "
+           "convection_work=-2.999999999999999 pressure_continuity_work=0 nonconservative_body_force_work=0 "
+           "weak_boundary_work=0 vms_pspg_work=0 cut_stabilization_work=0 ghost_penalty_work=0 "
+           "accepted_state_contribution=staged_not_published";
+  };
+  for (const bool notified : {false, true}) {
+    SCOPED_TRACE(notified ? "one support installation" : "no support installation");
+    energy_golden::CompleteEnergyGoldenRun run;
+    auto& h = run.history();
+    fs::EnergyParticipant energy(
+        run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
+    const auto* const built = energy.free_surface_residual_work_scratch.get();
+    ASSERT_NE(built, nullptr);
+    const auto observation = [&](int attempt_index) {
+      return energy_golden::backwardEulerObservation(*run.sim.fe_system, h, 1,
+                                                     attempt_index);
+    };
+    (void)linesFromDefaultPrecision([&] { energy.recordInitialBaseline(h); });
+    if (notified) {
+      energy.onSupportInstalled(ts::SupportInstallation{.epoch = 1u, .step = 1u});
+    }
+    energy.requireNoResidualWorkStageAtStepStart();
+    energy.beginAttempt(h);
+    scatterFeOrderedSolution(h.u(), run.solution);
+    const auto staged = linesFromDefaultPrecision(
+        [&] { energy.onCandidateStage(observation(0)); });
+    const auto* const first = energy.free_surface_residual_work_scratch.get();
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first->size(), run.sim.fe_system->dofHandler().getNumDofs());
+    EXPECT_EQ(first == built, !notified);
+    (void)linesFromDefaultPrecision([&] {
+      energy.discardCandidate();
+      energy.recordRejectedAttempt(h, ts::StepRejectReason::NonlinearSolveFailed);
+    });
+    energy.requireNoResidualWorkStageAtStepStart();
+    energy.beginAttempt(h);
+    const auto restaged = linesFromDefaultPrecision(
+        [&] { energy.onCandidateStage(observation(1)); });
+    EXPECT_EQ(energy.free_surface_residual_work_scratch.get(), first);
+    EXPECT_EQ(staged, (std::vector<std::string>{
+                          staged_line(0), svmp::FE::test::kConsoleLineAfterPrecisionChange}));
+    EXPECT_EQ(restaged, (std::vector<std::string>{
+                            staged_line(1), svmp::FE::test::kConsoleLineAfterPrecisionChange}));
+  }
+#endif
+}
+
 // A step whose first attempt fails in a linear solve, in the time loop's
 // order: the attempt starts, its solve fails before any candidate stage, the
 // time loop restores the accepted state and rejects the attempt with
@@ -16103,8 +16172,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
     const fs::EnergyParticipant energy(run.context(scheme, name));
     const bool evaluated = scheme == ts::SchemeKind::BackwardEuler;
     EXPECT_EQ(energy.evaluate_free_surface_residual_work, evaluated) << name;
-    EXPECT_TRUE(energy.hooks() == (evaluated ? ts::StepHook::CandidateStage
-                                             : ts::StepHook::None))
+    EXPECT_TRUE(energy.hooks() ==
+                (evaluated ? ts::StepHook::CandidateStage | ts::StepHook::SupportInstalled
+                           : ts::StepHook::None))
         << name;
   }
 #endif

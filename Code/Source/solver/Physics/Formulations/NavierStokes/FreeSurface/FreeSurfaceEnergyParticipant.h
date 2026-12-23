@@ -95,8 +95,15 @@ public:
   /// temporal order one.
   explicit EnergyParticipant(const svmp::FE::timestepping::StepContext& context);
 
-  /// CandidateStage when residual work is evaluated.
+  /// CandidateStage and SupportInstalled when residual work is evaluated;
+  /// None otherwise.
   [[nodiscard]] svmp::FE::timestepping::StepHook hooks() const noexcept override;
+
+  /// A support installed for the attempt replaces the layout the residual
+  /// scratch is sized to: the scratch is re-created at the next candidate
+  /// stage, inside one phase agreement.
+  void onSupportInstalled(
+      const svmp::FE::timestepping::SupportInstallation& installation) override;
 
   /// Assembles and stages the residual work of a converged operator stage
   /// whose time level certifies endpoint work (collective).
@@ -203,6 +210,11 @@ public:
       pending_accepted_step_maintenance_energy_account;
   std::optional<svmp::FE::RecordValues>
       pending_accepted_step_physical_endpoint_channels;
+
+private:
+  /// True when a support was installed after the residual scratch was
+  /// created.
+  bool residual_work_scratch_stale{false};
 };
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

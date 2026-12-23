@@ -1016,6 +1016,12 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
             EXPECT_EQ(stage.time_level.prospective_attempt, static_cast<std::uint64_t>(starts.size()) - 1u);
             if (energy) energy->onCandidateStage(stage);
         };
+        if (energy) {
+            // The participant re-creates its residual scratch after each support the step installs.
+            callbacks.on_support_installed = [&](const ts::SupportInstallation& installation) {
+                energy->onSupportInstalled(installation);
+            };
+        }
         callbacks.on_step_candidate_ready = [&](ts::TimeHistory& history, const ts::NewtonReport&)
             -> std::optional<ts::StepRejectReason> {
             if (energy) energy->requireStagedResidualWorkForAcceptance(history, energy->free_surface_energy_attempt);
