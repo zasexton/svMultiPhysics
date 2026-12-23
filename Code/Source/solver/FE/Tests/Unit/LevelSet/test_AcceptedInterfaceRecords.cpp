@@ -3305,6 +3305,131 @@ TEST(TwoSidedStages, TheEvaluationSamplesBothSidesAndTheTraceOnBothCellKinds)
     }
 }
 
+// One group sampled on a snapshot with given evaluators of its slots and
+// finalised from its sums (sampleTwoSidedStage, twoSidedStageSums,
+// finalizeTwoSidedStage) is the record the evaluation of the system gives
+// (the evaluation's own steps on one rank); a sampler without one evaluator
+// per slot is a defect, and the sampler refuses its inputs with their text.
+TEST(TwoSidedStages, OneGroupIsSampledAndFinalisedOnGivenEvaluatorsAsTheEvaluationDoes)
+{
+    auto s = twoSidedSystem(quad_cut::quadSystem, ElementType::Quad4, 0u, Real{0.125});
+    const auto& system = *s.system;
+    const auto declarations = twoSidedStageHistory(system).declarations();
+    ASSERT_EQ(declarations.size(), 1u);
+    const auto& declaration = declarations[0];
+    const auto state = twoSidedState(system);
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    const auto texts = twoSidedTexts().evaluation;
+    const auto evaluated = evaluateTwoSidedStages(system, declarations, state, 0.0625, comm, texts);
+    ASSERT_EQ(evaluated.size(), 1u);
+
+    const auto u_minus =
+        interfaces::makeSnapshotVectorFieldEvaluator(systems::snapshotFieldAccess(system, 0), state, "x", true, "vector");
+    const auto p_minus = interfaces::makeSnapshotScalarFieldEvaluator(systems::snapshotFieldAccess(system, 1), state, "x");
+    const auto u_plus =
+        interfaces::makeSnapshotVectorFieldEvaluator(systems::snapshotFieldAccess(system, 2), state, "x", true, "vector");
+    const auto p_plus = interfaces::makeSnapshotScalarFieldEvaluator(systems::snapshotFieldAccess(system, 3), state, "x");
+    const std::array<interfaces::SnapshotSlotSample, 4> slots{{{.vector = &u_minus, .side = Side::Negative},
+                                                               {.scalar = &p_minus, .side = Side::Negative},
+                                                               {.vector = &u_plus, .side = Side::Positive},
+                                                               {.scalar = &p_plus, .side = Side::Positive}}};
+    const auto parent_measure = [&system](GlobalIndex cell) {
+        return geometry::physicalCellMeasureFromMapping(system.meshAccess(), cell);
+    };
+    const auto flags = systems::gatherCheckStepFlags(*declaration.evaluation_catalogue);
+    const auto samples = sampleTwoSidedStage(*s.snapshot, declaration, slots, parent_measure, flags, 0.0625, texts);
+    ASSERT_TRUE(samples.group.has_value());
+    const auto record = finalizeTwoSidedStage(declaration, flags, s.snapshot->revision(), s.snapshot->localMeshRevision(),
+                                              twoSidedStageSums(declaration, *samples.group), 0.0625);
+    const auto revision_words = [](const interfaces::LevelSetGeometryRevision& revision) {
+        CanonicalWords words;
+        interfaces::appendLevelSetGeometryRevisionWords(words, revision);
+        return words;
+    };
+    EXPECT_EQ(revision_words(record.geometry_revision), revision_words(evaluated[0].geometry_revision));
+    EXPECT_EQ(record.geometry_revision.snapshot_revision_key, evaluated[0].geometry_revision.snapshot_revision_key);
+    EXPECT_EQ(record.local_mesh_revision, evaluated[0].local_mesh_revision);
+    ASSERT_EQ(record.values.size(), evaluated[0].values.size());
+    const auto same_bits = [](const std::vector<RecordValue>& a, const std::vector<RecordValue>& b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (a[i].index() != b[i].index()) {
+                return false;
+            }
+            if (const auto* x = std::get_if<Real>(&a[i])) {
+                if (std::bit_cast<std::uint64_t>(*x) != std::bit_cast<std::uint64_t>(std::get<Real>(b[i]))) {
+                    return false;
+                }
+            } else if (const auto* v = std::get_if<std::vector<Real>>(&a[i])) {
+                const auto& w = std::get<std::vector<Real>>(b[i]);
+                if (v->size() != w.size()) {
+                    return false;
+                }
+                for (std::size_t k = 0; k < v->size(); ++k) {
+                    if (std::bit_cast<std::uint64_t>((*v)[k]) != std::bit_cast<std::uint64_t>(w[k])) {
+                        return false;
+                    }
+                }
+            } else if (!(a[i] == b[i])) {
+                return false;
+            }
+        }
+        return true;
+    };
+    EXPECT_TRUE(same_bits(record.values, evaluated[0].values));
+    EXPECT_TRUE(same_bits(record.sides[0], evaluated[0].sides[0]));
+    EXPECT_TRUE(same_bits(record.sides[1], evaluated[0].sides[1]));
+    // The sums of the group by channel: frame parts and present moments.
+    const auto sums = twoSidedStageSums(declaration, *samples.group);
+    EXPECT_EQ(std::get<std::uint64_t>(*sums.find("trace_points")), samples.group->point_counts[2]);
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(std::get<Real>(*sums.find("minus.measure"))),
+              std::bit_cast<std::uint64_t>(samples.group->measures[0]));
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(std::get<Real>(*sums.find("flux_minus"))),
+              std::bit_cast<std::uint64_t>(samples.group->sums[0]));
+    EXPECT_EQ(sums.find("time_word"), nullptr);
+
+    EXPECT_EQ(twoSidedRefusal([&] {
+                  (void)sampleTwoSidedStage(*s.snapshot, declaration, std::span(slots).first(3), parent_measure, flags,
+                                            0.0625, texts);
+              }),
+              "A two-sided group is sampled without one evaluator per field slot.");
+    // The time word applies (step_switch holds true), so it must be positive.
+    EXPECT_EQ(twoSidedRefusal([&] {
+                  (void)sampleTwoSidedStage(*s.snapshot, declaration, slots, parent_measure, flags, 0.0, texts);
+              }),
+              "local inputs");
+}
+
+// The two-sided groups are one record store attachment of the FE system:
+// created on first use, shared by every handle, empty in the read-only view
+// before that; a discarded attempt clears the pending group and ends the
+// transaction.
+TEST(TwoSidedStages, AreOneRecordStoreOfTheSystemCreatedOnFirstUse)
+{
+    systems::FESystem system(std::make_shared<forms::test::SingleTetraMeshAccess>());
+    const systems::FESystem& view = system;
+    EXPECT_EQ(view.findAttachment<TwoSidedStageStore>(), nullptr);
+    EXPECT_TRUE(twoSidedStageHistory(view).declarations().empty());
+    EXPECT_TRUE(twoSidedStageHistory(view).history().empty());
+
+    auto history = twoSidedStageHistory(system);   // creates the store
+    EXPECT_NE(view.findAttachment<TwoSidedStageStore>(), nullptr);
+    EXPECT_TRUE(history.pending().empty());
+
+    systems::AcceptedStageRecords groups(system.attachment<TwoSidedStageStore>().groups);
+    groups.beginTransaction();
+    groups.stagePending({TwoSidedStageRecord{}});
+    EXPECT_EQ(history.pending().size(), 1u);
+    EXPECT_EQ(twoSidedStageHistory(view).pending().size(), 1u);
+
+    history.discardPending();
+    EXPECT_TRUE(twoSidedStageHistory(view).pending().empty());
+    EXPECT_FALSE(groups.transactionActive());
+    EXPECT_TRUE(twoSidedStageHistory(view).history().empty());
+}
+
 // The evaluation's collective and local refusals.
 TEST(TwoSidedStages, TheEvaluationRefusesWithItsTexts)
 {

@@ -16,7 +16,7 @@
 #include "Physics/Options/NavierStokesOptionSchema.h"
 #include "Physics/Options/NavierStokesRegistration.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 #include <algorithm>
 #include <array>
@@ -1188,18 +1188,16 @@ TEST(EquationTranslatorFreeSurface,
           .front()
           .interface_marker,
       71);
-  ASSERT_EQ(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations().size(),
-            1u);
-  EXPECT_TRUE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations()
-                  .front()
-                  .require_conservative_phase_momentum_reconciliation);
-  ASSERT_TRUE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations()
-                  .front()
-                  .parameters.prescribed_viscous_traction_jump.has_value());
-  EXPECT_EQ(*svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations()
-                 .front()
-                 .parameters.prescribed_viscous_traction_jump,
-            (std::array<svmp::FE::Real, 3>{{6.0, 7.0, 0.0}}));
+  const auto two_fluid_declarations = svmp::FE::level_set::twoSidedStageHistory(system).declarations();
+  ASSERT_EQ(two_fluid_declarations.size(), 1u);
+  EXPECT_NE(two_fluid_declarations.front().switches &
+                static_cast<std::uint32_t>(svmp::FE::level_set::TwoSidedStageSwitch::PhaseIntegralAudit),
+            0u);
+  const auto& viscous_traction_jump = two_fluid_declarations.front().coefficients
+      [svmp::Physics::formulations::navier_stokes::post::TwoFluidStageCoefficient::prescribed_viscous_traction_jump];
+  ASSERT_TRUE(viscous_traction_jump.has_value());
+  EXPECT_EQ(svmp::FE::params::get<svmp::FE::params::Vector3>(*viscous_traction_jump),
+            (svmp::FE::params::Vector3{{6.0, 7.0, 0.0}}));
 }
 
 TEST(EquationTranslatorFreeSurface,
@@ -1404,7 +1402,7 @@ TEST(EquationTranslatorFreeSurface,
   EXPECT_TRUE(
       system.materialInterfaceTransportVelocityDeclarations().empty());
   EXPECT_TRUE(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations().empty());
+      svmp::FE::level_set::twoSidedStageHistory(system).declarations().empty());
 }
 
 TEST(EquationTranslatorFreeSurface,
@@ -1483,7 +1481,7 @@ TEST(EquationTranslatorFreeSurface,
     EXPECT_TRUE(
         system.materialInterfaceTransportVelocityDeclarations().empty());
     EXPECT_TRUE(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations().empty());
+        svmp::FE::level_set::twoSidedStageHistory(system).declarations().empty());
   }
 }
 
@@ -1560,7 +1558,7 @@ TEST(EquationTranslatorFreeSurface,
     EXPECT_TRUE(
         system.materialInterfaceTransportVelocityDeclarations().empty());
     EXPECT_TRUE(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations().empty());
+        svmp::FE::level_set::twoSidedStageHistory(system).declarations().empty());
   }
 }
 
@@ -1620,7 +1618,7 @@ TEST(EquationTranslatorFreeSurface,
   EXPECT_TRUE(
       system.materialInterfaceTransportVelocityDeclarations().empty());
   EXPECT_TRUE(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations().empty());
+      svmp::FE::level_set::twoSidedStageHistory(system).declarations().empty());
 }
 
 TEST(EquationTranslatorFreeSurface,
@@ -1725,7 +1723,7 @@ TEST(EquationTranslatorFreeSurface,
     EXPECT_TRUE(
         system.materialInterfaceTransportVelocityDeclarations().empty());
     EXPECT_TRUE(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations().empty());
+        svmp::FE::level_set::twoSidedStageHistory(system).declarations().empty());
   }
 }
 
@@ -1827,7 +1825,7 @@ TEST(EquationTranslatorFreeSurface,
     EXPECT_TRUE(
         system.materialInterfaceTransportVelocityDeclarations().empty());
     EXPECT_TRUE(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations().empty());
+        svmp::FE::level_set::twoSidedStageHistory(system).declarations().empty());
   }
 }
 
@@ -1923,7 +1921,7 @@ TEST(EquationTranslatorFreeSurface,
     EXPECT_TRUE(
         system.materialInterfaceTransportVelocityDeclarations().empty());
     EXPECT_TRUE(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations().empty());
+        svmp::FE::level_set::twoSidedStageHistory(system).declarations().empty());
   }
 }
 
@@ -1986,7 +1984,7 @@ TEST(EquationTranslatorFreeSurface,
   EXPECT_TRUE(
       system.materialInterfaceTransportVelocityDeclarations().empty());
   EXPECT_TRUE(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations().empty());
+      svmp::FE::level_set::twoSidedStageHistory(system).declarations().empty());
 }
 
 TEST(EquationTranslatorNodePressureConstraints, BuildInputRejectsUnsupportedIdType)

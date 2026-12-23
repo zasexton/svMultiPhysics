@@ -64,7 +64,6 @@
 #include "FE/Core/AggregationGuardDiagnostics.h"
 #include "FE/Core/HaloDiagnostics.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/IncompressibleTwoFluidDiagnostics.h"
 #include "FE/Interfaces/MaterialInterfaceTransportVelocity.h"
 #include "FE/Interfaces/GeneratedInterfaceBoundaryIntersectionDomain.h"
 #include "FE/PostProcessing/DerivedResultTypes.h"
@@ -73,6 +72,7 @@
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Systems/CutIntegrationInvalidation.h"
+#include "FE/Systems/FESystemHandle.h"
 #include "FE/Systems/FunctionalFormEvaluator.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/TimeIntegrator.h"
@@ -97,14 +97,11 @@
 #include "Physics/Core/PhysicsModule.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.h"
 #include "FE/LevelSet/LevelSetVolumeConstrainedMinimizer.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidAcceptedStage.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageParticipant.h"
 #include "Parameters.h"
 #include "tinyxml2.h"
 #include "FE/Systems/ALEBinding.h"
 #include "FE/Systems/FieldBinding.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
 
 #include <algorithm>
 #include <array>
@@ -2746,12 +2743,6 @@ std::optional<std::vector<svmp::FE::Real>> evaluateDeclaredFreeSurfaceFunctional
       post::freeSurfaceNamedFunctionalSumNames(), sums, solution, time, dt);
 }
 
-// The accepted-stage diagnostics of the two-fluid interface are an FE
-// service (FE/LevelSet/TwoFluidAcceptedStage.h);
-// buildCurrentTwoFluidMomentumReconciliations of the driver's maintenance
-// requests follows ConservativePhaseRequestViews below.
-using svmp::Physics::formulations::navier_stokes::two_fluid::evaluateCurrentTwoFluidStageDiagnostics;
-using svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidMomentumReconciliationBatch;
 // The telemetry of an accepted solve is FE/TimeStepping/NewtonSolver.h's.
 using svmp::FE::timestepping::acceptedSolveTelemetry;
 
@@ -3813,8 +3804,8 @@ svmp::FE::level_set::LevelSetGeometryHost levelSetGeometryHost(
           },
       .consumer_requires_full_cell_volume_points =
           keep_full_cell_points || (sim.fe_system &&
-          !svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(std::as_const(*sim.fe_system))
-               .twoFluidAcceptedStageDiagnosticDeclarations()
+          !svmp::FE::level_set::twoSidedStageHistory(std::as_const(*sim.fe_system))
+               .declarations()
                .empty()),
       .record_labels = free_surface::levelSetRecordLabels,
   };
@@ -4420,38 +4411,16 @@ private:
   std::vector<svmp::FE::level_set::ConservativePhaseRequest> views_{};
 };
 
-/// The two-fluid momentum reconciliation of the driver's maintenance
-/// requests, which the Physics function reads through conservative-phase
-/// request views.
-TwoFluidMomentumReconciliationBatch
-buildCurrentTwoFluidMomentumReconciliations(
-    application::core::SimulationComponents& sim,
-    std::span<const LevelSetMaintenanceRequest> maintenance_requests,
-    std::span<const svmp::FE::Real> corrected_solution,
-    std::uint64_t corrected_algebraic_revision,
-    svmp::FE::Real effective_dt,
-    const svmp::MeshComm& comm)
-{
-  ConservativePhaseRequestViews views(maintenance_requests);
-  return svmp::Physics::formulations::navier_stokes::two_fluid::buildCurrentTwoFluidMomentumReconciliations(
-      sim,
-      views.all(),
-      corrected_solution,
-      corrected_algebraic_revision,
-      effective_dt,
-      comm);
-}
-
 /// The two-fluid momentum reconciliation at the candidate gate: prints the
 /// record of every declared interface (map entry R1.180) and, when one is not
 /// satisfied, rejects the candidate through @p reject_candidate with the
 /// reason "momentum_reconciliation_rejection".  Returns whether every
 /// reconciliation is satisfied.
 [[nodiscard]] bool reportTwoFluidMomentumReconciliations(
-    const TwoFluidMomentumReconciliationBatch& reconciliation,
+    std::span<const svmp::FE::level_set::PhaseIntegralAudit> reconciliations,
     const std::function<void(std::string_view)>& reject_candidate)
 {
-  for (const auto& record : reconciliation.records) {
+  for (const auto& record : reconciliations) {
     // The streamed line this record replaces set stdout to 17 digits; the
     // unconverted stdout lines (TimeLoop, Transient solve) print with it.
     application::core::oopCout() << std::setprecision(17);
@@ -4475,7 +4444,8 @@ buildCurrentTwoFluidMomentumReconciliations(
             .boolean("velocity_update_applied", false)
             .text("status", record.satisfied ? "satisfied" : "rejected"));
   }
-  if (!reconciliation.satisfied) {
+  if (!std::all_of(reconciliations.begin(), reconciliations.end(),
+                   [](const auto& record) { return record.satisfied; })) {
     reject_candidate("momentum_reconciliation_rejection");
     return false;
   }
@@ -7933,16 +7903,16 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       fitted_ale_stage.evaluate_fitted_ale_operator_stage;
   const auto& fitted_ale_operator_stage_state_size =
       fitted_ale_stage.fitted_ale_operator_stage_state_size;
-  // Two-fluid accepted-stage diagnostics: FE step participant
-  // (FE/LevelSet/TwoFluidStageParticipant.h).
+  // Two-fluid accepted-stage diagnostics: the FE step participant of the
+  // declared two-sided stage groups (FE/LevelSet/AcceptedInterfaceRecords.h)
+  // on the run's candidate-stage context.
   const auto two_fluid_stage_participant =
-      std::make_shared<svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidStageParticipant>(
-          free_surface_step_context);
+      std::make_shared<svmp::FE::level_set::TwoSidedStageParticipant>(
+          candidate_stage_context,
+          svmp::Physics::formulations::navier_stokes::kTwoFluidStageParticipantTexts);
   auto& two_fluid_stage = *two_fluid_stage_participant;
-  const bool& evaluate_two_fluid_stage =
-      two_fluid_stage.evaluate_two_fluid_stage;
-  const bool& reconcile_two_fluid_momentum =
-      two_fluid_stage.reconcile_two_fluid_momentum;
+  const bool reconcile_two_fluid_momentum =
+      two_fluid_stage.auditsPhaseIntegrals();
   // Free-surface energy account: FE step participant
   // (Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.h).
   const auto energy_participant =
@@ -8479,14 +8449,17 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             const auto corrected_algebraic_revision =
                 collectiveMeshBoundaryStateFingerprint(
                     h.u(), velocity_extension_artifact_comm);
-            auto reconciliation =
-                buildCurrentTwoFluidMomentumReconciliations(
-                    sim,
-                    level_set_maintenance,
+            ConservativePhaseRequestViews requests(level_set_maintenance);
+            const auto reconciliation =
+                svmp::FE::level_set::auditTwoSidedPhaseIntegrals(
+                    *sim.fe_system,
+                    requests.all(),
                     corrected_solution,
                     corrected_algebraic_revision,
                     static_cast<svmp::FE::Real>(h.dt()),
-                    velocity_extension_artifact_comm);
+                    velocity_extension_artifact_comm,
+                    svmp::Physics::formulations::navier_stokes::
+                        kTwoFluidPhaseIntegralBatchTexts);
             if (!reportTwoFluidMomentumReconciliations(
                     reconciliation, [&](std::string_view reason) {
                       clear_pending_contact_provenance();
@@ -8495,9 +8468,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     })) {
               return false;
             }
-            svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(*sim.fe_system)
-                .bindPendingTwoFluidMomentumReconciliations(
-                    reconciliation.records);
+            svmp::FE::level_set::twoSidedStageHistory(*sim.fe_system)
+                .bindPhaseIntegralAudits(reconciliation);
           }
           return true;
         } catch (...) {
@@ -8627,12 +8599,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             const auto* installed = sim.fe_system->cutIntegrationContext();
             if (!installed || !installed->materialTrajectoryBinding(carried_flow->interface_marker))
               throw std::logic_error("The carried candidate gate requires its solved endpoint geometry.");
-            two_fluid_stage.bindCandidateNumerics(newton_report);
+            two_fluid_stage.bindCandidateEvidence(newton_report);
             return kinematic_candidate_rejection(h);
           }
           const auto final_cut_report = cut_geometry->refreshCached(
               h.u(), "final_candidate_topology_gate");
-          two_fluid_stage.bindCandidateNumerics(newton_report);
+          two_fluid_stage.bindCandidateEvidence(newton_report);
           if (track_transient_cut_topology &&
               final_cut_report.request_policy_key != expected_cut_request_policy_key) {
             throw std::runtime_error(

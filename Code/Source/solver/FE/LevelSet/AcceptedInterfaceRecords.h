@@ -84,6 +84,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1737,13 +1738,12 @@ private:
  * rank; the rank-local samples (the evaluation catalogue's check-step flags
  * gathered at the install of the declaration of the same interface marker
  * and evaluation catalogue on @p system, a declaration without one being a
- * defect; the inputs checked, texts.local_inputs; each slot's evaluator on
- * @p state; the leading local check steps of the evaluation catalogue), a
- * local failure agreed (rethrown on its rank, texts.remote_failure
- * elsewhere); the presence of each optional moment agreed; the samples
- * reduced (interfaces::reduceSnapshotSamples); the evaluation table derived
- * and checked by the evaluation catalogue (std::invalid_argument with its
- * text); the record's rows read from it.  The records hold their
+ * defect; sampleTwoSidedStage with each slot's evaluator on @p state and
+ * the parent-cell measure of the system's mesh), a local failure agreed
+ * (rethrown on its rank, texts.remote_failure elsewhere); the presence of
+ * each optional moment agreed; the samples reduced
+ * (interfaces::reduceSnapshotSamples); the record of the reduced sums
+ * (finalizeTwoSidedStage).  The records hold their
  * declaration, the snapshot's revisions and their rows; their stage is the
  * caller's.
  */
@@ -1754,6 +1754,58 @@ private:
     Real time_word,
     const systems::CollectiveCommunicator& comm,
     const TwoSidedStageEvaluationTexts& texts);
+
+/**
+ * @brief The rank-local samples of the group of @p declaration on @p snapshot
+ *        with the evaluators @p slots of its field slots (one per slot, in
+ *        order) and the parent-cell measure @p parent_measure at the time
+ *        word @p time_word (interfaces::sampleSnapshot).
+ *
+ * The snapshot must be revision-complete and of the declared marker and the
+ * time word finite, and positive where it applies (texts.local_inputs).  The
+ * frames read and pair the slots as the evaluation data states; the law
+ * reads the declaration's coefficients and the time word; the moments are
+ * those the declaration holds a coefficient for.  The leading local check
+ * steps of the evaluation catalogue (@p step_flags: its gathered flags) then
+ * run on the samples.  Each refusal throws std::invalid_argument; @p slots of
+ * another count is a defect.
+ */
+[[nodiscard]] interfaces::SnapshotSampleAccumulators sampleTwoSidedStage(
+    const interfaces::LevelSetGeometrySnapshot& snapshot,
+    const TwoSidedStageDeclaration& declaration,
+    std::span<const interfaces::SnapshotSlotSample> slots,
+    std::function<Real(GlobalIndex)> parent_measure,
+    std::span<const std::vector<systems::ChannelDeclaration>> step_flags,
+    Real time_word,
+    const TwoSidedStageEvaluationTexts& texts);
+
+/// The sums of @p group, the samples of the group of @p declaration, under
+/// the channels of its evaluation data: each frame part's point count and
+/// measure, and each present moment's sums (a real, or the real array of its
+/// accumulators), every absent moment's channel absent.
+[[nodiscard]] RecordValues twoSidedStageSums(const TwoSidedStageDeclaration& declaration,
+                                             const interfaces::SnapshotSampleAccumulators::Group& group);
+
+/**
+ * @brief The record of @p declaration evaluated on the snapshot of
+ *        @p revision (rank-local mesh revision @p local_mesh_revision) from
+ *        the reduced sums @p sums of its group at the time word @p time_word.
+ *
+ * @p sums holds the group's sums by name (twoSidedStageSums).  The
+ * declaration's inputs (the snapshot's key, the time word where it
+ * applies, the declared values and the coefficients entered as declared) and
+ * the side names complete the evaluation table, which the evaluation
+ * catalogue derives and checks (@p step_flags: its gathered flags; a failure
+ * throws std::invalid_argument with its text); the record's rows are read
+ * from it.  The record's stage is the caller's.
+ */
+[[nodiscard]] TwoSidedStageRecord finalizeTwoSidedStage(
+    const TwoSidedStageDeclaration& declaration,
+    std::span<const std::vector<systems::ChannelDeclaration>> step_flags,
+    const interfaces::LevelSetGeometryRevision& revision,
+    const interfaces::LevelSetGeometryLocalMeshRevision& local_mesh_revision,
+    RecordValues sums,
+    Real time_word);
 
 /**
  * @brief The phase-integral state of the record @p record at the state of

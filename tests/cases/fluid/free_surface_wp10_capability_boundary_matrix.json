@@ -218,7 +218,7 @@
       "id": "incompressible_two_fluid_module_stages",
       "path": "Code/Source/solver/Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.cpp",
       "required_fragments": [
-        "twoFluidStageRecords(system).declareTwoFluidAcceptedStageDiagnostics(",
+        "twoSidedStageHistory(system).declare(",
         "makeIncompressibleTwoFluidConfigurationArtifact("
       ],
       "forbidden_fragments": []
@@ -293,12 +293,19 @@
     },
     {
       "id": "two_fluid_accepted_stage_telemetry",
-      "path": "Code/Source/solver/Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.cpp",
+      "path": "Code/Source/solver/FE/LevelSet/AcceptedInterfaceRecords.cpp",
       "required_fragments": [
-        "stageTwoFluidAcceptedStageDiagnostics(",
-        "bindPendingTwoFluidAcceptedStageNumerics(",
-        "discardPendingTwoFluidAcceptedStageDiagnostics()",
-        "commitPendingTwoFluidAcceptedStageDiagnostics(",
+        "TwoSidedStageHistory::stage(",
+        "TwoSidedStageHistory::bindSolveEvidence(",
+        "TwoSidedStageHistory::discardPending()",
+        "TwoSidedStageHistory::commitAccepted("
+      ],
+      "forbidden_fragments": []
+    },
+    {
+      "id": "two_fluid_accepted_stage_telemetry_texts",
+      "path": "Code/Source/solver/Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h",
+      "required_fragments": [
         "not_individually_resolved_by_shared_coupled_backend",
         "twoFluidInterfaceRecordLayout()"
       ],

@@ -1622,16 +1622,12 @@ struct StablePositivePair {
   };
 }
 
-} // namespace detail
-
-[[nodiscard]] inline IncompressibleTwoFluidInterfaceWeights incompressibleTwoFluidInterfaceWeights(
-    const IncompressibleTwoFluidInterfaceParameters &parameters) {
-  detail::validateTwoFluidInterfaceParameters(parameters);
-
-  const auto viscosity_pair = detail::stablePositivePair(parameters.negative_viscosity,
-                                                 parameters.positive_viscosity);
-  const auto density_pair = detail::stablePositivePair(parameters.negative_density,
-                                               parameters.positive_density);
+/// The interface weights of positive viscosities and densities, unvalidated (the interface forms and the point law).
+[[nodiscard]] inline IncompressibleTwoFluidInterfaceWeights twoFluidInterfaceWeightsOf(
+    FE::Real negative_viscosity, FE::Real positive_viscosity,
+    FE::Real negative_density, FE::Real positive_density) {
+  const auto viscosity_pair = stablePositivePair(negative_viscosity, positive_viscosity);
+  const auto density_pair = stablePositivePair(negative_density, positive_density);
   return IncompressibleTwoFluidInterfaceWeights{
       .negative_traction = viscosity_pair.second_fraction,
       .positive_traction = viscosity_pair.first_fraction,
@@ -1640,6 +1636,15 @@ struct StablePositivePair {
       .harmonic_viscosity = viscosity_pair.harmonic_mean,
       .harmonic_density = density_pair.harmonic_mean,
   };
+}
+
+} // namespace detail
+
+[[nodiscard]] inline IncompressibleTwoFluidInterfaceWeights incompressibleTwoFluidInterfaceWeights(
+    const IncompressibleTwoFluidInterfaceParameters &parameters) {
+  detail::validateTwoFluidInterfaceParameters(parameters);
+  return detail::twoFluidInterfaceWeightsOf(parameters.negative_viscosity, parameters.positive_viscosity,
+                                            parameters.negative_density, parameters.positive_density);
 }
 
 [[nodiscard]] inline IncompressibleTwoFluidInterfaceForms buildIncompressibleTwoFluidInterfaceForms(

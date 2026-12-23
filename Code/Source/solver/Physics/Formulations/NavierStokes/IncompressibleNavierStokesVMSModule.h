@@ -1524,9 +1524,11 @@ inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative",
 
 /// R1.9: one accepted two-fluid interface, its two phases, the prescribed
 /// jumps, the momentum reconciliation and the solve numerics, each group
-/// printed in full only when present.
+/// printed in full only when present (the values of
+/// FE::level_set::twoSidedStageRecordValues).
 [[nodiscard]] inline const FE::RecordLayout& twoFluidInterfaceRecordLayout()
 {
+    constexpr auto B = FE::RecordFormat::ByType;
     static const FE::RecordLayout layout{
         .owner = "TwoFluidStageRecords",
         .message = "accepted two-fluid interface diagnostics",
@@ -1591,27 +1593,36 @@ inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative",
             FE::recordPresence("prescribed_stress_jump_residual_applicable", "prescribed_stress_jump_residual_sq"),
             FE::recordGroup(FE::recordPresent("prescribed_stress_jump_residual_sq"),
                             {FE::recordField("prescribed_stress_jump_residual_sq")}),
-            FE::recordPresence("momentum_reconciliation_applicable", "corrected_snapshot_revision"),
+            FE::recordPresence("momentum_reconciliation_applicable", "audit.corrected_snapshot_revision"),
             FE::recordGroup(
-                FE::recordPresent("corrected_snapshot_revision"),
-                {FE::recordField("corrected_snapshot_revision"), FE::recordField("raw_algebraic_revision"),
-                 FE::recordField("corrected_algebraic_revision"), FE::recordField("momentum_relative_tolerance"),
+                FE::recordPresent("audit.corrected_snapshot_revision"),
+                {FE::recordField("corrected_snapshot_revision", B, "audit.corrected_snapshot_revision"),
+                 FE::recordField("raw_algebraic_revision", B, "audit.raw_algebraic_revision"),
+                 FE::recordField("corrected_algebraic_revision", B, "audit.corrected_algebraic_revision"),
+                 FE::recordField("momentum_relative_tolerance", B, "audit.relative_tolerance"),
                  FE::recordLiteral("velocity_update_applied", "false"),
-                 FE::recordField("negative_momentum_delta_norm"), FE::recordField("negative_allowed_momentum_delta"),
-                 FE::recordField("positive_momentum_delta_norm"), FE::recordField("positive_allowed_momentum_delta"),
+                 FE::recordField("negative_momentum_delta_norm", B, "audit.negative.delta_norm"),
+                 FE::recordField("negative_allowed_momentum_delta", B, "audit.negative.allowed_delta"),
+                 FE::recordField("positive_momentum_delta_norm", B, "audit.positive.delta_norm"),
+                 FE::recordField("positive_allowed_momentum_delta", B, "audit.positive.allowed_delta"),
                  FE::recordLiteral("momentum_reconciliation_satisfied", "true")}),
-            FE::recordPresence("accepted_stage_numerics_applicable", "nonlinear_converged"),
+            FE::recordPresence("accepted_stage_numerics_applicable", "solve.nonlinear.converged"),
             FE::recordGroup(
-                FE::recordPresent("nonlinear_converged"),
-                {FE::recordField("nonlinear_converged"), FE::recordField("nonlinear_iterations"),
-                 FE::recordField("nonlinear_initial_residual_norm"), FE::recordField("nonlinear_final_residual_norm"),
-                 FE::recordField("nonlinear_reason", FE::RecordFormat::Quoted), FE::recordField("linear_converged"),
-                 FE::recordField("linear_iterations"), FE::recordField("linear_relative_residual"),
-                 FE::recordField("linear_reason", FE::RecordFormat::Quoted),
-                 FE::recordField("blockschur_outer_iterations"), FE::recordField("negative_velocity_aggregate_dofs"),
-                 FE::recordField("negative_pressure_aggregate_dofs"),
-                 FE::recordField("positive_velocity_aggregate_dofs"),
-                 FE::recordField("positive_pressure_aggregate_dofs"),
+                FE::recordPresent("solve.nonlinear.converged"),
+                {FE::recordField("nonlinear_converged", B, "solve.nonlinear.converged"),
+                 FE::recordField("nonlinear_iterations", B, "solve.nonlinear.iterations"),
+                 FE::recordField("nonlinear_initial_residual_norm", B, "solve.nonlinear.initial_residual_norm"),
+                 FE::recordField("nonlinear_final_residual_norm", B, "solve.nonlinear.final_residual_norm"),
+                 FE::recordField("nonlinear_reason", FE::RecordFormat::Quoted, "solve.nonlinear.reason"),
+                 FE::recordField("linear_converged", B, "solve.linear.converged"),
+                 FE::recordField("linear_iterations", B, "solve.linear.iterations"),
+                 FE::recordField("linear_relative_residual", B, "solve.linear.relative_residual"),
+                 FE::recordField("linear_reason", FE::RecordFormat::Quoted, "solve.linear.reason"),
+                 FE::recordField("blockschur_outer_iterations", B, "solve.linear.outer_iterations"),
+                 FE::recordField("negative_velocity_aggregate_dofs", B, "negative_velocity.aggregate_dofs"),
+                 FE::recordField("negative_pressure_aggregate_dofs", B, "negative_pressure.aggregate_dofs"),
+                 FE::recordField("positive_velocity_aggregate_dofs", B, "positive_velocity.aggregate_dofs"),
+                 FE::recordField("positive_pressure_aggregate_dofs", B, "positive_pressure.aggregate_dofs"),
                  // Fixed fields of the shared coupled solve (the WP-10 capability-boundary contract reads them).
                  FE::recordLiteral("pressure_stabilization_work", "unavailable"),
                  FE::recordLiteral("phase_iteration_scope", "shared_coupled_solve")})}};
@@ -1629,6 +1640,235 @@ inline constexpr FE::level_set::PhaseIntegralAuditTexts twoFluidPhaseIntegralAud
     .provenance_invalid = "incompressible two-fluid momentum reconciliation provenance is invalid",
     .metadata_invalid = "incompressible two-fluid momentum reconciliation metadata is invalid",
     .verdict_inconsistent = "incompressible two-fluid momentum reconciliation aggregate gate is inconsistent"};
+
+// ---------------------------------------------------------------------------
+// The owner's texts of the two-fluid accepted-stage group (FE level_set
+// TwoSidedStageTexts, TwoSidedStageParticipantTexts, PhaseIntegralBatchTexts)
+// ---------------------------------------------------------------------------
+
+/// FE::level_set::TwoSidedStageDeclaration::fields of the group, in order:
+/// each phase's velocity and pressure, the negative phase first.
+struct TwoFluidStageSlot {
+    enum : std::size_t { negative_velocity, negative_pressure, positive_velocity, positive_pressure, count };
+};
+/// The names of the group's field slots, in TwoFluidStageSlot order.
+inline constexpr std::array<std::string_view, 4> kTwoFluidStageSlotNames{
+    "negative_velocity", "negative_pressure", "positive_velocity", "positive_pressure"};
+
+/// The staging texts of a supplied interface state and of its phases and
+/// prescribed-target errors (the record's provenance check and the record
+/// catalogue's check steps share them).
+inline constexpr const char* kTwoFluidSuppliedInterfaceStateText =
+    "FESystem::stageTwoFluidAcceptedStageDiagnostics: supplied interface state violates its declaration, snapshot, "
+    "raw identity, or applicability contract";
+inline constexpr const char* kTwoFluidSuppliedPhaseStateText =
+    "FESystem::stageTwoFluidAcceptedStageDiagnostics: supplied phase state or prescribed-target error is invalid";
+
+/// The install, staging, binding, commit and evaluation texts of the group,
+/// its record layout (R1.9) and the shared-solve reasons of its evidence.
+[[nodiscard]] inline const FE::level_set::TwoSidedStageTexts& twoFluidStageTexts()
+{
+    using Remote = FE::systems::RemoteRankFailure::Kind;
+    using FE::systems::record_support::wordConsensusTexts;
+    static const FE::level_set::TwoSidedStageTexts texts{
+        .declarations_closed = "FESystem::declareTwoFluidAcceptedStageDiagnostics: declarations must be complete "
+                               "before setup or any stage/history transaction",
+        .declaration_invalid = "FESystem::declareTwoFluidAcceptedStageDiagnostics: declaration metadata and "
+                               "material/interface coefficients are invalid",
+        .field_unknown = "FESystem::declareTwoFluidAcceptedStageDiagnostics: every declared field must already exist",
+        .fields_not_distinct =
+            "FESystem::declareTwoFluidAcceptedStageDiagnostics: phase and level-set fields must be distinct",
+        .field_shapes = "FESystem::declareTwoFluidAcceptedStageDiagnostics: field roles and dimensions do not "
+                        "describe two unknown velocity/pressure pairs and one scalar level set",
+        .conflicting_owner =
+            "FESystem::declareTwoFluidAcceptedStageDiagnostics: interface marker already has a conflicting owner",
+        .stage_invalid = "FESystem::stageTwoFluidAcceptedStageDiagnostics: setup, operator-stage metadata, pending "
+                         "state, or declaration coverage is invalid",
+        .stage_end_time = "FESystem::stageTwoFluidAcceptedStageDiagnostics: step end does not match start plus dt",
+        .stage_endpoint_times =
+            "FESystem::stageTwoFluidAcceptedStageDiagnostics: endpoint schemes require endpoint state/rate times",
+        .stage_capture_times =
+            "FESystem::stageTwoFluidAcceptedStageDiagnostics: generalized-alpha times do not match their coordinates",
+        .stage_derivative_unknown =
+            "FESystem::stageTwoFluidAcceptedStageDiagnostics: derivative metadata names an unknown field",
+        .stage_geometry = "FESystem::stageTwoFluidAcceptedStageDiagnostics: live geometry does not match the "
+                          "operator-stage observation",
+        .stage_supplied_state = kTwoFluidSuppliedInterfaceStateText,
+        .stage_words = {.phase = "FESystem::stageTwoFluidAcceptedStageDiagnostics/preflight",
+                        .remote_failure = "FESystem::stageTwoFluidAcceptedStageDiagnostics: another active "
+                                          "communicator rank rejected the stage",
+                        .remote_kind = Remote::InvalidArgument,
+                        .opaque_words = "FESystem::stageTwoFluidAcceptedStageDiagnostics: distributed "
+                                        "declarations may not contain opaque callbacks",
+                        .word_count = "FESystem::stageTwoFluidAcceptedStageDiagnostics: consensus token "
+                                      "sequence exceeds the MPI count range",
+                        .consensus = wordConsensusTexts("FESystem::stageTwoFluidAcceptedStageDiagnostics/consensus")},
+        .stage_reserve_phase = "FESystem::stageTwoFluidAcceptedStageDiagnostics/reserve",
+        .stage_reserve_remote = "FESystem::stageTwoFluidAcceptedStageDiagnostics: another active communicator rank "
+                                "could not stage the complete group",
+        .stage_reserve_overflow =
+            "FESystem::stageTwoFluidAcceptedStageDiagnostics: accepted history size would overflow",
+        .audit_coverage = "FESystem::bindPendingTwoFluidMomentumReconciliations: pending group or required "
+                          "reconciliation coverage is invalid",
+        .audit_bound = "FESystem::bindPendingTwoFluidMomentumReconciliations: pending group is already bound",
+        .audit_prefix = "FESystem::bindPendingTwoFluidMomentumReconciliations: ",
+        .audit_mismatch = "FESystem::bindPendingTwoFluidMomentumReconciliations: reconciliation does not match the "
+                          "pending raw stage or failed its phasewise gate",
+        .audit_words = {.phase = "FESystem::bindPendingTwoFluidMomentumReconciliations/preflight",
+                        .remote_failure = "FESystem::bindPendingTwoFluidMomentumReconciliations: another active "
+                                          "communicator rank rejected the binding",
+                        .remote_kind = Remote::InvalidArgument,
+                        .opaque_words = "FESystem::bindPendingTwoFluidMomentumReconciliations: distributed "
+                                        "bindings may not contain opaque callbacks",
+                        .word_count = "FESystem::bindPendingTwoFluidMomentumReconciliations: consensus token "
+                                      "sequence exceeds the MPI count range",
+                        .consensus =
+                            wordConsensusTexts("FESystem::bindPendingTwoFluidMomentumReconciliations/consensus")},
+        .audit_texts = twoFluidPhaseIntegralAuditTexts,
+        .evidence_coverage = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: pending group or required "
+                             "numerical-evidence coverage is invalid",
+        .evidence_bound = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: pending group is already bound",
+        .evidence_unexpected_field = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: unexpected aggregation "
+                                     "field for a required interface marker",
+        .evidence_duplicate = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: duplicate or wrong-side "
+                              "aggregation evidence for a required phase field",
+        .evidence_incomplete = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: required velocity/pressure "
+                               "aggregation evidence is incomplete",
+        .evidence_geometry = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: phase aggregation reports do not "
+                             "share one canonical geometry identity",
+        .aggregation_texts = {.geometry_mismatch = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation "
+                                                   "geometry identity does not certify the pending interface source "
+                                                   "state",
+                              .transition_invalid = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation "
+                                                    "topology-transition volumes are invalid",
+                              .guards_invalid = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation "
+                                                "guards or canonical counts are invalid",
+                              .transition_end_mismatch = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: "
+                                                         "aggregation topology transition does not end at the "
+                                                         "report geometry identity"},
+        .telemetry_texts = {.nonlinear_invalid = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: nonlinear "
+                                                 "solve evidence is invalid or unconverged",
+                            .linear_invalid = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: linear solve "
+                                              "evidence is invalid, unjustifiably unattempted, unconverged, or "
+                                              "numerically broken down"},
+        .evidence_words = {.phase = "FESystem::bindPendingTwoFluidAcceptedStageNumerics/preflight",
+                           .remote_failure = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: another active "
+                                             "communicator rank rejected the numerical-evidence binding",
+                           .remote_kind = Remote::InvalidArgument,
+                           .opaque_words = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: distributed "
+                                           "bindings may not contain opaque callbacks",
+                           .word_count = "FESystem::bindPendingTwoFluidAcceptedStageNumerics: consensus token "
+                                         "sequence exceeds the MPI count range",
+                           .consensus =
+                               wordConsensusTexts("FESystem::bindPendingTwoFluidAcceptedStageNumerics/consensus")},
+        .stabilization_coefficient = "pressure_stabilization_coefficient",
+        .stabilization_reason = "not_separately_resolved_by_coupled_operator",
+        .iteration_reason = "not_individually_resolved_by_shared_coupled_backend",
+        .commit_admissible =
+            "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: accepted metadata or setup is invalid",
+        .commit_pending = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: pending group no longer matches "
+                          "its declaration or shared stage, or required momentum/numerical evidence is missing",
+        .commit_audit_prefix = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: ",
+        .commit_audit = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: momentum reconciliation does not "
+                        "certify the pending raw stage",
+        .commit_evidence = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: phase numerical evidence no "
+                           "longer matches its declaration or shared-solve scope",
+        .commit = {.busy = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: pending group or transaction "
+                           "state is incomplete",
+                   .incomplete_group = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: pending group or "
+                                       "transaction state is incomplete",
+                   .stamp_mismatch = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: accepted "
+                                     "step/time/dt do not match the pending stage",
+                   .incomplete_history = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: accepted history "
+                                         "contains an incomplete group",
+                   .step_order =
+                       "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: accepted history step must be monotone",
+                   .time_order =
+                       "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: accepted history time must be monotone",
+                   .replay_differs = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: an accepted step "
+                                     "cannot be replayed with different diagnostics or provenance",
+                   .unreserved = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: staging did not reserve "
+                                 "allocation-free publication",
+                   .preflight = {.phase = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics/preflight",
+                                 .remote_failure = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: another "
+                                                   "active communicator rank rejected publication",
+                                 .remote_kind = Remote::InvalidArgument,
+                                 .opaque_words = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+                                                 "distributed history may not contain opaque callbacks",
+                                 .word_count = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: consensus "
+                                               "token sequence exceeds the MPI count range",
+                                 .consensus = wordConsensusTexts(
+                                     "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics/consensus")},
+                   .publish_phase = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics/publish",
+                   .publish_remote = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: another active "
+                                     "communicator rank failed publication"},
+        .record_layout = twoFluidInterfaceRecordLayout(),
+        .evaluation = {
+            .coverage_differs = "[svMultiPhysics::Application] Two-fluid diagnostic declaration coverage differs "
+                                "across the FE communicator.",
+            .inputs_differ = "[svMultiPhysics::Application] Two-fluid stage diagnostics require an authoritative cut "
+                             "context and a communicator-consistent stage solution.",
+            .snapshot_missing = "[svMultiPhysics::Application] Two-fluid stage diagnostics cannot resolve the "
+                                "declared authoritative snapshot for marker {}.",
+            .snapshot_revision_differs =
+                "[svMultiPhysics::Application] Two-fluid snapshot revision differs across the FE communicator.",
+            .remote_failure = "[svMultiPhysics::Application] Another FE communicator rank could not evaluate the "
+                              "two-fluid stage diagnostics.",
+            .presence_differs = "[svMultiPhysics::Application] Two-fluid prescribed diagnostic applicability differs "
+                                "across the FE communicator.",
+            .local_inputs = "incompressible two-fluid diagnostics require a matching revision-complete snapshot, "
+                            "parent-cell measure evaluator, and valid effective step",
+            .samples = {
+                .incomplete_revision = "incompressible two-fluid diagnostics require a matching revision-complete "
+                                       "snapshot, parent-cell measure evaluator, and valid effective step",
+                .missing_slot_data = "incompressible two-fluid diagnostics require velocity value/physical-gradient "
+                                     "and pressure value/reference-gradient evaluators for each phase",
+                .invalid_volume_rule =
+                    "incompressible two-fluid diagnostics encountered an inconsistent phase-volume rule",
+                .classification_only_volume = "incompressible two-fluid diagnostics require phase-volume points "
+                                              "that the snapshot stores classification-only",
+                .invalid_volume_point =
+                    "incompressible two-fluid diagnostics encountered invalid phase-volume quadrature",
+                .nonfinite_volume_point =
+                    "incompressible two-fluid phase field evaluator returned a non-finite value or gradient",
+                .invalid_trace_rule = "incompressible two-fluid diagnostics encountered an inconsistent interface rule",
+                .invalid_normal_length = "incompressible two-fluid diagnostics require a positive finite parent-cell "
+                                         "measure and normal length scale",
+                .invalid_trace_point = "incompressible two-fluid diagnostics encountered invalid interface quadrature",
+                .nonfinite_trace_slot = "incompressible two-fluid diagnostics field evaluator returned a non-finite "
+                                        "interface value",
+                .trace_projection = "incompressible two-fluid diagnostics velocity-jump projection identity failed"}}};
+    return texts;
+}
+
+/// The texts of the group's step participant.
+inline constexpr FE::level_set::TwoSidedStageParticipantTexts kTwoFluidStageParticipantTexts{
+    .coverage_differs = "[svMultiPhysics::Application] Two-fluid accepted-stage declaration coverage differs across "
+                        "the active FE communicator.",
+    .support_differs = "[svMultiPhysics::Application] Two-fluid accepted-stage scheme support differs across the "
+                       "active FE communicator.",
+    .unsupported = "[svMultiPhysics::Application] Two-fluid accepted-stage diagnostics require temporal-order-one "
+                   "Backward Euler, DG0, or first-order generalized-alpha.",
+    .readiness = {.local = "[svMultiPhysics::Application] Two-fluid accepted-stage diagnostics require matching "
+                           "temporal-order-one state/rate vectors, scheme coordinates, and a complete mesh revision.",
+                  .remote = "[svMultiPhysics::Application] Another active FE communicator rank rejected two-fluid "
+                            "stage readiness."},
+    .preparation_phase = "two_fluid_operator_stage_preparation",
+    .capture_phase = "two_fluid_operator_stage_aggregation_capture",
+    .capture_not_one_shot = "Two-fluid operator-stage aggregation evidence is not one-shot for the active candidate.",
+    .evidence_missing = "[svMultiPhysics::Application] Two-fluid candidate reached its final gate without solved "
+                        "operator-stage aggregation evidence."};
+
+/// The texts of the group's phase-integral audit at the candidate gate.
+inline constexpr FE::level_set::PhaseIntegralBatchTexts kTwoFluidPhaseIntegralBatchTexts{
+    .pending_incomplete = "Two-fluid momentum reconciliation requires one complete pending diagnostic group and a "
+                          "valid corrected endpoint revision.",
+    .no_unique_request = "Two-fluid momentum reconciliation requires exactly one matching conservative "
+                         "material-interface maintenance request.",
+    .tolerance_invalid = "Two-fluid momentum reconciliation tolerance must be positive and finite.",
+    .preparation_phase = "two_fluid_momentum_reconciliation_preparation",
+    .evaluation_phase = "two_fluid_momentum_reconciliation_evaluation"};
+
 
 // ---------------------------------------------------------------------------
 // The free-surface functional groups' selectors, boundary tags, contact law and

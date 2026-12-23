@@ -33,7 +33,7 @@
 #include "Physics/Options/NavierStokesOptionSchema.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
+#include "Physics/Formulations/NavierStokes/TwoFluid/IncompressibleTwoFluidPointLaw.h"
 #include "FE/TimeStepping/ConstantStepRequirement.h"
 #include "FE/Systems/StageEndpointMap.h"
 #include "FE/TimeStepping/OverlappingFieldInitialization.h"
@@ -1184,43 +1184,57 @@ void IncompressibleNavierStokesVMSModule::registerTwoFluidOn(fs::FESystem& syste
             .owner_component = "incompressible_two_fluid",
         });
 
-    two_fluid::twoFluidStageRecords(system).declareTwoFluidAcceptedStageDiagnostics(
-        two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration{
-            .interface_marker = interface_marker,
-            .level_set_field = level_set,
-            .negative_velocity_field = u_negative,
-            .negative_pressure_field = p_negative,
-            .positive_velocity_field = u_positive,
-            .positive_pressure_field = p_positive,
-            .operator_tag = o.operator_tag,
-            .geometry_domain_id = o.generated_interface_domain_id,
-            .level_set_isovalue = o.level_set_isovalue,
-            .require_conservative_phase_momentum_reconciliation =
-                o
-                    .require_conservative_phase_momentum_reconciliation,
-            .require_accepted_stage_numerics = true,
-            .pressure_stabilization_coefficient =
-                o.pressure_gradient_penalty,
-            .parameters =
-                two_fluid::IncompressibleTwoFluidDiagnosticParameters{
-                    .dimension = dimension,
-                    .interface_marker = interface_marker,
-                    .negative_density = o.negative_phase.density,
-                    .positive_density = o.positive_phase.density,
-                    .negative_viscosity = o.negative_phase.viscosity,
-                    .positive_viscosity = o.positive_phase.viscosity,
-                    .nitsche_gamma = o.interface_nitsche_gamma,
-                    .surface_tension = o.surface_tension,
-                    .include_transient_penalty =
-                        o.include_transient_interface_penalty,
-                    .prescribed_pressure_jump =
-                        o.prescribed_pressure_jump,
-                    .prescribed_viscous_traction_jump =
-                        o.prescribed_viscous_traction_jump,
-                    .body_force = o.body_force,
-                },
-            .owner_component = "incompressible_two_fluid",
-        });
+    using Coefficient = post::TwoFluidStageCoefficient;
+    constexpr auto values_and_gradients =
+        FE::assembly::RequiredData::SolutionValues | FE::assembly::RequiredData::SolutionGradients;
+    FE::level_set::TwoSidedStageDeclaration declaration{
+        .interface = {.level_set_field = level_set, .domain_id = o.generated_interface_domain_id,
+                      .isovalue = o.level_set_isovalue, .interface_marker = interface_marker},
+        .fields = {{.name = std::string(kTwoFluidStageSlotNames[TwoFluidStageSlot::negative_velocity]),
+                    .requirement = {.field = u_negative, .required = values_and_gradients,
+                                    .interface_side = FE::assembly::FieldEvaluationSide::Minus},
+                    .shape = FE::systems::FieldShapeKind::VectorField, .scope = FE::systems::FieldScope::VolumeCell,
+                    .in_unknown_vector = true},
+                   {.name = std::string(kTwoFluidStageSlotNames[TwoFluidStageSlot::negative_pressure]),
+                    .requirement = {.field = p_negative, .required = values_and_gradients,
+                                    .interface_side = FE::assembly::FieldEvaluationSide::Minus},
+                    .shape = FE::systems::FieldShapeKind::ScalarField, .scope = FE::systems::FieldScope::VolumeCell,
+                    .in_unknown_vector = true},
+                   {.name = std::string(kTwoFluidStageSlotNames[TwoFluidStageSlot::positive_velocity]),
+                    .requirement = {.field = u_positive, .required = values_and_gradients,
+                                    .interface_side = FE::assembly::FieldEvaluationSide::Plus},
+                    .shape = FE::systems::FieldShapeKind::VectorField, .scope = FE::systems::FieldScope::VolumeCell,
+                    .in_unknown_vector = true},
+                   {.name = std::string(kTwoFluidStageSlotNames[TwoFluidStageSlot::positive_pressure]),
+                    .requirement = {.field = p_positive, .required = values_and_gradients,
+                                    .interface_side = FE::assembly::FieldEvaluationSide::Plus},
+                    .shape = FE::systems::FieldShapeKind::ScalarField, .scope = FE::systems::FieldScope::VolumeCell,
+                    .in_unknown_vector = true}},
+        .operator_tag = o.operator_tag,
+        .switches = static_cast<std::uint32_t>(FE::level_set::TwoSidedStageSwitch::SolveEvidence) |
+                    (o.require_conservative_phase_momentum_reconciliation
+                         ? static_cast<std::uint32_t>(FE::level_set::TwoSidedStageSwitch::PhaseIntegralAudit)
+                         : 0u),
+        .coefficients = std::vector<std::optional<FE::params::Value>>(Coefficient::count),
+        .point_law = &two_fluid::incompressibleTwoFluidPointLaw,
+        .owner = "incompressible_two_fluid",
+        .catalogue = post::twoFluidStageCatalogue(),
+        .evaluation_catalogue = post::twoFluidStageEvaluationCatalogue(),
+        .evaluation = post::twoFluidStageEvaluation()};
+    auto& coefficients = declaration.coefficients;
+    coefficients[Coefficient::dimension] = dimension;
+    coefficients[Coefficient::negative_density] = o.negative_phase.density;
+    coefficients[Coefficient::positive_density] = o.positive_phase.density;
+    coefficients[Coefficient::negative_viscosity] = o.negative_phase.viscosity;
+    coefficients[Coefficient::positive_viscosity] = o.positive_phase.viscosity;
+    coefficients[Coefficient::nitsche_gamma] = o.interface_nitsche_gamma;
+    coefficients[Coefficient::surface_tension] = o.surface_tension;
+    coefficients[Coefficient::include_transient_penalty] = o.include_transient_interface_penalty;
+    coefficients[Coefficient::pressure_stabilization_coefficient] = o.pressure_gradient_penalty;
+    coefficients[Coefficient::prescribed_pressure_jump] = o.prescribed_pressure_jump;
+    coefficients[Coefficient::prescribed_viscous_traction_jump] = o.prescribed_viscous_traction_jump;
+    coefficients[Coefficient::body_force] = o.body_force;
+    FE::level_set::twoSidedStageHistory(system).declare(std::move(declaration), twoFluidStageTexts());
 
     effective_configuration_artifact_ = makeIncompressibleTwoFluidConfigurationArtifact(
         o, dimension, interface_marker, interface_weights);

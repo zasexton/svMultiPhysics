@@ -29,7 +29,7 @@
 #include "Physics/Options/NavierStokesOptionSchema.h"
 #include "Physics/Options/NavierStokesRegistration.h"
 #include "Parameters.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/Core/EnvironmentNames.h"
 
 #include <algorithm>
@@ -1099,9 +1099,11 @@ bool twoFluidMaterialInterfaceFieldContractHolds(
 {
   const auto& material =
       system.materialInterfaceTransportVelocityDeclarations();
-  const auto& diagnostics =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations();
+  const auto diagnostics =
+      svmp::FE::level_set::twoSidedStageHistory(system).declarations();
+  using Slot = svmp::Physics::formulations::navier_stokes::TwoFluidStageSlot;
   if (material.size() != 1u || diagnostics.size() != 1u ||
+      diagnostics.front().fields.size() != Slot::count ||
       system.registeredFieldCount() != 6u) {
     return false;
   }
@@ -1116,17 +1118,20 @@ bool twoFluidMaterialInterfaceFieldContractHolds(
   if (velocity.dimension != 2 && velocity.dimension != 3) {
     return false;
   }
-  if (velocity.interface_marker != diagnostic.interface_marker ||
+  const auto slot_field = [&](std::size_t slot) {
+    return diagnostic.fields[slot].requirement.field;
+  };
+  if (velocity.interface_marker != diagnostic.interface.interface_marker ||
       velocity.level_set_field != level_set ||
-      diagnostic.level_set_field != level_set ||
+      diagnostic.interface.level_set_field != level_set ||
       velocity.negative_velocity_field != negative_velocity ||
       velocity.positive_velocity_field != positive_velocity ||
-      diagnostic.negative_velocity_field != negative_velocity ||
-      diagnostic.positive_velocity_field != positive_velocity ||
-      diagnostic.negative_pressure_field != negative_pressure ||
-      diagnostic.positive_pressure_field != positive_pressure ||
-      velocity.geometry_domain_id != diagnostic.geometry_domain_id ||
-      velocity.level_set_isovalue != diagnostic.level_set_isovalue) {
+      slot_field(Slot::negative_velocity) != negative_velocity ||
+      slot_field(Slot::positive_velocity) != positive_velocity ||
+      slot_field(Slot::negative_pressure) != negative_pressure ||
+      slot_field(Slot::positive_pressure) != positive_pressure ||
+      velocity.geometry_domain_id != diagnostic.interface.domain_id ||
+      velocity.level_set_isovalue != diagnostic.interface.isovalue) {
     return false;
   }
 
@@ -1168,7 +1173,7 @@ void detail::requireTwoFluidMaterialInterfaceSolverLayout(
   const auto material_count =
       system.materialInterfaceTransportVelocityDeclarations().size();
   const auto diagnostic_count =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations().size();
+      svmp::FE::level_set::twoSidedStageHistory(system).declarations().size();
   if (material_count == 0u && diagnostic_count == 0u) {
     return;
   }

@@ -649,34 +649,34 @@ svmp::FE::level_set::PhaseIntegralAudit
 twoFluidMomentumReconciliation(int marker, svmp::FE::Real corrected_negative_momentum,
                                svmp::FE::Real tolerance)
 {
-  namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
-  tf::IncompressibleTwoFluidDiagnosticState raw;
-  raw.snapshot_revision_key = 301u;
-  raw.negative_phase.side = svmp::FE::geometry::CutIntegrationSide::Negative;
-  raw.negative_phase.density = 1000.0;
-  raw.negative_phase.volume = 0.25;
-  raw.negative_phase.mass = 250.0;
-  raw.negative_phase.momentum = {{100.0, 0.0, 0.0}};
-  raw.positive_phase.side = svmp::FE::geometry::CutIntegrationSide::Positive;
-  raw.positive_phase.density = 1.0;
-  raw.positive_phase.volume = 0.75;
-  raw.positive_phase.mass = 0.75;
-  raw.positive_phase.momentum = {{0.5, 0.0, 0.0}};
-  auto corrected = raw;
-  corrected.snapshot_revision_key = 302u;
-  corrected.negative_phase.momentum[0] = corrected_negative_momentum;
   svmp::FE::interfaces::LevelSetGeometryRevision raw_geometry;
   raw_geometry.source_id = "field:0";
   raw_geometry.domain_id = "material_interface";
   raw_geometry.interface_marker = marker;
   raw_geometry.source_value_revision = 11u;
   raw_geometry.snapshot_revision_key = 301u;
-  auto corrected_geometry = raw_geometry;
-  corrected_geometry.source_value_revision = 12u;
-  corrected_geometry.snapshot_revision_key = 302u;
+  svmp::FE::level_set::PhaseIntegralState raw{
+      .geometry_revision = raw_geometry,
+      .evaluated_snapshot_revision_key = 301u,
+      .algebraic_revision = 401u,
+      .sides = {{{.side = svmp::FE::geometry::CutIntegrationSide::Negative,
+                  .coefficient = 1000.0,
+                  .measure = 0.25,
+                  .weighted_measure = 250.0,
+                  .integral = {{100.0, 0.0, 0.0}}},
+                 {.side = svmp::FE::geometry::CutIntegrationSide::Positive,
+                  .coefficient = 1.0,
+                  .measure = 0.75,
+                  .weighted_measure = 0.75,
+                  .integral = {{0.5, 0.0, 0.0}}}}}};
+  auto corrected = raw;
+  corrected.geometry_revision.source_value_revision = 12u;
+  corrected.geometry_revision.snapshot_revision_key = 302u;
+  corrected.evaluated_snapshot_revision_key = 302u;
+  corrected.algebraic_revision = 402u;
+  corrected.sides[0].integral[0] = corrected_negative_momentum;
   return svmp::FE::level_set::auditPhaseIntegral(
-      marker, tf::twoFluidPhaseIntegralState(raw_geometry, raw, 401u),
-      tf::twoFluidPhaseIntegralState(corrected_geometry, corrected, 402u), tolerance,
+      marker, raw, corrected, tolerance,
       svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
 }
 
@@ -691,14 +691,12 @@ twoFluidMomentumReconciliation(int marker, svmp::FE::Real corrected_negative_mom
 TEST(ApplicationDriverTwoFluidMomentumReconciliation,
      AnUnsatisfiedReconciliationPrintsRejectedAndRejectsTheCandidate)
 {
-  TwoFluidMomentumReconciliationBatch batch;
-  batch.records.push_back(twoFluidMomentumReconciliation(71, 100.0, 1.0e-12));
+  std::vector<svmp::FE::level_set::PhaseIntegralAudit> batch;
+  batch.push_back(twoFluidMomentumReconciliation(71, 100.0, 1.0e-12));
   // A delta of 0.5 against 2^-8 times the larger momentum norm, 100.5.
-  batch.records.push_back(twoFluidMomentumReconciliation(72, 100.5, 0.00390625));
-  batch.satisfied = batch.records[0].satisfied && batch.records[1].satisfied;
-  ASSERT_TRUE(batch.records[0].satisfied);
-  ASSERT_FALSE(batch.records[1].satisfied);
-  ASSERT_FALSE(batch.satisfied);
+  batch.push_back(twoFluidMomentumReconciliation(72, 100.5, 0.00390625));
+  ASSERT_TRUE(batch[0].satisfied);
+  ASSERT_FALSE(batch[1].satisfied);
 
   std::vector<std::string> rejections;
   bool accepted = true;
@@ -728,8 +726,7 @@ TEST(ApplicationDriverTwoFluidMomentumReconciliation,
       "R1.180 of a satisfied and an unsatisfied reconciliation");
 
   // Every reconciliation satisfied: the records print and the candidate is kept.
-  batch.records.pop_back();
-  batch.satisfied = true;
+  batch.pop_back();
   rejections.clear();
   accepted = false;
   const auto kept = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {

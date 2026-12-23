@@ -18,7 +18,7 @@
 #include "FE/Assembly/CutIntegrationContext.h"
 #include "FE/Assembly/GlobalSystemView.h"
 #include "FE/Dofs/EntityDofMap.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/IncompressibleTwoFluidDiagnostics.h"
+#include "Physics/Formulations/NavierStokes/TwoFluid/IncompressibleTwoFluidPointLaw.h"
 #include "FE/Interfaces/LevelSetInterfaceDomain.h"
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
@@ -49,8 +49,8 @@
 #include <vector>
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageParticipant.h"
+#include "FE/Systems/EnergyBalanceLedger.h"
+#include "Physics/Tests/Support/TwoFluidStageRecordBuilder.h"
 #include "FE/Systems/MeshBoundaryRecordSupport.h"
 #include "FE/Systems/TransientSystem.h"
 #include "FE/Tests/Support/CapturedLogLines.h"
@@ -74,6 +74,7 @@ namespace {
 
 namespace FE = svmp::FE;
 namespace ns = svmp::Physics::formulations::navier_stokes;
+namespace two_fluid_group = svmp::Physics::test::two_fluid_group;
 
 struct InterfaceExpressions {
   std::shared_ptr<FE::spaces::H1Space> scalar_space;
@@ -348,6 +349,7 @@ struct TwoFluidRegistrationFixture {
   }
 };
 
+
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 [[nodiscard]] std::shared_ptr<svmp::Mesh>
 makeTwoTriangleTwoFluidBoundaryMesh(int boundary_marker) {
@@ -439,7 +441,7 @@ TEST(IncompressibleTwoFluidModule,
         fixture.system.materialInterfaceTransportVelocityDeclarations()
             .empty());
     EXPECT_TRUE(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations()
+        FE::level_set::twoSidedStageHistory(fixture.system).declarations()
             .empty());
   };
 
@@ -1138,19 +1140,24 @@ TEST(IncompressibleTwoFluidInterface, RejectsMissingExpression) {
                std::invalid_argument);
 }
 
+// The group of the module sampled on one snapshot with point evaluators of
+// each phase's velocity and pressure (FE::level_set::sampleTwoSidedStage)
+// and finalised (finalizeTwoSidedStage): the raw interface and phase
+// measures of the record.
 TEST(IncompressibleTwoFluidDiagnostics,
      EvaluatesRawInterfaceAndPhaseMeasuresOnOneSnapshot) {
+  using namespace two_fluid_group;
   RevisionTrackedTriangleMeshAccess mesh;
   const auto snapshot = makeTwoFluidDiagnosticSnapshot(mesh, 71);
 
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidPhaseEvaluators negative;
-  negative.velocity.value =
+  FE::interfaces::SnapshotVectorEvaluator u_negative;
+  u_negative.value =
       [](FE::GlobalIndex,
          const std::array<FE::Real, 3>&,
          const FE::geometry::CutQuadratureProvenance&) {
         return std::array<FE::Real, 3>{{1.0, 2.0, 0.0}};
       };
-  negative.velocity.physical_gradient =
+  u_negative.physical_gradient =
       [](FE::GlobalIndex,
          const std::array<FE::Real, 3>&,
          const FE::geometry::CutQuadratureProvenance&) {
@@ -1161,27 +1168,28 @@ TEST(IncompressibleTwoFluidDiagnostics,
                 {{0.0, 0.0, 0.0}},
             }};
       };
-  negative.pressure.value =
+  FE::interfaces::LevelSetGeometryScalarEvaluator p_negative;
+  p_negative.value =
       [](FE::GlobalIndex,
          const std::array<FE::Real, 3>&,
          const FE::geometry::CutQuadratureProvenance&) {
         return FE::Real{5.0};
       };
-  negative.pressure.reference_gradient =
+  p_negative.reference_gradient =
       [](FE::GlobalIndex,
          const std::array<FE::Real, 3>&,
          const FE::geometry::CutQuadratureProvenance&) {
         return std::array<FE::Real, 3>{{2.0, -1.0, 0.0}};
       };
 
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidPhaseEvaluators positive;
-  positive.velocity.value =
+  FE::interfaces::SnapshotVectorEvaluator u_positive;
+  u_positive.value =
       [](FE::GlobalIndex,
          const std::array<FE::Real, 3>&,
          const FE::geometry::CutQuadratureProvenance&) {
         return std::array<FE::Real, 3>{{0.0, 1.0, 0.0}};
       };
-  positive.velocity.physical_gradient =
+  u_positive.physical_gradient =
       [](FE::GlobalIndex,
          const std::array<FE::Real, 3>&,
          const FE::geometry::CutQuadratureProvenance&) {
@@ -1192,22 +1200,22 @@ TEST(IncompressibleTwoFluidDiagnostics,
                 {{0.0, 0.0, 0.0}},
             }};
       };
-  positive.pressure.value =
+  FE::interfaces::LevelSetGeometryScalarEvaluator p_positive;
+  p_positive.value =
       [](FE::GlobalIndex,
          const std::array<FE::Real, 3>&,
          const FE::geometry::CutQuadratureProvenance&) {
         return FE::Real{2.0};
       };
-  positive.pressure.reference_gradient =
+  p_positive.reference_gradient =
       [](FE::GlobalIndex,
          const std::array<FE::Real, 3>&,
          const FE::geometry::CutQuadratureProvenance&) {
         return std::array<FE::Real, 3>{{3.0, -1.0, 0.0}};
       };
 
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticParameters parameters{
+  const Coefficients parameters{
       .dimension = 2,
-      .interface_marker = 71,
       .negative_density = FE::Real{4.0},
       .positive_density = FE::Real{2.0},
       .negative_viscosity = FE::Real{2.0},
@@ -1218,146 +1226,150 @@ TEST(IncompressibleTwoFluidDiagnostics,
       .prescribed_pressure_jump = FE::Real{3.0},
       .body_force = {{FE::Real{0.5}, FE::Real{-0.25}, FE::Real{0.0}}},
   };
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidCellMeasureEvaluator cell_measure;
-  cell_measure.physical_cell_measure =
-      [](FE::GlobalIndex) { return FE::Real{0.5}; };
-
-  const auto local =
-      svmp::Physics::formulations::navier_stokes::two_fluid::evaluateLocalIncompressibleTwoFluidDiagnostics(
-          *snapshot,
-          parameters,
-          negative,
-          positive,
-          cell_measure,
-          FE::Real{0.25});
-  const auto state =
-      svmp::Physics::formulations::navier_stokes::two_fluid::finalizeIncompressibleTwoFluidDiagnostics(
-          local, parameters);
+  // The record of the group with the coefficients @p with, sampled with
+  // @p negative_pressure as the negative phase's pressure; the parent cell's
+  // measure is 1/2.
+  const auto evaluate = [&](const Coefficients& with,
+                            const FE::interfaces::LevelSetGeometryScalarEvaluator& negative_pressure) {
+    const auto d = declaration(with, 71);
+    const std::array<FE::interfaces::SnapshotSlotSample, 4> slots{{
+        {.vector = &u_negative, .side = FE::geometry::CutIntegrationSide::Negative},
+        {.scalar = &negative_pressure, .side = FE::geometry::CutIntegrationSide::Negative},
+        {.vector = &u_positive, .side = FE::geometry::CutIntegrationSide::Positive},
+        {.scalar = &p_positive, .side = FE::geometry::CutIntegrationSide::Positive},
+    }};
+    const auto samples = FE::level_set::sampleTwoSidedStage(
+        *snapshot, d, slots, [](FE::GlobalIndex) { return FE::Real{0.5}; }, stepFlags(*d.evaluation_catalogue),
+        FE::Real{0.25}, ns::twoFluidStageTexts().evaluation);
+    return valuesOf(finalize(d, FE::level_set::twoSidedStageSums(d, *samples.group), snapshot->revision(),
+                             FE::Real{0.25}));
+  };
+  const auto state = evaluate(parameters, p_negative);
   constexpr FE::Real tolerance = FE::Real{1.0e-13};
 
-  EXPECT_EQ(state.snapshot_revision_key,
+  EXPECT_EQ(count(state, "snapshot_revision"),
             snapshot->revision().snapshot_revision_key);
-  ASSERT_TRUE(state.transient_penalty_effective_dt.has_value());
-  EXPECT_NEAR(*state.transient_penalty_effective_dt,
+  ASSERT_TRUE(present(state, "transient_penalty_effective_dt"));
+  EXPECT_NEAR(real(state, "transient_penalty_effective_dt"),
               FE::Real{0.25},
               tolerance);
-  EXPECT_EQ(state.interface_quadrature_point_count, 1u);
-  EXPECT_NEAR(state.interface_measure, FE::Real{0.5}, tolerance);
-  EXPECT_NEAR(state.velocity_jump_squared, FE::Real{1.0}, tolerance);
-  EXPECT_NEAR(state.normal_velocity_jump_squared, FE::Real{0.5}, tolerance);
-  EXPECT_NEAR(state.tangential_velocity_jump_squared,
+  EXPECT_EQ(count(state, "interface_quadrature_points"), 1u);
+  EXPECT_NEAR(real(state, "interface_measure"), FE::Real{0.5}, tolerance);
+  EXPECT_NEAR(real(state, "velocity_jump_sq"), FE::Real{1.0}, tolerance);
+  EXPECT_NEAR(real(state, "velocity_jump_normal_sq"), FE::Real{0.5}, tolerance);
+  EXPECT_NEAR(real(state, "velocity_jump_tangential_sq"),
               FE::Real{0.5},
               tolerance);
-  EXPECT_NEAR(state.negative_normal_flux, FE::Real{0.5}, tolerance);
-  EXPECT_NEAR(state.positive_normal_flux, FE::Real{0.0}, tolerance);
-  EXPECT_NEAR(state.normal_flux_jump, FE::Real{0.5}, tolerance);
-  EXPECT_NEAR(state.negative_mass_flux, FE::Real{2.0}, tolerance);
-  EXPECT_NEAR(state.positive_mass_flux, FE::Real{0.0}, tolerance);
-  EXPECT_NEAR(state.negative_traction_integral[0],
+  EXPECT_NEAR(real(state, "negative_normal_flux"), FE::Real{0.5}, tolerance);
+  EXPECT_NEAR(real(state, "positive_normal_flux"), FE::Real{0.0}, tolerance);
+  EXPECT_NEAR(real(state, "normal_flux_jump"), FE::Real{0.5}, tolerance);
+  EXPECT_NEAR(real(state, "negative_mass_flux"), FE::Real{2.0}, tolerance);
+  EXPECT_NEAR(real(state, "positive_mass_flux"), FE::Real{0.0}, tolerance);
+  EXPECT_NEAR(reals(state, "negative_traction_integral")[0],
               FE::Real{-0.5},
               tolerance);
-  EXPECT_NEAR(state.negative_traction_integral[1],
+  EXPECT_NEAR(reals(state, "negative_traction_integral")[1],
               FE::Real{5.0},
               tolerance);
-  EXPECT_NEAR(state.positive_traction_integral[0],
+  EXPECT_NEAR(reals(state, "positive_traction_integral")[0],
               FE::Real{-2.0},
               tolerance);
-  EXPECT_NEAR(state.positive_traction_integral[1],
+  EXPECT_NEAR(reals(state, "positive_traction_integral")[1],
               FE::Real{1.5},
               tolerance);
-  EXPECT_NEAR(state.traction_jump_integral[0],
+  EXPECT_NEAR(reals(state, "traction_jump_integral")[0],
               FE::Real{1.5},
               tolerance);
-  EXPECT_NEAR(state.traction_jump_integral[1],
+  EXPECT_NEAR(reals(state, "traction_jump_integral")[1],
               FE::Real{3.5},
               tolerance);
-  EXPECT_NEAR(state.traction_jump_squared, FE::Real{29.0}, tolerance);
-  EXPECT_NEAR(state.traction_jump_normal_integral,
+  EXPECT_NEAR(real(state, "traction_jump_sq"), FE::Real{29.0}, tolerance);
+  EXPECT_NEAR(real(state, "traction_jump_normal_integral"),
               FE::Real{1.5},
               tolerance);
-  EXPECT_NEAR(state.pressure_jump_integral, FE::Real{1.5}, tolerance);
-  EXPECT_NEAR(state.mean_pressure_jump, FE::Real{3.0}, tolerance);
-  EXPECT_NEAR(state.pressure_jump_squared, FE::Real{4.5}, tolerance);
-  ASSERT_TRUE(state.prescribed_pressure_jump_error_squared.has_value());
-  EXPECT_NEAR(*state.prescribed_pressure_jump_error_squared,
+  EXPECT_NEAR(real(state, "pressure_jump_integral"), FE::Real{1.5}, tolerance);
+  EXPECT_NEAR(real(state, "mean_pressure_jump"), FE::Real{3.0}, tolerance);
+  EXPECT_NEAR(real(state, "pressure_jump_sq"), FE::Real{4.5}, tolerance);
+  ASSERT_TRUE(present(state, "prescribed_pressure_jump_error_sq"));
+  EXPECT_NEAR(real(state, "prescribed_pressure_jump_error_sq"),
               FE::Real{0.0},
               tolerance);
-  ASSERT_TRUE(state.prescribed_stress_jump_residual_squared.has_value());
-  EXPECT_NEAR(*state.prescribed_stress_jump_residual_squared,
+  ASSERT_TRUE(present(state, "prescribed_stress_jump_residual_sq"));
+  EXPECT_NEAR(real(state, "prescribed_stress_jump_residual_sq"),
               FE::Real{42.5},
               tolerance);
-  EXPECT_NEAR(state.surface_energy_work,
+  EXPECT_NEAR(real(state, "surface_energy_work"),
               FE::Real{2.0} / FE::Real{3.0},
               tolerance);
-  EXPECT_NEAR(state.nitsche_consistency_work,
+  EXPECT_NEAR(real(state, "nitsche_consistency_work"),
               FE::Real{-7.0} / FE::Real{6.0},
               tolerance);
   // The adjoint reverses the pressure part {p}_w [u].n = 3 * 1 * 0.5.
-  EXPECT_NEAR(state.nitsche_adjoint_work,
+  EXPECT_NEAR(real(state, "nitsche_adjoint_work"),
               FE::Real{-25.0} / FE::Real{6.0},
               tolerance);
-  EXPECT_NEAR(state.nitsche_penalty_work, FE::Real{132.0}, tolerance);
+  EXPECT_NEAR(real(state, "nitsche_penalty_work"), FE::Real{132.0}, tolerance);
 
-  EXPECT_EQ(state.negative_phase.quadrature_point_count, 1u);
-  EXPECT_NEAR(state.negative_phase.volume, FE::Real{0.375}, tolerance);
-  EXPECT_NEAR(state.negative_phase.mass, FE::Real{1.5}, tolerance);
-  EXPECT_NEAR(state.negative_phase.momentum[0], FE::Real{1.5}, tolerance);
-  EXPECT_NEAR(state.negative_phase.momentum[1], FE::Real{3.0}, tolerance);
-  EXPECT_EQ(state.negative_phase.mean_velocity,
-            (std::array<FE::Real, 3>{{1.0, 2.0, 0.0}}));
-  EXPECT_NEAR(state.negative_phase.maximum_quadrature_speed,
+  EXPECT_EQ(count(state, "negative.quadrature_point_count"), 1u);
+  EXPECT_NEAR(real(state, "negative.volume"), FE::Real{0.375}, tolerance);
+  EXPECT_NEAR(real(state, "negative.mass"), FE::Real{1.5}, tolerance);
+  EXPECT_NEAR(reals(state, "negative.momentum")[0], FE::Real{1.5}, tolerance);
+  EXPECT_NEAR(reals(state, "negative.momentum")[1], FE::Real{3.0}, tolerance);
+  EXPECT_EQ(reals(state, "negative.mean_velocity"),
+            (std::vector<FE::Real>{1.0, 2.0, 0.0}));
+  EXPECT_NEAR(real(state, "negative.maximum_quadrature_speed"),
               std::sqrt(FE::Real{5.0}),
               tolerance);
-  EXPECT_NEAR(state.negative_phase.kinetic_energy,
+  EXPECT_NEAR(real(state, "negative.kinetic_energy"),
               FE::Real{3.75},
               tolerance);
-  EXPECT_NEAR(state.negative_phase.pressure_integral,
+  EXPECT_NEAR(real(state, "negative.pressure_integral"),
               FE::Real{1.875},
               tolerance);
-  EXPECT_NEAR(state.negative_phase.mean_pressure,
+  EXPECT_NEAR(real(state, "negative.mean_pressure"),
               FE::Real{5.0},
               tolerance);
-  EXPECT_NEAR(state.negative_phase.pressure_squared_integral,
+  EXPECT_NEAR(real(state, "negative.pressure_squared_integral"),
               FE::Real{9.375},
               tolerance);
-  EXPECT_EQ(state.negative_phase.pressure_gradient_integral,
-            (std::array<FE::Real, 3>{{0.75, -0.375, 0.0}}));
-  EXPECT_EQ(state.negative_phase.body_force_density_integral,
-            (std::array<FE::Real, 3>{{0.75, -0.375, 0.0}}));
-  EXPECT_EQ(state.negative_phase.hydrostatic_residual_integral,
-            (std::array<FE::Real, 3>{{0.0, 0.0, 0.0}}));
-  EXPECT_NEAR(state.negative_phase.hydrostatic_residual_squared,
+  EXPECT_EQ(reals(state, "negative.pressure_gradient_integral"),
+            (std::vector<FE::Real>{0.75, -0.375, 0.0}));
+  EXPECT_EQ(reals(state, "negative.body_force_density_integral"),
+            (std::vector<FE::Real>{0.75, -0.375, 0.0}));
+  EXPECT_EQ(reals(state, "negative.hydrostatic_residual_integral"),
+            (std::vector<FE::Real>{0.0, 0.0, 0.0}));
+  EXPECT_NEAR(real(state, "negative.hydrostatic_residual_squared"),
               FE::Real{0.0},
               tolerance);
-  EXPECT_EQ(state.positive_phase.quadrature_point_count, 1u);
-  EXPECT_NEAR(state.positive_phase.volume, FE::Real{0.125}, tolerance);
-  EXPECT_NEAR(state.positive_phase.mass, FE::Real{0.25}, tolerance);
-  EXPECT_NEAR(state.positive_phase.momentum[0], FE::Real{0.0}, tolerance);
-  EXPECT_NEAR(state.positive_phase.momentum[1], FE::Real{0.25}, tolerance);
-  EXPECT_EQ(state.positive_phase.mean_velocity,
-            (std::array<FE::Real, 3>{{0.0, 1.0, 0.0}}));
-  EXPECT_NEAR(state.positive_phase.maximum_quadrature_speed,
+  EXPECT_EQ(count(state, "positive.quadrature_point_count"), 1u);
+  EXPECT_NEAR(real(state, "positive.volume"), FE::Real{0.125}, tolerance);
+  EXPECT_NEAR(real(state, "positive.mass"), FE::Real{0.25}, tolerance);
+  EXPECT_NEAR(reals(state, "positive.momentum")[0], FE::Real{0.0}, tolerance);
+  EXPECT_NEAR(reals(state, "positive.momentum")[1], FE::Real{0.25}, tolerance);
+  EXPECT_EQ(reals(state, "positive.mean_velocity"),
+            (std::vector<FE::Real>{0.0, 1.0, 0.0}));
+  EXPECT_NEAR(real(state, "positive.maximum_quadrature_speed"),
               FE::Real{1.0},
               tolerance);
-  EXPECT_NEAR(state.positive_phase.kinetic_energy,
+  EXPECT_NEAR(real(state, "positive.kinetic_energy"),
               FE::Real{0.125},
               tolerance);
-  EXPECT_NEAR(state.positive_phase.pressure_integral,
+  EXPECT_NEAR(real(state, "positive.pressure_integral"),
               FE::Real{0.25},
               tolerance);
-  EXPECT_NEAR(state.positive_phase.mean_pressure,
+  EXPECT_NEAR(real(state, "positive.mean_pressure"),
               FE::Real{2.0},
               tolerance);
-  EXPECT_NEAR(state.positive_phase.pressure_squared_integral,
+  EXPECT_NEAR(real(state, "positive.pressure_squared_integral"),
               FE::Real{0.5},
               tolerance);
-  EXPECT_EQ(state.positive_phase.pressure_gradient_integral,
-            (std::array<FE::Real, 3>{{0.375, -0.125, 0.0}}));
-  EXPECT_EQ(state.positive_phase.body_force_density_integral,
-            (std::array<FE::Real, 3>{{0.125, -0.0625, 0.0}}));
-  EXPECT_EQ(state.positive_phase.hydrostatic_residual_integral,
-            (std::array<FE::Real, 3>{{0.25, -0.0625, 0.0}}));
-  EXPECT_NEAR(state.positive_phase.hydrostatic_residual_squared,
+  EXPECT_EQ(reals(state, "positive.pressure_gradient_integral"),
+            (std::vector<FE::Real>{0.375, -0.125, 0.0}));
+  EXPECT_EQ(reals(state, "positive.body_force_density_integral"),
+            (std::vector<FE::Real>{0.125, -0.0625, 0.0}));
+  EXPECT_EQ(reals(state, "positive.hydrostatic_residual_integral"),
+            (std::vector<FE::Real>{0.25, -0.0625, 0.0}));
+  EXPECT_NEAR(real(state, "positive.hydrostatic_residual_squared"),
               FE::Real{0.53125},
               tolerance);
 
@@ -1365,80 +1377,55 @@ TEST(IncompressibleTwoFluidDiagnostics,
   composed_parameters.prescribed_viscous_traction_jump =
       std::array<FE::Real, 3>{{
           FE::Real{6.0}, FE::Real{7.0}, FE::Real{0.0}}};
-  const auto composed_local =
-      svmp::Physics::formulations::navier_stokes::two_fluid::evaluateLocalIncompressibleTwoFluidDiagnostics(
-          *snapshot,
-          composed_parameters,
-          negative,
-          positive,
-          cell_measure,
-          FE::Real{0.25});
-  const auto composed_state =
-      svmp::Physics::formulations::navier_stokes::two_fluid::finalizeIncompressibleTwoFluidDiagnostics(
-          composed_local, composed_parameters);
-  EXPECT_EQ(composed_state.interface_normal_integral,
-            (std::array<FE::Real, 3>{{0.5, 0.0, 0.0}}));
-  EXPECT_EQ(composed_state.viscous_traction_jump_integral,
-            (std::array<FE::Real, 3>{{3.0, 3.5, 0.0}}));
-  EXPECT_NEAR(composed_state.viscous_traction_jump_squared,
+  const auto composed_state = evaluate(composed_parameters, p_negative);
+  EXPECT_EQ(reals(composed_state, "interface_normal_integral"),
+            (std::vector<FE::Real>{0.5, 0.0, 0.0}));
+  EXPECT_EQ(reals(composed_state, "viscous_traction_jump_integral"),
+            (std::vector<FE::Real>{3.0, 3.5, 0.0}));
+  EXPECT_NEAR(real(composed_state, "viscous_traction_jump_sq"),
               FE::Real{42.5},
               tolerance);
-  ASSERT_TRUE(composed_state
-                  .prescribed_viscous_traction_jump_error_squared
-                  .has_value());
+  ASSERT_TRUE(present(composed_state, "prescribed_viscous_traction_jump_error_sq"));
   EXPECT_NEAR(
-      *composed_state.prescribed_viscous_traction_jump_error_squared,
+      real(composed_state, "prescribed_viscous_traction_jump_error_sq"),
       FE::Real{0.0},
       tolerance);
-  ASSERT_TRUE(
-      composed_state.prescribed_stress_jump_residual_squared.has_value());
-  EXPECT_NEAR(*composed_state.prescribed_stress_jump_residual_squared,
+  ASSERT_TRUE(present(composed_state, "prescribed_stress_jump_residual_sq"));
+  EXPECT_NEAR(real(composed_state, "prescribed_stress_jump_residual_sq"),
               FE::Real{0.0},
               tolerance);
 
-  auto missing_pressure_gradient = negative;
-  missing_pressure_gradient.pressure.reference_gradient = {};
-  EXPECT_THROW(
-      (void)svmp::Physics::formulations::navier_stokes::two_fluid::evaluateLocalIncompressibleTwoFluidDiagnostics(
-          *snapshot,
-          parameters,
-          missing_pressure_gradient,
-          positive,
-          cell_measure,
-          FE::Real{0.25}),
-      std::invalid_argument);
+  auto missing_pressure_gradient = p_negative;
+  missing_pressure_gradient.reference_gradient = {};
+  EXPECT_THROW((void)evaluate(parameters, missing_pressure_gradient), std::invalid_argument);
 
+  // A non-finite body force gives a non-finite hydrostatic residual, which
+  // the phase-volume point refuses.
   auto nonfinite_body_force = parameters;
   nonfinite_body_force.body_force[0] =
       std::numeric_limits<FE::Real>::quiet_NaN();
-  EXPECT_THROW(
-      (void)svmp::Physics::formulations::navier_stokes::two_fluid::evaluateLocalIncompressibleTwoFluidDiagnostics(
-          *snapshot,
-          nonfinite_body_force,
-          negative,
-          positive,
-          cell_measure,
-          FE::Real{0.25}),
-      std::invalid_argument);
+  EXPECT_THROW((void)evaluate(nonfinite_body_force, p_negative), std::invalid_argument);
 
+  // The install admits the coefficients (their specs, at the spatial
+  // dimension): a non-finite body force and one out of the plane are refused.
+  const auto inadmissible = [&](const Coefficients& with) {
+    const auto d = declaration(with, 71);
+    return FE::systems::firstInadmissibleCoefficient(d.catalogue->coefficient_specs,
+                                                    d.catalogue->coefficient_conditions, d.switches,
+                                                    d.coefficients, 2);
+  };
+  EXPECT_FALSE(inadmissible(parameters).has_value());
+  EXPECT_EQ(inadmissible(nonfinite_body_force), std::optional<std::size_t>(Coefficient::body_force));
   auto out_of_plane_body_force = parameters;
   out_of_plane_body_force.body_force[2] = FE::Real{1.0};
-  EXPECT_THROW(
-      (void)svmp::Physics::formulations::navier_stokes::two_fluid::evaluateLocalIncompressibleTwoFluidDiagnostics(
-          *snapshot,
-          out_of_plane_body_force,
-          negative,
-          positive,
-          cell_measure,
-          FE::Real{0.25}),
-      std::invalid_argument);
+  EXPECT_EQ(inadmissible(out_of_plane_body_force), std::optional<std::size_t>(Coefficient::body_force));
 }
 
 TEST(IncompressibleTwoFluidDiagnostics,
      SeparatesViscousTargetErrorFromComposedStressTargetResidual) {
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticParameters parameters{
+  using namespace two_fluid_group;
+  const auto d = declaration(Coefficients{
       .dimension = 2,
-      .interface_marker = 71,
       .negative_density = FE::Real{4.0},
       .positive_density = FE::Real{2.0},
       .negative_viscosity = FE::Real{2.0},
@@ -1450,55 +1437,42 @@ TEST(IncompressibleTwoFluidDiagnostics,
       .prescribed_viscous_traction_jump =
           std::array<FE::Real, 3>{{
               FE::Real{6.0}, FE::Real{7.0}, FE::Real{0.0}}},
-  };
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticAccumulator accumulator;
-  accumulator.snapshot_revision_key = 91u;
-  accumulator.owned_interface_quadrature_point_count = 1u;
-  accumulator.interface_measure = FE::Real{0.5};
-  accumulator.interface_normal_integral =
-      {{FE::Real{0.5}, FE::Real{0.0}, FE::Real{0.0}}};
-  accumulator.negative_traction_integral =
-      {{FE::Real{-0.5}, FE::Real{5.0}, FE::Real{0.0}}};
-  accumulator.positive_traction_integral =
-      {{FE::Real{-2.0}, FE::Real{1.5}, FE::Real{0.0}}};
-  accumulator.traction_jump_integral =
-      {{FE::Real{1.5}, FE::Real{3.5}, FE::Real{0.0}}};
-  accumulator.traction_jump_normal_integral = FE::Real{1.5};
-  accumulator.traction_jump_squared = FE::Real{29.0};
-  accumulator.negative_viscous_traction_integral =
-      {{FE::Real{2.0}, FE::Real{5.0}, FE::Real{0.0}}};
-  accumulator.positive_viscous_traction_integral =
-      {{FE::Real{-1.0}, FE::Real{1.5}, FE::Real{0.0}}};
-  accumulator.viscous_traction_jump_integral =
-      {{FE::Real{3.0}, FE::Real{3.5}, FE::Real{0.0}}};
-  accumulator.viscous_traction_jump_squared = FE::Real{42.5};
-  accumulator.pressure_jump_integral = FE::Real{1.5};
-  accumulator.pressure_jump_squared = FE::Real{4.5};
-  accumulator.prescribed_pressure_jump_error_squared = FE::Real{0.0};
-  accumulator.prescribed_viscous_traction_jump_error_squared = FE::Real{0.0};
-  accumulator.prescribed_stress_jump_residual_squared = FE::Real{0.0};
-  accumulator.negative_phase.owned_quadrature_point_count = 1u;
-  accumulator.negative_phase.volume = FE::Real{0.25};
-  accumulator.positive_phase.owned_quadrature_point_count = 1u;
-  accumulator.positive_phase.volume = FE::Real{0.25};
+  });
+  auto sums = zeroSums(d);
+  sums.set("interface_quadrature_points", std::uint64_t{1});
+  sums.set("interface_measure", FE::Real{0.5});
+  sums.set("interface_normal_integral", std::vector<FE::Real>{0.5, 0.0, 0.0});
+  sums.set("negative_traction_integral", std::vector<FE::Real>{-0.5, 5.0, 0.0});
+  sums.set("positive_traction_integral", std::vector<FE::Real>{-2.0, 1.5, 0.0});
+  sums.set("traction_jump_integral", std::vector<FE::Real>{1.5, 3.5, 0.0});
+  sums.set("traction_jump_normal_integral", FE::Real{1.5});
+  sums.set("traction_jump_sq", FE::Real{29.0});
+  sums.set("negative_viscous_traction_integral", std::vector<FE::Real>{2.0, 5.0, 0.0});
+  sums.set("positive_viscous_traction_integral", std::vector<FE::Real>{-1.0, 1.5, 0.0});
+  sums.set("viscous_traction_jump_integral", std::vector<FE::Real>{3.0, 3.5, 0.0});
+  sums.set("viscous_traction_jump_sq", FE::Real{42.5});
+  sums.set("pressure_jump_integral", FE::Real{1.5});
+  sums.set("pressure_jump_sq", FE::Real{4.5});
+  sums.set("prescribed_pressure_jump_error_sq", FE::Real{0.0});
+  sums.set("prescribed_viscous_traction_jump_error_sq", FE::Real{0.0});
+  sums.set("prescribed_stress_jump_residual_sq", FE::Real{0.0});
+  sums.set("negative.quadrature_point_count", std::uint64_t{1});
+  sums.set("negative.volume", FE::Real{0.25});
+  sums.set("positive.quadrature_point_count", std::uint64_t{1});
+  sums.set("positive.volume", FE::Real{0.25});
 
-  const auto state =
-      svmp::Physics::formulations::navier_stokes::two_fluid::finalizeIncompressibleTwoFluidDiagnostics(
-          accumulator, parameters);
-  EXPECT_EQ(state.negative_viscous_traction_integral,
-            accumulator.negative_viscous_traction_integral);
-  EXPECT_EQ(state.positive_viscous_traction_integral,
-            accumulator.positive_viscous_traction_integral);
-  EXPECT_EQ(state.viscous_traction_jump_integral,
-            accumulator.viscous_traction_jump_integral);
-  EXPECT_DOUBLE_EQ(state.viscous_traction_jump_squared, FE::Real{42.5});
-  ASSERT_TRUE(
-      state.prescribed_viscous_traction_jump_error_squared.has_value());
-  EXPECT_DOUBLE_EQ(
-      *state.prescribed_viscous_traction_jump_error_squared, FE::Real{0.0});
-  ASSERT_TRUE(state.prescribed_stress_jump_residual_squared.has_value());
-  EXPECT_DOUBLE_EQ(
-      *state.prescribed_stress_jump_residual_squared, FE::Real{0.0});
+  const auto state = valuesOf(finalize(d, sums, geometryRevision(d), FE::Real{0.1}));
+  EXPECT_EQ(reals(state, "negative_viscous_traction_integral"),
+            (std::vector<FE::Real>{2.0, 5.0, 0.0}));
+  EXPECT_EQ(reals(state, "positive_viscous_traction_integral"),
+            (std::vector<FE::Real>{-1.0, 1.5, 0.0}));
+  EXPECT_EQ(reals(state, "viscous_traction_jump_integral"),
+            (std::vector<FE::Real>{3.0, 3.5, 0.0}));
+  EXPECT_DOUBLE_EQ(real(state, "viscous_traction_jump_sq"), FE::Real{42.5});
+  ASSERT_TRUE(present(state, "prescribed_viscous_traction_jump_error_sq"));
+  EXPECT_DOUBLE_EQ(real(state, "prescribed_viscous_traction_jump_error_sq"), FE::Real{0.0});
+  ASSERT_TRUE(present(state, "prescribed_stress_jump_residual_sq"));
+  EXPECT_DOUBLE_EQ(real(state, "prescribed_stress_jump_residual_sq"), FE::Real{0.0});
 }
 
 // The finalize checks each jump integral, per component, as the difference
@@ -1507,10 +1481,9 @@ TEST(IncompressibleTwoFluidDiagnostics,
 // case reaches the difference check.
 TEST(IncompressibleTwoFluidDiagnostics,
      FinalizeChecksEachJumpIntegralAsTheDifferenceOfTheSides) {
-  namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
-  const tf::IncompressibleTwoFluidDiagnosticParameters parameters{
+  using namespace two_fluid_group;
+  const auto d = declaration(Coefficients{
       .dimension = 2,
-      .interface_marker = 71,
       .negative_density = FE::Real{4.0},
       .positive_density = FE::Real{2.0},
       .negative_viscosity = FE::Real{2.0},
@@ -1518,32 +1491,24 @@ TEST(IncompressibleTwoFluidDiagnostics,
       .nitsche_gamma = FE::Real{6.0},
       .surface_tension = FE::Real{0.0},
       .include_transient_penalty = false,
-  };
-  tf::IncompressibleTwoFluidDiagnosticAccumulator base;
-  base.snapshot_revision_key = 91u;
-  base.owned_interface_quadrature_point_count = 1u;
-  base.interface_measure = FE::Real{0.5};
-  base.interface_normal_integral = {{FE::Real{0.5}, FE::Real{0.0}, FE::Real{0.0}}};
-  base.negative_traction_integral = {{FE::Real{-0.5}, FE::Real{5.0}, FE::Real{0.0}}};
-  base.positive_traction_integral = {{FE::Real{-2.0}, FE::Real{1.5}, FE::Real{0.0}}};
-  base.traction_jump_integral = {{FE::Real{1.5}, FE::Real{3.5}, FE::Real{0.0}}};
-  base.traction_jump_squared = FE::Real{64.0};
-  base.negative_viscous_traction_integral = {{FE::Real{2.0}, FE::Real{5.0}, FE::Real{0.0}}};
-  base.positive_viscous_traction_integral = {{FE::Real{-1.0}, FE::Real{1.5}, FE::Real{0.0}}};
-  base.viscous_traction_jump_integral = {{FE::Real{3.0}, FE::Real{3.5}, FE::Real{0.0}}};
-  base.viscous_traction_jump_squared = FE::Real{64.0};
-  base.negative_phase.owned_quadrature_point_count = 1u;
-  base.negative_phase.volume = FE::Real{0.25};
-  base.positive_phase.owned_quadrature_point_count = 1u;
-  base.positive_phase.volume = FE::Real{0.25};
-  const auto finalize = [&](const tf::IncompressibleTwoFluidDiagnosticAccumulator& accumulator) {
-    try {
-      (void)tf::finalizeIncompressibleTwoFluidDiagnostics(accumulator, parameters);
-    } catch (const std::invalid_argument& error) {
-      return std::string(error.what());
-    }
-    return std::string("finalized");
-  };
+  });
+  auto base = zeroSums(d);
+  base.set("interface_quadrature_points", std::uint64_t{1});
+  base.set("interface_measure", FE::Real{0.5});
+  base.set("interface_normal_integral", std::vector<FE::Real>{0.5, 0.0, 0.0});
+  base.set("negative_traction_integral", std::vector<FE::Real>{-0.5, 5.0, 0.0});
+  base.set("positive_traction_integral", std::vector<FE::Real>{-2.0, 1.5, 0.0});
+  base.set("traction_jump_integral", std::vector<FE::Real>{1.5, 3.5, 0.0});
+  base.set("traction_jump_sq", FE::Real{64.0});
+  base.set("negative_viscous_traction_integral", std::vector<FE::Real>{2.0, 5.0, 0.0});
+  base.set("positive_viscous_traction_integral", std::vector<FE::Real>{-1.0, 1.5, 0.0});
+  base.set("viscous_traction_jump_integral", std::vector<FE::Real>{3.0, 3.5, 0.0});
+  base.set("viscous_traction_jump_sq", FE::Real{64.0});
+  base.set("negative.quadrature_point_count", std::uint64_t{1});
+  base.set("negative.volume", FE::Real{0.25});
+  base.set("positive.quadrature_point_count", std::uint64_t{1});
+  base.set("positive.volume", FE::Real{0.25});
+  const auto finalize = [&](const FE::RecordValues& sums) { return finalizeText(d, sums); };
   constexpr FE::Real eps = std::numeric_limits<FE::Real>::epsilon();
   constexpr FE::Real inf = std::numeric_limits<FE::Real>::infinity();
   const std::string traction_refused =
@@ -1555,41 +1520,39 @@ TEST(IncompressibleTwoFluidDiagnostics,
   // Traction, component 0: 1.5 = -0.5 - (-2.0); the scale is |-2.0|.
   const FE::Real traction_tolerance = FE::Real{2048.0} * eps * FE::Real{2.0};
   for (const FE::Real edge : {FE::Real{1.5} + traction_tolerance, FE::Real{1.5} - traction_tolerance}) {
-    auto accumulator = base;
-    accumulator.traction_jump_integral[0] = edge;
-    EXPECT_EQ(finalize(accumulator), "finalized") << edge;
-    accumulator.traction_jump_integral[0] =
-        std::nextafter(edge, edge > FE::Real{1.5} ? inf : -inf);
-    EXPECT_EQ(finalize(accumulator), traction_refused) << edge;
+    auto sums = base;
+    setComponent(sums, "traction_jump_integral", 0, edge);
+    EXPECT_EQ(finalize(sums), "finalized") << edge;
+    setComponent(sums, "traction_jump_integral", 0, std::nextafter(edge, edge > FE::Real{1.5} ? inf : -inf));
+    EXPECT_EQ(finalize(sums), traction_refused) << edge;
   }
   {
     auto reversed = base;
-    reversed.traction_jump_integral[0] = FE::Real{-1.5};
+    setComponent(reversed, "traction_jump_integral", 0, FE::Real{-1.5});
     EXPECT_EQ(finalize(reversed), traction_refused);
   }
 
   // Viscous traction, component 1: 3.5 = 5.0 - 1.5; the scale is |5.0|.
   const FE::Real viscous_tolerance = FE::Real{2048.0} * eps * FE::Real{5.0};
   for (const FE::Real edge : {FE::Real{3.5} + viscous_tolerance, FE::Real{3.5} - viscous_tolerance}) {
-    auto accumulator = base;
-    accumulator.viscous_traction_jump_integral[1] = edge;
-    EXPECT_EQ(finalize(accumulator), "finalized") << edge;
-    accumulator.viscous_traction_jump_integral[1] =
-        std::nextafter(edge, edge > FE::Real{3.5} ? inf : -inf);
-    EXPECT_EQ(finalize(accumulator), viscous_refused) << edge;
+    auto sums = base;
+    setComponent(sums, "viscous_traction_jump_integral", 1, edge);
+    EXPECT_EQ(finalize(sums), "finalized") << edge;
+    setComponent(sums, "viscous_traction_jump_integral", 1, std::nextafter(edge, edge > FE::Real{3.5} ? inf : -inf));
+    EXPECT_EQ(finalize(sums), viscous_refused) << edge;
   }
   {
     auto reversed = base;
-    reversed.viscous_traction_jump_integral[1] = FE::Real{-3.5};
+    setComponent(reversed, "viscous_traction_jump_integral", 1, FE::Real{-3.5});
     EXPECT_EQ(finalize(reversed), viscous_refused);
   }
 }
 
 TEST(IncompressibleTwoFluidDiagnostics,
      AcceptsHighContrastHydrostaticIdentityWithinOperandScaledRoundoff) {
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticParameters parameters{
+  using namespace two_fluid_group;
+  const Coefficients parameters{
       .dimension = 2,
-      .interface_marker = 71,
       .negative_density = FE::Real{10000.0},
       .positive_density = FE::Real{1.0},
       .negative_viscosity = FE::Real{0.01},
@@ -1599,43 +1562,37 @@ TEST(IncompressibleTwoFluidDiagnostics,
       .include_transient_penalty = false,
       .body_force = {{FE::Real{-9.81}, FE::Real{0.0}, FE::Real{0.0}}},
   };
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticAccumulator accumulator;
-  accumulator.snapshot_revision_key = 1u;
-  accumulator.owned_interface_quadrature_point_count = 1u;
-  accumulator.interface_measure = FE::Real{1.0};
-  accumulator.negative_phase.owned_quadrature_point_count = 1u;
-  accumulator.negative_phase.volume = FE::Real{0.37};
-  accumulator.positive_phase.owned_quadrature_point_count = 1u;
-  accumulator.positive_phase.volume = FE::Real{0.63};
+  const auto d = declaration(parameters);
+  auto sums = zeroSums(d);
+  sums.set("interface_quadrature_points", std::uint64_t{1});
+  sums.set("interface_measure", FE::Real{1.0});
+  sums.set("negative.quadrature_point_count", std::uint64_t{1});
+  sums.set("negative.volume", FE::Real{0.37});
+  sums.set("positive.quadrature_point_count", std::uint64_t{1});
+  sums.set("positive.volume", FE::Real{0.63});
 
   const FE::Real negative_body_force_moment =
-      parameters.negative_density * parameters.body_force[0] *
-      accumulator.negative_phase.volume;
+      parameters.negative_density * parameters.body_force[0] * FE::Real{0.37};
   FE::Real rounded_pressure_gradient_moment = negative_body_force_moment;
   for (int offset = 0; offset < 8; ++offset) {
     rounded_pressure_gradient_moment = std::nextafter(
         rounded_pressure_gradient_moment,
         std::numeric_limits<FE::Real>::infinity());
   }
-  accumulator.negative_phase.pressure_gradient_integral[0] =
-      rounded_pressure_gradient_moment;
+  setComponent(sums, "negative.pressure_gradient_integral", 0, rounded_pressure_gradient_moment);
 
   const FE::Real positive_body_force_moment =
-      parameters.positive_density * parameters.body_force[0] *
-      accumulator.positive_phase.volume;
-  accumulator.positive_phase.pressure_gradient_integral[0] =
-      positive_body_force_moment;
+      parameters.positive_density * parameters.body_force[0] * FE::Real{0.63};
+  setComponent(sums, "positive.pressure_gradient_integral", 0, positive_body_force_moment);
 
-  EXPECT_NO_THROW(
-      (void)svmp::Physics::formulations::navier_stokes::two_fluid::finalizeIncompressibleTwoFluidDiagnostics(
-          accumulator, parameters));
+  EXPECT_EQ(finalizeText(d, sums), "finalized");
 }
 
 TEST(IncompressibleTwoFluidDiagnostics,
      AcceptsTractionDifferenceWithinPhaseOperandScaledRoundoff) {
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticParameters parameters{
+  using namespace two_fluid_group;
+  const auto d = declaration(Coefficients{
       .dimension = 2,
-      .interface_marker = 71,
       .negative_density = FE::Real{10000.0},
       .positive_density = FE::Real{1.0},
       .negative_viscosity = FE::Real{0.01},
@@ -1643,40 +1600,35 @@ TEST(IncompressibleTwoFluidDiagnostics,
       .nitsche_gamma = FE::Real{24.0},
       .surface_tension = FE::Real{0.0},
       .include_transient_penalty = false,
-  };
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticAccumulator accumulator;
-  accumulator.snapshot_revision_key = 1u;
-  accumulator.owned_interface_quadrature_point_count = 1u;
-  accumulator.interface_measure = FE::Real{1.0};
-  accumulator.negative_phase.owned_quadrature_point_count = 1u;
-  accumulator.negative_phase.volume = FE::Real{0.37};
-  accumulator.positive_phase.owned_quadrature_point_count = 1u;
-  accumulator.positive_phase.volume = FE::Real{0.63};
+  });
+  auto sums = zeroSums(d);
+  sums.set("interface_quadrature_points", std::uint64_t{1});
+  sums.set("interface_measure", FE::Real{1.0});
+  sums.set("negative.quadrature_point_count", std::uint64_t{1});
+  sums.set("negative.volume", FE::Real{0.37});
+  sums.set("positive.quadrature_point_count", std::uint64_t{1});
+  sums.set("positive.volume", FE::Real{0.63});
 
   constexpr FE::Real hydrostatic_traction = FE::Real{36297.0};
-  accumulator.negative_traction_integral[0] = hydrostatic_traction;
-  accumulator.positive_traction_integral[0] = std::nextafter(
-      hydrostatic_traction,
-      -std::numeric_limits<FE::Real>::infinity());
+  setComponent(sums, "negative_traction_integral", 0, hydrostatic_traction);
+  setComponent(sums, "positive_traction_integral", 0,
+               std::nextafter(hydrostatic_traction, -std::numeric_limits<FE::Real>::infinity()));
 
-  EXPECT_NO_THROW(
-      (void)svmp::Physics::formulations::navier_stokes::two_fluid::finalizeIncompressibleTwoFluidDiagnostics(
-          accumulator, parameters));
+  EXPECT_EQ(finalizeText(d, sums), "finalized");
 }
 
-// The finalize on overflowed operands (OD-F3-3 (b) pins).  Each accumulator
-// holds only finite values, and one bound, identity or expansion of the
-// finalize compares against an expected value that overflows.  The finalize
-// accepts each of them: a bound or a residual compared with an infinite
-// tolerance never exceeds it.
+// The finalize on overflowed operands (OD-F3-3 (b)).  Each sum is finite,
+// and one bound, identity or expansion compares against an expected value
+// that overflows.  The evaluation catalogue's rows compare through the
+// finite-refusing comparators (momentBoundHolds, finiteResidualWithin), so
+// each is refused with the text of its check; the finalize accepted them
+// before (a bound or a residual compared with an infinite tolerance never
+// exceeded it).
 namespace finalize_overflow {
 
-namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
-
-tf::IncompressibleTwoFluidDiagnosticParameters parameters() {
-  return tf::IncompressibleTwoFluidDiagnosticParameters{
+two_fluid_group::Coefficients parameters() {
+  return two_fluid_group::Coefficients{
       .dimension = 2,
-      .interface_marker = 71,
       .negative_density = FE::Real{1.0},
       .positive_density = FE::Real{1.0},
       .negative_viscosity = FE::Real{2.0},
@@ -1687,26 +1639,15 @@ tf::IncompressibleTwoFluidDiagnosticParameters parameters() {
   };
 }
 
-tf::IncompressibleTwoFluidDiagnosticAccumulator accumulator() {
-  tf::IncompressibleTwoFluidDiagnosticAccumulator value;
-  value.snapshot_revision_key = 91u;
-  value.owned_interface_quadrature_point_count = 1u;
-  value.interface_measure = FE::Real{1.0};
-  value.negative_phase.owned_quadrature_point_count = 1u;
-  value.negative_phase.volume = FE::Real{1.0};
-  value.positive_phase.owned_quadrature_point_count = 1u;
-  value.positive_phase.volume = FE::Real{1.0};
+FE::RecordValues sums(const two_fluid_group::Declaration& d) {
+  auto value = two_fluid_group::zeroSums(d);
+  value.set("interface_quadrature_points", std::uint64_t{1});
+  value.set("interface_measure", FE::Real{1.0});
+  value.set("negative.quadrature_point_count", std::uint64_t{1});
+  value.set("negative.volume", FE::Real{1.0});
+  value.set("positive.quadrature_point_count", std::uint64_t{1});
+  value.set("positive.volume", FE::Real{1.0});
   return value;
-}
-
-std::string finalize(const tf::IncompressibleTwoFluidDiagnosticAccumulator& value,
-                     const tf::IncompressibleTwoFluidDiagnosticParameters& with) {
-  try {
-    (void)tf::finalizeIncompressibleTwoFluidDiagnostics(value, with);
-  } catch (const std::invalid_argument& error) {
-    return error.what();
-  }
-  return "finalized";
 }
 
 constexpr FE::Real kHuge = FE::Real{1.0e308};
@@ -1714,71 +1655,81 @@ constexpr FE::Real kHuge = FE::Real{1.0e308};
 }  // namespace finalize_overflow
 
 // The normal-flux bound measure * |[u].n|^2 = 2 * 1e308 overflows.
-TEST(IncompressibleTwoFluidDiagnostics, FinalizeAcceptsAnInterfaceBoundWhoseProductOverflows) {
+TEST(IncompressibleTwoFluidDiagnostics, FinalizeRefusesAnInterfaceBoundWhoseProductOverflows) {
   using namespace finalize_overflow;
-  auto value = accumulator();
-  value.interface_measure = FE::Real{2.0};
-  value.velocity_jump_squared = kHuge;
-  value.normal_velocity_jump_squared = kHuge;
-  ASSERT_TRUE(std::isinf(value.interface_measure * value.normal_velocity_jump_squared));
-  EXPECT_EQ(finalize(value, parameters()), "finalized");
+  const auto d = two_fluid_group::declaration(parameters());
+  auto value = sums(d);
+  value.set("interface_measure", FE::Real{2.0});
+  value.set("velocity_jump_sq", kHuge);
+  value.set("velocity_jump_normal_sq", kHuge);
+  ASSERT_TRUE(std::isinf(FE::Real{2.0} * kHuge));
+  EXPECT_EQ(two_fluid_group::finalizeText(d, value),
+            "incompressible two-fluid diagnostics normal-flux moment bound failed");
 }
 
 // The negative phase's velocity bound volume * int |u|^2 = 2 * 1e308 and its
 // largest-speed bound volume * max |u|^2 overflow.
-TEST(IncompressibleTwoFluidDiagnostics, FinalizeAcceptsAPhaseBoundWhoseProductOverflows) {
+TEST(IncompressibleTwoFluidDiagnostics, FinalizeRefusesAPhaseBoundWhoseProductOverflows) {
   using namespace finalize_overflow;
-  auto value = accumulator();
-  value.negative_phase.volume = FE::Real{2.0};
-  value.negative_phase.velocity_squared_integral = kHuge;
-  value.negative_phase.maximum_velocity_squared = kHuge;
-  ASSERT_TRUE(std::isinf(value.negative_phase.volume * value.negative_phase.velocity_squared_integral));
-  EXPECT_EQ(finalize(value, parameters()), "finalized");
+  const auto d = two_fluid_group::declaration(parameters());
+  auto value = sums(d);
+  value.set("negative.volume", FE::Real{2.0});
+  value.set("negative.velocity_squared_integral", kHuge);
+  value.set("negative.maximum_velocity_squared", kHuge);
+  ASSERT_TRUE(std::isinf(FE::Real{2.0} * kHuge));
+  EXPECT_EQ(two_fluid_group::finalizeText(d, value),
+            "incompressible two-fluid diagnostics phase velocity, pressure, or hydrostatic moment identity failed");
 }
 
 // The negative phase's hydrostatic identity expects int grad p - rho b V =
 // 1e308 - (-1e308), which overflows; every operand is finite.
-TEST(IncompressibleTwoFluidDiagnostics, FinalizeAcceptsAHydrostaticIdentityWhoseExpectationOverflows) {
+TEST(IncompressibleTwoFluidDiagnostics, FinalizeRefusesAHydrostaticIdentityWhoseExpectationOverflows) {
   using namespace finalize_overflow;
   auto with = parameters();
   with.body_force = {{-kHuge, FE::Real{0.0}, FE::Real{0.0}}};
-  auto value = accumulator();
-  value.negative_phase.pressure_gradient_integral = {{kHuge, FE::Real{0.0}, FE::Real{0.0}}};
-  value.negative_phase.hydrostatic_residual_integral = {{FE::Real{1.0e154}, FE::Real{0.0}, FE::Real{0.0}}};
-  value.negative_phase.hydrostatic_residual_squared = kHuge;
-  value.positive_phase.pressure_gradient_integral = {{-kHuge, FE::Real{0.0}, FE::Real{0.0}}};
-  ASSERT_TRUE(std::isinf(value.negative_phase.pressure_gradient_integral[0] -
-                         with.negative_density * with.body_force[0] * value.negative_phase.volume));
-  EXPECT_EQ(finalize(value, with), "finalized");
+  const auto d = two_fluid_group::declaration(with);
+  auto value = sums(d);
+  value.set("negative.pressure_gradient_integral", std::vector<FE::Real>{kHuge, 0.0, 0.0});
+  value.set("negative.hydrostatic_residual_integral", std::vector<FE::Real>{1.0e154, 0.0, 0.0});
+  value.set("negative.hydrostatic_residual_squared", kHuge);
+  value.set("positive.pressure_gradient_integral", std::vector<FE::Real>{-kHuge, 0.0, 0.0});
+  ASSERT_TRUE(std::isinf(kHuge - with.negative_density * with.body_force[0] * FE::Real{1.0}));
+  EXPECT_EQ(two_fluid_group::finalizeText(d, value),
+            "incompressible two-fluid diagnostics phase velocity, pressure, or hydrostatic moment identity failed");
 }
 
 // The pressure-jump expansion's terms 2 T int [p] and T^2 measure overflow
 // for the target T = 1e308.
-TEST(IncompressibleTwoFluidDiagnostics, FinalizeAcceptsAnExpansionWhoseTermOverflows) {
+TEST(IncompressibleTwoFluidDiagnostics, FinalizeRefusesAnExpansionWhoseTermOverflows) {
   using namespace finalize_overflow;
   auto with = parameters();
   with.prescribed_pressure_jump = kHuge;
-  auto value = accumulator();
-  value.pressure_jump_integral = FE::Real{1.0};
-  value.pressure_jump_squared = FE::Real{1.0};
-  value.prescribed_pressure_jump_error_squared = FE::Real{0.0};
-  value.prescribed_stress_jump_residual_squared = FE::Real{0.0};
-  ASSERT_TRUE(std::isinf(FE::Real{2.0} * kHuge * value.pressure_jump_integral));
-  EXPECT_EQ(finalize(value, with), "finalized");
+  const auto d = two_fluid_group::declaration(with);
+  auto value = sums(d);
+  value.set("pressure_jump_integral", FE::Real{1.0});
+  value.set("pressure_jump_sq", FE::Real{1.0});
+  value.set("prescribed_pressure_jump_error_sq", FE::Real{0.0});
+  value.set("prescribed_stress_jump_residual_sq", FE::Real{0.0});
+  ASSERT_TRUE(std::isinf(FE::Real{2.0} * kHuge * FE::Real{1.0}));
+  EXPECT_EQ(two_fluid_group::finalizeText(d, value),
+            "incompressible two-fluid diagnostics prescribed-pressure-jump moment identity failed");
 }
 
 // The negative phase's body-force moment rho b V = 1e308 * 2 overflows by
-// itself: its hydrostatic identity compares against an infinite tolerance and
-// passes, and the finalized state is refused as non-finite.
-TEST(IncompressibleTwoFluidDiagnostics, FinalizeRefusesAnOverflowedBodyForceMomentAsANonFiniteState) {
+// itself.  It was refused as a non-finite finalized state after its
+// hydrostatic identity passed against an infinite tolerance; the identity's
+// row now refuses the non-finite term, one check earlier, with its own text.
+TEST(IncompressibleTwoFluidDiagnostics, FinalizeRefusesAnOverflowedBodyForceMomentByItsHydrostaticIdentity) {
   using namespace finalize_overflow;
   auto with = parameters();
   with.body_force = {{kHuge, FE::Real{0.0}, FE::Real{0.0}}};
-  auto value = accumulator();
-  value.negative_phase.volume = FE::Real{2.0};
-  value.positive_phase.pressure_gradient_integral = {{kHuge, FE::Real{0.0}, FE::Real{0.0}}};
-  ASSERT_TRUE(std::isinf(with.negative_density * with.body_force[0] * value.negative_phase.volume));
-  EXPECT_EQ(finalize(value, with), "incompressible two-fluid diagnostics produced a non-finite finalized state");
+  const auto d = two_fluid_group::declaration(with);
+  auto value = sums(d);
+  value.set("negative.volume", FE::Real{2.0});
+  value.set("positive.pressure_gradient_integral", std::vector<FE::Real>{kHuge, 0.0, 0.0});
+  ASSERT_TRUE(std::isinf(with.negative_density * with.body_force[0] * FE::Real{2.0}));
+  EXPECT_EQ(two_fluid_group::finalizeText(d, value),
+            "incompressible two-fluid diagnostics phase velocity, pressure, or hydrostatic moment identity failed");
 }
 
 // The momentum reconciliation is FE's phase-integral audit
@@ -1790,25 +1741,16 @@ TEST(IncompressibleTwoFluidDiagnostics, FinalizeRefusesAnOverflowedBodyForceMome
 TEST(IncompressibleTwoFluidDiagnostics,
      MomentumReconciliationAuditsEachPhaseAsASide) {
   namespace ns = svmp::Physics::formulations::navier_stokes;
-  namespace tf = ns::two_fluid;
-  tf::IncompressibleTwoFluidDiagnosticState raw;
-  raw.snapshot_revision_key = 101u;
-  raw.negative_phase.side = FE::geometry::CutIntegrationSide::Negative;
-  raw.negative_phase.density = FE::Real{1000.0};
-  raw.negative_phase.volume = FE::Real{0.2};
-  raw.negative_phase.mass = FE::Real{200.0};
-  raw.negative_phase.momentum = {{100.0, -50.0, 0.0}};
-  raw.negative_phase.maximum_quadrature_speed = FE::Real{0.75};
-  raw.negative_phase.kinetic_energy = FE::Real{31.25};
-  raw.positive_phase.side = FE::geometry::CutIntegrationSide::Positive;
-  raw.positive_phase.density = FE::Real{1.0};
-  raw.positive_phase.volume = FE::Real{0.8};
-  raw.positive_phase.mass = FE::Real{0.8};
-  raw.positive_phase.momentum = {{0.4, -0.2, 0.0}};
-  raw.positive_phase.maximum_quadrature_speed = FE::Real{0.5};
-  auto corrected = raw;
-  corrected.snapshot_revision_key = 102u;
-  corrected.negative_phase.maximum_quadrature_speed = FE::Real{1.5};
+  using namespace two_fluid_group;
+  const auto d = declaration(Coefficients{.negative_density = FE::Real{1000.0}, .positive_density = FE::Real{1.0}});
+  const std::array<PhaseChannels, 2> raw_phases{{
+      {.density = FE::Real{1000.0}, .volume = FE::Real{0.2}, .mass = FE::Real{200.0},
+       .momentum = {{100.0, -50.0, 0.0}}, .maximum_quadrature_speed = FE::Real{0.75}},
+      {.density = FE::Real{1.0}, .volume = FE::Real{0.8}, .mass = FE::Real{0.8},
+       .momentum = {{0.4, -0.2, 0.0}}, .maximum_quadrature_speed = FE::Real{0.5}},
+  }};
+  auto corrected_phases = raw_phases;
+  corrected_phases[0].maximum_quadrature_speed = FE::Real{1.5};
 
   FE::interfaces::LevelSetGeometryRevision raw_geometry;
   raw_geometry.source_id = "field:0";
@@ -1819,24 +1761,26 @@ TEST(IncompressibleTwoFluidDiagnostics,
   auto corrected_geometry = raw_geometry;
   corrected_geometry.source_value_revision = 12u;
   corrected_geometry.snapshot_revision_key = 102u;
+  const auto raw = phaseIntegralRecord(d, raw_geometry, raw_phases);
+  const auto corrected = phaseIntegralRecord(d, corrected_geometry, corrected_phases);
 
-  const auto raw_state = tf::twoFluidPhaseIntegralState(raw_geometry, raw, 201u);
+  const auto raw_state = FE::level_set::twoSidedPhaseIntegralState(raw, 201u);
   EXPECT_EQ(raw_state.evaluated_snapshot_revision_key, 101u);
   EXPECT_EQ(raw_state.algebraic_revision, 201u);
   EXPECT_EQ(raw_state.geometry_revision.snapshot_revision_key, 101u);
-  const std::array phases{&raw.negative_phase, &raw.positive_phase};
   for (std::size_t index = 0; index < 2u; ++index) {
     const auto& side = raw_state.sides[index];
-    EXPECT_EQ(side.side, phases[index]->side);
-    EXPECT_EQ(side.coefficient, phases[index]->density);
-    EXPECT_EQ(side.measure, phases[index]->volume);
-    EXPECT_EQ(side.weighted_measure, phases[index]->mass);
-    EXPECT_EQ(side.integral, phases[index]->momentum);
-    EXPECT_EQ(side.maximum_pointwise_norm, phases[index]->maximum_quadrature_speed);
+    EXPECT_EQ(side.side, index == 0u ? FE::geometry::CutIntegrationSide::Negative
+                                     : FE::geometry::CutIntegrationSide::Positive);
+    EXPECT_EQ(side.coefficient, raw_phases[index].density);
+    EXPECT_EQ(side.measure, raw_phases[index].volume);
+    EXPECT_EQ(side.weighted_measure, raw_phases[index].mass);
+    EXPECT_EQ(side.integral, raw_phases[index].momentum);
+    EXPECT_EQ(side.maximum_pointwise_norm, raw_phases[index].maximum_quadrature_speed);
   }
 
   const auto record = FE::level_set::auditPhaseIntegral(
-      71, raw_state, tf::twoFluidPhaseIntegralState(corrected_geometry, corrected, 202u),
+      71, raw_state, FE::level_set::twoSidedPhaseIntegralState(corrected, 202u),
       FE::Real{1.0e-12}, ns::twoFluidPhaseIntegralAuditTexts);
   EXPECT_TRUE(record.satisfied);
   EXPECT_EQ(record.sides[0].maximum_pointwise_norm, FE::Real{1.5});
@@ -1854,15 +1798,16 @@ TEST(IncompressibleTwoFluidDiagnostics,
   };
   EXPECT_EQ(refusal([&] {
               (void)FE::level_set::auditPhaseIntegral(
-                  71, raw_state, tf::twoFluidPhaseIntegralState(corrected_geometry, corrected, 202u),
+                  71, raw_state, FE::level_set::twoSidedPhaseIntegralState(corrected, 202u),
                   FE::Real{0.0}, ns::twoFluidPhaseIntegralAuditTexts);
             }),
             "incompressible two-fluid momentum reconciliation provenance is invalid");
-  auto heavier = corrected;
-  heavier.negative_phase.mass = FE::Real{201.0};
+  auto heavier_phases = corrected_phases;
+  heavier_phases[0].mass = FE::Real{201.0};
+  const auto heavier = phaseIntegralRecord(d, corrected_geometry, heavier_phases);
   EXPECT_EQ(refusal([&] {
               (void)FE::level_set::auditPhaseIntegral(
-                  71, raw_state, tf::twoFluidPhaseIntegralState(corrected_geometry, heavier, 202u),
+                  71, raw_state, FE::level_set::twoSidedPhaseIntegralState(heavier, 202u),
                   FE::Real{1.0e-12}, ns::twoFluidPhaseIntegralAuditTexts);
             }),
             "incompressible two-fluid momentum reconciliation received invalid phase states");
@@ -1911,20 +1856,13 @@ TEST(IncompressibleTwoFluidDiagnostics,
 TEST(IncompressibleTwoFluidDiagnostics,
      MomentumReconciliationRefusesAnOverflowedMassOperand) {
   namespace ns = svmp::Physics::formulations::navier_stokes;
-  namespace tf = ns::two_fluid;
-  tf::IncompressibleTwoFluidDiagnosticState raw;
-  raw.snapshot_revision_key = 701u;
-  raw.negative_phase.side = FE::geometry::CutIntegrationSide::Negative;
-  raw.negative_phase.density = FE::Real{1.0e300};
-  raw.negative_phase.volume = FE::Real{1.0e10};
-  raw.negative_phase.mass = FE::Real{1.0e300};
-  raw.positive_phase.side = FE::geometry::CutIntegrationSide::Positive;
-  raw.positive_phase.density = FE::Real{1.0};
-  raw.positive_phase.volume = FE::Real{0.8};
-  raw.positive_phase.mass = FE::Real{0.8};
-  auto corrected = raw;
-  corrected.snapshot_revision_key = 702u;
-  ASSERT_TRUE(std::isinf(raw.negative_phase.density * raw.negative_phase.volume));
+  using namespace two_fluid_group;
+  const auto d = declaration(Coefficients{.negative_density = FE::Real{1.0e300}, .positive_density = FE::Real{1.0}});
+  const std::array<PhaseChannels, 2> phases{{
+      {.density = FE::Real{1.0e300}, .volume = FE::Real{1.0e10}, .mass = FE::Real{1.0e300}},
+      {.density = FE::Real{1.0}, .volume = FE::Real{0.8}, .mass = FE::Real{0.8}},
+  }};
+  ASSERT_TRUE(std::isinf(phases[0].density * phases[0].volume));
 
   FE::interfaces::LevelSetGeometryRevision raw_geometry;
   raw_geometry.source_id = "field:0";
@@ -1935,12 +1873,14 @@ TEST(IncompressibleTwoFluidDiagnostics,
   auto corrected_geometry = raw_geometry;
   corrected_geometry.source_value_revision = 42u;
   corrected_geometry.snapshot_revision_key = 702u;
+  const auto raw = phaseIntegralRecord(d, raw_geometry, phases);
+  const auto corrected = phaseIntegralRecord(d, corrected_geometry, phases);
 
   std::string refusal;
   try {
     (void)FE::level_set::auditPhaseIntegral(
-        71, tf::twoFluidPhaseIntegralState(raw_geometry, raw, 801u),
-        tf::twoFluidPhaseIntegralState(corrected_geometry, corrected, 802u), FE::Real{1.0e-10},
+        71, FE::level_set::twoSidedPhaseIntegralState(raw, 801u),
+        FE::level_set::twoSidedPhaseIntegralState(corrected, 802u), FE::Real{1.0e-10},
         ns::twoFluidPhaseIntegralAuditTexts);
   } catch (const std::invalid_argument& error) {
     refusal = error.what();
@@ -2154,24 +2094,20 @@ TEST(IncompressibleTwoFluidModule,
   EXPECT_TRUE(
       svmp::FE::level_set::functionalGroupHistory(std::as_const(fixture.system)).declarations().empty());
   const auto diagnostic_declarations =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+      FE::level_set::twoSidedStageHistory(fixture.system).declarations();
   ASSERT_EQ(diagnostic_declarations.size(), 1u);
-  EXPECT_EQ(diagnostic_declarations.front().interface_marker,
-            interface_marker);
-  EXPECT_EQ(diagnostic_declarations.front().negative_velocity_field,
-            u_negative);
-  EXPECT_EQ(diagnostic_declarations.front().positive_velocity_field,
-            u_positive);
-  EXPECT_DOUBLE_EQ(
-      diagnostic_declarations.front().parameters.negative_density,
-      FE::Real{1000.0});
-  EXPECT_DOUBLE_EQ(
-      diagnostic_declarations.front().parameters.positive_density,
-      FE::Real{1.0});
-  EXPECT_EQ(diagnostic_declarations.front().parameters.body_force,
-            (std::array<FE::Real, 3>{{0.5, -0.25, 0.0}}));
-  EXPECT_FALSE(diagnostic_declarations.front()
-                   .parameters.prescribed_pressure_jump.has_value());
+  using two_fluid_group::Coefficient;
+  const auto& diagnostic = diagnostic_declarations.front();
+  EXPECT_EQ(diagnostic.interface.interface_marker, interface_marker);
+  EXPECT_EQ(diagnostic.fields[ns::TwoFluidStageSlot::negative_velocity].requirement.field, u_negative);
+  EXPECT_EQ(diagnostic.fields[ns::TwoFluidStageSlot::positive_velocity].requirement.field, u_positive);
+  EXPECT_EQ(diagnostic.coefficients[Coefficient::negative_density],
+            std::optional<FE::params::Value>(FE::Real{1000.0}));
+  EXPECT_EQ(diagnostic.coefficients[Coefficient::positive_density],
+            std::optional<FE::params::Value>(FE::Real{1.0}));
+  EXPECT_EQ(diagnostic.coefficients[Coefficient::body_force],
+            std::optional<FE::params::Value>(FE::params::Vector3{{0.5, -0.25, 0.0}}));
+  EXPECT_FALSE(diagnostic.coefficients[Coefficient::prescribed_pressure_jump].has_value());
   const auto transport_velocity_declarations =
       fixture.system.materialInterfaceTransportVelocityDeclarations();
   ASSERT_EQ(transport_velocity_declarations.size(), 1u);
@@ -2307,93 +2243,81 @@ TEST(IncompressibleTwoFluidModule,
   EXPECT_NE(prescribed_residual, baseline_residual);
 }
 
-/// The geometry revision of a snapshot of @p declaration's interface: source
-/// value revision 7, snapshot 91.
-FE::interfaces::LevelSetGeometryRevision makeTwoFluidGeometryRevision(
-    const svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration& declaration) {
-  return FE::interfaces::LevelSetGeometryRevision{
-      .source_id = FE::interfaces::LevelSetInterfaceSource::fromField(
-                       declaration.level_set_field)
-                       .identifier(),
-      .domain_id = declaration.geometry_domain_id,
-      .interface_marker = declaration.interface_marker,
-      .isovalue = declaration.level_set_isovalue,
-      .source_value_revision = 7u,
-      .snapshot_revision_key = 91u,
-  };
-}
-
-svmp::Physics::formulations::navier_stokes::two_fluid::AcceptedTwoFluidStageDiagnosticState
-makeAcceptedTwoFluidDiagnosticState(
-    const svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration& declaration) {
-  const auto& parameters = declaration.parameters;
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticAccumulator accumulator;
-  accumulator.snapshot_revision_key = 91u;
-  if (parameters.include_transient_penalty) {
-    accumulator.transient_penalty_effective_dt = FE::Real{0.1};
-  }
-  accumulator.owned_interface_quadrature_point_count = 2u;
-  accumulator.interface_measure = FE::Real{0.5};
-  accumulator.interface_normal_integral = {{0.5, 0.0, 0.0}};
-  accumulator.negative_normal_flux = FE::Real{0.25};
-  accumulator.positive_normal_flux = FE::Real{0.25};
-  accumulator.pressure_jump_integral = FE::Real{1.5};
-  accumulator.pressure_jump_squared = FE::Real{4.5};
+/// The record of @p declaration (the module's) finalised from the sums of a
+/// uniform interface state on the snapshot 91 of its interface
+/// (two_fluid_group::geometryRevision): two interface points of measure 1/2
+/// with the normal flux 1/4 on each side, the pressure jump 3, the traction of
+/// the viscous target minus 3 n and the viscous traction of the target over
+/// half the interface, three points of volume 1/4 per phase at rest under the
+/// declared body force, the prescribed residues of the pressure jump 3
+/// against the declared targets (zero for the target 3), the effective step
+/// 0.1.
+two_fluid_group::Record makeAcceptedTwoFluidDiagnosticState(const two_fluid_group::Declaration& declaration) {
+  using two_fluid_group::Coefficient;
+  const auto& target = declaration.coefficients[Coefficient::prescribed_viscous_traction_jump];
   const auto viscous_target =
-      parameters.prescribed_viscous_traction_jump.value_or(
-          std::array<FE::Real, 3>{});
+      target.has_value() ? *FE::params::get<FE::params::Vector3>(*target) : std::array<FE::Real, 3>{};
   const std::array<FE::Real, 3> traction_point{{
       viscous_target[0] - FE::Real{3.0},
       viscous_target[1],
       viscous_target[2],
   }};
-  accumulator.negative_traction_integral = {{
-      FE::Real{0.5} * traction_point[0],
-      FE::Real{0.5} * traction_point[1],
-      FE::Real{0.5} * traction_point[2],
-  }};
-  accumulator.positive_traction_integral = {{0.0, 0.0, 0.0}};
-  accumulator.traction_jump_integral =
-      accumulator.negative_traction_integral;
-  accumulator.traction_jump_normal_integral =
-      FE::Real{0.5} * traction_point[0];
-  accumulator.traction_jump_squared = FE::Real{0.5} * (
-      traction_point[0] * traction_point[0] +
-      traction_point[1] * traction_point[1] +
-      traction_point[2] * traction_point[2]);
-  accumulator.negative_viscous_traction_integral = {{
-      FE::Real{0.5} * viscous_target[0],
-      FE::Real{0.5} * viscous_target[1],
-      FE::Real{0.5} * viscous_target[2],
-  }};
-  accumulator.viscous_traction_jump_integral =
-      accumulator.negative_viscous_traction_integral;
-  accumulator.viscous_traction_jump_squared = FE::Real{0.5} * (
-      viscous_target[0] * viscous_target[0] +
-      viscous_target[1] * viscous_target[1] +
-      viscous_target[2] * viscous_target[2]);
-  accumulator.negative_phase.owned_quadrature_point_count = 3u;
-  accumulator.negative_phase.volume = FE::Real{0.25};
-  accumulator.positive_phase.owned_quadrature_point_count = 3u;
-  accumulator.positive_phase.volume = FE::Real{0.25};
-  if (parameters.prescribed_pressure_jump.has_value()) {
-    accumulator.prescribed_pressure_jump_error_squared = FE::Real{0.0};
-  }
-  if (parameters.prescribed_viscous_traction_jump.has_value()) {
-    accumulator.prescribed_viscous_traction_jump_error_squared =
-        FE::Real{0.0};
-  }
-  if (parameters.prescribed_pressure_jump.has_value() ||
-      parameters.prescribed_viscous_traction_jump.has_value()) {
-    accumulator.prescribed_stress_jump_residual_squared = FE::Real{0.0};
-  }
-  return svmp::Physics::formulations::navier_stokes::two_fluid::AcceptedTwoFluidStageDiagnosticState{
-      .interface_marker = declaration.interface_marker,
-      .geometry_revision = makeTwoFluidGeometryRevision(declaration),
-      .diagnostics =
-          svmp::Physics::formulations::navier_stokes::two_fluid::finalizeIncompressibleTwoFluidDiagnostics(
-              accumulator, parameters),
+  const auto half = [](const std::array<FE::Real, 3>& value) {
+    return std::vector<FE::Real>{FE::Real{0.5} * value[0], FE::Real{0.5} * value[1], FE::Real{0.5} * value[2]};
   };
+  auto sums = two_fluid_group::zeroSums(declaration);
+  sums.set("interface_quadrature_points", std::uint64_t{2});
+  sums.set("interface_measure", FE::Real{0.5});
+  sums.set("interface_normal_integral", std::vector<FE::Real>{0.5, 0.0, 0.0});
+  sums.set("negative_normal_flux", FE::Real{0.25});
+  sums.set("positive_normal_flux", FE::Real{0.25});
+  sums.set("pressure_jump_integral", FE::Real{1.5});
+  sums.set("pressure_jump_sq", FE::Real{4.5});
+  sums.set("negative_traction_integral", half(traction_point));
+  sums.set("traction_jump_integral", half(traction_point));
+  sums.set("traction_jump_normal_integral", FE::Real{0.5} * traction_point[0]);
+  sums.set("traction_jump_sq",
+           FE::Real{0.5} * (traction_point[0] * traction_point[0] + traction_point[1] * traction_point[1] +
+                            traction_point[2] * traction_point[2]));
+  sums.set("negative_viscous_traction_integral", half(viscous_target));
+  sums.set("viscous_traction_jump_integral", half(viscous_target));
+  sums.set("viscous_traction_jump_sq",
+           FE::Real{0.5} * (viscous_target[0] * viscous_target[0] + viscous_target[1] * viscous_target[1] +
+                            viscous_target[2] * viscous_target[2]));
+  // The prescribed-target residues of the constant pressure jump 3: the
+  // pressure error and the composed stress residual are |3 - T|^2 over the
+  // measure (T = 0 when no pressure target is declared); the viscous
+  // traction equals its target.
+  const auto& pressure_target = declaration.coefficients[Coefficient::prescribed_pressure_jump];
+  const FE::Real pressure_miss =
+      FE::Real{3.0} - (pressure_target.has_value() ? *FE::params::get<FE::Real>(*pressure_target) : FE::Real{0.0});
+  if (pressure_target.has_value()) {
+    sums.set("prescribed_pressure_jump_error_sq", FE::Real{0.5} * pressure_miss * pressure_miss);
+  }
+  if (pressure_target.has_value() || target.has_value()) {
+    sums.set("prescribed_stress_jump_residual_sq", FE::Real{0.5} * pressure_miss * pressure_miss);
+  }
+  // Each phase at rest under the declared body force: the hydrostatic
+  // residual is -rho b at every point, so its moment is 0 - (rho b) V (+0
+  // without a body force).
+  const auto body_force = *FE::params::get<FE::params::Vector3>(*declaration.coefficients[Coefficient::body_force]);
+  for (const auto& side : declaration.evaluation->sides) {
+    const auto density = *FE::params::get<FE::Real>(*declaration.coefficients[
+        side == "negative" ? Coefficient::negative_density : Coefficient::positive_density]);
+    const FE::Real volume{0.25};
+    std::vector<FE::Real> residual(3u, FE::Real{0.0});
+    FE::Real residual_squared{0.0};
+    for (std::size_t k = 0u; k < 3u; ++k) {
+      residual[k] = FE::Real{0.0} - density * body_force[k] * volume;
+      residual_squared += (density * body_force[k]) * (density * body_force[k]) * volume;
+    }
+    sums.set(side + ".quadrature_point_count", std::uint64_t{3});
+    sums.set(side + ".volume", volume);
+    sums.set(side + ".hydrostatic_residual_integral", residual);
+    sums.set(side + ".hydrostatic_residual_squared", residual_squared);
+  }
+  return two_fluid_group::finalize(declaration, std::move(sums), two_fluid_group::geometryRevision(declaration),
+                                   FE::Real{0.1});
 }
 
 namespace ts = svmp::FE::timestepping;
@@ -2426,8 +2350,8 @@ FE::systems::OperatorStageMeasurementMetadata makeTwoFluidStageMetadata(
 
 void bindAcceptedTwoFluidStageNumerics(
     FE::systems::FESystem& system,
-    const svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration& declaration,
-    const svmp::Physics::formulations::navier_stokes::two_fluid::AcceptedTwoFluidStageDiagnosticState& state);
+    const two_fluid_group::Declaration& declaration,
+    const two_fluid_group::Record& state);
 
 TEST(IncompressibleTwoFluidModule,
      AcceptedStageAllowsTractionDifferenceWithinPhaseOperandRoundoff) {
@@ -2437,19 +2361,20 @@ TEST(IncompressibleTwoFluidModule,
   fixture.system.setup({});
 
   const auto declarations =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+      FE::level_set::twoSidedStageHistory(fixture.system).declarations();
   ASSERT_EQ(declarations.size(), 1u);
-  auto state = makeAcceptedTwoFluidDiagnosticState(declarations.front());
   constexpr FE::Real hydrostatic_traction = FE::Real{36297.0};
-  state.diagnostics.negative_traction_integral[0] =
-      hydrostatic_traction;
-  state.diagnostics.positive_traction_integral[0] = std::nextafter(
-      hydrostatic_traction,
-      -std::numeric_limits<FE::Real>::infinity());
-  state.diagnostics.traction_jump_integral[0] = FE::Real{0.0};
+  const auto state = two_fluid_group::edited(
+      makeAcceptedTwoFluidDiagnosticState(declarations.front()), [&](FE::RecordValues& values) {
+        two_fluid_group::setComponent(values, "negative_traction_integral", 0, hydrostatic_traction);
+        two_fluid_group::setComponent(values, "positive_traction_integral", 0,
+                                      std::nextafter(hydrostatic_traction,
+                                                     -std::numeric_limits<FE::Real>::infinity()));
+        two_fluid_group::setComponent(values, "traction_jump_integral", 0, FE::Real{0.0});
+      });
   const std::array states{state};
 
-  EXPECT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  EXPECT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), states));
 }
 
@@ -2476,16 +2401,18 @@ TEST(IncompressibleTwoFluidModule,
     module.registerOn(fixture.system);
     fixture.system.setup({});
     const auto declarations =
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system)
-            .twoFluidAcceptedStageDiagnosticDeclarations();
+        FE::level_set::twoSidedStageHistory(fixture.system)
+            .declarations();
     EXPECT_EQ(declarations.size(), 1u);
-    EXPECT_TRUE(declarations.front().parameters.include_transient_penalty);
-    auto state = makeAcceptedTwoFluidDiagnosticState(declarations.front());
-    state.diagnostics.transient_penalty_effective_dt = effective_dt;
+    EXPECT_EQ(declarations.front().coefficients[two_fluid_group::Coefficient::include_transient_penalty],
+              std::optional<FE::params::Value>(true));
+    const auto state = two_fluid_group::edited(
+        makeAcceptedTwoFluidDiagnosticState(declarations.front()),
+        [&](FE::RecordValues& values) { values.set("transient_penalty_effective_dt", effective_dt); });
     const std::array states{state};
     try {
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system)
-          .stageTwoFluidAcceptedStageDiagnostics(metadata, states);
+      FE::level_set::twoSidedStageHistory(fixture.system)
+          .stage(metadata, states);
     } catch (const FE::InvalidArgumentException&) {
       return false;
     }
@@ -2511,9 +2438,9 @@ TEST(IncompressibleTwoFluidDiagnostics,
      AcceptsPrescribedPressureJumpIdentityWithinOperandScaledRoundoff) {
   constexpr FE::Real target = FE::Real{1024.0};
   const FE::Real jump = target + std::ldexp(FE::Real{1.0}, -18);
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticParameters parameters{
+  using namespace two_fluid_group;
+  const auto d = declaration(Coefficients{
       .dimension = 2,
-      .interface_marker = 71,
       .negative_density = FE::Real{1000.0},
       .positive_density = FE::Real{1.0},
       .negative_viscosity = FE::Real{0.01},
@@ -2522,27 +2449,22 @@ TEST(IncompressibleTwoFluidDiagnostics,
       .surface_tension = FE::Real{0.0},
       .include_transient_penalty = false,
       .prescribed_pressure_jump = target,
-  };
-  svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticAccumulator accumulator;
-  accumulator.snapshot_revision_key = 1u;
-  accumulator.owned_interface_quadrature_point_count = 1u;
-  accumulator.interface_measure = FE::Real{1.0};
-  accumulator.negative_phase.owned_quadrature_point_count = 1u;
-  accumulator.negative_phase.volume = FE::Real{0.5};
-  accumulator.positive_phase.owned_quadrature_point_count = 1u;
-  accumulator.positive_phase.volume = FE::Real{0.5};
-  accumulator.pressure_jump_integral = jump;
-  accumulator.pressure_jump_squared = jump * jump;
-  accumulator.prescribed_pressure_jump_error_squared =
-      (jump - target) * (jump - target);
+  });
+  auto sums = zeroSums(d);
+  sums.set("interface_quadrature_points", std::uint64_t{1});
+  sums.set("interface_measure", FE::Real{1.0});
+  sums.set("negative.quadrature_point_count", std::uint64_t{1});
+  sums.set("negative.volume", FE::Real{0.5});
+  sums.set("positive.quadrature_point_count", std::uint64_t{1});
+  sums.set("positive.volume", FE::Real{0.5});
+  sums.set("pressure_jump_integral", jump);
+  sums.set("pressure_jump_sq", jump * jump);
+  sums.set("prescribed_pressure_jump_error_sq", (jump - target) * (jump - target));
   // Zero traction against the prescribed stress jump -J n.
-  accumulator.prescribed_stress_jump_residual_squared = target * target;
+  sums.set("prescribed_stress_jump_residual_sq", target * target);
 
-  EXPECT_EQ(*accumulator.prescribed_pressure_jump_error_squared,
-            std::ldexp(FE::Real{1.0}, -36));
-  EXPECT_NO_THROW(
-      (void)svmp::Physics::formulations::navier_stokes::two_fluid::finalizeIncompressibleTwoFluidDiagnostics(
-          accumulator, parameters));
+  EXPECT_EQ((jump - target) * (jump - target), std::ldexp(FE::Real{1.0}, -36));
+  EXPECT_EQ(finalizeText(d, sums), "finalized");
 }
 
 TEST(IncompressibleTwoFluidModule,
@@ -2554,32 +2476,31 @@ TEST(IncompressibleTwoFluidModule,
     fixture.system.setup({});
 
     const auto declarations =
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+        FE::level_set::twoSidedStageHistory(fixture.system).declarations();
     ASSERT_EQ(declarations.size(), 1u);
-    auto state = makeAcceptedTwoFluidDiagnosticState(declarations.front());
-    mutate(state.diagnostics.negative_phase);
+    const auto state =
+        two_fluid_group::edited(makeAcceptedTwoFluidDiagnosticState(declarations.front()), mutate);
     const std::array states{state};
 
-    EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+    EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
                      makeTwoFluidStageMetadata(), states),
                  FE::InvalidArgumentException);
     EXPECT_TRUE(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics().empty());
+        FE::level_set::twoSidedStageHistory(fixture.system).pending().empty());
   };
 
-  expect_rejected([](auto& phase) {
-    phase.pressure_integral =
-        std::numeric_limits<FE::Real>::quiet_NaN();
+  expect_rejected([](FE::RecordValues& phase) {
+    phase.set("negative.pressure_integral", std::numeric_limits<FE::Real>::quiet_NaN());
   });
-  expect_rejected([](auto& phase) {
-    phase.pressure_integral = FE::Real{0.25};
-    phase.pressure_squared_integral = FE::Real{0.25};
-    phase.mean_pressure = FE::Real{0.0};
+  expect_rejected([](FE::RecordValues& phase) {
+    phase.set("negative.pressure_integral", FE::Real{0.25});
+    phase.set("negative.pressure_squared_integral", FE::Real{0.25});
+    phase.set("negative.mean_pressure", FE::Real{0.0});
   });
-  expect_rejected([](auto& phase) {
-    phase.pressure_gradient_integral[0] = FE::Real{1.0};
-    phase.hydrostatic_residual_integral[0] = FE::Real{0.0};
-    phase.hydrostatic_residual_squared = FE::Real{4.0};
+  expect_rejected([](FE::RecordValues& phase) {
+    two_fluid_group::setComponent(phase, "negative.pressure_gradient_integral", 0, FE::Real{1.0});
+    two_fluid_group::setComponent(phase, "negative.hydrostatic_residual_integral", 0, FE::Real{0.0});
+    phase.set("negative.hydrostatic_residual_squared", FE::Real{4.0});
   });
 }
 
@@ -2592,33 +2513,32 @@ TEST(IncompressibleTwoFluidModule,
     fixture.system.setup({});
 
     const auto declarations =
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+        FE::level_set::twoSidedStageHistory(fixture.system).declarations();
     ASSERT_EQ(declarations.size(), 1u);
-    auto state = makeAcceptedTwoFluidDiagnosticState(declarations.front());
-    mutate(state.diagnostics.negative_phase);
+    const auto state =
+        two_fluid_group::edited(makeAcceptedTwoFluidDiagnosticState(declarations.front()), mutate);
     const std::array states{state};
 
-    EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+    EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
                      makeTwoFluidStageMetadata(), states),
                  FE::InvalidArgumentException);
     EXPECT_TRUE(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics().empty());
+        FE::level_set::twoSidedStageHistory(fixture.system).pending().empty());
   };
 
-  expect_rejected([](auto& phase) {
-    phase.mean_velocity[0] =
-        std::numeric_limits<FE::Real>::quiet_NaN();
+  expect_rejected([](FE::RecordValues& phase) {
+    two_fluid_group::setComponent(phase, "negative.mean_velocity", 0, std::numeric_limits<FE::Real>::quiet_NaN());
   });
-  expect_rejected([](auto& phase) {
-    phase.maximum_quadrature_speed = FE::Real{-1.0};
+  expect_rejected([](FE::RecordValues& phase) {
+    phase.set("negative.maximum_quadrature_speed", FE::Real{-1.0});
   });
-  expect_rejected([](auto& phase) {
-    phase.mean_velocity[0] = FE::Real{1.0};
-    phase.maximum_quadrature_speed = FE::Real{1.0};
+  expect_rejected([](FE::RecordValues& phase) {
+    two_fluid_group::setComponent(phase, "negative.mean_velocity", 0, FE::Real{1.0});
+    phase.set("negative.maximum_quadrature_speed", FE::Real{1.0});
   });
-  expect_rejected([](auto& phase) {
-    phase.kinetic_energy = FE::Real{1.0};
-    phase.maximum_quadrature_speed = FE::Real{0.0};
+  expect_rejected([](FE::RecordValues& phase) {
+    phase.set("negative.kinetic_energy", FE::Real{1.0});
+    phase.set("negative.maximum_quadrature_speed", FE::Real{0.0});
   });
 }
 
@@ -2629,7 +2549,6 @@ TEST(IncompressibleTwoFluidModule,
 // each with a text of its own; the three prescribed-target residues run
 // last, in their own order.
 TEST(IncompressibleTwoFluidModule, StagingRefusalsKeepTheirTextsAndOrder) {
-  namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
   const std::string prefix =
       "FESystem::stageTwoFluidAcceptedStageDiagnostics: ";
   const std::string interface_text =
@@ -2668,82 +2587,80 @@ TEST(IncompressibleTwoFluidModule, StagingRefusalsKeepTheirTextsAndOrder) {
     auto module = fixture.makeModule(std::move(options));
     module.registerOn(fixture.system);
     fixture.system.setup({});
-    auto records = tf::twoFluidStageRecords(fixture.system);
+    auto records = FE::level_set::twoSidedStageHistory(fixture.system);
     auto state = makeAcceptedTwoFluidDiagnosticState(
-        records.twoFluidAcceptedStageDiagnosticDeclarations().front());
-    edit(state.diagnostics, state.geometry_revision);
+        records.declarations().front());
+    auto values = two_fluid_group::valuesOf(state);
+    edit(values, state.geometry_revision);
+    state = two_fluid_group::withValues(state, values);
     const std::array states{state};
     try {
-      records.stageTwoFluidAcceptedStageDiagnostics(
+      records.stage(
           makeTwoFluidStageMetadata(), states);
     } catch (const FE::InvalidArgumentException& error) {
-      EXPECT_TRUE(records.pendingTwoFluidAcceptedStageDiagnostics().empty());
+      EXPECT_TRUE(records.pending().empty());
       return error.message();
     }
     return std::string{};
   };
 
-  EXPECT_EQ(refusal([](auto&, auto&) {}), "");
+  EXPECT_EQ(refusal([](FE::RecordValues&, auto&) {}), "");
   // A value identity of the interface and one of a phase: the interface text.
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.velocity_jump_squared = FE::Real{1.0};
-              s.negative_phase.mean_pressure = FE::Real{5.0};
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto&) {
+              s.set("velocity_jump_sq", FE::Real{1.0});
+              s.set("negative.mean_pressure", FE::Real{5.0});
             }),
             interface_text);
   // A coverage failure (the source) with a value identity: one text.
-  EXPECT_EQ(refusal([](auto& s, auto& revision) {
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto& revision) {
               revision.source_id = "another_source";
-              s.mean_pressure_jump = FE::Real{7.0};
+              s.set("mean_pressure_jump", FE::Real{7.0});
             }),
             interface_text);
-  // A phase identity alone, on either phase, and the side of a phase.
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.negative_phase.mean_pressure = FE::Real{5.0};
+  // A phase identity alone, on either phase.
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto&) {
+              s.set("negative.mean_pressure", FE::Real{5.0});
             }),
             phase_text);
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.positive_phase.mass = FE::Real{1.0};
-            }),
-            phase_text);
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.negative_phase.side = FE::geometry::CutIntegrationSide::Positive;
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto&) {
+              s.set("positive.mass", FE::Real{1.0});
             }),
             phase_text);
   // A negative prescribed error: the phase text, before its residue.
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.prescribed_pressure_jump_error_squared = FE::Real{-1.0};
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto&) {
+              s.set("prescribed_pressure_jump_error_sq", FE::Real{-1.0});
             }),
             phase_text);
   // The traction difference fails at component 1 and the viscous one at
   // component 0: the component decides, so the viscous text.
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.negative_traction_integral[1] += FE::Real{1.0};
-              s.negative_viscous_traction_integral[0] += FE::Real{1.0};
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto&) {
+              two_fluid_group::addToComponent(s, "negative_traction_integral", 1, FE::Real{1.0});
+              two_fluid_group::addToComponent(s, "negative_viscous_traction_integral", 0, FE::Real{1.0});
             }),
             viscous_text);
   // Both fail at component 0: the traction text.
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.negative_traction_integral[0] += FE::Real{1.0};
-              s.negative_viscous_traction_integral[0] += FE::Real{1.0};
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto&) {
+              two_fluid_group::addToComponent(s, "negative_traction_integral", 0, FE::Real{1.0});
+              two_fluid_group::addToComponent(s, "negative_viscous_traction_integral", 0, FE::Real{1.0});
             }),
             traction_text);
   // Each prescribed-target residue alone, then all three.
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.prescribed_pressure_jump_error_squared = FE::Real{0.25};
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto&) {
+              s.set("prescribed_pressure_jump_error_sq", FE::Real{0.25});
             }),
             pressure_target_text);
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.prescribed_viscous_traction_jump_error_squared = FE::Real{0.25};
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto&) {
+              s.set("prescribed_viscous_traction_jump_error_sq", FE::Real{0.25});
             }),
             viscous_target_text);
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.prescribed_stress_jump_residual_squared = FE::Real{0.25};
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto&) {
+              s.set("prescribed_stress_jump_residual_sq", FE::Real{0.25});
             }),
             stress_target_text);
-  EXPECT_EQ(refusal([](auto& s, auto&) {
-              s.prescribed_pressure_jump_error_squared = FE::Real{0.25};
-              s.prescribed_viscous_traction_jump_error_squared = FE::Real{0.25};
-              s.prescribed_stress_jump_residual_squared = FE::Real{0.25};
+  EXPECT_EQ(refusal([](FE::RecordValues& s, auto&) {
+              s.set("prescribed_pressure_jump_error_sq", FE::Real{0.25});
+              s.set("prescribed_viscous_traction_jump_error_sq", FE::Real{0.25});
+              s.set("prescribed_stress_jump_residual_sq", FE::Real{0.25});
             }),
             pressure_target_text);
 }
@@ -2760,82 +2677,73 @@ TEST(IncompressibleTwoFluidModule,
   fixture.system.setup({});
 
   const auto declarations =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+      FE::level_set::twoSidedStageHistory(fixture.system).declarations();
   ASSERT_EQ(declarations.size(), 1u);
   const auto state = makeAcceptedTwoFluidDiagnosticState(declarations.front());
   const std::array states{state};
 
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), states));
-  EXPECT_EQ(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics().size(),
+  EXPECT_EQ(FE::level_set::twoSidedStageHistory(fixture.system).pending().size(),
             1u);
-  EXPECT_TRUE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticHistory().empty());
-  svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).discardPendingTwoFluidAcceptedStageDiagnostics();
+  EXPECT_TRUE(FE::level_set::twoSidedStageHistory(fixture.system).history().empty());
+  FE::level_set::twoSidedStageHistory(fixture.system).discardPending();
   EXPECT_TRUE(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics().empty());
+      FE::level_set::twoSidedStageHistory(fixture.system).pending().empty());
 
   auto wrong_source = state;
   wrong_source.geometry_revision.source_id = "field:999";
   const std::array wrong_source_states{wrong_source};
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
                    makeTwoFluidStageMetadata(), wrong_source_states),
                FE::InvalidArgumentException);
   EXPECT_TRUE(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics().empty());
+      FE::level_set::twoSidedStageHistory(fixture.system).pending().empty());
 
   auto stale_local_mesh = state;
   stale_local_mesh.local_mesh_revision.mesh_geometry_revision = 1u;
   const std::array stale_local_mesh_states{stale_local_mesh};
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
                    makeTwoFluidStageMetadata(), stale_local_mesh_states),
                FE::InvalidArgumentException);
   EXPECT_TRUE(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics().empty());
+      FE::level_set::twoSidedStageHistory(fixture.system).pending().empty());
 
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), states));
   ASSERT_NO_THROW(bindAcceptedTwoFluidStageNumerics(
       fixture.system, declarations.front(), state));
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).commitPendingTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).commitAccepted(
       1u, FE::Real{0.1}, FE::Real{0.1}));
-  ASSERT_EQ(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticHistory().size(),
+  ASSERT_EQ(FE::level_set::twoSidedStageHistory(fixture.system).history().size(),
             1u);
-  EXPECT_DOUBLE_EQ(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticHistory()
-          .front()
-          .state.diagnostics.mean_pressure_jump,
-      FE::Real{3.0});
-  EXPECT_TRUE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticHistory()
-                  .front()
-                  .state.diagnostics.prescribed_pressure_jump_error_squared
-                  .has_value());
-  EXPECT_TRUE(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticHistory()
-          .front()
-          .state.diagnostics
-          .prescribed_viscous_traction_jump_error_squared.has_value());
+  const auto accepted = two_fluid_group::valuesOf(
+      FE::level_set::twoSidedStageHistory(fixture.system).history().front());
+  EXPECT_DOUBLE_EQ(two_fluid_group::real(accepted, "mean_pressure_jump"), FE::Real{3.0});
+  EXPECT_TRUE(two_fluid_group::present(accepted, "prescribed_pressure_jump_error_sq"));
+  EXPECT_TRUE(two_fluid_group::present(accepted, "prescribed_viscous_traction_jump_error_sq"));
 
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), states));
   ASSERT_NO_THROW(bindAcceptedTwoFluidStageNumerics(
       fixture.system, declarations.front(), state));
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).commitPendingTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).commitAccepted(
       1u, FE::Real{0.1}, FE::Real{0.1}));
-  EXPECT_EQ(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticHistory().size(),
+  EXPECT_EQ(FE::level_set::twoSidedStageHistory(fixture.system).history().size(),
             1u);
 
-  auto changed = state;
-  changed.diagnostics.surface_energy_work = FE::Real{1.0};
+  const auto changed = two_fluid_group::edited(
+      state, [](FE::RecordValues& values) { values.set("surface_energy_work", FE::Real{1.0}); });
   const std::array changed_states{changed};
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), changed_states));
   ASSERT_NO_THROW(bindAcceptedTwoFluidStageNumerics(
       fixture.system, declarations.front(), changed));
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).commitPendingTwoFluidAcceptedStageDiagnostics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).commitAccepted(
                    1u, FE::Real{0.1}, FE::Real{0.1}),
                FE::InvalidArgumentException);
-  svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).discardPendingTwoFluidAcceptedStageDiagnostics();
-  EXPECT_EQ(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticHistory().size(),
+  FE::level_set::twoSidedStageHistory(fixture.system).discardPending();
+  EXPECT_EQ(FE::level_set::twoSidedStageHistory(fixture.system).history().size(),
             1u);
 }
 
@@ -2849,30 +2757,24 @@ TEST(IncompressibleTwoFluidModule,
   fixture.system.setup({});
 
   const auto declarations =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+      FE::level_set::twoSidedStageHistory(fixture.system).declarations();
   ASSERT_EQ(declarations.size(), 1u);
-  EXPECT_TRUE(declarations.front()
-                  .require_conservative_phase_momentum_reconciliation);
+  EXPECT_NE(declarations.front().switches & two_fluid_group::kAudit, 0u);
   const auto raw = makeAcceptedTwoFluidDiagnosticState(declarations.front());
   const std::array raw_states{raw};
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), raw_states));
   ASSERT_NO_THROW(bindAcceptedTwoFluidStageNumerics(
       fixture.system, declarations.front(), raw));
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).commitPendingTwoFluidAcceptedStageDiagnostics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).commitAccepted(
                    1u, FE::Real{0.1}, FE::Real{0.1}),
                FE::InvalidArgumentException);
 
-  auto corrected = raw;
-  corrected.geometry_revision.source_value_revision = 8u;
-  corrected.geometry_revision.snapshot_revision_key = 92u;
-  corrected.diagnostics.snapshot_revision_key = 92u;
+  const auto corrected = two_fluid_group::onSnapshot(raw, 8u, 92u);
   const auto valid = FE::level_set::auditPhaseIntegral(
-      declarations.front().interface_marker,
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
-          raw.geometry_revision, raw.diagnostics, /*algebraic_revision=*/41u),
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
-          corrected.geometry_revision, corrected.diagnostics, /*algebraic_revision=*/43u),
+      declarations.front().interface.interface_marker,
+      FE::level_set::twoSidedPhaseIntegralState(raw, /*algebraic_revision=*/41u),
+      FE::level_set::twoSidedPhaseIntegralState(corrected, /*algebraic_revision=*/43u),
       FE::Real{1.0e-10},
       svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
 
@@ -2880,47 +2782,46 @@ TEST(IncompressibleTwoFluidModule,
   wrong_revision.raw_algebraic_revision = 99u;
   const std::array wrong_revision_records{wrong_revision};
   EXPECT_THROW(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidMomentumReconciliations(
+      FE::level_set::twoSidedStageHistory(fixture.system).bindPhaseIntegralAudits(
           wrong_revision_records),
       FE::InvalidArgumentException);
   ASSERT_EQ(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics().size(), 1u);
-  EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+      FE::level_set::twoSidedStageHistory(fixture.system).pending().size(), 1u);
+  EXPECT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .momentum_reconciliation.has_value());
+                   .phase_integral_audit.has_value());
 
-  auto changed = corrected;
-  changed.diagnostics.negative_phase.momentum[0] = FE::Real{1.0};
-  changed.diagnostics.negative_phase.kinetic_energy = FE::Real{1.0};
+  const auto changed = two_fluid_group::edited(corrected, [](FE::RecordValues& values) {
+    two_fluid_group::setComponent(values, "negative.momentum", 0, FE::Real{1.0});
+    values.set("negative.kinetic_energy", FE::Real{1.0});
+  });
   const auto failed = FE::level_set::auditPhaseIntegral(
-      declarations.front().interface_marker,
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
-          raw.geometry_revision, raw.diagnostics, 41u),
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
-          changed.geometry_revision, changed.diagnostics, 43u),
+      declarations.front().interface.interface_marker,
+      FE::level_set::twoSidedPhaseIntegralState(raw, 41u),
+      FE::level_set::twoSidedPhaseIntegralState(changed, 43u),
       FE::Real{1.0e-10},
       svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
   ASSERT_FALSE(failed.satisfied);
   const std::array failed_records{failed};
   EXPECT_THROW(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidMomentumReconciliations(
+      FE::level_set::twoSidedStageHistory(fixture.system).bindPhaseIntegralAudits(
           failed_records),
       FE::InvalidArgumentException);
 
   const std::array valid_records{valid};
   ASSERT_NO_THROW(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidMomentumReconciliations(
+      FE::level_set::twoSidedStageHistory(fixture.system).bindPhaseIntegralAudits(
           valid_records));
-  ASSERT_TRUE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  ASSERT_TRUE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                   .front()
-                  .momentum_reconciliation.has_value());
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).commitPendingTwoFluidAcceptedStageDiagnostics(
+                  .phase_integral_audit.has_value());
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).commitAccepted(
       1u, FE::Real{0.1}, FE::Real{0.1}));
   const auto history =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticHistory();
+      FE::level_set::twoSidedStageHistory(fixture.system).history();
   ASSERT_EQ(history.size(), 1u);
-  ASSERT_TRUE(history.front().momentum_reconciliation.has_value());
-  const auto& accepted = *history.front().momentum_reconciliation;
+  ASSERT_TRUE(history.front().phase_integral_audit.has_value());
+  const auto& accepted = *history.front().phase_integral_audit;
   EXPECT_EQ(accepted.interface_marker, valid.interface_marker);
   EXPECT_EQ(accepted.raw_algebraic_revision,
             valid.raw_algebraic_revision);
@@ -2933,15 +2834,15 @@ TEST(IncompressibleTwoFluidModule,
 
 std::array<FE::constraints::SmallCutAggregationRefreshReport, 4>
 makeTwoFluidAcceptedStageAggregationReports(
-    const svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration& declaration,
-    const svmp::Physics::formulations::navier_stokes::two_fluid::AcceptedTwoFluidStageDiagnosticState& state) {
+    const two_fluid_group::Declaration& declaration,
+    const two_fluid_group::Record& state) {
   const auto make_report = [&](FE::FieldId field,
                                FE::geometry::CutIntegrationSide side,
                                std::size_t candidate_vertices) {
     FE::constraints::SmallCutAggregationRefreshReport report;
     report.field = field;
     report.active_side = side;
-    report.interface_marker = declaration.interface_marker;
+    report.interface_marker = declaration.interface.interface_marker;
     report.geometry_identity.kind = FE::constraints::
         SmallCutAggregationGeometryIdentityKind::
             AuthoritativeLevelSetSnapshot;
@@ -2989,16 +2890,16 @@ makeTwoFluidAcceptedStageAggregationReports(
   };
 
   return {
-      make_report(declaration.negative_velocity_field,
+      make_report(declaration.fields[ns::TwoFluidStageSlot::negative_velocity].requirement.field,
                   FE::geometry::CutIntegrationSide::Negative,
                   2u),
-      make_report(declaration.negative_pressure_field,
+      make_report(declaration.fields[ns::TwoFluidStageSlot::negative_pressure].requirement.field,
                   FE::geometry::CutIntegrationSide::Negative,
                   3u),
-      make_report(declaration.positive_velocity_field,
+      make_report(declaration.fields[ns::TwoFluidStageSlot::positive_velocity].requirement.field,
                   FE::geometry::CutIntegrationSide::Positive,
                   5u),
-      make_report(declaration.positive_pressure_field,
+      make_report(declaration.fields[ns::TwoFluidStageSlot::positive_pressure].requirement.field,
                   FE::geometry::CutIntegrationSide::Positive,
                   7u),
   };
@@ -3037,11 +2938,11 @@ convergedSolveTelemetry() {
 
 void bindAcceptedTwoFluidStageNumerics(
     FE::systems::FESystem& system,
-    const svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration& declaration,
-    const svmp::Physics::formulations::navier_stokes::two_fluid::AcceptedTwoFluidStageDiagnosticState& state) {
+    const two_fluid_group::Declaration& declaration,
+    const two_fluid_group::Record& state) {
   const auto reports =
       makeTwoFluidAcceptedStageAggregationReports(declaration, state);
-  svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).bindPendingTwoFluidAcceptedStageNumerics(
+  FE::level_set::twoSidedStageHistory(system).bindSolveEvidence(
       convergedSolveTelemetry(), reports);
 }
 
@@ -3055,80 +2956,80 @@ TEST(IncompressibleTwoFluidModule,
   fixture.system.setup({});
 
   const auto declarations =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+      FE::level_set::twoSidedStageHistory(fixture.system).declarations();
   ASSERT_EQ(declarations.size(), 1u);
-  EXPECT_TRUE(declarations.front().require_accepted_stage_numerics);
-  EXPECT_EQ(declarations.front().pressure_stabilization_coefficient,
-            FE::Real{2.5});
+  EXPECT_NE(declarations.front().switches & two_fluid_group::kEvidence, 0u);
+  EXPECT_EQ(declarations.front().coefficients[two_fluid_group::Coefficient::pressure_stabilization_coefficient],
+            std::optional<FE::params::Value>(FE::Real{2.5}));
   const auto state = makeAcceptedTwoFluidDiagnosticState(declarations.front());
   const std::array states{state};
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), states));
 
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).commitPendingTwoFluidAcceptedStageDiagnostics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).commitAccepted(
                    1u, FE::Real{0.1}, FE::Real{0.1}),
                FE::InvalidArgumentException);
-  ASSERT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  ASSERT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .numerics.has_value());
+                   .solve_evidence.has_value());
 
   const auto solve = convergedSolveTelemetry();
   auto reports = makeTwoFluidAcceptedStageAggregationReports(
       declarations.front(), state);
   auto mismatched = reports;
   mismatched.back().geometry_identity.snapshot_revision_key += 1u;
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
                    solve, mismatched),
                FE::InvalidArgumentException);
-  EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  EXPECT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .numerics.has_value());
+                   .solve_evidence.has_value());
 
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
       solve, reports));
   const auto pending =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics();
+      FE::level_set::twoSidedStageHistory(fixture.system).pending();
   ASSERT_EQ(pending.size(), 1u);
-  ASSERT_TRUE(pending.front().numerics.has_value());
-  const auto& numerics = *pending.front().numerics;
+  ASSERT_TRUE(pending.front().solve_evidence.has_value());
+  const auto& numerics = *pending.front().solve_evidence;
   EXPECT_EQ(numerics.solve, solve);
-  EXPECT_EQ(numerics.negative_phase.side,
+  // Each side's evidence holds its slots' aggregation evidence in slot order:
+  // the velocity's, then the pressure's.
+  EXPECT_EQ(numerics.sides[0].side,
             FE::geometry::CutIntegrationSide::Negative);
-  EXPECT_EQ(numerics.positive_phase.side,
+  EXPECT_EQ(numerics.sides[1].side,
             FE::geometry::CutIntegrationSide::Positive);
-  EXPECT_EQ(numerics.negative_phase.velocity_aggregation
+  EXPECT_EQ(numerics.sides[0].aggregation[0]
                 .canonical_candidate_vertices,
             2u);
-  EXPECT_EQ(numerics.positive_phase.pressure_aggregation
+  EXPECT_EQ(numerics.sides[1].aggregation[1]
                 .canonical_candidate_vertices,
             7u);
-  EXPECT_EQ(numerics.negative_phase.pressure_stabilization.coefficient,
+  EXPECT_EQ(numerics.sides[0].stabilization.coefficient,
             FE::Real{2.5});
-  EXPECT_EQ(numerics.negative_phase.linear_iteration_scope,
-            svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageLinearIterationScope::
-                SharedCoupledSolve);
-  EXPECT_FALSE(numerics.negative_phase.linear_iterations.has_value());
-  EXPECT_EQ(numerics.negative_phase.linear_reason,
+  EXPECT_EQ(numerics.sides[0].linear_scope,
+            FE::level_set::SideSolveScope::SharedCoupledSolve);
+  EXPECT_FALSE(numerics.sides[0].linear_iterations.has_value());
+  EXPECT_EQ(numerics.sides[0].linear_reason,
             "not_individually_resolved_by_shared_coupled_backend");
-  EXPECT_EQ(numerics.negative_phase.nonlinear_iteration_scope,
-            svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageNonlinearIterationScope::
-                SharedCoupledSolve);
-  EXPECT_FALSE(numerics.negative_phase.nonlinear_iterations.has_value());
-  EXPECT_EQ(numerics.negative_phase.nonlinear_reason,
+  EXPECT_EQ(numerics.sides[0].nonlinear_scope,
+            FE::level_set::SideSolveScope::SharedCoupledSolve);
+  EXPECT_FALSE(numerics.sides[0].nonlinear_iterations.has_value());
+  EXPECT_EQ(numerics.sides[0].nonlinear_reason,
             "not_individually_resolved_by_shared_coupled_backend");
-  EXPECT_FALSE(numerics.negative_phase.pressure_stabilization
+  EXPECT_FALSE(numerics.sides[0].stabilization
                    .accepted_stage_work.has_value());
-  EXPECT_EQ(numerics.negative_phase.pressure_stabilization.work_reason,
+  EXPECT_EQ(numerics.sides[0].stabilization.work_reason,
             "not_separately_resolved_by_coupled_operator");
 
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).commitPendingTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).commitAccepted(
       1u, FE::Real{0.1}, FE::Real{0.1}));
   const auto history =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticHistory();
+      FE::level_set::twoSidedStageHistory(fixture.system).history();
   ASSERT_EQ(history.size(), 1u);
-  ASSERT_TRUE(history.front().numerics.has_value());
-  EXPECT_EQ(history.front().numerics->solve.linear.iterations, 17);
-  EXPECT_EQ(history.front().numerics->positive_phase.pressure_aggregation
+  ASSERT_TRUE(history.front().solve_evidence.has_value());
+  EXPECT_EQ(history.front().solve_evidence->solve.linear.iterations, 17);
+  EXPECT_EQ(history.front().solve_evidence->sides[1].aggregation[1]
                 .canonical_owned_aggregate_dofs,
             8u);
 }
@@ -3141,69 +3042,69 @@ TEST(IncompressibleTwoFluidModule,
   fixture.system.setup({});
 
   const auto declarations =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+      FE::level_set::twoSidedStageHistory(fixture.system).declarations();
   ASSERT_EQ(declarations.size(), 1u);
   const auto state = makeAcceptedTwoFluidDiagnosticState(declarations.front());
   const std::array states{state};
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), states));
 
   const auto solve = convergedSolveTelemetry();
   const auto reports = makeTwoFluidAcceptedStageAggregationReports(
       declarations.front(), state);
   const std::array missing{reports[0], reports[1], reports[2]};
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
                    solve, missing),
                FE::InvalidArgumentException);
-  EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  EXPECT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .numerics.has_value());
+                   .solve_evidence.has_value());
 
   auto invalid_solve = solve;
   invalid_solve.linear.final_residual_norm =
       std::numeric_limits<FE::Real>::infinity();
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
                    invalid_solve, reports),
                FE::InvalidArgumentException);
-  EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  EXPECT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .numerics.has_value());
+                   .solve_evidence.has_value());
 
   auto unattempted_solve = solve;
   unattempted_solve.linear.attempted = false;
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
                    unattempted_solve, reports),
                FE::InvalidArgumentException);
-  EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  EXPECT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .numerics.has_value());
+                   .solve_evidence.has_value());
 
   auto wrong_side = reports;
   wrong_side.front().active_side =
       FE::geometry::CutIntegrationSide::Positive;
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
                    solve, wrong_side),
                FE::InvalidArgumentException);
-  EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  EXPECT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .numerics.has_value());
+                   .solve_evidence.has_value());
 
   auto violated_guard = reports;
   violated_guard.front().maximum_observed_root_path =
       violated_guard.front().maximum_root_path_length + 1u;
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
                    solve, violated_guard),
                FE::InvalidArgumentException);
-  EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  EXPECT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .numerics.has_value());
+                   .solve_evidence.has_value());
 
   auto exhausted_search = reports;
   exhausted_search.front().root_path_guard_rejections = 1u;
-  auto records = svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system);
-  EXPECT_THROW(records.bindPendingTwoFluidAcceptedStageNumerics(solve, exhausted_search),
+  auto records = FE::level_set::twoSidedStageHistory(fixture.system);
+  EXPECT_THROW(records.bindSolveEvidence(solve, exhausted_search),
                FE::InvalidArgumentException);
-  EXPECT_FALSE(records.pendingTwoFluidAcceptedStageDiagnostics().front().numerics.has_value());
+  EXPECT_FALSE(records.pending().front().solve_evidence.has_value());
 
   auto stale_transition = reports;
   auto& transition =
@@ -3213,33 +3114,33 @@ TEST(IncompressibleTwoFluidModule,
   transition.geometry_identity_after =
       stale_transition.front().geometry_identity;
   transition.geometry_identity_after.snapshot_revision_key += 1u;
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
                    solve, stale_transition),
                FE::InvalidArgumentException);
-  EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  EXPECT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .numerics.has_value());
+                   .solve_evidence.has_value());
 
   std::vector<FE::constraints::SmallCutAggregationRefreshReport> duplicate(
       reports.begin(), reports.end());
   duplicate.push_back(reports.front());
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
                    solve, duplicate),
                FE::InvalidArgumentException);
-  EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  EXPECT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .numerics.has_value());
+                   .solve_evidence.has_value());
 
   std::vector<FE::constraints::SmallCutAggregationRefreshReport> complete(
       reports.begin(), reports.end());
   auto unrelated = reports.front();
   unrelated.interface_marker += 100;
   complete.push_back(std::move(unrelated));
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
       solve, complete));
-  EXPECT_TRUE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  EXPECT_TRUE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                   .front()
-                  .numerics.has_value());
+                  .solve_evidence.has_value());
 }
 
 TEST(IncompressibleTwoFluidModule,
@@ -3250,11 +3151,11 @@ TEST(IncompressibleTwoFluidModule,
   fixture.system.setup({});
 
   const auto declarations =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+      FE::level_set::twoSidedStageHistory(fixture.system).declarations();
   ASSERT_EQ(declarations.size(), 1u);
   const auto state = makeAcceptedTwoFluidDiagnosticState(declarations.front());
   const std::array states{state};
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), states));
 
   const auto baseline_reports = makeTwoFluidAcceptedStageAggregationReports(
@@ -3262,15 +3163,15 @@ TEST(IncompressibleTwoFluidModule,
   std::vector<FE::constraints::SmallCutAggregationRefreshReport> reports(
       baseline_reports.begin(), baseline_reports.end());
   auto unexpected = reports.front();
-  unexpected.field = declarations.front().level_set_field;
+  unexpected.field = declarations.front().interface.level_set_field;
   reports.push_back(std::move(unexpected));
 
-  EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
                    convergedSolveTelemetry(), reports),
                FE::InvalidArgumentException);
-  EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
+  EXPECT_FALSE(FE::level_set::twoSidedStageHistory(fixture.system).pending()
                    .front()
-                   .numerics.has_value());
+                   .solve_evidence.has_value());
 }
 
 TEST(IncompressibleTwoFluidModule,
@@ -3281,11 +3182,11 @@ TEST(IncompressibleTwoFluidModule,
   fixture.system.setup({});
 
   const auto declarations =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+      FE::level_set::twoSidedStageHistory(fixture.system).declarations();
   ASSERT_EQ(declarations.size(), 1u);
   const auto state = makeAcceptedTwoFluidDiagnosticState(declarations.front());
   const std::array states{state};
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), states));
 
   const auto reports = makeTwoFluidAcceptedStageAggregationReports(
@@ -3306,17 +3207,17 @@ TEST(IncompressibleTwoFluidModule,
           },
   };
 
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
       solve, reports));
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).commitPendingTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).commitAccepted(
       1u, FE::Real{0.1}, FE::Real{0.1}));
 
   const auto history =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticHistory();
+      FE::level_set::twoSidedStageHistory(fixture.system).history();
   ASSERT_EQ(history.size(), 1u);
-  ASSERT_TRUE(history.front().numerics.has_value());
-  EXPECT_FALSE(history.front().numerics->solve.linear.attempted);
-  EXPECT_EQ(history.front().numerics->solve.linear.iterations, 0);
+  ASSERT_TRUE(history.front().solve_evidence.has_value());
+  EXPECT_FALSE(history.front().solve_evidence->solve.linear.attempted);
+  EXPECT_EQ(history.front().solve_evidence->solve.linear.iterations, 0);
 }
 
 TEST(IncompressibleTwoFluidModule,
@@ -3327,11 +3228,11 @@ TEST(IncompressibleTwoFluidModule,
   fixture.system.setup({});
 
   const auto declarations =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).twoFluidAcceptedStageDiagnosticDeclarations();
+      FE::level_set::twoSidedStageHistory(fixture.system).declarations();
   ASSERT_EQ(declarations.size(), 1u);
   const auto state = makeAcceptedTwoFluidDiagnosticState(declarations.front());
   const std::array states{state};
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).stage(
       makeTwoFluidStageMetadata(), states));
 
   auto reports = makeTwoFluidAcceptedStageAggregationReports(
@@ -3350,18 +3251,18 @@ TEST(IncompressibleTwoFluidModule,
     report.local_lineage.mesh_geometry_revision = 100u + local_ordinal;
   }
 
-  ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system).bindSolveEvidence(
       convergedSolveTelemetry(), reports));
   const auto pending =
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics();
-  ASSERT_TRUE(pending.front().numerics.has_value());
+      FE::level_set::twoSidedStageHistory(fixture.system).pending();
+  ASSERT_TRUE(pending.front().solve_evidence.has_value());
   EXPECT_EQ(pending.front()
-                .numerics->negative_phase.velocity_aggregation
+                .solve_evidence->sides[0].aggregation[0]
                 .geometry_identity.kind,
             FE::constraints::SmallCutAggregationGeometryIdentityKind::
                 GeneratedPublicationSource);
   EXPECT_EQ(pending.front()
-                .numerics->positive_phase.pressure_aggregation
+                .solve_evidence->sides[1].aggregation[1]
                 .geometry_identity.snapshot_revision_key,
             0u);
 }
@@ -3504,8 +3405,6 @@ TEST(IncompressibleTwoFluidModule,
 // reconciliation when declared), commit.
 // ---------------------------------------------------------------------------
 
-namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
-
 /// A registered and set-up two-fluid system, staged, bound and committed as
 /// the two-fluid step participant does.
 struct InterfaceRecordRun {
@@ -3518,32 +3417,32 @@ struct InterfaceRecordRun {
     fixture.system.setup({});
   }
 
-  [[nodiscard]] tf::TwoFluidStageRecords records() {
-    return tf::twoFluidStageRecords(fixture.system);
+  [[nodiscard]] FE::level_set::TwoSidedStageHistory records() {
+    return FE::level_set::twoSidedStageHistory(fixture.system);
   }
-  [[nodiscard]] tf::TwoFluidAcceptedStageDiagnosticDeclaration
+  [[nodiscard]] two_fluid_group::Declaration
   declaration() {
-    return records().twoFluidAcceptedStageDiagnosticDeclarations().front();
+    return records().declarations().front();
   }
-  [[nodiscard]] tf::AcceptedTwoFluidStageDiagnosticState state() {
+  [[nodiscard]] two_fluid_group::Record state() {
     return makeAcceptedTwoFluidDiagnosticState(declaration());
   }
 
   /// Stages @p state at @p metadata, then binds @p solve with the
   /// aggregation evidence of @p state, and @p reconciliation when given.
   void stage(const FE::systems::OperatorStageMeasurementMetadata& metadata,
-             const tf::AcceptedTwoFluidStageDiagnosticState& state,
+             const two_fluid_group::Record& state,
              const std::optional<FE::level_set::PhaseIntegralAudit>&
                  reconciliation = std::nullopt,
              const FE::timestepping::AcceptedSolveTelemetry& solve =
                  convergedSolveTelemetry()) {
     const std::array states{state};
-    records().stageTwoFluidAcceptedStageDiagnostics(metadata, states);
+    records().stage(metadata, states);
     if (reconciliation.has_value()) {
       const std::array reconciliations{*reconciliation};
-      records().bindPendingTwoFluidMomentumReconciliations(reconciliations);
+      records().bindPhaseIntegralAudits(reconciliations);
     }
-    records().bindPendingTwoFluidAcceptedStageNumerics(
+    records().bindSolveEvidence(
         solve, makeTwoFluidAcceptedStageAggregationReports(declaration(),
                                                            state));
   }
@@ -3553,7 +3452,7 @@ struct InterfaceRecordRun {
   [[nodiscard]] std::vector<std::string> commitLines() {
     return FE::test::capturedLogLinesAfterPrecisionChange(
         [&] {
-          records().commitPendingTwoFluidAcceptedStageDiagnostics(
+          records().commitAccepted(
               1u, FE::Real{0.1}, FE::Real{0.1});
         },
         FE::test::kDefaultConsolePrecision);
@@ -3583,19 +3482,13 @@ makeGeneralizedAlphaTwoFluidStageMetadata(std::uint64_t attempt) {
 /// revision), corrected 43, tolerance 1e-10.
 FE::level_set::PhaseIntegralAudit
 makeUnchangedTwoFluidMomentumReconciliation(
-    const tf::AcceptedTwoFluidStageDiagnosticState& raw,
+    const two_fluid_group::Record& raw,
     std::uint64_t corrected_algebraic_revision = 43u) {
-  auto corrected = raw;
-  corrected.geometry_revision.source_value_revision = 8u;
-  corrected.geometry_revision.snapshot_revision_key = 92u;
-  corrected.diagnostics.snapshot_revision_key = 92u;
+  const auto corrected = two_fluid_group::onSnapshot(raw, 8u, 92u);
   return FE::level_set::auditPhaseIntegral(
-      raw.interface_marker,
-      tf::twoFluidPhaseIntegralState(raw.geometry_revision, raw.diagnostics,
-                                     /*algebraic_revision=*/41u),
-      tf::twoFluidPhaseIntegralState(corrected.geometry_revision,
-                                     corrected.diagnostics,
-                                     corrected_algebraic_revision),
+      raw.declaration.interface.interface_marker,
+      FE::level_set::twoSidedPhaseIntegralState(raw, /*algebraic_revision=*/41u),
+      FE::level_set::twoSidedPhaseIntegralState(corrected, corrected_algebraic_revision),
       FE::Real{1.0e-10},
       svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
 }
@@ -3738,11 +3631,11 @@ TEST(IncompressibleTwoFluidModule, AcceptedInterfaceRecordKeepsItsBytes) {
   {
     InterfaceRecordRun run({});
     const auto metadata = makeGeneralizedAlphaTwoFluidStageMetadata(2u);
-    auto state = run.state();
     // The stencil time of this stage's rate (staging checks it against the
     // level's rate_stencil_time).
-    state.diagnostics.transient_penalty_effective_dt =
-        FE::Real{0.053333333333333344};
+    const auto state = two_fluid_group::edited(run.state(), [](FE::RecordValues& values) {
+      values.set("transient_penalty_effective_dt", FE::Real{0.053333333333333344});
+    });
     ASSERT_NO_THROW(run.stage(metadata, state));
     const auto lines = run.commitLines();
     EXPECT_EQ(lines, (std::vector<std::string>{
@@ -3815,10 +3708,10 @@ TEST(IncompressibleTwoFluidModule, UnpublishedInterfaceRecordsPrintNothing) {
 
   EXPECT_TRUE(silent([&] {
     run.stage(makeTwoFluidStageMetadata(), state);
-    run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
+    run.records().discardPending();
   }));
-  EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
-  EXPECT_TRUE(run.records().twoFluidAcceptedStageDiagnosticHistory().empty());
+  EXPECT_TRUE(run.records().pending().empty());
+  EXPECT_TRUE(run.records().history().empty());
 
   ASSERT_NO_THROW(run.stage(makeTwoFluidStageMetadata(), state));
   const auto published = run.commitLines();
@@ -3831,26 +3724,26 @@ TEST(IncompressibleTwoFluidModule, UnpublishedInterfaceRecordsPrintNothing) {
                 0),
             0u);
   EXPECT_EQ(published.back(), FE::test::kConsoleLineAtDefaultPrecision);
-  ASSERT_EQ(run.records().twoFluidAcceptedStageDiagnosticHistory().size(), 1u);
+  ASSERT_EQ(run.records().history().size(), 1u);
 
   EXPECT_TRUE(silent([&] {
     run.stage(makeTwoFluidStageMetadata(), state);
-    run.records().commitPendingTwoFluidAcceptedStageDiagnostics(
+    run.records().commitAccepted(
         1u, FE::Real{0.1}, FE::Real{0.1});
   }));
-  EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
-  EXPECT_EQ(run.records().twoFluidAcceptedStageDiagnosticHistory().size(), 1u);
+  EXPECT_TRUE(run.records().pending().empty());
+  EXPECT_EQ(run.records().history().size(), 1u);
 
-  auto changed = state;
-  changed.diagnostics.surface_energy_work = FE::Real{1.0};
+  const auto changed = two_fluid_group::edited(
+      state, [](FE::RecordValues& values) { values.set("surface_energy_work", FE::Real{1.0}); });
   ASSERT_NO_THROW(run.stage(makeTwoFluidStageMetadata(), changed));
   EXPECT_TRUE(silent([&] {
-    EXPECT_THROW(run.records().commitPendingTwoFluidAcceptedStageDiagnostics(
+    EXPECT_THROW(run.records().commitAccepted(
                      1u, FE::Real{0.1}, FE::Real{0.1}),
                  FE::InvalidArgumentException);
   }));
-  run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
-  EXPECT_EQ(run.records().twoFluidAcceptedStageDiagnosticHistory().size(), 1u);
+  run.records().discardPending();
+  EXPECT_EQ(run.records().history().size(), 1u);
 }
 
 // Every field of the accepted interface record from a value of its own: no
@@ -3872,53 +3765,57 @@ TEST(IncompressibleTwoFluidModule,
   InterfaceRecordRun run(std::move(options));
   const auto declaration = run.declaration();
 
-  tf::AcceptedTwoFluidStageDiagnosticState state{
-      .interface_marker = declaration.interface_marker,
-      .geometry_revision = makeTwoFluidGeometryRevision(declaration),
-  };
-  auto& s = state.diagnostics;
-  s.snapshot_revision_key = 91u;
+  // Every value of the record, each set by name over a record of the
+  // declaration.
+  FE::RecordValues s = two_fluid_group::valuesOf(makeAcceptedTwoFluidDiagnosticState(declaration));
+  s.set("snapshot_revision", std::uint64_t{91});
   // The rate's stencil time of the stage below.
-  s.transient_penalty_effective_dt = FE::Real{0.053333333333333344};
-  s.interface_quadrature_point_count = 5u;
-  s.interface_measure = FE::Real{0.6875};
-  s.interface_normal_integral = {{0.40625, -0.21875, 0.09375}};
-  s.normal_velocity_jump_squared = FE::Real{0.1875};
-  s.tangential_velocity_jump_squared = FE::Real{0.34375};
-  s.velocity_jump_squared =
-      s.normal_velocity_jump_squared + s.tangential_velocity_jump_squared;
-  s.negative_normal_flux = FE::Real{0.3125};
-  s.positive_normal_flux = FE::Real{0.078125};
-  s.normal_flux_jump = s.negative_normal_flux - s.positive_normal_flux;
-  s.negative_mass_flux = FE::Real{6.5} * s.negative_normal_flux;
-  s.positive_mass_flux = FE::Real{0.75} * s.positive_normal_flux;
-  s.pressure_jump_integral = FE::Real{1.65625};
-  s.mean_pressure_jump = s.pressure_jump_integral / s.interface_measure;
-  s.pressure_jump_squared = FE::Real{4.375};
-  s.negative_traction_integral = {{-1.15625, 0.84375, 0.296875}};
-  s.positive_traction_integral = {{0.1484375, -0.265625, 0.0546875}};
-  s.negative_viscous_traction_integral = {{0.46875, -1.03125, 0.171875}};
-  s.positive_viscous_traction_integral = {{0.0390625, 0.1171875, -0.0234375}};
+  s.set("transient_penalty_effective_dt", FE::Real{0.053333333333333344});
+  s.set("interface_quadrature_points", std::uint64_t{5});
+  s.set("interface_measure", FE::Real{0.6875});
+  s.set("interface_normal_integral", std::vector<FE::Real>{0.40625, -0.21875, 0.09375});
+  s.set("velocity_jump_normal_sq", FE::Real{0.1875});
+  s.set("velocity_jump_tangential_sq", FE::Real{0.34375});
+  s.set("velocity_jump_sq", FE::Real{0.1875} + FE::Real{0.34375});
+  s.set("negative_normal_flux", FE::Real{0.3125});
+  s.set("positive_normal_flux", FE::Real{0.078125});
+  s.set("normal_flux_jump", FE::Real{0.3125} - FE::Real{0.078125});
+  s.set("negative_mass_flux", FE::Real{6.5} * FE::Real{0.3125});
+  s.set("positive_mass_flux", FE::Real{0.75} * FE::Real{0.078125});
+  s.set("pressure_jump_integral", FE::Real{1.65625});
+  s.set("mean_pressure_jump", FE::Real{1.65625} / FE::Real{0.6875});
+  s.set("pressure_jump_sq", FE::Real{4.375});
+  const std::array<FE::Real, 3> negative_traction{{-1.15625, 0.84375, 0.296875}};
+  const std::array<FE::Real, 3> positive_traction{{0.1484375, -0.265625, 0.0546875}};
+  const std::array<FE::Real, 3> negative_viscous_traction{{0.46875, -1.03125, 0.171875}};
+  const std::array<FE::Real, 3> positive_viscous_traction{{0.0390625, 0.1171875, -0.0234375}};
+  std::array<FE::Real, 3> traction_jump{};
+  std::array<FE::Real, 3> viscous_traction_jump{};
   for (std::size_t k = 0u; k < 3u; ++k) {
-    s.traction_jump_integral[k] =
-        s.negative_traction_integral[k] - s.positive_traction_integral[k];
-    s.viscous_traction_jump_integral[k] =
-        s.negative_viscous_traction_integral[k] -
-        s.positive_viscous_traction_integral[k];
+    traction_jump[k] = negative_traction[k] - positive_traction[k];
+    viscous_traction_jump[k] = negative_viscous_traction[k] - positive_viscous_traction[k];
   }
-  s.traction_jump_normal_integral = FE::Real{-0.90625};
-  s.traction_jump_squared = FE::Real{4.625};
-  s.viscous_traction_jump_squared = FE::Real{2.3125};
-  s.surface_energy_work = FE::Real{-0.359375};
-  s.nitsche_consistency_work = FE::Real{0.890625};
-  s.nitsche_adjoint_work = FE::Real{-0.0703125};
-  s.nitsche_penalty_work = FE::Real{0.01953125};
+  s.set("negative_traction_integral", negative_traction);
+  s.set("positive_traction_integral", positive_traction);
+  s.set("traction_jump_integral", traction_jump);
+  s.set("negative_viscous_traction_integral", negative_viscous_traction);
+  s.set("positive_viscous_traction_integral", positive_viscous_traction);
+  s.set("viscous_traction_jump_integral", viscous_traction_jump);
+  s.set("traction_jump_normal_integral", FE::Real{-0.90625});
+  s.set("traction_jump_sq", FE::Real{4.625});
+  s.set("viscous_traction_jump_sq", FE::Real{2.3125});
+  s.set("surface_energy_work", FE::Real{-0.359375});
+  s.set("nitsche_consistency_work", FE::Real{0.890625});
+  s.set("nitsche_adjoint_work", FE::Real{-0.0703125});
+  s.set("nitsche_penalty_work", FE::Real{0.01953125});
   // The three prescribed-target residues of the values above.
-  s.prescribed_pressure_jump_error_squared = FE::Real{1.30859375};
-  s.prescribed_viscous_traction_jump_error_squared = FE::Real{0.1298828125};
-  s.prescribed_stress_jump_residual_squared = FE::Real{9.7294921875};
-  const auto set_phase = [&](auto& phase, FE::geometry::CutIntegrationSide side,
-                             std::size_t quadrature_points, FE::Real density,
+  s.set("prescribed_pressure_jump_error_sq", FE::Real{1.30859375});
+  s.set("prescribed_viscous_traction_jump_error_sq", FE::Real{0.1298828125});
+  s.set("prescribed_stress_jump_residual_sq", FE::Real{9.7294921875});
+  const auto body_force = *FE::params::get<FE::params::Vector3>(
+      *declaration.coefficients[two_fluid_group::Coefficient::body_force]);
+  const auto set_phase = [&](const std::string& phase,
+                             std::uint64_t quadrature_points, FE::Real density,
                              FE::Real volume,
                              std::array<FE::Real, 3> mean_velocity,
                              FE::Real speed, FE::Real kinetic_energy,
@@ -3926,57 +3823,56 @@ TEST(IncompressibleTwoFluidModule,
                              FE::Real pressure_squared_integral,
                              std::array<FE::Real, 3> pressure_gradient,
                              FE::Real hydrostatic_residual_squared) {
-    phase.side = side;
-    phase.quadrature_point_count = quadrature_points;
-    phase.density = density;
-    phase.volume = volume;
-    phase.mass = density * volume;
-    phase.mean_velocity = mean_velocity;
-    phase.maximum_quadrature_speed = speed;
-    phase.kinetic_energy = kinetic_energy;
-    phase.pressure_integral = pressure_integral;
-    phase.mean_pressure = pressure_integral / volume;
-    phase.pressure_squared_integral = pressure_squared_integral;
-    phase.pressure_gradient_integral = pressure_gradient;
+    s.set(phase + ".quadrature_point_count", quadrature_points);
+    s.set(phase + ".density", density);
+    s.set(phase + ".volume", volume);
+    s.set(phase + ".mass", density * volume);
+    s.set(phase + ".mean_velocity", mean_velocity);
+    s.set(phase + ".maximum_quadrature_speed", speed);
+    s.set(phase + ".kinetic_energy", kinetic_energy);
+    s.set(phase + ".pressure_integral", pressure_integral);
+    s.set(phase + ".mean_pressure", pressure_integral / volume);
+    s.set(phase + ".pressure_squared_integral", pressure_squared_integral);
+    s.set(phase + ".pressure_gradient_integral", pressure_gradient);
+    std::array<FE::Real, 3> momentum{};
+    std::array<FE::Real, 3> body_force_density_integral{};
+    std::array<FE::Real, 3> hydrostatic_residual_integral{};
     for (std::size_t k = 0u; k < 3u; ++k) {
-      phase.momentum[k] = density * volume * mean_velocity[k];
-      phase.body_force_density_integral[k] =
-          density * declaration.parameters.body_force[k] * volume;
-      phase.hydrostatic_residual_integral[k] =
-          pressure_gradient[k] - phase.body_force_density_integral[k];
+      momentum[k] = density * volume * mean_velocity[k];
+      body_force_density_integral[k] = density * body_force[k] * volume;
+      hydrostatic_residual_integral[k] = pressure_gradient[k] - body_force_density_integral[k];
     }
     // One ulp away from the gradient moment it would otherwise equal (the
     // identity holds within its tolerance).
-    phase.hydrostatic_residual_integral[2] = std::nextafter(
-        phase.hydrostatic_residual_integral[2],
-        std::numeric_limits<FE::Real>::infinity());
-    phase.hydrostatic_residual_squared = hydrostatic_residual_squared;
+    hydrostatic_residual_integral[2] =
+        std::nextafter(hydrostatic_residual_integral[2], std::numeric_limits<FE::Real>::infinity());
+    s.set(phase + ".momentum", momentum);
+    s.set(phase + ".body_force_density_integral", body_force_density_integral);
+    s.set(phase + ".hydrostatic_residual_integral", hydrostatic_residual_integral);
+    s.set(phase + ".hydrostatic_residual_squared", hydrostatic_residual_squared);
   };
-  set_phase(s.negative_phase, FE::geometry::CutIntegrationSide::Negative, 7u,
+  set_phase("negative", 7u,
             FE::Real{6.5}, FE::Real{0.15625}, {{0.28125, -0.140625, 0.046875}},
             FE::Real{0.4375}, FE::Real{0.0712890625}, FE::Real{-0.484375},
             FE::Real{1.59375}, {{0.5625, -1.3125, 0.203125}}, FE::Real{6.875});
-  set_phase(s.positive_phase, FE::geometry::CutIntegrationSide::Positive, 11u,
+  set_phase("positive", 11u,
             FE::Real{0.75}, FE::Real{0.546875},
             {{-0.6640625, 0.2578125, -0.1015625}}, FE::Real{0.8125},
             FE::Real{0.1279296875}, FE::Real{0.3046875}, FE::Real{0.2265625},
             {{-0.0947265625, 0.4609375, -0.0625}}, FE::Real{3.8125});
+  const auto state = two_fluid_group::withValues(makeAcceptedTwoFluidDiagnosticState(declaration), s);
 
   // A reconciliation whose corrected momenta differ from the raw ones, by a
   // different amount in each phase.
-  auto corrected = state;
-  corrected.geometry_revision.source_value_revision = 8u;
-  corrected.geometry_revision.snapshot_revision_key = 92u;
-  corrected.diagnostics.snapshot_revision_key = 92u;
-  corrected.diagnostics.negative_phase.momentum[0] += FE::Real{0.0859375};
-  corrected.diagnostics.positive_phase.momentum[1] -= FE::Real{0.03515625};
+  const auto corrected =
+      two_fluid_group::edited(two_fluid_group::onSnapshot(state, 8u, 92u), [](FE::RecordValues& values) {
+        two_fluid_group::addToComponent(values, "negative.momentum", 0, FE::Real{0.0859375});
+        two_fluid_group::addToComponent(values, "positive.momentum", 1, -FE::Real{0.03515625});
+      });
   const auto reconciliation = FE::level_set::auditPhaseIntegral(
-      state.interface_marker,
-      tf::twoFluidPhaseIntegralState(state.geometry_revision, state.diagnostics,
-                                     /*algebraic_revision=*/41u),
-      tf::twoFluidPhaseIntegralState(corrected.geometry_revision,
-                                     corrected.diagnostics,
-                                     /*algebraic_revision=*/43u),
+      declaration.interface.interface_marker,
+      FE::level_set::twoSidedPhaseIntegralState(state, /*algebraic_revision=*/41u),
+      FE::level_set::twoSidedPhaseIntegralState(corrected, /*algebraic_revision=*/43u),
       FE::Real{0.375},
       svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
 
@@ -4086,7 +3982,7 @@ TEST(IncompressibleTwoFluidModule,
     const char* name;
     bool agrees;
     std::function<void(FE::systems::OperatorStageMeasurementMetadata&,
-                       tf::AcceptedTwoFluidStageDiagnosticState&,
+                       two_fluid_group::Record&,
                        FE::timestepping::AcceptedSolveTelemetry&,
                        std::uint64_t&)>
         edit;
@@ -4119,7 +4015,8 @@ TEST(IncompressibleTwoFluidModule,
        }},
       {"raw_moment", false,
        [](auto&, auto& state, auto&, auto&) {
-         state.diagnostics.surface_energy_work = FE::Real{1.0};
+         state = two_fluid_group::edited(
+             state, [](FE::RecordValues& values) { values.set("surface_energy_work", FE::Real{1.0}); });
        }},
       {"nonlinear_iterations", false,
        [](auto&, auto&, auto& solve, auto&) {
@@ -4152,7 +4049,7 @@ TEST(IncompressibleTwoFluidModule,
     }
     ASSERT_NO_THROW(run.stage(makeTwoFluidStageMetadata(), accepted_state,
                               accepted_reconciliation));
-    ASSERT_NO_THROW(run.records().commitPendingTwoFluidAcceptedStageDiagnostics(
+    ASSERT_NO_THROW(run.records().commitAccepted(
         1u, FE::Real{0.1}, FE::Real{0.1}));
 
     auto metadata = makeTwoFluidStageMetadata();
@@ -4166,19 +4063,19 @@ TEST(IncompressibleTwoFluidModule,
       row.edit_reports(reports);
     }
     const std::array states{state};
-    ASSERT_NO_THROW(run.records().stageTwoFluidAcceptedStageDiagnostics(
+    ASSERT_NO_THROW(run.records().stage(
         metadata, states));
     if (row.reconciled) {
       const std::array reconciliations{
           makeUnchangedTwoFluidMomentumReconciliation(state, corrected)};
-      ASSERT_NO_THROW(run.records().bindPendingTwoFluidMomentumReconciliations(
+      ASSERT_NO_THROW(run.records().bindPhaseIntegralAudits(
           reconciliations));
     }
-    ASSERT_NO_THROW(run.records().bindPendingTwoFluidAcceptedStageNumerics(
+    ASSERT_NO_THROW(run.records().bindSolveEvidence(
         solve, reports));
     bool refused = false;
     try {
-      run.records().commitPendingTwoFluidAcceptedStageDiagnostics(
+      run.records().commitAccepted(
           1u, FE::Real{0.1}, FE::Real{0.1});
     } catch (const FE::InvalidArgumentException& error) {
       refused = true;
@@ -4189,8 +4086,8 @@ TEST(IncompressibleTwoFluidModule,
           << error.what();
     }
     EXPECT_EQ(refused, !row.agrees);
-    run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
-    EXPECT_EQ(run.records().twoFluidAcceptedStageDiagnosticHistory().size(),
+    run.records().discardPending();
+    EXPECT_EQ(run.records().history().size(),
               1u);
   }
 }
@@ -4223,11 +4120,11 @@ TEST(IncompressibleTwoFluidModule,
   const std::array states{run.state()};
   const auto stage = [&](const Level& level) -> std::string {
     try {
-      run.records().stageTwoFluidAcceptedStageDiagnostics(level, states);
+      run.records().stage(level, states);
     } catch (const FE::InvalidArgumentException& error) {
       return error.what();
     }
-    run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
+    run.records().discardPending();
     return {};
   };
   const auto backward_euler = certifiedTwoFluidStage(
@@ -4286,8 +4183,12 @@ TEST(IncompressibleTwoFluidModule,
        certifiedTwoFluidStage(
            issuedEndpointLevel(ts::SchemeKind::BDF2, kTwoFluidAttempt)),
        invalid, none);
-  with("temporal order two", dg0, invalid,
-       [](Level& l) { l.temporal_order = 2; });
+  // The integrator's row at temporal order two observes no attempt
+  // (OD-TM-4 (a): the stage holds no order test of its own).
+  with("temporal order two", dg0, invalid, [](Level& l) {
+    l.temporal_order = 2;
+    l.capabilities = ts::test::issuedRow(ts::SchemeKind::DG0, 2).capabilities;
+  });
   with("prospective step 0", rho_half, invalid,
        [](Level& l) { l.prospective_accepted_step = 0u; });
   with("a zero state revision", backward_euler, invalid,
@@ -4331,7 +4232,7 @@ TEST(IncompressibleTwoFluidModule,
     const auto message = stage(row.level);
     EXPECT_NE(message.find(*row.text), std::string::npos) << message;
   }
-  EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
+  EXPECT_TRUE(run.records().pending().empty());
 }
 
 // The store checks the neutral identities of the level it receives, so a
@@ -4352,7 +4253,7 @@ TEST(IncompressibleTwoFluidModule,
     level.stage_fraction = stage_fraction;
     std::string message;
     try {
-      run.records().stageTwoFluidAcceptedStageDiagnostics(level, states);
+      run.records().stage(level, states);
     } catch (const FE::InvalidArgumentException& error) {
       message = error.what();
     }
@@ -4361,7 +4262,7 @@ TEST(IncompressibleTwoFluidModule,
               std::string::npos)
         << message;
   }
-  EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
+  EXPECT_TRUE(run.records().pending().empty());
 }
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
@@ -4456,8 +4357,14 @@ struct TwoFluidParticipantRun {
                                        rate.get());
   }
 
-  [[nodiscard]] tf::TwoFluidStageRecords records() {
-    return tf::twoFluidStageRecords(*fe_system);
+  [[nodiscard]] FE::level_set::TwoSidedStageHistory records() {
+    return FE::level_set::twoSidedStageHistory(*fe_system);
+  }
+
+  /// The two-fluid group's participant of the run under @p scheme.
+  [[nodiscard]] FE::level_set::TwoSidedStageParticipant participant(ts::SchemeKind scheme) {
+    return FE::level_set::TwoSidedStageParticipant(ts::candidateStageContext(context(scheme)),
+                                                   ns::kTwoFluidStageParticipantTexts);
   }
 };
 #endif
@@ -4477,7 +4384,7 @@ TEST(IncompressibleTwoFluidModule,
        {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0,
         ts::SchemeKind::GeneralizedAlpha}) {
     SCOPED_TRACE(static_cast<int>(scheme));
-    tf::TwoFluidStageParticipant participant(run.context(scheme));
+    auto participant = run.participant(scheme);
     EXPECT_EQ(participant.hooks(), ts::StepHook::CandidateStage);
   }
   for (const auto scheme :
@@ -4486,7 +4393,7 @@ TEST(IncompressibleTwoFluidModule,
     SCOPED_TRACE(static_cast<int>(scheme));
     std::string message = "no exception";
     try {
-      tf::TwoFluidStageParticipant participant(run.context(scheme));
+      auto participant = run.participant(scheme);
     } catch (const std::exception& error) {
       message = error.what();
     }
@@ -4525,7 +4432,7 @@ TEST(IncompressibleTwoFluidModule,
   const auto stage = [&](ts::SchemeKind scheme,
                          const ts::CandidateStageObservation& observation)
       -> std::string {
-    tf::TwoFluidStageParticipant participant(run.context(scheme));
+    auto participant = run.participant(scheme);
     try {
       participant.onCandidateStage(observation);
     } catch (const std::exception& error) {
@@ -4553,7 +4460,7 @@ TEST(IncompressibleTwoFluidModule,
     SCOPED_TRACE(row.name);
     const auto observation = run.observed(row.level);
     ASSERT_EQ(stage(row.scheme, observation), "");
-    const auto pending = run.records().pendingTwoFluidAcceptedStageDiagnostics();
+    const auto pending = run.records().pending();
     ASSERT_EQ(pending.size(), 1u);
     // The issued level with the revisions the participant certifies.
     auto expected = observation.time_level;
@@ -4565,12 +4472,11 @@ TEST(IncompressibleTwoFluidModule,
     EXPECT_EQ(staged.integrator_parameters, row.level.integrator_parameters);
     EXPECT_EQ(staged.expected_stage_geometry,
               observation.time_level.expected_stage_geometry);
-    const auto& effective_dt =
-        pending.front().state.diagnostics.transient_penalty_effective_dt;
-    ASSERT_TRUE(effective_dt.has_value());
-    EXPECT_EQ(ts::test::bits(*effective_dt),
+    const auto values = two_fluid_group::valuesOf(pending.front());
+    ASSERT_TRUE(two_fluid_group::present(values, "transient_penalty_effective_dt"));
+    EXPECT_EQ(ts::test::bits(two_fluid_group::real(values, "transient_penalty_effective_dt")),
               ts::test::bits(row.level.rate_stencil_time));
-    run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
+    run.records().discardPending();
   }
   // The generalized-alpha record carries the four issued parameters.
   ASSERT_EQ(accepted[2].level.integrator_parameters.size(), 4u);
@@ -4627,7 +4533,7 @@ TEST(IncompressibleTwoFluidModule,
   for (const auto& row : refused) {
     SCOPED_TRACE(row.name);
     EXPECT_EQ(stage(row.run, row.observation), not_ready);
-    EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
+    EXPECT_TRUE(run.records().pending().empty());
   }
 #endif
 }

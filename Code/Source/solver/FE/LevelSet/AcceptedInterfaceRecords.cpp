@@ -2104,12 +2104,12 @@ void enterEvaluationInputs(RecordValues& table, const TwoSidedStageDeclaration& 
     }
 }
 
-/// Enters the group samples of @p samples under the channels of @p data: per
-/// part the point count and the measure, per present moment its sums (a real
-/// or a real array), every absent moment's channel absent.
-void enterGroupSamples(RecordValues& table, const TwoSidedStageDeclaration& declaration,
-                       const interfaces::SnapshotSampleAccumulators::Group& group)
+} // namespace
+
+RecordValues twoSidedStageSums(const TwoSidedStageDeclaration& declaration,
+                               const interfaces::SnapshotSampleAccumulators::Group& group)
 {
+    RecordValues table;
     const auto& data = evaluationDataOf(declaration);
     for (std::size_t part = 0; part < data.frames.size(); ++part) {
         table.set(data.frames[part].point_count, group.point_counts[part]);
@@ -2130,7 +2130,10 @@ void enterGroupSamples(RecordValues& table, const TwoSidedStageDeclaration& decl
         }
         offset += width;
     }
+    return table;
 }
+
+namespace {
 
 /// The side names of @p declaration as instance names.
 std::vector<std::string_view> sideInstances(const TwoSidedStageDeclaration& declaration)
@@ -2139,14 +2142,14 @@ std::vector<std::string_view> sideInstances(const TwoSidedStageDeclaration& decl
     return {sides[0], sides[1]};
 }
 
-/// The evaluation table of @p declaration before its derives: its inputs,
-/// the group samples @p group and the side names as the name list "sides".
+/// The evaluation table of @p declaration before its derives: the group sums
+/// @p sums (twoSidedStageSums), its inputs and the side names as the name list
+/// "sides".
 RecordValues evaluationTable(const TwoSidedStageDeclaration& declaration, std::uint64_t snapshot_revision,
-                             const interfaces::SnapshotSampleAccumulators::Group& group, Real time_word)
+                             RecordValues sums, Real time_word)
 {
-    RecordValues table;
+    RecordValues table = std::move(sums);
     enterEvaluationInputs(table, declaration, snapshot_revision, time_word);
-    enterGroupSamples(table, declaration, group);
     const auto& sides = evaluationDataOf(declaration).sides;
     table.setNames("sides", {sides[0], sides[1]});
     return table;
@@ -2372,9 +2375,8 @@ const CheckStepFlags& installedEvaluationStepFlags(const systems::FESystem& syst
     return store->check_step_flags[static_cast<std::size_t>(installed - store->groups.declarations.data())][1];
 }
 
-/// The rank-local samples of @p declaration on @p snapshot at @p state, with
-/// the leading local check steps of its evaluation catalogue run on them
-/// (@p step_flags: the catalogue's gathered flags).
+/// The rank-local samples of @p declaration on @p snapshot at @p state
+/// (sampleTwoSidedStage on the evaluators of its field slots' fields).
 interfaces::SnapshotSampleAccumulators sampleTwoSidedGroup(const systems::FESystem& system,
                                                            const TwoSidedStageDeclaration& declaration,
                                                            const CheckStepFlags& step_flags,
@@ -2383,14 +2385,13 @@ interfaces::SnapshotSampleAccumulators sampleTwoSidedGroup(const systems::FESyst
                                                            const TwoSidedStageEvaluationTexts& texts)
 {
     const auto& data = evaluationDataOf(declaration);
-    const bool applies = timeWordApplies(declaration);
     if (data.slot_texts.size() != declaration.fields.size()) {
         throw std::invalid_argument("A two-sided group's data does not hold one evaluator text per field slot.");
     }
-    // One evaluator per slot, as its shape reads it; then the inputs.
+    // One evaluator per slot, as its shape reads it.
     std::vector<interfaces::SnapshotVectorEvaluator> vectors(declaration.fields.size());
     std::vector<interfaces::LevelSetGeometryScalarEvaluator> scalars(declaration.fields.size());
-    interfaces::SnapshotSampleSpec spec;
+    std::vector<interfaces::SnapshotSlotSample> slots;
     for (std::size_t i = 0; i < declaration.fields.size(); ++i) {
         const auto& slot = declaration.fields[i];
         const auto access = systems::snapshotFieldAccess(system, slot.requirement.field);
@@ -2404,17 +2405,38 @@ interfaces::SnapshotSampleAccumulators sampleTwoSidedGroup(const systems::FESyst
             scalars[i] = interfaces::makeSnapshotScalarFieldEvaluator(access, state, data.slot_texts[i].context);
             sample.scalar = &scalars[i];
         }
-        spec.slots.push_back(sample);
+        slots.push_back(sample);
+    }
+    return sampleTwoSidedStage(snapshot, declaration, slots, cachedParentMeasure(system.meshAccess()), step_flags,
+                               time_word, texts);
+}
+
+} // namespace
+
+interfaces::SnapshotSampleAccumulators sampleTwoSidedStage(const interfaces::LevelSetGeometrySnapshot& snapshot,
+                                                           const TwoSidedStageDeclaration& declaration,
+                                                           std::span<const interfaces::SnapshotSlotSample> slots,
+                                                           std::function<Real(GlobalIndex)> parent_measure,
+                                                           std::span<const std::vector<systems::ChannelDeclaration>>
+                                                               step_flags,
+                                                           Real time_word, const TwoSidedStageEvaluationTexts& texts)
+{
+    const auto& data = evaluationDataOf(declaration);
+    const bool applies = timeWordApplies(declaration);
+    if (slots.size() != declaration.fields.size()) {
+        throw std::invalid_argument("A two-sided group is sampled without one evaluator per field slot.");
     }
     if (!snapshot.revision().complete() ||
         snapshot.revision().interface_marker != declaration.interface.interface_marker || !std::isfinite(time_word) ||
         (applies && !(time_word > Real{0.0}))) {
         throw std::invalid_argument(std::string(texts.local_inputs));
     }
+    interfaces::SnapshotSampleSpec spec;
+    spec.slots.assign(slots.begin(), slots.end());
     spec.volume_reads = data.volume_reads;
     spec.trace_reads = data.trace_reads;
     spec.jump_pairs = data.jump_pairs;
-    spec.parent_measure = cachedParentMeasure(system.meshAccess());
+    spec.parent_measure = std::move(parent_measure);
     lawCoefficients(declaration, spec.group_coefficients, spec.group_coefficient_present);
     spec.group_coefficients.push_back(time_word);
     spec.group_coefficient_present.push_back(applies ? 1u : 0u);
@@ -2429,8 +2451,8 @@ interfaces::SnapshotSampleAccumulators sampleTwoSidedGroup(const systems::FESyst
     auto samples = interfaces::sampleSnapshot(snapshot, spec);
     // The leading check steps on this rank's own samples.
     if (data.local_check_steps > 0u) {
-        const auto table =
-            evaluationTable(declaration, snapshot.revision().snapshot_revision_key, *samples.group, time_word);
+        const auto table = evaluationTable(declaration, snapshot.revision().snapshot_revision_key,
+                                           twoSidedStageSums(declaration, *samples.group), time_word);
         if (const auto failure = systems::firstCatalogueCheckFailure(evaluationCatalogueOf(declaration), step_flags,
                                                                      table, data.local_check_steps)) {
             throw std::invalid_argument(std::string(*failure));
@@ -2439,16 +2461,14 @@ interfaces::SnapshotSampleAccumulators sampleTwoSidedGroup(const systems::FESyst
     return samples;
 }
 
-/// The evaluated record of @p declaration from its reduced samples: the
-/// evaluation table derived and checked (@p step_flags: the evaluation
-/// catalogue's gathered flags), the record's rows read from it.
-TwoSidedStageRecord finalizeTwoSidedGroup(const TwoSidedStageDeclaration& declaration,
-                                          const CheckStepFlags& step_flags,
-                                          const interfaces::LevelSetGeometrySnapshot& snapshot,
-                                          const interfaces::SnapshotSampleAccumulators::Group& group, Real time_word)
+TwoSidedStageRecord finalizeTwoSidedStage(const TwoSidedStageDeclaration& declaration,
+                                          std::span<const std::vector<systems::ChannelDeclaration>> step_flags,
+                                          const interfaces::LevelSetGeometryRevision& revision,
+                                          const interfaces::LevelSetGeometryLocalMeshRevision& local_mesh_revision,
+                                          RecordValues sums, Real time_word)
 {
     const auto& catalogue = evaluationCatalogueOf(declaration);
-    auto table = evaluationTable(declaration, snapshot.revision().snapshot_revision_key, group, time_word);
+    auto table = evaluationTable(declaration, revision.snapshot_revision_key, std::move(sums), time_word);
     const auto instances = sideInstances(declaration);
     systems::deriveChannels(catalogue.channels, table, instances);
     if (const auto failure = systems::firstCatalogueCheckFailure(catalogue, step_flags, table)) {
@@ -2457,16 +2477,14 @@ TwoSidedStageRecord finalizeTwoSidedGroup(const TwoSidedStageDeclaration& declar
     const auto& record_catalogue = recordCatalogueOf(declaration);
     TwoSidedStageRecord record;
     record.declaration = declaration;
-    record.geometry_revision = snapshot.revision();
-    record.local_mesh_revision = snapshot.localMeshRevision();
+    record.geometry_revision = revision;
+    record.local_mesh_revision = local_mesh_revision;
     record.values = systems::rowFromValues<RecordValue>(record_catalogue, table);
     for (std::size_t side = 0; side < 2u; ++side) {
         record.sides[side] = systems::rowFromValues<RecordValue>(record_catalogue, table, {}, instances[side]);
     }
     return record;
 }
-
-} // namespace
 
 CanonicalWords twoSidedStageDeclarationWords(const TwoSidedStageDeclaration& declaration)
 {
@@ -2932,7 +2950,9 @@ std::vector<TwoSidedStageRecord> evaluateTwoSidedStages(const systems::FESystem&
             systems::requireCoefficientWordConsensus(present, comm, texts.presence_differs);
         }
         interfaces::reduceSnapshotSamples(samples, comm);
-        records.push_back(finalizeTwoSidedGroup(declaration, *step_flags, snapshot, *samples.group, time_word));
+        records.push_back(finalizeTwoSidedStage(declaration, *step_flags, snapshot.revision(),
+                                                snapshot.localMeshRevision(),
+                                                twoSidedStageSums(declaration, *samples.group), time_word));
     }
     return records;
 }

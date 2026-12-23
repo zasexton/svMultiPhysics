@@ -87,8 +87,7 @@
 #include <utility>
 #include <vector>
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageParticipant.h"
+#include "Physics/Tests/Support/TwoFluidStageRecordBuilder.h"
 #include "FE/Backends/Interfaces/BackendFactory.h"
 #include "FE/Systems/TransientSystem.h"
 #include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
@@ -12712,37 +12711,29 @@ struct DistributedTwoFluidStage {
         system.setup(setup);
 
         const auto declarations =
-            svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticDeclarations();
+            FE::level_set::twoSidedStageHistory(system).declarations();
         if (declarations.size() != 1u) {
             throw std::runtime_error(
                 "the distributed two-fluid stage needs one declaration");
         }
         declaration = declarations.front();
-        svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticAccumulator accumulator;
-        accumulator.snapshot_revision_key = 91u;
-        accumulator.owned_interface_quadrature_point_count = 2u;
-        accumulator.interface_measure = FE::Real{0.5};
-        accumulator.interface_normal_integral = {{0.5, 0.0, 0.0}};
-        accumulator.pressure_jump_integral = FE::Real{1.5};
-        accumulator.pressure_jump_squared = FE::Real{4.5};
-        accumulator.negative_traction_integral = {{-1.0, 1.0, 1.5}};
-        accumulator.traction_jump_integral = {{-1.0, 1.0, 1.5}};
-        accumulator.traction_jump_normal_integral = FE::Real{-1.0};
-        accumulator.traction_jump_squared = FE::Real{8.5};
-        accumulator.negative_viscous_traction_integral = {{0.5, 1.0, 1.5}};
-        accumulator.viscous_traction_jump_integral = {{0.5, 1.0, 1.5}};
-        accumulator.viscous_traction_jump_squared = FE::Real{7.0};
-        accumulator.prescribed_pressure_jump_error_squared = FE::Real{0.0};
-        accumulator.prescribed_viscous_traction_jump_error_squared =
-            FE::Real{0.0};
-        accumulator.prescribed_stress_jump_residual_squared = FE::Real{0.0};
-        accumulator.negative_phase.owned_quadrature_point_count = 1u;
-        accumulator.negative_phase.volume = FE::Real{0.25};
-        accumulator.positive_phase.owned_quadrature_point_count = 1u;
-        accumulator.positive_phase.volume = FE::Real{0.25};
-        const auto diagnostics =
-            svmp::Physics::formulations::navier_stokes::two_fluid::finalizeIncompressibleTwoFluidDiagnostics(
-                accumulator, declaration.parameters);
+        auto sums = two_fluid_group::zeroSums(declaration);
+        sums.set("interface_quadrature_points", std::uint64_t{2});
+        sums.set("interface_measure", FE::Real{0.5});
+        sums.set("interface_normal_integral", std::vector<FE::Real>{0.5, 0.0, 0.0});
+        sums.set("pressure_jump_integral", FE::Real{1.5});
+        sums.set("pressure_jump_sq", FE::Real{4.5});
+        sums.set("negative_traction_integral", std::vector<FE::Real>{-1.0, 1.0, 1.5});
+        sums.set("traction_jump_integral", std::vector<FE::Real>{-1.0, 1.0, 1.5});
+        sums.set("traction_jump_normal_integral", FE::Real{-1.0});
+        sums.set("traction_jump_sq", FE::Real{8.5});
+        sums.set("negative_viscous_traction_integral", std::vector<FE::Real>{0.5, 1.0, 1.5});
+        sums.set("viscous_traction_jump_integral", std::vector<FE::Real>{0.5, 1.0, 1.5});
+        sums.set("viscous_traction_jump_sq", FE::Real{7.0});
+        sums.set("negative.quadrature_point_count", std::uint64_t{1});
+        sums.set("negative.volume", FE::Real{0.25});
+        sums.set("positive.quadrature_point_count", std::uint64_t{1});
+        sums.set("positive.volume", FE::Real{0.25});
         const auto& mesh_access = system.meshAccess();
         stage_geometry = FE::systems::OperatorStageGeometryMetadata{
             .geometry_revision = mesh_access.geometryRevision(),
@@ -12755,33 +12746,31 @@ struct DistributedTwoFluidStage {
             .coordinate_configuration_key =
                 mesh_access.coordinateConfigurationKey(),
         };
-        state = svmp::Physics::formulations::navier_stokes::two_fluid::AcceptedTwoFluidStageDiagnosticState{
-            .interface_marker = declaration.interface_marker,
-            .geometry_revision =
-                FE::interfaces::LevelSetGeometryRevision{
-                    .source_id =
-                        FE::interfaces::LevelSetInterfaceSource::fromField(
-                            declaration.level_set_field)
-                            .identifier(),
-                    .domain_id = declaration.geometry_domain_id,
-                    .interface_marker = declaration.interface_marker,
-                    .isovalue = declaration.level_set_isovalue,
-                    .source_value_revision = 7u,
-                    .mesh_geometry_revision = 101u,
-                    .mesh_topology_revision = 102u,
-                    .ownership_revision = 103u,
-                    .numbering_revision = 104u,
-                    .snapshot_revision_key = 91u,
-                },
-            .local_mesh_revision =
-                FE::interfaces::LevelSetGeometryLocalMeshRevision{
-                    .mesh_geometry_revision = stage_geometry.geometry_revision,
-                    .mesh_topology_revision = stage_geometry.topology_revision,
-                    .ownership_revision = stage_geometry.ownership_revision,
-                    .numbering_revision = stage_geometry.numbering_revision,
-                },
-            .diagnostics = diagnostics,
-        };
+        state = two_fluid_group::finalize(
+            declaration, std::move(sums),
+            FE::interfaces::LevelSetGeometryRevision{
+                .source_id =
+                    FE::interfaces::LevelSetInterfaceSource::fromField(
+                        declaration.interface.level_set_field)
+                        .identifier(),
+                .domain_id = declaration.interface.domain_id,
+                .interface_marker = declaration.interface.interface_marker,
+                .isovalue = declaration.interface.isovalue,
+                .source_value_revision = 7u,
+                .mesh_geometry_revision = 101u,
+                .mesh_topology_revision = 102u,
+                .ownership_revision = 103u,
+                .numbering_revision = 104u,
+                .snapshot_revision_key = 91u,
+            },
+            FE::Real{0.1});
+        state.local_mesh_revision =
+            FE::interfaces::LevelSetGeometryLocalMeshRevision{
+                .mesh_geometry_revision = stage_geometry.geometry_revision,
+                .mesh_topology_revision = stage_geometry.topology_revision,
+                .ownership_revision = stage_geometry.ownership_revision,
+                .numbering_revision = stage_geometry.numbering_revision,
+            };
         const auto make_report =
             [&](FE::FieldId field,
                 FE::geometry::CutIntegrationSide side,
@@ -12789,7 +12778,7 @@ struct DistributedTwoFluidStage {
                 FE::constraints::SmallCutAggregationRefreshReport report;
                 report.field = field;
                 report.active_side = side;
-                report.interface_marker = declaration.interface_marker;
+                report.interface_marker = declaration.interface.interface_marker;
                 report.geometry_identity.kind = FE::constraints::
                     SmallCutAggregationGeometryIdentityKind::
                         AuthoritativeLevelSetSnapshot;
@@ -12848,19 +12837,19 @@ struct DistributedTwoFluidStage {
             };
         aggregation_reports = {
             make_report(
-                declaration.negative_velocity_field,
+                declaration.fields[ns::TwoFluidStageSlot::negative_velocity].requirement.field,
                 FE::geometry::CutIntegrationSide::Negative,
                 701u),
             make_report(
-                declaration.negative_pressure_field,
+                declaration.fields[ns::TwoFluidStageSlot::negative_pressure].requirement.field,
                 FE::geometry::CutIntegrationSide::Negative,
                 702u),
             make_report(
-                declaration.positive_velocity_field,
+                declaration.fields[ns::TwoFluidStageSlot::positive_velocity].requirement.field,
                 FE::geometry::CutIntegrationSide::Positive,
                 703u),
             make_report(
-                declaration.positive_pressure_field,
+                declaration.fields[ns::TwoFluidStageSlot::positive_pressure].requirement.field,
                 FE::geometry::CutIntegrationSide::Positive,
                 704u),
         };
@@ -12890,17 +12879,11 @@ struct DistributedTwoFluidStage {
     reconciliation(std::uint64_t raw_algebraic_revision,
                    std::uint64_t corrected_algebraic_revision) const
     {
-        auto corrected_state = state;
-        corrected_state.geometry_revision.source_value_revision = 8u;
-        corrected_state.geometry_revision.snapshot_revision_key = 92u;
-        corrected_state.diagnostics.snapshot_revision_key = 92u;
+        const auto corrected_state = two_fluid_group::onSnapshot(state, 8u, 92u);
         return FE::level_set::auditPhaseIntegral(
-            declaration.interface_marker,
-            svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
-                state.geometry_revision, state.diagnostics, raw_algebraic_revision),
-            svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
-                corrected_state.geometry_revision, corrected_state.diagnostics,
-                corrected_algebraic_revision),
+            declaration.interface.interface_marker,
+            FE::level_set::twoSidedPhaseIntegralState(state, raw_algebraic_revision),
+            FE::level_set::twoSidedPhaseIntegralState(corrected_state, corrected_algebraic_revision),
             FE::Real{1.0e-10},
             svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
     }
@@ -12913,9 +12896,9 @@ struct DistributedTwoFluidStage {
     std::unique_ptr<ns::IncompressibleNavierStokesVMSModule> module;
     std::unique_ptr<FE::timestepping::TimeHistory> time_history;
     std::unique_ptr<FE::backends::BackendFactory> backend;
-    svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration declaration{};
+    two_fluid_group::Declaration declaration{};
     FE::systems::OperatorStageGeometryMetadata stage_geometry{};
-    svmp::Physics::formulations::navier_stokes::two_fluid::AcceptedTwoFluidStageDiagnosticState state{};
+    two_fluid_group::Record state{};
     const FE::timestepping::AcceptedSolveTelemetry solve_telemetry{
         .nonlinear =
             FE::timestepping::AcceptedNonlinearSolveTelemetry{
@@ -12978,53 +12961,42 @@ TEST(FreeSurfaceCutStabilityMPI,
     const auto& aggregation_reports = run.aggregation_reports;
 
     const std::array accepted_states{state};
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).stageTwoFluidAcceptedStageDiagnostics(
+    ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(system).stage(
         metadata(1u, FE::Real{0.0}, FE::Real{0.1}), accepted_states));
-    auto corrected_state = state;
-    corrected_state.geometry_revision.source_value_revision = 8u;
-    corrected_state.geometry_revision.snapshot_revision_key = 92u;
-    corrected_state.diagnostics.snapshot_revision_key = 92u;
     const auto accepted_reconciliation =
         run.reconciliation(/*raw_algebraic_revision=*/42u,
                            /*corrected_algebraic_revision=*/62u);
     const std::array accepted_reconciliations{accepted_reconciliation};
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).bindPendingTwoFluidMomentumReconciliations(
+    ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(system).bindPhaseIntegralAudits(
         accepted_reconciliations));
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).bindPendingTwoFluidAcceptedStageNumerics(
+    ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(system).bindSolveEvidence(
         solve_telemetry, aggregation_reports));
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).commitPendingTwoFluidAcceptedStageDiagnostics(
+    ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(system).commitAccepted(
         1u, FE::Real{0.1}, FE::Real{0.1}));
-    ASSERT_EQ(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticHistory().size(), 1u);
+    ASSERT_EQ(FE::level_set::twoSidedStageHistory(system).history().size(), 1u);
 
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).stageTwoFluidAcceptedStageDiagnostics(
+    ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(system).stage(
         metadata(2u, FE::Real{0.1}, FE::Real{0.2}), accepted_states));
-    auto rank_divergent_corrected = corrected_state;
-    rank_divergent_corrected.geometry_revision.source_value_revision =
-        9u + static_cast<std::uint64_t>(rank);
-    rank_divergent_corrected.geometry_revision.snapshot_revision_key =
-        93u + static_cast<std::uint64_t>(rank);
-    rank_divergent_corrected.diagnostics.snapshot_revision_key =
-        93u + static_cast<std::uint64_t>(rank);
+    const auto rank_divergent_corrected = two_fluid_group::onSnapshot(
+        state, 9u + static_cast<std::uint64_t>(rank), 93u + static_cast<std::uint64_t>(rank));
     const auto rank_divergent_reconciliation = FE::level_set::auditPhaseIntegral(
-        declaration.interface_marker,
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
-            state.geometry_revision, state.diagnostics, /*algebraic_revision=*/43u),
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidPhaseIntegralState(
-            rank_divergent_corrected.geometry_revision, rank_divergent_corrected.diagnostics,
-            /*algebraic_revision=*/63u + static_cast<std::uint64_t>(rank)),
+        declaration.interface.interface_marker,
+        FE::level_set::twoSidedPhaseIntegralState(state, /*algebraic_revision=*/43u),
+        FE::level_set::twoSidedPhaseIntegralState(
+            rank_divergent_corrected, /*algebraic_revision=*/63u + static_cast<std::uint64_t>(rank)),
         FE::Real{1.0e-10},
         svmp::Physics::formulations::navier_stokes::twoFluidPhaseIntegralAuditTexts);
     const std::array rank_divergent_reconciliations{
         rank_divergent_reconciliation};
-    EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).bindPendingTwoFluidMomentumReconciliations(
+    EXPECT_THROW(FE::level_set::twoSidedStageHistory(system).bindPhaseIntegralAudits(
                      rank_divergent_reconciliations),
                  FE::InvalidArgumentException);
-    EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).pendingTwoFluidAcceptedStageDiagnostics()
+    EXPECT_FALSE(FE::level_set::twoSidedStageHistory(system).pending()
                      .front()
-                     .momentum_reconciliation.has_value());
-    svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).discardPendingTwoFluidAcceptedStageDiagnostics();
+                     .phase_integral_audit.has_value());
+    FE::level_set::twoSidedStageHistory(system).discardPending();
 
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).stageTwoFluidAcceptedStageDiagnostics(
+    ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(system).stage(
         metadata(2u, FE::Real{0.1}, FE::Real{0.2}), accepted_states));
     auto rank_divergent_aggregation = aggregation_reports;
     if (rank == 1) {
@@ -13033,25 +13005,26 @@ TEST(FreeSurfaceCutStabilityMPI,
         ++rank_divergent_aggregation.front()
               .canonical_rooted_candidate_vertices;
     }
-    EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).bindPendingTwoFluidAcceptedStageNumerics(
+    EXPECT_THROW(FE::level_set::twoSidedStageHistory(system).bindSolveEvidence(
                      solve_telemetry, rank_divergent_aggregation),
                  FE::InvalidArgumentException);
-    EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).pendingTwoFluidAcceptedStageDiagnostics()
+    EXPECT_FALSE(FE::level_set::twoSidedStageHistory(system).pending()
                      .front()
-                     .numerics.has_value());
-    svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).discardPendingTwoFluidAcceptedStageDiagnostics();
+                     .solve_evidence.has_value());
+    FE::level_set::twoSidedStageHistory(system).discardPending();
 
     auto divergent_state = state;
     if (rank == 1) {
-        divergent_state.diagnostics.surface_energy_work = FE::Real{1.0};
+        divergent_state = two_fluid_group::edited(
+            state, [](FE::RecordValues& values) { values.set("surface_energy_work", FE::Real{1.0}); });
     }
     const std::array divergent_states{divergent_state};
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).stageTwoFluidAcceptedStageDiagnostics(
+        FE::level_set::twoSidedStageHistory(system).stage(
             metadata(2u, FE::Real{0.1}, FE::Real{0.2}), divergent_states),
         FE::InvalidArgumentException);
-    EXPECT_TRUE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).pendingTwoFluidAcceptedStageDiagnostics().empty());
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).twoFluidAcceptedStageDiagnosticHistory().size(), 1u);
+    EXPECT_TRUE(FE::level_set::twoSidedStageHistory(system).pending().empty());
+    EXPECT_EQ(FE::level_set::twoSidedStageHistory(system).history().size(), 1u);
     MPI_Barrier(comm);
 #endif
 }
@@ -13071,7 +13044,6 @@ TEST(FreeSurfaceCutStabilityMPI,
       defined(FE_HAS_MPI) && defined(MESH_HAS_MPI))
     GTEST_SKIP() << "Distributed two-fluid history requires MPI-enabled FE and Mesh.";
 #else
-    namespace tf = formulations::navier_stokes::two_fluid;
     namespace ts = FE::timestepping;
     int initialized = 0;
     MPI_Initialized(&initialized);
@@ -13090,7 +13062,7 @@ TEST(FreeSurfaceCutStabilityMPI,
     const auto any_rank = [&](bool local) {
         return FE::systems::collectiveAnyTrue(local, collective);
     };
-    const auto records = [&] { return tf::twoFluidStageRecords(*run.fe_system); };
+    const auto records = [&] { return FE::level_set::twoSidedStageHistory(*run.fe_system); };
     const auto error_of = [](auto&& action) -> std::string {
         try {
             action();
@@ -13131,10 +13103,11 @@ TEST(FreeSurfaceCutStabilityMPI,
         .current_velocity_extension_revision =
             [] { return std::optional<std::uint64_t>{}; },
     };
-    tf::TwoFluidStageParticipant participant(context);
+    FE::level_set::TwoSidedStageParticipant participant(
+        ts::candidateStageContext(context), ns::kTwoFluidStageParticipantTexts);
     EXPECT_EQ(participant.hooks(), ts::StepHook::CandidateStage);
-    EXPECT_TRUE(participant.evaluate_two_fluid_stage);
-    EXPECT_TRUE(participant.reconcile_two_fluid_momentum);
+    EXPECT_TRUE(participant.armed());
+    EXPECT_TRUE(participant.auditsPhaseIntegrals());
     ts::CandidateStageObservation observation;
     observation.state_vector = &run.time_history->u();
     observation.rate_vector = &run.time_history->uDot();
@@ -13151,7 +13124,7 @@ TEST(FreeSurfaceCutStabilityMPI,
              ? "[svMultiPhysics::Application] Another active FE communicator rank rejected two-fluid stage readiness."
              : "[svMultiPhysics::Application] Two-fluid accepted-stage diagnostics require matching temporal-order-one state/rate vectors, scheme coordinates, and a complete mesh revision.")))
         << readiness;
-    EXPECT_FALSE(any_rank(!records().pendingTwoFluidAcceptedStageDiagnostics().empty()));
+    EXPECT_FALSE(any_rank(!records().pending().empty()));
     participant.discardCandidate();
 
     // The store's staging: rank 1's stage end is not its start plus dt.
@@ -13163,7 +13136,7 @@ TEST(FreeSurfaceCutStabilityMPI,
     std::string staging;
     EXPECT_EQ(printed([&] {
                   staging = error_of([&] {
-                      records().stageTwoFluidAcceptedStageDiagnostics(stage, states);
+                      records().stage(stage, states);
                   });
               }),
               silent);
@@ -13171,17 +13144,17 @@ TEST(FreeSurfaceCutStabilityMPI,
         staging.find(rank == 0 ? "another active communicator rank rejected the stage"
                                : "step end does not match start plus dt") == std::string::npos))
         << staging;
-    EXPECT_FALSE(any_rank(!records().pendingTwoFluidAcceptedStageDiagnostics().empty()));
-    EXPECT_FALSE(any_rank(!records().twoFluidAcceptedStageDiagnosticHistory().empty()));
+    EXPECT_FALSE(any_rank(!records().pending().empty()));
+    EXPECT_FALSE(any_rank(!records().history().empty()));
 
     // The store's publication: a complete group on both ranks, rank 1
     // publishes a different accepted time.
     const auto stage_complete_group = [&] {
-        records().stageTwoFluidAcceptedStageDiagnostics(
+        records().stage(
             run.metadata(1u, FE::Real{0.0}, FE::Real{0.1}), states);
         const std::array reconciliations{run.reconciliation(42u, 62u)};
-        records().bindPendingTwoFluidMomentumReconciliations(reconciliations);
-        records().bindPendingTwoFluidAcceptedStageNumerics(
+        records().bindPhaseIntegralAudits(reconciliations);
+        records().bindSolveEvidence(
             run.solve_telemetry, run.aggregation_reports);
     };
     ASSERT_NO_THROW(stage_complete_group());
@@ -13190,7 +13163,7 @@ TEST(FreeSurfaceCutStabilityMPI,
     std::string publication;
     EXPECT_EQ(printed([&] {
                   publication = error_of([&] {
-                      records().commitPendingTwoFluidAcceptedStageDiagnostics(
+                      records().commitAccepted(
                           1u, accepted_time, FE::Real{0.1});
                   });
               }),
@@ -13200,15 +13173,15 @@ TEST(FreeSurfaceCutStabilityMPI,
                                    : "accepted step/time/dt do not match the pending stage") ==
         std::string::npos))
         << publication;
-    EXPECT_FALSE(any_rank(!records().twoFluidAcceptedStageDiagnosticHistory().empty()));
-    EXPECT_FALSE(any_rank(records().pendingTwoFluidAcceptedStageDiagnostics().size() != 1u));
+    EXPECT_FALSE(any_rank(!records().history().empty()));
+    EXPECT_FALSE(any_rank(records().pending().size() != 1u));
     participant.discardCandidate();
-    EXPECT_FALSE(any_rank(!records().pendingTwoFluidAcceptedStageDiagnostics().empty()));
+    EXPECT_FALSE(any_rank(!records().pending().empty()));
 
     // The retry publishes on both ranks; rank 0 prints the record.
     ASSERT_NO_THROW(stage_complete_group());
     const auto lines = printed([&] {
-        records().commitPendingTwoFluidAcceptedStageDiagnostics(1u, FE::Real{0.1}, FE::Real{0.1});
+        records().commitAccepted(1u, FE::Real{0.1}, FE::Real{0.1});
     });
     const std::vector<std::string> expected_root{
         "[INFO] TwoFluidStageRecords: accepted two-fluid interface diagnostics "
@@ -13270,8 +13243,8 @@ TEST(FreeSurfaceCutStabilityMPI,
     const auto expected = rank == 0 ? expected_root : std::vector<std::string>{};
     EXPECT_FALSE(any_rank(lines != expected));
     EXPECT_EQ(lines, expected);
-    EXPECT_FALSE(any_rank(records().twoFluidAcceptedStageDiagnosticHistory().size() != 1u));
-    EXPECT_FALSE(any_rank(!records().pendingTwoFluidAcceptedStageDiagnostics().empty()));
+    EXPECT_FALSE(any_rank(records().history().size() != 1u));
+    EXPECT_FALSE(any_rank(!records().pending().empty()));
     MPI_Barrier(comm);
 #endif
 }

@@ -6299,9 +6299,9 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const auto candidate_stage_context = ts::candidateStageContext(context);
   const auto fitted_ale =
       std::make_shared<ts::MeshNormalStageParticipant>(candidate_stage_context);
-  const auto two_fluid = std::make_shared<
-      svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidStageParticipant>(
-      context);
+  const auto two_fluid = std::make_shared<svmp::FE::level_set::TwoSidedStageParticipant>(
+      candidate_stage_context,
+      svmp::Physics::formulations::navier_stokes::kTwoFluidStageParticipantTexts);
   const auto energy = std::make_shared<
       svmp::Physics::formulations::navier_stokes::free_surface::EnergyParticipant>(
       context);
@@ -6315,8 +6315,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   EXPECT_EQ(fitted_ale->hooks(), ts::StepHook::None);
   EXPECT_EQ(two_fluid->hooks(), ts::StepHook::CandidateStage);
   EXPECT_EQ(energy->hooks(), ts::StepHook::None);
-  EXPECT_TRUE(two_fluid->evaluate_two_fluid_stage);
-  EXPECT_TRUE(two_fluid->reconcile_two_fluid_momentum);
+  EXPECT_TRUE(two_fluid->armed());
+  EXPECT_TRUE(two_fluid->auditsPhaseIntegrals());
 
   // The calls of each composed hook, for participants with the given hook
   // sets and a base that takes part in every hook.

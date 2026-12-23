@@ -203,9 +203,7 @@ list(FILTER PHYSICS_FORMULATION_HEADERS EXCLUDE REGEX ".*/(Tests|Examples)/.*")
 list(FILTER PHYSICS_FORMULATION_SOURCES EXCLUDE REGEX ".*/(Tests|Examples)/.*")
 if(NOT FE_WITH_MESH)
     list(REMOVE_ITEM PHYSICS_FORMULATION_SOURCES
-        "${CMAKE_CURRENT_SOURCE_DIR}/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/Formulations/NavierStokes/TwoFluid/TwoFluidAcceptedStage.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/Formulations/NavierStokes/TwoFluid/TwoFluidStageParticipant.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.cpp")
 endif()
 
 file(GLOB_RECURSE PHYSICS_MATERIAL_HEADERS CONFIGURE_DEPENDS
@@ -305,7 +303,6 @@ if(PHYSICS_BUILD_TESTS)
         Tests/Unit/test_NavierStokesLegacyBCs.cpp
         Tests/Unit/test_NavierStokesOutletFactory.cpp
         Tests/Unit/test_IncompressibleTwoFluidInterface.cpp
-        Tests/Unit/test_TwoFluidStageRecords.cpp
         Tests/Unit/test_LevelSetMaintenanceWorkLedger.cpp
         Tests/Unit/test_FunctionalRecords.cpp
         Tests/Unit/test_FreeSurfaceSnapshotFunctionals.cpp

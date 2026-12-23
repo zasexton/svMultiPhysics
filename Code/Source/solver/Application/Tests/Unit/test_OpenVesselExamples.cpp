@@ -59,7 +59,7 @@
 #include <variant>
 #include <vector>
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "../Support/TwoFluidConstantStateDeck.h"
 
 
@@ -3113,8 +3113,8 @@ TEST(OpenVesselExamples,
             .size(),
         1u);
     ASSERT_TRUE(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(*components.fe_system)
-            .twoFluidAcceptedStageDiagnosticDeclarations()
+        svmp::FE::level_set::twoSidedStageHistory(*components.fe_system)
+            .declarations()
             .empty());
     svmp::FE::backends::BlockLayout incomplete_owner_layout{};
     incomplete_owner_layout.blocks.push_back({"sentinel", 0, 1});
@@ -3178,8 +3178,8 @@ TEST(OpenVesselExamples,
             .interface_marker,
         71);
     ASSERT_EQ(
-        svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(*components.fe_system)
-            .twoFluidAcceptedStageDiagnosticDeclarations()
+        svmp::FE::level_set::twoSidedStageHistory(*components.fe_system)
+            .declarations()
             .size(),
         1u);
 
@@ -3417,8 +3417,8 @@ TEST(OpenVesselExamples,
           .size(),
       1u);
   EXPECT_EQ(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(*components.fe_system)
-          .twoFluidAcceptedStageDiagnosticDeclarations()
+      svmp::FE::level_set::twoSidedStageHistory(*components.fe_system)
+          .declarations()
           .size(),
       1u);
 
@@ -3779,8 +3779,8 @@ void expectMaterialInterfaceDependencyPreflightRejectedWithoutMutation(
           ->materialInterfaceTransportVelocityDeclarations()
           .empty());
   EXPECT_TRUE(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(*components.fe_system)
-          .twoFluidAcceptedStageDiagnosticDeclarations()
+      svmp::FE::level_set::twoSidedStageHistory(*components.fe_system)
+          .declarations()
           .empty());
   EXPECT_FALSE(components.fe_system->hasOperator("equations"));
   EXPECT_TRUE(components.physics_modules.empty());
@@ -4028,8 +4028,8 @@ TEST(OpenVesselExamples,
           ->materialInterfaceTransportVelocityDeclarations()
           .empty());
   EXPECT_TRUE(
-      svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(*components.fe_system)
-          .twoFluidAcceptedStageDiagnosticDeclarations()
+      svmp::FE::level_set::twoSidedStageHistory(*components.fe_system)
+          .declarations()
           .empty());
   EXPECT_FALSE(components.fe_system->hasOperator("equations"));
   EXPECT_TRUE(components.physics_modules.empty());
