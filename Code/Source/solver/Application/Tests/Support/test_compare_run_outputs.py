@@ -5,14 +5,14 @@ in a timing block other than a duration or its share, a VTK array value, the eff
 a case on one side only) fails on a change beyond the tolerance and is named in the report.  The tolerance mode:
 numbers inside the tolerance (relative, and absolute near zero) agree and are listed by file apart from the
 failures, beyond it they fail; texts, keys, integers and other tokens stay exact; identifiers agree only when
-renamed consistently; VTK floating-point values agree within the tolerance and integer arrays stay exact.  --exact
-compares bytes: a one-ulp change and a VTK value's bits fail there.  A moved source line in a failure text passes
-while its file, function or message still fail; the host's core counts in the threading line pass while every
-other value of that line, and the same counts on any other line, still fail; a stream an MPI_Abort cut short
-passes only where both launchers report the same abort, the stream is not the aborting rank's and another rank's
-streams agree in both runs: in the tolerance mode those streams, the cut stream's lines and its cut last line (up
-to the piece the cut stopped in) agree within the tolerance, and --exact asks for equal bytes.  Also tests
-free_surface_rank_consistency.vtk_arrays, the VTK reader it uses."""
+renamed consistently, to identifiers; VTK floating-point values agree within the tolerance and integer arrays stay
+exact.  --exact compares bytes: a one-ulp change and a VTK value's bits fail there.  A moved source line in a
+failure text passes while its file, function or message still fail; the host's core counts in the threading line
+pass while every other value of that line, and the same counts on any other line, still fail; a stream an
+MPI_Abort cut short passes only where both launchers report the same abort, the stream is not the aborting rank's
+and another rank's streams agree in both runs: in the tolerance mode those streams, the cut stream's lines and its
+cut last line (up to the piece the cut stopped in) agree within the tolerance, and --exact asks for equal bytes.
+Also tests free_surface_rank_consistency.vtk_arrays, the VTK reader it uses."""
 from __future__ import annotations
 
 import contextlib
@@ -302,6 +302,12 @@ class CompareRunOutputsTest(unittest.TestCase):
         rc, out = self.identifiers("count=1234567890\n", "count=1234567891\n")
         self.assertEqual(rc, 1, out)
         self.assertIn("(integers differ: base 1234567890 new 1234567891)", out)
+        # An identifier is renamed only to an identifier: one printed as a shorter integer, or a count printed as
+        # an identifier, is a difference of two integers.
+        for base, new in ((a, "1234567890"), ("1234567890", c)):
+            rc, out = self.identifiers(f"revision={base}\n", f"revision={new}\n")
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"(integers differ: base {base} new {new})", out)
         for name, base, new, base_more, new_more, message in (
                 ("one base identifier as two new ones", records.format(a, a, c, a), records.format(b, d, c, b), "", "",
                  f"identifier {a} is {b} at rank.1/stdout line 1 (other) and {d} at rank.1/stdout line 2 (other)"),

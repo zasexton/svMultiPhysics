@@ -60,7 +60,8 @@ Tolerance mode (the default).  Two numbers a and b agree when |a - b| <= max(rto
     canonical words in decimal (``snapshot_revision=6810151593096978994``), and a hashed value that moves by
     round-off changes them wholesale.  Two runs agree on identifiers when the new run renames the base run's
     consistently throughout a case: each base identifier is one new identifier wherever it is printed (kept or
-    renamed alike), and no two base identifiers become one.
+    renamed alike), and no two base identifiers become one.  An identifier printed as an integer of ten digits or
+    fewer in the other run is a difference of two integers.
   - A stream an abort cut short (above): its lines agree within the tolerance, and its last line agrees up to the
     piece the cut stopped in (a number, a word): every piece before that one agrees within the tolerance with the
     other run's, and from it on the cut line is the beginning of the other run's line.
@@ -207,9 +208,10 @@ class Tolerance:
 
     def tokens(self, s: str, t: str):
         """How two different number tokens agree: as values(); ("identifier", 0) for two identifiers (their
-        renaming is checked over the whole case); None for two different integers."""
+        renaming is checked over the whole case); None for two different integers (an identifier and a shorter
+        integer among them)."""
         if INTEGER.fullmatch(s) and INTEGER.fullmatch(t):
-            if identifier(s) or identifier(t):
+            if identifier(s) and identifier(t):
                 return "identifier", 0.0
             return ("relative", 0.0) if int(s) == int(t) else None
         return self.values(float(s), float(t))
