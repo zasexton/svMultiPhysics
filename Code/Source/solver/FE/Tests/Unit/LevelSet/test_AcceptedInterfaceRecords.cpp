@@ -3483,6 +3483,11 @@ TEST(TwoSidedStages, TheEvaluationRefusesWithItsTexts)
     too_many.evaluation = std::make_shared<const TwoSidedEvaluationData>(std::move(data));
     const std::array<TwoSidedStageDeclaration, 1> beyond{too_many};
     EXPECT_EQ(evaluate(beyond, state, 0.0625), "Test two-sided evaluation checks are run for 4 steps of 3.");
+    // A mesh whose revisions moved after the snapshot: the snapshot is stale,
+    // refused by this rank's own currency assertion.
+    s.mesh->enableRevisionTracking(99u, 98u, 97u, 96u);
+    const auto stale = evaluate(declarations, state, 0.0625);
+    EXPECT_EQ(stale.rfind("level-set geometry snapshot does not match the current mesh revision: ", 0), 0u) << stale;
 }
 
 /// An issued backward-Euler-like level of attempt 0 of step 1 at the live
