@@ -85,6 +85,56 @@ using timestepping::EnergyLevelKind;
     return total;
 }
 
+[[nodiscard]] Real quadraticSquares(const std::vector<timestepping::EnergySquareTerm>& terms,
+                                    const EnergyStateSequence& sequence,
+                                    int newest_level,
+                                    const SymmetricQuadraticForm& quadratic)
+{
+    Real total = 0.0;
+    for (const auto& term : terms) {
+        const auto v = combine(term.combination, sequence, newest_level);
+        total += term.weight * quadratic(v);
+    }
+    return total;
+}
+
+void requireEvaluableLaw(const timestepping::DiscreteEnergyLaw& law)
+{
+    FE_THROW_IF(law.pairing.empty() || law.energy.empty(), InvalidArgumentException,
+                "evaluateEnergyIdentity: the law '" + law.name + "' has no pairing or no energy");
+}
+
+/// The report of step @p step from its terms, for either statement of the mass: the left side (E_{n+1} - E_n
+/// first), the scale and the two defects.
+[[nodiscard]] EnergyIdentityStep identityStep(int step, Real energy_after, Real energy_before, Real remainder,
+                                              Real pairing, std::optional<Real> supplied_work,
+                                              Real supplied_magnitude)
+{
+    EnergyIdentityStep out;
+    out.step = step;
+    out.energy_after = energy_after;
+    out.energy_before = energy_before;
+    out.algorithmic_remainder = remainder;
+    // Sum the small difference before the remainder: E_{n+1} - E_n is formed first.
+    out.left_side = (out.energy_after - out.energy_before) + out.algorithmic_remainder;
+    out.rate_pairing = pairing;
+
+    Real scale = std::abs(out.energy_after) + std::abs(out.energy_before) + std::abs(out.algorithmic_remainder);
+    if (supplied_work) {
+        out.right_side = *supplied_work;
+        scale += std::abs(*supplied_work) + std::max(supplied_magnitude, Real(0));
+    } else {
+        scale += std::abs(pairing);
+    }
+    out.scale = scale;
+    const Real denominator = scale > 0.0 ? scale : Real(1);
+    out.identity_defect = std::abs(out.rate_pairing - out.left_side) / denominator;
+    if (out.right_side) {
+        out.balance_defect = std::abs(*out.right_side - out.left_side) / denominator;
+    }
+    return out;
+}
+
 } // namespace
 
 SymmetricOperatorApply denseSymmetricOperator(std::vector<Real> matrix, std::size_t n)
@@ -162,40 +212,70 @@ EnergyIdentityStep evaluateEnergyIdentity(const timestepping::DiscreteEnergyLaw&
                                           Real supplied_magnitude)
 {
     FE_THROW_IF(!mass, InvalidArgumentException, "evaluateEnergyIdentity: no mass operator");
-    FE_THROW_IF(law.pairing.empty() || law.energy.empty(), InvalidArgumentException,
-                "evaluateEnergyIdentity: the law '" + law.name + "' has no pairing or no energy");
+    requireEvaluableLaw(law);
     const int newest = step + 1;
     std::vector<Real> work;
 
-    EnergyIdentityStep out;
-    out.step = step;
-    out.energy_after = squares(law.energy, sequence, newest, mass, work);
-    out.energy_before = squares(law.energy, sequence, newest - 1, mass, work);
-    out.algorithmic_remainder = squares(law.remainder, sequence, newest, mass, work);
-    // Sum the small difference before the remainder: E_{n+1} - E_n is formed first.
-    out.left_side = (out.energy_after - out.energy_before) + out.algorithmic_remainder;
-
+    const Real energy_after = squares(law.energy, sequence, newest, mass, work);
+    const Real energy_before = squares(law.energy, sequence, newest - 1, mass, work);
+    const Real remainder = squares(law.remainder, sequence, newest, mass, work);
     Real pairing = 0.0;
     for (const auto& term : law.pairing) {
         const auto left = combine(term.rate, sequence, newest);
         const auto right = combine(term.state, sequence, newest);
         pairing += term.weight * massPairing(mass, left, right, work);
     }
-    out.rate_pairing = pairing;
+    return identityStep(step, energy_after, energy_before, remainder, pairing, supplied_work, supplied_magnitude);
+}
 
-    Real scale = std::abs(out.energy_after) + std::abs(out.energy_before) + std::abs(out.algorithmic_remainder);
-    if (supplied_work) {
-        out.right_side = *supplied_work;
-        scale += std::abs(*supplied_work) + std::max(supplied_magnitude, Real(0));
-    } else {
-        scale += std::abs(pairing);
+PolarizedPairing quadraticFormPairing(const SymmetricQuadraticForm& q,
+                                      const timestepping::EnergyPairingTerm& term,
+                                      const EnergyStateSequence& sequence,
+                                      int step)
+{
+    FE_THROW_IF(!q, InvalidArgumentException, "quadraticFormPairing: no quadratic form");
+    EnergyLevelCombination scaled = term.rate;
+    for (auto& level_term : scaled) {
+        level_term.coefficient = term.weight * level_term.coefficient;
     }
-    out.scale = scale;
-    const Real denominator = scale > 0.0 ? scale : Real(1);
-    out.identity_defect = std::abs(out.rate_pairing - out.left_side) / denominator;
-    if (out.right_side) {
-        out.balance_defect = std::abs(*out.right_side - out.left_side) / denominator;
+    const int newest = step + 1;
+    const auto a = combine(scaled, sequence, newest);
+    const auto r = combine(term.state, sequence, newest);
+    FE_THROW_IF(a.size() != r.size(), InvalidArgumentException,
+                "quadraticFormPairing: the rate and state combinations have different sizes");
+    std::vector<Real> sum(a.size());
+    std::vector<Real> difference(a.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        sum[i] = a[i] + r[i];
+        difference[i] = a[i] - r[i];
     }
+    return PolarizedPairing{.sum_square = 0.25 * q(sum), .difference_square = 0.25 * q(difference)};
+}
+
+EnergyIdentityStep evaluateEnergyIdentity(const timestepping::DiscreteEnergyLaw& law,
+                                          const EnergyStateSequence& sequence,
+                                          int step,
+                                          const SymmetricQuadraticForm& quadratic,
+                                          std::optional<Real> supplied_work,
+                                          Real supplied_magnitude)
+{
+    FE_THROW_IF(!quadratic, InvalidArgumentException, "evaluateEnergyIdentity: no quadratic form");
+    requireEvaluableLaw(law);
+    const int newest = step + 1;
+    const Real energy_after = quadraticSquares(law.energy, sequence, newest, quadratic);
+    const Real energy_before = quadraticSquares(law.energy, sequence, newest - 1, quadratic);
+    const Real remainder = quadraticSquares(law.remainder, sequence, newest, quadratic);
+    Real sum_square = 0.0;
+    Real difference_square = 0.0;
+    for (const auto& term : law.pairing) {
+        const auto halves = quadraticFormPairing(quadratic, term, sequence, step);
+        sum_square += halves.sum_square;
+        difference_square += halves.difference_square;
+    }
+    auto out = identityStep(step, energy_after, energy_before, remainder, sum_square - difference_square,
+                            supplied_work, supplied_magnitude);
+    out.pairing_sum_square = sum_square;
+    out.pairing_difference_square = difference_square;
     return out;
 }
 

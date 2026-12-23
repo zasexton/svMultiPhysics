@@ -32,6 +32,13 @@
  *   |right_side - left_side| / scale, scale = |E_{n+1}| + |E_n| + |D_n| +
  *   |right_side| (+ the absolute supplied magnitude, when given).
  *
+ * The mass is stated as an operator (SymmetricOperatorApply) or, for a mass a
+ * caller can evaluate but not apply, by its quadratic form
+ * (SymmetricQuadraticForm, for example twice a declared quadratic 0-form): then
+ * each pairing is the polarization of the weight-scaled rate combination with
+ * the state (quadraticFormPairing), two nonnegative halves whose difference is
+ * the pairing, so its round-off stays at the scale of the energies.
+ *
  * The evaluator reads no scheme parameter: only the law's weights and levels.
  * A formulation with several fields whose energy is that of a combined
  * variable (e.g. U = u + z) records the combined sequence for the law and
@@ -63,6 +70,11 @@ struct EnergyStateSequence {
 /// overwritten).
 using SymmetricOperatorApply = std::function<void(std::span<const Real> x, std::span<Real> y)>;
 
+/// x -> (M x, x) for a symmetric positive semidefinite M that a caller can evaluate but not apply (for example
+/// twice a declared quadratic 0-form, evaluated on a state).  Requires q quadratic in x: q(x) = (M x, x) with M
+/// independent of x.
+using SymmetricQuadraticForm = std::function<Real(std::span<const Real> x)>;
+
 /// M as a dense row-major n x n matrix (copied).
 [[nodiscard]] SymmetricOperatorApply denseSymmetricOperator(std::vector<Real> matrix, std::size_t n);
 
@@ -77,6 +89,10 @@ struct EnergyIdentityStep {
     Real algorithmic_remainder{0.0};    ///< D_n
     Real left_side{0.0};                ///< E_{n+1} - E_n + D_n
     Real rate_pairing{0.0};             ///< P_n from the recorded levels
+    /// With the mass stated by its quadratic form: the summed nonnegative halves of P_n (quadraticFormPairing), so
+    /// rate_pairing = pairing_sum_square - pairing_difference_square; zero with the mass stated as an operator.
+    Real pairing_sum_square{0.0};
+    Real pairing_difference_square{0.0};
     std::optional<Real> right_side{};   ///< supplied work minus dissipation
     Real scale{0.0};
     Real identity_defect{0.0};          ///< |P_n - left_side| / scale
@@ -143,6 +159,35 @@ using LawSampleFunction = std::function<Real(const timestepping::EnergyPairingTe
                                                         const EnergyStateSequence& sequence,
                                                         int step,
                                                         const SymmetricOperatorApply& mass,
+                                                        std::optional<Real> supplied_work = std::nullopt,
+                                                        Real supplied_magnitude = 0.0);
+
+/// The two nonnegative halves of a weight-scaled pairing w (M L, R) of one pairing term: with a = w L, formed by
+/// combining the levels with the coefficients w * c_j, sum_square = q(a + R) / 4 and difference_square =
+/// q(a - R) / 4, so that w (M L, R) = sum_square - difference_square.  The combinations are formed entry by entry.
+struct PolarizedPairing {
+    Real sum_square{0.0};
+    Real difference_square{0.0};
+};
+
+/// The polarized pairing of @p term at step @p step of @p sequence (levels n+1, n, n-1 are lags 0, 1, 2) with the
+/// quadratic form @p q.  Refuses an empty @p q and levels the sequence does not hold.
+[[nodiscard]] PolarizedPairing quadraticFormPairing(const SymmetricQuadraticForm& q,
+                                                    const timestepping::EnergyPairingTerm& term,
+                                                    const EnergyStateSequence& sequence,
+                                                    int step);
+
+/**
+ * @brief evaluateEnergyIdentity with the mass stated by its quadratic form @p quadratic
+ *
+ * Each square term is weight * q(combination), each pairing term quadraticFormPairing; rate_pairing is the summed
+ * sum_square halves minus the summed difference_square halves, both kept on the report.  The same left side, scale
+ * and defects as the operator form.
+ */
+[[nodiscard]] EnergyIdentityStep evaluateEnergyIdentity(const timestepping::DiscreteEnergyLaw& law,
+                                                        const EnergyStateSequence& sequence,
+                                                        int step,
+                                                        const SymmetricQuadraticForm& quadratic,
                                                         std::optional<Real> supplied_work = std::nullopt,
                                                         Real supplied_magnitude = 0.0);
 

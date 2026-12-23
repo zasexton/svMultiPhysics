@@ -523,6 +523,143 @@ TEST(DiscreteEnergyIdentity, CarriedRateGeneralizedAlphaHoldsOnTheTimeLoopSequen
 }
 
 // ---------------------------------------------------------------------------
+// The mass stated by its quadratic form (analysis::SymmetricQuadraticForm,
+// analysis::quadraticFormPairing)
+// ---------------------------------------------------------------------------
+
+// The quadratic-form statement of the mass is the operator statement: on the
+// TimeLoop sequences of backward Euler, BDF2 with its start and generalized
+// alpha, with q(x) = (M x, x) of the model's mass, every term of each step
+// agrees with the operator form within 1e-14 of the step's scale; the two
+// halves are nonnegative and their difference is the pairing, and the operator
+// form reports no halves.
+TEST(DiscreteEnergyIdentity, TheQuadraticFormStatementOfTheMassIsTheOperatorStatement)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    const auto model = buildModel();
+    const auto n = model->n;
+    const auto mass = analysis::denseSymmetricOperator(model->mass, n);
+    const analysis::SymmetricQuadraticForm quadratic = [&](std::span<const Real> x) {
+        long double sum = 0.0L;
+        for (std::size_t i = 0; i < n; ++i) {
+            long double row = 0.0L;
+            for (std::size_t j = 0; j < n; ++j) {
+                row += static_cast<long double>(model->mass[i * n + j]) * static_cast<long double>(x[j]);
+            }
+            sum += row * static_cast<long double>(x[i]);
+        }
+        return static_cast<Real>(sum);
+    };
+    const double dt = 0.05;
+    for (const auto scheme : {SchemeKind::BackwardEuler, SchemeKind::BDF2, SchemeKind::GeneralizedAlpha}) {
+        const auto run = runModel(*model, scheme, dt, 4);
+        for (int step = 0; step < 4; ++step) {
+            SCOPED_TRACE(::testing::Message() << static_cast<int>(scheme) << " step " << step);
+            const auto law = energyLawForStep(run.options, step, dt, dt);
+            const auto by_operator = analysis::evaluateEnergyIdentity(law, run.sequence, step, mass);
+            const auto by_form = analysis::evaluateEnergyIdentity(law, run.sequence, step, quadratic);
+            const Real tolerance = 1e-14 * by_operator.scale;
+            EXPECT_NEAR(by_form.energy_after, by_operator.energy_after, tolerance);
+            EXPECT_NEAR(by_form.energy_before, by_operator.energy_before, tolerance);
+            EXPECT_NEAR(by_form.algorithmic_remainder, by_operator.algorithmic_remainder, tolerance);
+            EXPECT_NEAR(by_form.left_side, by_operator.left_side, tolerance);
+            EXPECT_NEAR(by_form.rate_pairing, by_operator.rate_pairing, tolerance);
+            EXPECT_NEAR(by_form.scale, by_operator.scale, tolerance);
+            EXPECT_LE(by_form.identity_defect, 1e-12);
+            EXPECT_GE(by_form.pairing_sum_square, 0.0);
+            EXPECT_GE(by_form.pairing_difference_square, 0.0);
+            EXPECT_EQ(by_form.rate_pairing, by_form.pairing_sum_square - by_form.pairing_difference_square);
+            EXPECT_EQ(by_operator.pairing_sum_square, 0.0);
+            EXPECT_EQ(by_operator.pairing_difference_square, 0.0);
+            Real sum_square = 0.0;
+            Real difference_square = 0.0;
+            for (const auto& term : law.pairing) {
+                const auto halves = analysis::quadraticFormPairing(quadratic, term, run.sequence, step);
+                sum_square += halves.sum_square;
+                difference_square += halves.difference_square;
+            }
+            EXPECT_EQ(by_form.pairing_sum_square, sum_square);
+            EXPECT_EQ(by_form.pairing_difference_square, difference_square);
+        }
+    }
+    EXPECT_THROW((void)analysis::evaluateEnergyIdentity(energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), 0,
+                                                                         dt, dt),
+                                                        analysis::EnergyStateSequence{{{1.0}, {2.0}}, {}}, 0,
+                                                        analysis::SymmetricQuadraticForm{}),
+                 InvalidArgumentException);
+}
+
+// The polarized pairing of backward Euler's law keeps its round-off at the
+// scale of the energies, because the weight is folded into the rate
+// combination: on a lumped mass of 2,000 entries in [0.5, 2] at k = 1.25e-3,
+// from rest (U^n = 0), after a small change and after a large one, the halves'
+// difference is the pairing w (M L, R) formed in long double within
+// 8 eps (K(w L) + K(R)), K = q / 2.
+TEST(DiscreteEnergyIdentity, ThePolarizedPairingKeepsItsRoundOffAtTheEnergyScale)
+{
+    constexpr std::size_t n = 2000;
+    const double k = 1.25e-3;
+    const auto law = energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), 0, k, k);
+    ASSERT_EQ(law.pairing.size(), 1u);
+    const auto& term = law.pairing.front();
+    std::vector<Real> lumped(n);
+    std::uint64_t word = 0x9e3779b97f4a7c15ull;
+    const auto uniform = [&word] {
+        word ^= word << 13u;
+        word ^= word >> 7u;
+        word ^= word << 17u;
+        return static_cast<Real>(word >> 11u) * 0x1.0p-53;
+    };
+    for (auto& m : lumped) {
+        m = 0.5 + 1.5 * uniform();
+    }
+    const analysis::SymmetricQuadraticForm q = [&](std::span<const Real> x) {
+        long double sum = 0.0L;
+        for (std::size_t i = 0; i < n; ++i) {
+            sum += static_cast<long double>(lumped[i]) * static_cast<long double>(x[i]) * static_cast<long double>(x[i]);
+        }
+        return static_cast<Real>(sum);
+    };
+    struct Case {
+        const char* name;
+        Real start;
+        Real change;
+    };
+    for (const auto& c : {Case{"from rest", 0.0, 1.0}, Case{"small change", 1.0, 1e-3}, Case{"large change", 1.0, 1.0}}) {
+        SCOPED_TRACE(c.name);
+        analysis::EnergyStateSequence sequence;
+        std::vector<Real> before(n);
+        std::vector<Real> after(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            before[i] = c.start * (uniform() - 0.5);
+            after[i] = before[i] + c.change * (uniform() - 0.5);
+        }
+        sequence.states = {before, after};
+        const auto halves = analysis::quadraticFormPairing(q, term, sequence, 0);
+        EXPECT_GE(halves.sum_square, 0.0);
+        EXPECT_GE(halves.difference_square, 0.0);
+        // The pairing of the law's own coefficients, formed in long double.
+        const auto rate = analysis::combineLevels(term.rate, sequence, 0);
+        auto scaled_rate = rate;
+        long double exact = 0.0L;
+        for (std::size_t i = 0; i < n; ++i) {
+            long double l = 0.0L;
+            for (const auto& level : term.rate) {
+                const auto& v = level.level.lag == 0 ? after : before;
+                l += static_cast<long double>(level.coefficient) * static_cast<long double>(v[i]);
+            }
+            exact += static_cast<long double>(term.weight) * static_cast<long double>(lumped[i]) * l *
+                     static_cast<long double>(after[i]);
+            scaled_rate[i] = term.weight * rate[i];
+        }
+        const Real bound = 8.0 * std::numeric_limits<Real>::epsilon() * 0.5 * (q(scaled_rate) + q(after));
+        EXPECT_LE(std::abs(static_cast<long double>(halves.sum_square - halves.difference_square) - exact), bound);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The one loop over a law's samples (analysis::lawSampleSum) and the
 // endpoint-difference form (energyLawIsEndpointDifference)
 // ---------------------------------------------------------------------------
