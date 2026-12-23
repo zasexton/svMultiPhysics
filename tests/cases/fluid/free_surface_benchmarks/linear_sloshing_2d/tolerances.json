@@ -1,7 +1,7 @@
 {
   "benchmark": "linear_sloshing_2d",
   "milestone": "M1",
-  "fixed_on": "2026-09-29; revised 2026-09-30 for decisions D9 to D12 before the first run of the revised protocol; revised 2026-10-10 for decision D35 (frequency and damping from the modal-amplitude fit); revised 2026-10-11 for decision D36 (convergence error floor of the frequency criterion)",
+  "fixed_on": "2026-09-29; revised 2026-09-30 for decisions D9 to D12 before the first run of the revised protocol; revised 2026-10-10 for decision D35 (frequency and damping from the modal-amplitude fit); revised 2026-10-11 for decision D36 (convergence error floor of the frequency criterion); revised 2026-12-22 for owner decision OD-V1-4 (a) (time error from the observed temporal order; no limit changed)",
   "levels": {
     "cells_per_length": [16, 32, 64]
   },
@@ -19,7 +19,7 @@
       "level": 32,
       "steps_per_period": [64, 128, 256]
     },
-    "time_error_removal": "Decision D10. The spatial study runs every level at 128 steps per inviscid period. The time error at that step is estimated from the time-step study as e_time = (4/3) (e(128) - e(256)) (second-order scheme; the observed temporal order is reported) and subtracted from every spatial frequency error. The damping and volume criteria use the spatial runs directly: the generalized-alpha damping at 128 steps per period is 1e-6 omega, about 0.02% of the physical rate.",
+    "time_error_removal": "Decision D10. The spatial study runs every level at 128 steps per inviscid period. The time error at that step is estimated from the time-step study as e_time = (e(128) - e(256)) / (1 - 2^-p), p the observed temporal order of the three runs (4/3 for second order; revised 2026-12-22 by owner decision OD-V1-4 (a) so that the study holds for any integrator; where the runs define no positive order the time error is unavailable and the spatial errors stay uncorrected), and subtracted from every spatial frequency error. The damping and volume criteria use the spatial runs directly: the generalized-alpha damping at 128 steps per period is 1e-6 omega, about 0.02% of the physical rate.",
     "note": "Runs with another level-set velocity or mean depth are reported as comparisons and never gated. Definitions and the reference solution are in README.md."
   },
   "criteria": [

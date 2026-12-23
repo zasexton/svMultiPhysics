@@ -386,10 +386,15 @@ def remove_time_error(group: list[dict], protocol: dict) -> dict:
     """Estimate the time error of the spatial-study step and remove it.
 
     The time-step study runs one level at dt, dt/2 and dt/4 around the spatial
-    step dt_s (steps per period 64, 128, 256 with dt_s at 128).  With the
-    scheme's second order, e(dt_s) - e(dt_s/2) = (3/4) e_time(dt_s), so
-    e_time(dt_s) = (4/3) (e(dt_s) - e(dt_s/2)).  The observed temporal order
-    from the three runs is reported as a check of that assumption.
+    step dt_s (steps per period 64, 128, 256 with dt_s at 128).  Its three runs
+    give the observed temporal order p = log2(d1/d2) of the successive changes
+    d1 = e(dt) - e(dt/2) and d2 = e(dt/2) - e(dt/4).  With that order,
+    e(dt_s) - e(dt_s/2) = (1 - 2^-p) e_time(dt_s), so
+    e_time(dt_s) = (e(dt_s) - e(dt_s/2)) / (1 - 2^-p), whatever the integrator
+    (p = 2 gives the earlier second-order factor 4/3).  Where the order is
+    undefined (a zero change, or changes of opposite sign) the time error is
+    unavailable: the spatial errors are left uncorrected and the frequency
+    criterion reports them as unavailable.
     """
     spatial_spp = protocol["spatial_study"]["steps_per_period"]
     level = protocol["time_study"]["level"]
@@ -401,18 +406,25 @@ def remove_time_error(group: list[dict], protocol: dict) -> dict:
         return summary
     errors = [by_spp[spp]["frequency_signed_error"] for spp in spps]
     finer = spps[spps.index(spatial_spp) + 1]
-    time_error = (4.0 / 3.0) * (by_spp[spatial_spp]["frequency_signed_error"]
-                                - by_spp[finer]["frequency_signed_error"])
     d1, d2 = errors[0] - errors[1], errors[1] - errors[2]
+    order = (math.log2(d1 / d2) if d1 != 0.0 and d2 != 0.0 and d1 / d2 > 0.0
+             else float("nan"))
+    time_error = None
+    if math.isfinite(order) and order > 0.0:
+        time_error = ((by_spp[spatial_spp]["frequency_signed_error"]
+                       - by_spp[finer]["frequency_signed_error"]) / (1.0 - 2.0 ** -order))
     summary.update({
         "steps_per_period": spps,
         "signed_errors": errors,
-        "observed_temporal_order": (math.log2(d1 / d2) if d1 != 0.0 and d2 != 0.0
-                                    and d1 / d2 > 0.0 else float("nan")),
+        "observed_temporal_order": order,
         "time_error_at_spatial_step": time_error,
         "damping_rate_over_reference": [by_spp[spp]["damping_rate_over_reference"]
                                         for spp in spps],
     })
+    if time_error is None:
+        summary["time_error_unavailable"] = (
+            "the time-step study's changes do not define a positive temporal order")
+        return summary
     for r in group:
         if r["steps_per_period"] == spatial_spp:
             r["frequency_spatial_signed_error"] = r["frequency_signed_error"] - time_error
@@ -557,7 +569,11 @@ def main(argv=None) -> int:
                   + (f"{log['wall_seconds_per_step']:>7.2f}" if "wall_seconds_per_step" in log
                      else f"{'-':>7}")
                   + ("  [TRUNCATED SMOKE RUN]" if r["truncated"] else ""))
-        if time_summary["available"]:
+        if time_summary["available"] and time_summary["time_error_at_spatial_step"] is None:
+            print(f"time-step study at L/h={protocol['time_study']['level']}: observed temporal "
+                  f"order {time_summary['observed_temporal_order']:.2f}; time error unavailable "
+                  "(the spatial errors are not corrected)")
+        elif time_summary["available"]:
             print(f"time-step study at L/h={protocol['time_study']['level']}: observed temporal "
                   f"order {time_summary['observed_temporal_order']:.2f}; time error at "
                   f"{protocol['spatial_study']['steps_per_period']} steps/T "

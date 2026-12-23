@@ -228,6 +228,38 @@ def test_converging_study_passes_with_the_time_error_removed(study, tmp_path, ca
     assert "observed order 2.00" in text and "[PASS] damping" in text
 
 
+def test_time_error_uses_the_observed_order_of_a_first_order_integrator(tmp_path):
+    # A first-order time error C/spp: the study's own order (1) removes it
+    # exactly, where the second-order factor 4/3 would leave a third of it.
+    coefficient = 0.5
+    group = [{"level": 32, "steps_per_period": spp, "frequency_signed_error": 1e-3 + coefficient / spp,
+              "damping_rate_over_reference": 1.0} for spp in (64, 128, 256)]
+    group += [{"level": level, "steps_per_period": 128, "frequency_signed_error": err + coefficient / 128,
+               "damping_rate_over_reference": 1.0} for level, err in ((16, 4e-3), (64, 2.5e-4))]
+    protocol = json.loads((ver.HERE / "tolerances.json").read_text())["protocol"]
+    summary = ver.remove_time_error(group, protocol)
+    assert summary["observed_temporal_order"] == pytest.approx(1.0, abs=1e-9)
+    assert summary["time_error_at_spatial_step"] == pytest.approx(coefficient / 128, rel=1e-9)
+    spatial = {r["level"]: r for r in group if r["steps_per_period"] == 128}
+    assert spatial[16]["frequency_spatial_signed_error"] == pytest.approx(4e-3, rel=1e-9)
+    assert spatial[32]["frequency_spatial_signed_error"] == pytest.approx(1e-3, rel=1e-9)
+    assert spatial[64]["frequency_spatial_signed_error"] == pytest.approx(2.5e-4, rel=1e-6)
+
+
+@pytest.mark.parametrize("errors", [(1e-3, 2e-3, 1.5e-3), (1e-3, 1e-3, 5e-4)])
+def test_time_error_is_unavailable_without_a_positive_order(errors):
+    # Changes of opposite sign, or a zero change, define no order: the time
+    # error is reported unavailable and no spatial error is corrected.
+    group = [{"level": 32, "steps_per_period": spp, "frequency_signed_error": err,
+              "damping_rate_over_reference": 1.0} for spp, err in zip((64, 128, 256), errors)]
+    protocol = json.loads((ver.HERE / "tolerances.json").read_text())["protocol"]
+    summary = ver.remove_time_error(group, protocol)
+    assert math.isnan(summary["observed_temporal_order"])
+    assert summary["time_error_at_spatial_step"] is None
+    assert "time_error_unavailable" in summary
+    assert all("frequency_spatial_signed_error" not in r for r in group)
+
+
 def test_cancelling_space_and_time_errors_no_longer_pass(study, capsys):
     # Raw errors that decrease only because the time error cancels the
     # spatial error: once the time error is removed the study must fail.

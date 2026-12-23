@@ -183,8 +183,12 @@ first protocol refined the time step with the mesh and opposite-sign time and
 space errors cancelled.  All levels of the spatial study use the same step,
 128 steps per inviscid period.  The time-step study runs `L/h = 32` at 64, 128
 and 256 steps per period.  Its time error at 128 steps per period,
-`e_time = (4/3)(e(128) - e(256))` (second order; the observed temporal order
-is reported), is subtracted from every spatial frequency error.  For the
+`e_time = (e(128) - e(256)) / (1 - 2^-p)` with `p` the observed temporal
+order of the three runs (`4/3` for second order; owner decision OD-V1-4 (a),
+2026-12-22, so that the study holds for any integrator), is subtracted from
+every spatial frequency error.  Where the three runs define no positive order,
+the time error is reported as unavailable and the spatial errors stay
+uncorrected.  For the
 oscillator `y' = i omega y`, the first-order generalized-alpha method with
 `rho_inf = 0.5` has a relative phase error of `-1.1e-3`, `-2.7e-4` and
 `-6.7e-5` at 64, 128 and 256 steps per period and a numerical damping rate of
