@@ -252,6 +252,37 @@ TEST(FunctionalFormEvaluator, SumsTheSignedTermsOfAFormExactly)
     EXPECT_NEAR(values[5].absolute_mass, Real{4.0}, Real{1.0e-12});
 }
 
+TEST(FunctionalFormEvaluator, AFormOfOneIntegralIsOneTermUnderAnyNumberOfUnaryMinuses)
+{
+    const auto a = one().dx();
+    const auto b = coordinateX().ds(fixture::kWallMarker);
+    const auto c = one().dI(fixture::kInterfaceMarker);
+    struct Case {
+        const char* name;
+        FormExpr form;
+        bool single;
+        bool sum;
+    };
+    const std::vector<Case> cases{
+        {"one integral", a, true, true},
+        {"a negated integral", -a, true, true},
+        {"a twice negated integral", -(-b), true, true},
+        {"an interface integral", c, true, true},
+        {"a sum", a + b, false, true},
+        {"a difference", a - c, false, true},
+        {"a negated sum", -(a + b), false, true},
+        {"the same integral twice", c - c, false, true},
+        {"a scaled integral", Real{2.0} * a, false, false},
+        {"an integrand", one(), false, false},
+        {"no form", FormExpr{}, false, false},
+    };
+    for (const auto& item : cases) {
+        SCOPED_TRACE(item.name);
+        EXPECT_EQ(systems::isSingleIntegral(item.form), item.single);
+        EXPECT_EQ(systems::isSumOfIntegrals(item.form), item.sum);
+    }
+}
+
 TEST(FunctionalFormEvaluator, ThreadedCellEvaluationPreservesTheExactValueAndAbsoluteMass)
 {
     constexpr GlobalIndex cells = 256;

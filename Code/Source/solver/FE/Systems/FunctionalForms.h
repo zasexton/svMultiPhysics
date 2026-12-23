@@ -106,6 +106,11 @@ void declareFunctionalForm(FESystem& system, FunctionalFormDeclaration declarati
 /// Whether @p form is a sum (+, -, unary -) of integrals.
 [[nodiscard]] bool isSumOfIntegrals(const forms::FormExpr& form);
 
+/// Whether @p form is one integral, possibly under unary minus: a sum of
+/// integrals (isSumOfIntegrals) of exactly one term, whose integrand is one
+/// function.
+[[nodiscard]] bool isSingleIntegral(const forms::FormExpr& form);
+
 /**
  * @brief A functional of the state: a name, a kind and a measured 0-form
  *

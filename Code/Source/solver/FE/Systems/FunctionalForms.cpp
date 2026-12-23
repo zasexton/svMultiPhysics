@@ -12,6 +12,7 @@
 #include "Systems/FESystem.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -27,24 +28,37 @@ namespace {
     return text.find_first_not_of(" \t\r\n") == std::string_view::npos;
 }
 
-[[nodiscard]] bool isSumOfIntegralsNode(const forms::FormExprNode& node)
+/// The number of integrals of a sum (+, -, unary -) of integrals; none when
+/// the tree is not such a sum.
+[[nodiscard]] std::optional<std::size_t> integralCount(const forms::FormExprNode& node)
 {
     const auto children = node.childrenShared();
     switch (node.type()) {
     case forms::FormExprType::Add:
-    case forms::FormExprType::Subtract:
-        return children.size() == 2u && children[0] && children[1] &&
-               isSumOfIntegralsNode(*children[0]) && isSumOfIntegralsNode(*children[1]);
+    case forms::FormExprType::Subtract: {
+        if (children.size() != 2u || !children[0] || !children[1]) {
+            return std::nullopt;
+        }
+        const auto left = integralCount(*children[0]);
+        const auto right = left ? integralCount(*children[1]) : std::nullopt;
+        if (!right) {
+            return std::nullopt;
+        }
+        return *left + *right;
+    }
     case forms::FormExprType::Negate:
-        return children.size() == 1u && children[0] && isSumOfIntegralsNode(*children[0]);
+        if (children.size() != 1u || !children[0]) {
+            return std::nullopt;
+        }
+        return integralCount(*children[0]);
     case forms::FormExprType::CellIntegral:
     case forms::FormExprType::BoundaryIntegral:
     case forms::FormExprType::InteriorFaceIntegral:
     case forms::FormExprType::InterfaceIntegral:
     case forms::FormExprType::CutVolumeIntegral:
-        return true;
+        return std::size_t{1};
     default:
-        return false;
+        return std::nullopt;
     }
 }
 
@@ -108,7 +122,12 @@ const char* functionalKindName(FunctionalKind kind) noexcept
 
 bool isSumOfIntegrals(const forms::FormExpr& form)
 {
-    return form.isValid() && form.node() != nullptr && isSumOfIntegralsNode(*form.node());
+    return form.isValid() && form.node() != nullptr && integralCount(*form.node()).has_value();
+}
+
+bool isSingleIntegral(const forms::FormExpr& form)
+{
+    return form.isValid() && form.node() != nullptr && integralCount(*form.node()) == std::size_t{1};
 }
 
 namespace {
