@@ -21,6 +21,7 @@
 #include "TimeStepping/GeneralizedAlpha.h"
 #include "TimeStepping/CollocationMethods.h"
 #include "TimeStepping/ConstantStepRequirement.h"
+#include "TimeStepping/MovingMeshTimeIntegration.h"
 #include "TimeStepping/MultiStageScheme.h"
 #include "TimeStepping/NewmarkBeta.h"
 #include "TimeStepping/OverlappingFieldInitialization.h"
@@ -162,25 +163,6 @@ private:
 // The bordered global DOFs (D54) keep their history in the system; the time
 // loop moves it with the field history.
 // ---------------------------------------------------------------------------
-
-// While alive, history slot 2 of the bordered global DOFs is their rate, as
-// the first-order generalized-alpha stage keeps the field rate in slot 2.
-class BorderedRateInSecondSlot {
-public:
-    explicit BorderedRateInSecondSlot(systems::FESystem& system)
-        : system_(system)
-        , saved_(system.borderedGlobalRateInSecondSlot())
-    {
-        system_.setBorderedGlobalRateInSecondSlot(true);
-    }
-    ~BorderedRateInSecondSlot() { system_.setBorderedGlobalRateInSecondSlot(saved_); }
-    BorderedRateInSecondSlot(const BorderedRateInSecondSlot&) = delete;
-    BorderedRateInSecondSlot& operator=(const BorderedRateInSecondSlot&) = delete;
-
-private:
-    systems::FESystem& system_;
-    bool saved_{false};
-};
 
 // The first rates of the bordered global DOFs from their history slots, with
 // the weights of the field rates
@@ -1270,6 +1252,7 @@ struct LayoutEpoch {
         if (observes_candidate_stages) {
             candidate_stage_state = factory.createVector(n_dofs);
             candidate_stage_rate = factory.createVector(n_dofs);
+            candidate_stage_start_rate = factory.createVector(n_dofs);
         }
         FE_CHECK_NOT_NULL(scratch_vec0.get(), "TimeLoop scratch_vec0");
         FE_CHECK_NOT_NULL(scratch_vec1.get(), "TimeLoop scratch_vec1");
@@ -1281,6 +1264,8 @@ struct LayoutEpoch {
                               "TimeLoop candidate-stage state scratch");
             FE_CHECK_NOT_NULL(candidate_stage_rate.get(),
                               "TimeLoop candidate-stage rate scratch");
+            FE_CHECK_NOT_NULL(candidate_stage_start_rate.get(),
+                              "TimeLoop candidate-stage start-rate scratch");
         }
     }
 
@@ -1296,6 +1281,7 @@ struct LayoutEpoch {
         generalized_alpha_rate_n.reset();
         candidate_stage_state.reset();
         candidate_stage_rate.reset();
+        candidate_stage_start_rate.reset();
         attempt_rate_state_snapshot = TimeHistory::RateStateSnapshot{};
         attempt_solution_snapshot.clear();
         collocation = CollocationWorkspace{};
@@ -1315,6 +1301,7 @@ struct LayoutEpoch {
     std::unique_ptr<backends::GenericVector> generalized_alpha_rate_n{};
     std::unique_ptr<backends::GenericVector> candidate_stage_state{};
     std::unique_ptr<backends::GenericVector> candidate_stage_rate{};
+    std::unique_ptr<backends::GenericVector> candidate_stage_start_rate{};
     // Reused by every attempt. Once rate state exists, this owns at most one
     // checkpoint vector per rate, so adaptive runs pay O(n_dofs) copies but no
     // per-step backend-vector allocation.
@@ -1501,6 +1488,44 @@ void agreeOnRefusal(const systems::FESystem& system, RefusalSource source, const
 }
 
 } // namespace
+
+CandidateStageStateView::CandidateStageStateView(const CandidateStageObservation& observation,
+                                                 const TimeHistory& history,
+                                                 systems::FESystem& system)
+{
+    FE_CHECK_NOT_NULL(observation.state_vector, "CandidateStageStateView: observation state");
+    const int slot = observation.start_rate_history_slot;
+    FE_THROW_IF(slot < 0 || (slot > 0 && observation.start_rate_vector == nullptr), InvalidArgumentException,
+                "CandidateStageStateView: a start-rate history slot needs the observation's start rate");
+    const auto spans = history.uHistorySpans();
+    history_slots_.assign(spans.begin(), spans.end());
+    std::span<const Real> start_rate{};
+    if (slot > 0) {
+        FE_THROW_IF(static_cast<std::size_t>(slot) > history_slots_.size(), InvalidArgumentException,
+                    "CandidateStageStateView: the history has no slot " + std::to_string(slot) +
+                        " for the observation's start rate");
+        start_rate = observation.start_rate_vector->localSpan();
+        history_slots_[static_cast<std::size_t>(slot - 1)] = start_rate;
+    }
+    const auto& level = observation.time_level;
+    view_.time = level.state_time;
+    view_.dt = level.dt;
+    const double stage_dt = level.state_time - level.step_start_time;
+    view_.effective_dt = (std::isfinite(stage_dt) && stage_dt > 0.0) ? stage_dt : level.dt;
+    view_.dt_prev = history.dtPrev();
+    view_.u = observation.state_vector->localSpan();
+    view_.u_vector = observation.state_vector;
+    view_.u_prev = slot == 1 ? start_rate : history.uPrevSpan();
+    view_.u_prev_vector = slot == 1 ? observation.start_rate_vector : &history.uPrev();
+    view_.u_prev2 = slot == 2 ? start_rate : history.uPrev2Span();
+    view_.u_prev2_vector = slot == 2 ? observation.start_rate_vector : &history.uPrev2();
+    view_.u_history = history_slots_;
+    view_.dt_history = history.dtHistory();
+    view_.bordered_global_values = observation.bordered_stage_values;
+    if (slot == 2) {
+        bordered_slot_.emplace(system);
+    }
+}
 
 void utils::distributeAcceptedMasterBearingState(systems::FESystem& system, TimeHistory& history)
 {
@@ -1826,6 +1851,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
     auto& generalized_alpha_rate_n = layout.generalized_alpha_rate_n;
     auto& candidate_stage_state = layout.candidate_stage_state;
     auto& candidate_stage_rate = layout.candidate_stage_rate;
+    auto& candidate_stage_start_rate = layout.candidate_stage_start_rate;
 
     // Interface-tracking constraints can change their slave/master topology
     // between steps, which re-augments the system sparsity patterns. The
@@ -3369,8 +3395,11 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             std::optional<CandidateStageObservation>
                 prepared_candidate_stage{};
 
+            // The issuing site states the history slot in which its
+            // operator's stencil read a carried start rate (0: none).
             auto prepareCandidateStageObservation = [
                 &](const systems::TimeIntegrator& stage_integrator,
+                    int start_rate_history_slot,
                     const auto& make_level) {
                 if (!callbacks.on_candidate_stage) {
                     return;
@@ -3379,6 +3408,8 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                   "TimeLoop candidate-stage state scratch");
                 FE_CHECK_NOT_NULL(candidate_stage_rate.get(),
                                   "TimeLoop candidate-stage rate scratch");
+                FE_CHECK_NOT_NULL(candidate_stage_start_rate.get(),
+                                  "TimeLoop candidate-stage start-rate scratch");
 
                 // The issuing site's level body, called only for a listener:
                 // a run without one builds no level.  The level is the
@@ -3393,13 +3424,41 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     static_cast<std::uint64_t>(history.stepIndex() + 1),
                     static_cast<std::uint64_t>(solve_ordinal));
 
-                auto stage_view =
-                    makeAcceptedTimeStepStateView(history, level.state_time);
-                const double stage_dt = level.state_time - t;
-                stage_view.effective_dt =
-                    (std::isfinite(stage_dt) && stage_dt > 0.0)
-                        ? stage_dt
-                        : dt;
+                // What the converged operator read: the stage state, the
+                // carried start rate in its history slot and the bordered
+                // global DOFs' stage values, copied before any endpoint
+                // update.
+                auto state_copy = candidate_stage_state->localSpan();
+                auto rate_copy = candidate_stage_rate->localSpan();
+                const auto current = history.uSpan();
+                FE_CHECK_ARG(
+                    state_copy.size() == current.size() &&
+                        rate_copy.size() == current.size(),
+                    "TimeLoop: candidate-stage scratch size mismatch");
+                std::copy(current.begin(), current.end(), state_copy.begin());
+                CandidateStageObservation observation{
+                    .state_vector = candidate_stage_state.get(),
+                    .rate_vector = candidate_stage_rate.get(),
+                    .start_rate_vector = nullptr,
+                    .start_rate_history_slot = start_rate_history_slot,
+                    .bordered_stage_values = {},
+                    .time_level = level,
+                };
+                if (start_rate_history_slot != 0) {
+                    copyVector(*candidate_stage_start_rate,
+                               history.uPrevK(start_rate_history_slot));
+                    observation.start_rate_vector =
+                        candidate_stage_start_rate.get();
+                }
+                auto& stage_system = transient.system();
+                if (stage_system.hasBorderedGlobalFields()) {
+                    const auto bordered = stage_system.borderedGlobalValues();
+                    observation.bordered_stage_values.assign(bordered.begin(),
+                                                             bordered.end());
+                }
+
+                const CandidateStageStateView stage_state(observation, history, stage_system);
+                const auto& stage_view = stage_state.view();
                 const auto time_context =
                     stage_integrator.buildContext(/*max_time_derivative_order=*/1,
                                                   stage_view);
@@ -3415,32 +3474,16 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     systems::InvalidStateException,
                     "TimeLoop: candidate-stage first-derivative stencil is empty");
 
-                auto state_copy = candidate_stage_state->localSpan();
-                auto rate_copy = candidate_stage_rate->localSpan();
-                const auto current = history.uSpan();
-                FE_CHECK_ARG(
-                    state_copy.size() == current.size() &&
-                        rate_copy.size() == current.size(),
-                    "TimeLoop: candidate-stage scratch size mismatch");
-                std::copy(current.begin(), current.end(), state_copy.begin());
-
-                const auto history_states = history.uHistorySpans();
+                const auto history_states = stage_view.u_history;
                 FE_THROW_IF(
                     stencil.a.size() > history_states.size() + 1u,
                     systems::InvalidStateException,
                     "TimeLoop: candidate-stage first-derivative stencil "
                     "requires unavailable history state");
-                for (std::size_t i = 0; i < rate_copy.size(); ++i) {
-                    Real value = stencil.a[0] * current[i];
-                    for (std::size_t j = 1; j < stencil.a.size(); ++j) {
-                        const auto prior = history_states[j - 1u];
-                        FE_CHECK_ARG(
-                            prior.size() == current.size(),
-                            "TimeLoop: candidate-stage history size mismatch");
-                        value += stencil.a[j] * prior[i];
-                    }
-                    rate_copy[i] = value;
-                }
+                // The rate the stencil gives at the view the operator read.
+                moving_mesh::applyTimeDerivativeStencil(
+                    stage_view.u, history_states.first(stencil.a.size() - 1u),
+                    stencil, rate_copy);
 
                 std::optional<CandidateStageMeshRevision>
                     stage_mesh_revision;
@@ -3464,17 +3507,14 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
                 // What only the observation has: the operator's stencil, the
                 // derivative fields and the stage stamp.
-                level.rate_stencil = stencil;
-                level.derivative_fields =
+                auto& observed_level = observation.time_level;
+                observed_level.rate_stencil = stencil;
+                observed_level.derivative_fields =
                     transient.system().timeDerivativeFields(
                         options_.newton.residual_op);
-                level.expected_stage_geometry =
+                observed_level.expected_stage_geometry =
                     std::move(stage_mesh_revision);
-                prepared_candidate_stage = CandidateStageObservation{
-                    .state_vector = candidate_stage_state.get(),
-                    .rate_vector = candidate_stage_rate.get(),
-                    .time_level = std::move(level),
-                };
+                prepared_candidate_stage = std::move(observation);
             };
 
             bool threw = false;
@@ -3484,7 +3524,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     nr = newton.solveStep(transient, *bound_linear, solve_time, history, workspace);
                     if (nr.converged) {
                         prepareCandidateStageObservation(
-                            transient.integrator(),
+                            transient.integrator(), /*start_rate_history_slot=*/0,
                             [&](int level_order,
                                 std::uint64_t level_step,
                                 std::uint64_t level_attempt) {
@@ -4010,8 +4050,9 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                             nr = newton.solveStep(transient_stage, *bound_linear, stage_time, history, workspace);
                         }
                         if (nr.converged) {
+                            // The stencil read the injected rate in slot 2.
                             prepareCandidateStageObservation(
-                                *generalized_alpha_fo,
+                                *generalized_alpha_fo, /*start_rate_history_slot=*/2,
                                 [&](int level_order,
                                     std::uint64_t level_step,
                                     std::uint64_t level_attempt) {

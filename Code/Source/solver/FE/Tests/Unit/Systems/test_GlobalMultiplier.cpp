@@ -61,6 +61,7 @@
 #include "TimeStepping/GeneratedState.h"
 #include "TimeStepping/NewtonSolver.h"
 #include "TimeStepping/StepController.h"
+#include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
@@ -1905,6 +1906,87 @@ TEST(GlobalTimeDerivative, AScalarOdeFollowsTheSchemeOfAVolumeField)
         }
         // The state moves: the solution is not the initial value.
         EXPECT_GT(std::abs(values.back()[0] - kInitialValue), 0.1);
+    }
+}
+
+// The view of a converged candidate stage states what the bordered global
+// DOFs read as well: inside the candidate-stage callback of the scalar ODE with
+// the bordered lowering, the operator assembled with the attempt's integrator at
+// CandidateStageStateView of the observation has a field residual and a
+// bordered residual (borderedCoupling().g) at the Newton tolerance, under
+// backward Euler and generalized alpha.  Under generalized alpha the system's
+// bordered values are already the mapped endpoint at the callback, so the same
+// assembly with them in place of the observation's stage values does not
+// vanish.
+TEST(GlobalTimeDerivative, ACandidateStageViewReassemblesTheBorderedStageResidual)
+{
+    for (const auto scheme : {timestepping::SchemeKind::BackwardEuler, timestepping::SchemeKind::GeneralizedAlpha}) {
+        SCOPED_TRACE(scheme == timestepping::SchemeKind::BackwardEuler ? "backward Euler" : "generalized alpha");
+        std::vector<std::array<Real, 3>> residuals;  // {field, bordered, bordered at the system's values}
+        const timestepping::TimeHistory* attempt_history = nullptr;
+        timestepping::TimeLoopOptions options;
+        options.scheme = scheme;
+        options.generalized_alpha_rho_inf = 0.5;
+        (void)runScalarOde(
+            scheme,
+            [&](ScalarOde& problem, timestepping::TimeLoopCallbacks& callbacks) {
+                auto& sys = *problem.system;
+                ASSERT_TRUE(sys.hasBorderedGlobalFields());
+                auto step_start = callbacks.on_step_start;
+                callbacks.on_step_start = [&attempt_history, step_start](const timestepping::TimeHistory& h) {
+                    attempt_history = &h;
+                    if (step_start) {
+                        step_start(h);
+                    }
+                };
+                callbacks.on_candidate_stage = [&](const timestepping::CandidateStageObservation& observation) {
+                    ASSERT_NE(attempt_history, nullptr);
+                    const auto& h = *attempt_history;
+                    EXPECT_EQ(observation.bordered_stage_values.size(),
+                              static_cast<std::size_t>(sys.numBorderedGlobalDofs()));
+                    const auto integration =
+                        timestepping::stepIntegrationForStep(options, h.stepIndex(), h.dt(), h.dtPrev());
+                    TransientSystem stage(sys, integration.integrator);
+                    const timestepping::CandidateStageStateView view(observation, h, sys);
+                    const auto n = static_cast<std::size_t>(sys.dofHandler().getNumDofs());
+                    const auto residual = [&](const SystemStateView& state, Real& bordered) {
+                        AssemblyRequest req;
+                        req.op = "ode";
+                        req.want_vector = true;
+                        assembly::DenseVectorView out(static_cast<GlobalIndex>(n));
+                        out.zero();
+                        const auto result = stage.assemble(req, state, nullptr, &out);
+                        EXPECT_TRUE(result.success) << result.error_message;
+                        Real field = 0.0;
+                        for (std::size_t i = 0; i < n; ++i) {
+                            field = std::max(field, std::abs(out.data()[i]));
+                        }
+                        bordered = 0.0;
+                        for (const Real g : sys.borderedCoupling().g) {
+                            bordered = std::max(bordered, std::abs(g));
+                        }
+                        return field;
+                    };
+                    std::array<Real, 3> at{};
+                    at[0] = residual(view.view(), at[1]);
+                    auto system_values = view.view();
+                    system_values.bordered_global_values = {};
+                    (void)residual(system_values, at[2]);
+                    residuals.push_back(at);
+                };
+            },
+            MultiplierLowering::Bordered);
+        ASSERT_EQ(residuals.size(), 10u);
+        for (std::size_t k = 0; k < residuals.size(); ++k) {
+            SCOPED_TRACE("step " + std::to_string(k));
+            EXPECT_LE(residuals[k][0], 1e-11);
+            EXPECT_LE(residuals[k][1], 1e-11);
+            if (scheme == timestepping::SchemeKind::GeneralizedAlpha) {
+                EXPECT_GT(residuals[k][2], 1e-6);
+            } else {
+                EXPECT_EQ(residuals[k][2], residuals[k][1]);
+            }
+        }
     }
 }
 

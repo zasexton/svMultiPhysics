@@ -458,20 +458,10 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
         throw std::runtime_error(texts.stage_not_ready_elsewhere);
     }
 
+    // The view the attempt's operator was solved at, as the observation states it.
     auto& history = *context_.sim.time_history;
-    systems::SystemStateView stage_state;
-    stage_state.time = level.state_time;
-    stage_state.dt = level.dt;
-    stage_state.effective_dt = level.dt;
-    stage_state.dt_prev = history.dtPrev();
-    stage_state.u = observation.state_vector->localSpan();
-    stage_state.u_prev = history.uPrevSpan();
-    stage_state.u_prev2 = history.uPrev2Span();
-    stage_state.u_vector = observation.state_vector;
-    stage_state.u_prev_vector = &history.uPrev();
-    stage_state.u_prev2_vector = &history.uPrev2();
-    stage_state.u_history = history.uHistorySpans();
-    stage_state.dt_history = history.dtHistory();
+    const timestepping::CandidateStageStateView stage_view(observation, history, system);
+    const systems::SystemStateView& stage_state = stage_view.view();
 
     // Each residual is assembled with the attempt's integrator.
     systems::TransientSystem attempt_transient(system, attempt_integration->integrator);

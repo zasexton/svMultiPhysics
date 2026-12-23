@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -80,6 +81,26 @@ struct CandidateStageObservation {
     const backends::GenericVector* state_vector{nullptr};
     const backends::GenericVector* rate_vector{nullptr};
     /**
+     * The carried rate the converged operator's first-derivative stencil read
+     * for the start of the step (the third input of
+     * assembly::TimeIntegrationContext::dt1_carried_rate), copied before the
+     * endpoint update; null when the stencil read no carried rate.  Valid for
+     * the duration of the callback, like the two vectors above.
+     */
+    const backends::GenericVector* start_rate_vector{nullptr};
+    /**
+     * The history slot (>= 1, slot k being u_history[k - 1] of a
+     * systems::SystemStateView) in which the stencil read start_rate_vector; 0
+     * when it read none.  Read only by CandidateStageStateView.
+     */
+    int start_rate_history_slot{0};
+    /**
+     * The bordered global DOFs' values at the converged stage
+     * (FESystem::borderedGlobalValues() before the endpoint map), in index
+     * order; empty for a system without bordered global fields.
+     */
+    std::vector<Real> bordered_stage_values{};
+    /**
      * The time level the integrator issued for this attempt: the level body
      * of the issuing site (endpointTimeLevel or generalizedAlphaTimeLevel,
      * StepIntegration.h) with the run's capability row and record name,
@@ -91,6 +112,63 @@ struct CandidateStageObservation {
      * live revisions still match.
      */
     systems::OperatorStageMeasurementMetadata time_level{};
+};
+
+/**
+ * @brief While alive, history slot 2 of the bordered global DOFs of a system
+ *        is their rate, as the first-order generalized-alpha stage keeps the
+ *        field rate in slot 2 (FESystem::setBorderedGlobalRateInSecondSlot;
+ *        the previous setting is restored).
+ */
+class BorderedRateInSecondSlot {
+public:
+    explicit BorderedRateInSecondSlot(systems::FESystem& system)
+        : system_(system)
+        , saved_(system.borderedGlobalRateInSecondSlot())
+    {
+        system_.setBorderedGlobalRateInSecondSlot(true);
+    }
+    ~BorderedRateInSecondSlot() { system_.setBorderedGlobalRateInSecondSlot(saved_); }
+    BorderedRateInSecondSlot(const BorderedRateInSecondSlot&) = delete;
+    BorderedRateInSecondSlot& operator=(const BorderedRateInSecondSlot&) = delete;
+
+private:
+    systems::FESystem& system_;
+    bool saved_{false};
+};
+
+/**
+ * @brief The state view at which the converged operator of a candidate-stage
+ *        observation was evaluated, and the storage its spans point into
+ *
+ * time = level.state_time; dt = level.dt; effective_dt = level.state_time -
+ * level.step_start_time when positive and finite, else level.dt (the stage
+ * solve's rule); dt_prev and dt_history from @p history; u and u_vector the
+ * observation's state; u_prev, u_prev2, their vectors and u_history from
+ * @p history, with the observation's start_rate_vector in history slot
+ * start_rate_history_slot when that is not 0; bordered_global_values the
+ * observation's bordered_stage_values.  While alive, the bordered global DOFs
+ * of @p system read history slot 2 as their rate exactly when
+ * start_rate_history_slot is 2 (BorderedRateInSecondSlot).  Assembling an
+ * operator with the attempt's integrator at view() reproduces the converged
+ * residual: the view states what the operator read, so no consumer knows how
+ * an integrator lays out its history.  The observation, the history and the
+ * system must outlive the view.
+ */
+class CandidateStageStateView {
+public:
+    CandidateStageStateView(const CandidateStageObservation& observation,
+                            const TimeHistory& history,
+                            systems::FESystem& system);
+    CandidateStageStateView(const CandidateStageStateView&) = delete;
+    CandidateStageStateView& operator=(const CandidateStageStateView&) = delete;
+
+    [[nodiscard]] const systems::SystemStateView& view() const noexcept { return view_; }
+
+private:
+    std::vector<std::span<const Real>> history_slots_{};
+    systems::SystemStateView view_{};
+    std::optional<BorderedRateInSecondSlot> bordered_slot_{};
 };
 
 struct TimeLoopOptions {

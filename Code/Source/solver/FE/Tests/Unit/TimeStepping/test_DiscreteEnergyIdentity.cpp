@@ -523,6 +523,125 @@ TEST(DiscreteEnergyIdentity, CarriedRateGeneralizedAlphaHoldsOnTheTimeLoopSequen
 }
 
 // ---------------------------------------------------------------------------
+// The state view of a converged candidate stage (CandidateStageStateView)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// The largest entry of the model operator's residual, assembled through @p stage at @p state.
+[[nodiscard]] Real residualMaximum(systems::TransientSystem& stage, const systems::SystemStateView& state,
+                                   std::size_t n)
+{
+    systems::AssemblyRequest req;
+    req.op = "op";
+    req.want_vector = true;
+    assembly::DenseVectorView out(static_cast<GlobalIndex>(n));
+    out.zero();
+    const auto result = stage.assemble(req, state, nullptr, &out);
+    EXPECT_TRUE(result.success) << result.error_message;
+    Real maximum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        maximum = std::max(maximum, std::abs(out.data()[i]));
+    }
+    return maximum;
+}
+
+/// At each converged attempt of a run of @p scheme with step @p dt to @p t_end: the residual of the model's operator
+/// assembled with the attempt's integrator (stepIntegrationForStep of the history's step) at the observation's
+/// CandidateStageStateView, and at the same view with the history's own slots in place of the observation's.
+struct StageReassembly {
+    std::vector<Real> at_view{};
+    std::vector<Real> at_history_slots{};
+};
+
+[[nodiscard]] StageReassembly reassembleStages(const LinearModel& model, SchemeKind scheme, double dt, double t_end)
+{
+    auto& sys = *model.system;
+    const auto n = model.n;
+    const auto coords = q1DofCoordinates(sys, model.u_id, *model.mesh);
+    std::vector<Real> u0(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        u0[i] = 1.0 + coords[i][0] - 0.5 * coords[i][1] * coords[i][1];
+    }
+    auto factory = createTestFactory();
+    auto linear = factory->createLinearSolver(directSolve());
+    TimeLoopOptions options;
+    options.t0 = 0.0;
+    options.dt = dt;
+    options.t_end = t_end;
+    options.max_steps = 100;
+    options.scheme = scheme;
+    options.generalized_alpha_rho_inf = 0.5;
+    options.newton.residual_op = "op";
+    options.newton.jacobian_op = "op";
+    options.newton.max_iterations = 4;
+    options.newton.abs_tolerance = 1e-14;
+    options.newton.rel_tolerance = 1e-15;
+    const bool carried_rate = scheme == SchemeKind::GeneralizedAlpha;
+    auto history = TimeHistory::allocate(*factory, static_cast<GlobalIndex>(n), 2, carried_rate);
+    setVectorByDof(history.uPrev(), u0);
+    setVectorByDof(history.uPrev2(), u0);
+    if (carried_rate) {
+        setVectorByDof(history.uDot(), model.balanceRate(0.0, u0));
+    }
+    history.resetCurrentToPrevious();
+    history.setPrevDt(dt);
+
+    StageReassembly out;
+    TimeLoopCallbacks callbacks;
+    callbacks.on_candidate_stage = [&](const CandidateStageObservation& observation) {
+        const auto integration = stepIntegrationForStep(options, history.stepIndex(), history.dt(), history.dtPrev());
+        systems::TransientSystem stage(sys, integration.integrator);
+        const CandidateStageStateView view(observation, history, sys);
+        out.at_view.push_back(residualMaximum(stage, view.view(), n));
+        auto history_slots = view.view();
+        history_slots.u_prev2 = history.uPrev2Span();
+        history_slots.u_prev2_vector = &history.uPrev2();
+        history_slots.u_history = history.uHistorySpans();
+        out.at_history_slots.push_back(residualMaximum(stage, history_slots, n));
+    };
+    auto integrator = std::make_shared<systems::BackwardDifferenceIntegrator>();
+    systems::TransientSystem transient(sys, integrator);
+    TimeLoop loop(options);
+    const auto report = loop.run(transient, *factory, *linear, history, callbacks);
+    EXPECT_TRUE(report.success);
+    return out;
+}
+
+} // namespace
+
+// The view of a converged candidate stage states what its operator read:
+// inside the candidate-stage callback, the residual of the operator assembled
+// with the attempt's integrator at CandidateStageStateView of the observation
+// vanishes at the Newton tolerance, for backward Euler and for generalized
+// alpha, on equal steps and with a last step of another length.  Under
+// generalized alpha the history no longer holds the start rate in slot 2 at the
+// callback, so the same assembly at the history's own slots does not vanish.
+TEST(DiscreteEnergyIdentity, CandidateStageStateViewReassemblesTheConvergedStageResidual)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    const auto model = buildModel();
+    for (const auto scheme : {SchemeKind::BackwardEuler, SchemeKind::GeneralizedAlpha}) {
+        for (const double t_end : {0.3, 0.25}) {
+            SCOPED_TRACE(::testing::Message() << static_cast<int>(scheme) << " to " << t_end);
+            const auto stages = reassembleStages(*model, scheme, 0.1, t_end);
+            ASSERT_EQ(stages.at_view.size(), 3u);
+            for (std::size_t k = 0; k < stages.at_view.size(); ++k) {
+                SCOPED_TRACE(k);
+                EXPECT_LE(stages.at_view[k], 1e-12);
+                if (scheme == SchemeKind::GeneralizedAlpha) {
+                    EXPECT_GT(stages.at_history_slots[k], 1e-6);
+                } else {
+                    EXPECT_EQ(stages.at_history_slots[k], stages.at_view[k]);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The mass stated by its quadratic form (analysis::SymmetricQuadraticForm,
 // analysis::quadraticFormPairing)
 // ---------------------------------------------------------------------------
