@@ -2960,25 +2960,13 @@ std::vector<TwoSidedStageRecord> evaluateTwoSidedStages(const systems::FESystem&
             systems::collectiveMaxDouble(static_cast<double>(state.size()), comm)) {
         throw std::runtime_error(std::string(texts.inputs_differ));
     }
-    context->assertAllLevelSetGeometrySnapshotsCurrent(system.meshAccess());
     std::vector<TwoSidedStageRecord> records;
     records.reserve(declarations.size());
     for (const auto& declaration : declarations) {
-        const auto source_id =
-            interfaces::LevelSetInterfaceSource::fromField(declaration.interface.level_set_field).identifier();
-        const auto found = context->levelSetGeometrySnapshotForInterface(
-            declaration.interface.interface_marker, declaration.interface.domain_id, source_id,
-            declaration.interface.isovalue);
-        if (systems::collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) != 1.0) {
-            throw std::runtime_error(RecordValues::instanceText(
-                texts.snapshot_missing, std::to_string(declaration.interface.interface_marker)));
-        }
-        const auto& snapshot = *found;
-        const auto [minimum_revision, maximum_revision] =
-            systems::collectiveMinMaxUint64(snapshot.revision().snapshot_revision_key, comm);
-        if (minimum_revision == 0u || minimum_revision != maximum_revision) {
-            throw std::runtime_error(std::string(texts.snapshot_revision_differs));
-        }
+        // The agreed snapshot of the declared interface: found by its identity on every rank, of one revision, and
+        // every snapshot current on every rank.
+        const auto& snapshot =
+            agreedInterfaceSnapshot(*context, system.meshAccess(), declaration.interface, comm, texts.snapshot);
         std::optional<interfaces::SnapshotSampleAccumulators> local;
         const CheckStepFlags* step_flags = nullptr;
         std::exception_ptr local_failure;

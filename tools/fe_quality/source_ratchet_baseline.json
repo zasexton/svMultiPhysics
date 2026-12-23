@@ -8,7 +8,7 @@
       "target_files": 5,
       "top_level_lines": {
         "IncompressibleNavierStokesVMSModule.cpp": 1288,
-        "IncompressibleNavierStokesVMSModule.h": 3534,
+        "IncompressibleNavierStokesVMSModule.h": 3536,
         "NavierStokesBCFactories.h": 1838,
         "NavierStokesPostProcessing.h": 3715,
         "NavierStokesRegister.cpp": 59

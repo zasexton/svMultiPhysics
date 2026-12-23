@@ -52,10 +52,15 @@
 #include "FE/Systems/EnergyBalanceLedger.h"
 #include "Physics/Tests/Support/TwoFluidStageRecordBuilder.h"
 #include "FE/Systems/MeshBoundaryRecordSupport.h"
+#include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/TransientSystem.h"
 #include "FE/Tests/Support/CapturedLogLines.h"
 #include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "FE/TimeStepping/StepContext.h"
+
+#if FE_HAS_MPI
+#include <mpi.h>
+#endif
 
 namespace {
 // Every small-cut aggregation prolongation report requested in this test
@@ -98,6 +103,12 @@ class RevisionTrackedTriangleMeshAccess final
   [[nodiscard]] FE::GlobalIndex numInteriorFaces() const override { return 0; }
   [[nodiscard]] int dimension() const override { return 2; }
   [[nodiscard]] bool revisionTrackingAvailable() const override { return true; }
+  [[nodiscard]] std::uint64_t geometryRevision() const override {
+    return geometry_revision_;
+  }
+  /// Moves the mesh to the geometry revision @p revision: a snapshot built
+  /// before no longer matches it.
+  void moveGeometryTo(std::uint64_t revision) { geometry_revision_ = revision; }
   [[nodiscard]] bool isOwnedCell(FE::GlobalIndex) const override { return true; }
   [[nodiscard]] FE::ElementType getCellType(FE::GlobalIndex) const override {
     return FE::ElementType::Triangle3;
@@ -144,6 +155,7 @@ class RevisionTrackedTriangleMeshAccess final
  private:
   const std::array<std::array<FE::Real, 3>, 3> coordinates_{
       {{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}}};
+  std::uint64_t geometry_revision_{0};
 };
 
 InterfaceExpressions makeExpressions(int dimension = 3) {
@@ -4539,6 +4551,60 @@ TEST(IncompressibleTwoFluidModule,
     EXPECT_EQ(stage(row.run, row.observation), not_ready);
     EXPECT_TRUE(run.records().pending().empty());
   }
+#endif
+}
+
+// The evaluation agrees the currency of the snapshots across ranks: when one
+// rank's snapshot no longer matches its mesh, every rank refuses with the
+// formulation's stale text for the interface, instead of that rank alone
+// throwing the context's assertion while the others enter the next
+// collective.  Each rank holds the two-fluid system on its one-triangle mesh
+// with the snapshot of interface 71; the last rank's mesh then moves to
+// another geometry revision (at one rank, the only rank's).  A rank whose
+// outcome differs fails the test on every rank.  Registered at 2 ranks in
+// Physics_Tests_MPI_2.
+TEST(IncompressibleTwoFluidModuleMPI,
+     EveryRankRefusesTheEvaluationWhenOneRankHoldsAStaleSnapshot) {
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "the run fixture needs the mesh library";
+#else
+#if FE_HAS_MPI
+  const FE::systems::CollectiveCommunicator world(MPI_COMM_WORLD);
+#else
+  const FE::systems::CollectiveCommunicator world;
+#endif
+  TwoFluidParticipantRun run;
+  const auto& system = *run.fe_system;
+  const auto declarations =
+      FE::level_set::twoSidedStageHistory(system).declarations();
+  ASSERT_EQ(declarations.size(), 1u);
+  const std::vector<FE::Real> state(
+      static_cast<std::size_t>(system.dofHandler().getNumDofs()),
+      FE::Real{0.0});
+  const auto outcome = [&]() -> std::string {
+    try {
+      return "records " +
+             std::to_string(FE::level_set::evaluateTwoSidedStages(
+                                system, declarations, state, FE::Real{0.1},
+                                world, ns::twoFluidStageTexts().evaluation)
+                                .size());
+    } catch (const std::exception& error) {
+      return error.what();
+    }
+  };
+  const auto current = outcome();
+  EXPECT_EQ(current, "records 1");
+  if (world.rank() == world.size() - 1) {
+    run.mesh->moveGeometryTo(1u);
+  }
+  const auto stale = outcome();
+  const std::string expected =
+      "[svMultiPhysics::Application] Two-fluid geometry snapshot is stale or "
+      "incomplete on at least one rank for marker 71.";
+  EXPECT_EQ(stale, expected);
+  EXPECT_FALSE(FE::systems::collectiveAnyTrue(
+      current != "records 1" || stale != expected, world))
+      << "a rank's evaluation differs from the agreed outcome";
 #endif
 }
 

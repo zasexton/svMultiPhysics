@@ -200,14 +200,15 @@ struct LevelSetGeometryDeclaration {
 /// The texts of agreedInterfaceSnapshot, each thrown as std::runtime_error on
 /// every rank; "{}" takes the interface marker (RecordValues::instanceText).
 struct InterfaceSnapshotAgreementTexts {
-    /// The marker has no snapshot on some rank.
+    /// The interface has no snapshot on some rank.
     std::string_view missing{};
-    /// The marker's snapshot revision differs across ranks.
+    /// The interface's snapshot revision differs across ranks.
     std::string_view revision_differs{};
     /// Append ": local=<l> minimum=<min> maximum=<max>", the local snapshot's
     /// revision words when it is stored, and "." to revision_differs.
     bool revision_detail{false};
-    /// The agreed revision's snapshot is not stored on some rank.
+    /// The agreed revision's snapshot is not stored on some rank (the marker
+    /// form only: the lookup by identity returns a stored snapshot).
     std::string_view storage_incomplete{};
     /// Some registered snapshot is not current on some rank.
     std::string_view stale{};
@@ -229,6 +230,27 @@ struct InterfaceSnapshotAgreementTexts {
     const assembly::CutIntegrationContext& context,
     const assembly::IMeshAccess& mesh,
     int interface_marker,
+    const systems::CollectiveCommunicator& comm,
+    const InterfaceSnapshotAgreementTexts& texts);
+
+/**
+ * @brief The authoritative snapshot of the interface that @p interface
+ *        identifies, agreed across @p comm.
+ *
+ * The snapshot is the one registered for the four words of the identity
+ * (CutIntegrationContext::levelSetGeometrySnapshotForInterface: the
+ * interface marker, the domain id, the source of the level-set field, which
+ * @p interface names by id, and the isovalue).  In order: it is found on
+ * every rank (texts.missing); its revision is the same on every rank
+ * (texts.revision_differs); and every snapshot of @p context is current for
+ * @p mesh on every rank (texts.stale), as for the marker form.  The lookup
+ * returns a stored snapshot, so the marker form's storage step has nothing to
+ * check here.  "{}" takes the interface marker.  Collective over @p comm.
+ */
+[[nodiscard]] const interfaces::LevelSetGeometrySnapshot& agreedInterfaceSnapshot(
+    const assembly::CutIntegrationContext& context,
+    const assembly::IMeshAccess& mesh,
+    const LevelSetGeometryDeclaration& interface,
     const systems::CollectiveCommunicator& comm,
     const InterfaceSnapshotAgreementTexts& texts);
 

@@ -1910,5 +1910,72 @@ TEST(InterfaceSnapshotAgreement, ReturnsTheMarkersSnapshotOrThrowsTheCallersText
   }
 }
 
+// The agreed snapshot of an interface by its identity on one rank: the
+// snapshot of its four words (marker, domain id, level-set source and
+// isovalue), or the caller's texts with the marker, the currency of every
+// snapshot last.  On a simplex and on a quadrilateral parent.
+TEST(InterfaceSnapshotAgreement, ByIdentityReturnsTheDeclaredSnapshotOrThrowsTheCallersTexts)
+{
+  namespace quad_cut = svmp::FE::testing::quad_cut;
+  const InterfaceSnapshotAgreementTexts texts{
+      .missing = "interface {} has no snapshot",
+      .revision_differs = "interface {} differs",
+      .stale = "interface {} is stale",
+  };
+  const systems::CollectiveCommunicator serial;
+  const auto check = [&](quad_cut::SingleQuadBoundaryMesh& mesh,
+                         const std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>& snapshot,
+                         int interface_marker) {
+    ASSERT_TRUE(snapshot);
+    assembly::CutIntegrationContext context;
+    context.addLevelSetGeometrySnapshot(snapshot);
+    const auto refusal = [&](const LevelSetGeometryDeclaration& interface) -> std::string {
+      try {
+        (void)agreedInterfaceSnapshot(context, mesh, interface, serial, texts);
+      } catch (const std::runtime_error& error) {
+        return error.what();
+      }
+      return "agreed";
+    };
+    // The fixture's identity: level-set field 4 of the domain
+    // "sharp_boundary_test" at the isovalue 0.
+    const LevelSetGeometryDeclaration declared{
+        .level_set_field = 4, .domain_id = "sharp_boundary_test", .isovalue = 0.0, .interface_marker = interface_marker};
+    EXPECT_EQ(&agreedInterfaceSnapshot(context, mesh, declared, serial, texts), snapshot.get());
+    // Each word selects: another field, domain, isovalue or marker finds none.
+    const auto marker = std::to_string(interface_marker);
+    for (const auto& other : std::vector<std::function<void(LevelSetGeometryDeclaration&)>>{
+             [](LevelSetGeometryDeclaration& d) { d.level_set_field = 3; },
+             [](LevelSetGeometryDeclaration& d) { d.domain_id = "another_domain"; },
+             [](LevelSetGeometryDeclaration& d) { d.isovalue = 0.5; }}) {
+      auto declaration = declared;
+      other(declaration);
+      EXPECT_EQ(refusal(declaration), "interface " + marker + " has no snapshot");
+    }
+    auto elsewhere = declared;
+    elsewhere.interface_marker = interface_marker + 1000;
+    EXPECT_EQ(refusal(elsewhere), "interface " + std::to_string(interface_marker + 1000) + " has no snapshot");
+    // A mesh whose revisions moved after the snapshot: stale.
+    mesh.enableRevisionTracking(99u, 98u, 97u, 96u);
+    EXPECT_EQ(refusal(declared), "interface " + marker + " is stale");
+  };
+  {
+    SCOPED_TRACE("Quad4");
+    quad_cut::SingleQuadBoundaryMesh mesh(/*marker=*/13);
+    mesh.enableRevisionTracking();
+    check(mesh, quad_cut::verticalCutSnapshot(mesh, /*interface_marker=*/107, /*boundary_marker=*/13), 107);
+  }
+  {
+    SCOPED_TRACE("Triangle3");
+    quad_cut::SingleQuadBoundaryMesh mesh(
+        /*marker=*/17, 0, 1, 0, true, ElementType::Triangle3,
+        std::vector<std::array<Real, 3>>{{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}},
+        /*expose_opposite_face=*/true);
+    mesh.enableRevisionTracking();
+    check(mesh, quad_cut::triangleCutSnapshot(mesh, /*interface_marker=*/151, /*boundary_marker=*/17, {{-0.5, -0.5, 0.5}}),
+          151);
+  }
+}
+
 } // namespace
 } // namespace svmp::FE::level_set::test

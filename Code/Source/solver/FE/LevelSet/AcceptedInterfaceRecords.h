@@ -51,8 +51,9 @@
  *
  * A two-sided group (TwoSidedStageDeclaration) is a declared group of
  * quantities of both sides of one interface: its field slots of the two
- * sides are sampled on the volume of each side and on the two-sided trace of
- * the interface (evaluateTwoSidedStages) at the issued stage level of every
+ * sides are sampled, on the agreed snapshot of the interface, on the volume
+ * of each side and on the two-sided trace of the interface
+ * (evaluateTwoSidedStages) at the issued stage level of every
  * converged attempt (TwoSidedStageParticipant), its records are staged,
  * bound to the phase-integral audit of a maintenance step and to the
  * accepted solve's evidence, and published with the accepted step
@@ -1526,7 +1527,7 @@ struct TwoSidedStageRecord {
  * @brief The owner's texts of the evaluation of two-sided groups.
  *
  * The collective refusals, each thrown as std::runtime_error on every rank
- * ("{}" in snapshot_missing takes the interface marker), the local refusal of
+ * ("{}" in the snapshot texts takes the interface marker), the local refusal of
  * an evaluation's inputs (std::invalid_argument, thrown on its rank, the
  * other ranks throwing remote_failure), and the sampler's texts.
  */
@@ -1536,10 +1537,9 @@ struct TwoSidedStageEvaluationTexts {
     /// Some rank has no cut integration context, an empty state, or a state
     /// of another size.
     std::string_view inputs_differ{};
-    /// Some rank cannot resolve the declared interface's snapshot ("{}").
-    std::string_view snapshot_missing{};
-    /// The snapshot's revision key is zero or differs across ranks.
-    std::string_view snapshot_revision_differs{};
+    /// The agreed snapshot of the declared interface (agreedInterfaceSnapshot
+    /// by identity: missing, revision_differs and stale).
+    InterfaceSnapshotAgreementTexts snapshot{};
     /// Another rank's local evaluation failed.
     std::string_view remote_failure{};
     /// The presence of an optional moment differs across ranks.
@@ -1758,11 +1758,10 @@ private:
  *
  * The declarations' count agreed (texts.coverage_differs); a cut
  * integration context, a non-empty state and one state size on every rank
- * (texts.inputs_differ); every snapshot of the context current on this rank
- * (CutIntegrationContext::assertAllLevelSetGeometrySnapshotsCurrent).  Per
- * declaration: its interface's snapshot found on every rank by identity
- * (texts.snapshot_missing) with a nonzero revision key the same on every
- * rank; the rank-local samples (the evaluation catalogue's check-step flags
+ * (texts.inputs_differ).  Per declaration: the agreed snapshot of its
+ * interface (agreedInterfaceSnapshot by identity, texts.snapshot: found on
+ * every rank, one revision on every rank, every snapshot of the context
+ * current on every rank); the rank-local samples (the evaluation catalogue's check-step flags
  * gathered at the install of the declaration of the same interface marker
  * and evaluation catalogue on @p system, a declaration without one being a
  * defect; sampleTwoSidedStage with each slot's evaluator on @p state and

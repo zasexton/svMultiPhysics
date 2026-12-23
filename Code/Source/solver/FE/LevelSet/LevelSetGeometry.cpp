@@ -33,6 +33,82 @@ const LevelSetRecordLabels& levelSetRecordLabels(const systems::FESystem& system
   return labels ? *labels : defaultLevelSetRecordLabels;
 }
 
+namespace {
+
+/// Throws @p text with @p marker_text for "{}" on every rank that reaches it.
+[[noreturn]] void refuseInterfaceSnapshot(std::string_view text, const std::string& marker_text)
+{
+  throw std::runtime_error(RecordValues::instanceText(text, marker_text));
+}
+
+/// The presence step of an agreement: @p present on every rank (texts.missing).
+void requireSnapshotPresentEverywhere(bool present,
+                                      const std::string& marker_text,
+                                      const systems::CollectiveCommunicator& comm,
+                                      const InterfaceSnapshotAgreementTexts& texts)
+{
+  if (systems::collectiveMinDouble(present ? 1.0 : 0.0, comm) != 1.0) {
+    refuseInterfaceSnapshot(texts.missing, marker_text);
+  }
+}
+
+/// The revision step of an agreement: @p snapshot_revision, the revision of
+/// this rank's snapshot @p found (null when not stored), is the same on
+/// every rank (texts.revision_differs, with the detail when asked).
+void requireSnapshotRevisionAgreed(std::uint64_t snapshot_revision,
+                                   const interfaces::LevelSetGeometrySnapshot* found,
+                                   const std::string& marker_text,
+                                   const systems::CollectiveCommunicator& comm,
+                                   const InterfaceSnapshotAgreementTexts& texts)
+{
+  const auto [minimum_revision, maximum_revision] =
+      systems::collectiveMinMaxUint64(snapshot_revision, comm);
+  if (minimum_revision == maximum_revision) {
+    return;
+  }
+  if (!texts.revision_detail) {
+    refuseInterfaceSnapshot(texts.revision_differs, marker_text);
+  }
+  std::ostringstream diagnostic;
+  diagnostic << RecordValues::instanceText(texts.revision_differs, marker_text)
+             << ": local=" << snapshot_revision
+             << " minimum=" << minimum_revision
+             << " maximum=" << maximum_revision;
+  if (found != nullptr) {
+    const auto& revision = found->revision();
+    diagnostic << " source_layout=" << revision.source_layout_revision
+               << " source_value=" << revision.source_value_revision
+               << " mesh_geometry=" << revision.mesh_geometry_revision
+               << " mesh_topology=" << revision.mesh_topology_revision
+               << " ownership=" << revision.ownership_revision
+               << " numbering=" << revision.numbering_revision
+               << " quadrature_policy=" << revision.quadrature_policy_key;
+  }
+  diagnostic << ".";
+  throw std::runtime_error(diagnostic.str());
+}
+
+/// The currency step of an agreement: every snapshot of @p context is
+/// current for @p mesh on every rank (texts.stale).
+void requireSnapshotsCurrentEverywhere(const assembly::CutIntegrationContext& context,
+                                       const assembly::IMeshAccess& mesh,
+                                       const std::string& marker_text,
+                                       const systems::CollectiveCommunicator& comm,
+                                       const InterfaceSnapshotAgreementTexts& texts)
+{
+  bool local_snapshots_current = true;
+  try {
+    context.assertAllLevelSetGeometrySnapshotsCurrent(mesh);
+  } catch (const std::exception&) {
+    local_snapshots_current = false;
+  }
+  if (systems::collectiveMinDouble(local_snapshots_current ? 1.0 : 0.0, comm) != 1.0) {
+    refuseInterfaceSnapshot(texts.stale, marker_text);
+  }
+}
+
+} // namespace
+
 const interfaces::LevelSetGeometrySnapshot& agreedInterfaceSnapshot(
     const assembly::CutIntegrationContext& context,
     const assembly::IMeshAccess& mesh,
@@ -41,53 +117,33 @@ const interfaces::LevelSetGeometrySnapshot& agreedInterfaceSnapshot(
     const InterfaceSnapshotAgreementTexts& texts)
 {
   const auto marker_text = std::to_string(interface_marker);
-  const auto fail = [&](std::string_view text) {
-    throw std::runtime_error(RecordValues::instanceText(text, marker_text));
-  };
-  const bool local_marker_available =
-      context.hasLevelSetGeometrySnapshotForMarker(interface_marker);
-  if (systems::collectiveMinDouble(local_marker_available ? 1.0 : 0.0, comm) != 1.0) {
-    fail(texts.missing);
-  }
+  requireSnapshotPresentEverywhere(context.hasLevelSetGeometrySnapshotForMarker(interface_marker), marker_text, comm,
+                                   texts);
   const auto snapshot_revision =
       context.levelSetGeometrySnapshotRevisionForMarker(interface_marker);
   const auto found = context.levelSetGeometrySnapshotForRevision(snapshot_revision);
-  const auto [minimum_revision, maximum_revision] =
-      systems::collectiveMinMaxUint64(snapshot_revision, comm);
-  if (minimum_revision != maximum_revision) {
-    if (!texts.revision_detail) {
-      fail(texts.revision_differs);
-    }
-    std::ostringstream diagnostic;
-    diagnostic << RecordValues::instanceText(texts.revision_differs, marker_text)
-               << ": local=" << snapshot_revision
-               << " minimum=" << minimum_revision
-               << " maximum=" << maximum_revision;
-    if (found != nullptr) {
-      const auto& revision = found->revision();
-      diagnostic << " source_layout=" << revision.source_layout_revision
-                 << " source_value=" << revision.source_value_revision
-                 << " mesh_geometry=" << revision.mesh_geometry_revision
-                 << " mesh_topology=" << revision.mesh_topology_revision
-                 << " ownership=" << revision.ownership_revision
-                 << " numbering=" << revision.numbering_revision
-                 << " quadrature_policy=" << revision.quadrature_policy_key;
-    }
-    diagnostic << ".";
-    throw std::runtime_error(diagnostic.str());
-  }
+  requireSnapshotRevisionAgreed(snapshot_revision, found.get(), marker_text, comm, texts);
   if (systems::collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) != 1.0) {
-    fail(texts.storage_incomplete);
+    refuseInterfaceSnapshot(texts.storage_incomplete, marker_text);
   }
-  bool local_snapshots_current = true;
-  try {
-    context.assertAllLevelSetGeometrySnapshotsCurrent(mesh);
-  } catch (const std::exception&) {
-    local_snapshots_current = false;
-  }
-  if (systems::collectiveMinDouble(local_snapshots_current ? 1.0 : 0.0, comm) != 1.0) {
-    fail(texts.stale);
-  }
+  requireSnapshotsCurrentEverywhere(context, mesh, marker_text, comm, texts);
+  return *found;
+}
+
+const interfaces::LevelSetGeometrySnapshot& agreedInterfaceSnapshot(
+    const assembly::CutIntegrationContext& context,
+    const assembly::IMeshAccess& mesh,
+    const LevelSetGeometryDeclaration& interface,
+    const systems::CollectiveCommunicator& comm,
+    const InterfaceSnapshotAgreementTexts& texts)
+{
+  const auto marker_text = std::to_string(interface.interface_marker);
+  const auto found = context.levelSetGeometrySnapshotForInterface(
+      interface.interface_marker, interface.domain_id,
+      interfaces::LevelSetInterfaceSource::fromField(interface.level_set_field).identifier(), interface.isovalue);
+  requireSnapshotPresentEverywhere(found != nullptr, marker_text, comm, texts);
+  requireSnapshotRevisionAgreed(found->revision().snapshot_revision_key, found.get(), marker_text, comm, texts);
+  requireSnapshotsCurrentEverywhere(context, mesh, marker_text, comm, texts);
   return *found;
 }
 
