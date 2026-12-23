@@ -33,6 +33,7 @@ Use specific headers when compile time or dependency clarity matters:
 | `FE/LevelSet/Maintenance/LevelSetMaintenancePipeline.h` | accepted-step maintenance pipeline |
 | `FE/LevelSet/Maintenance/LevelSetWallAwareMaintenance.h` | accepted wall-contact cells of a maintained field from the host's plain wall input |
 | `FE/LevelSet/Maintenance/MaintenanceSubstageLedger.h` | transactional ledger of the change each maintenance substage makes to declared interface channels, driven by the pipeline's stage observer |
+| `FE/LevelSet/AcceptedInterfaceRecords.h` | declared groups of quantities of a generated interface: declarations installed against their record catalogues, their evaluation and accepted records (boundary rows, stage blocks, replay, record layouts, content key), and the attempt's pending stage blocks, evaluated at each issued evaluation point |
 | `FE/LevelSet/EnergyBalanceStepParticipant.h` | the energy-balance endpoint of an accepted group of declared interface records, read by declared readouts |
 | `FE/LevelSet/LevelSetDiagnostics.h` | scalar diagnostics for the cut-cell volume |
 | `FE/LevelSet/LevelSetRestart.h` | restart records for level-set fields and generated interfaces |
