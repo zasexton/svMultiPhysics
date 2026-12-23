@@ -32,8 +32,9 @@ namespace systems {
 namespace {
 
 static_assert(std::is_nothrow_move_constructible_v<EnergyBalanceAttempt>);
-static_assert(std::is_nothrow_copy_constructible_v<EnergyBalanceAttemptMetadata>);
-static_assert(std::is_nothrow_copy_assignable_v<EnergyBalanceAttemptMetadata>);
+// After an attempt is published, the active metadata moves into the published
+// record of the ledger; nothing is copied after that point.
+static_assert(std::is_nothrow_move_assignable_v<std::optional<EnergyBalanceAttemptMetadata>>);
 
 bool finite(double value) noexcept
 {
@@ -172,9 +173,45 @@ bool topologyChanged(const EnergyBalanceAttemptMetadata& metadata) noexcept
                metadata.cut_topology_set_revision_after;
 }
 
+// Whether the evaluation samples of @p metadata are those of an energy law
+// issued for its attempt, as data the level carried: at least one sample; each
+// stage fraction finite in [0, 1] and each weight finite and positive; the
+// weights summing to one within the summation bound of their count; each state
+// time finite in [time_before, time_after], time_after at fraction one and
+// time_before at fraction zero; and the evaluation time and stage fraction the
+// last sample's.
+bool evaluationSamplesHold(const EnergyBalanceAttemptMetadata& metadata) noexcept
+{
+    const auto& samples = metadata.evaluation_samples;
+    if (samples.empty()) {
+        return false;
+    }
+    std::vector<double> weights;
+    weights.reserve(samples.size());
+    double absolute = 0.0;
+    for (const auto& sample : samples) {
+        if (!finite(sample.stage_fraction) || sample.stage_fraction < 0.0 || sample.stage_fraction > 1.0 ||
+            !finite(sample.weight) || !(sample.weight > 0.0) || !finite(sample.state_time) ||
+            sample.state_time < metadata.time_before || sample.state_time > metadata.time_after ||
+            (sample.stage_fraction == 1.0 && sample.state_time != metadata.time_after) ||
+            (sample.stage_fraction == 0.0 && sample.state_time != metadata.time_before)) {
+            return false;
+        }
+        weights.push_back(sample.weight);
+        absolute += std::abs(sample.weight);
+    }
+    if (!summationsAgree(sumInOrder(weights), static_cast<std::uint64_t>(weights.size()), 1.0, 1u, absolute)) {
+        return false;
+    }
+    const auto& last = samples.back();
+    return metadata.physical_evaluation_time == last.state_time &&
+           metadata.physical_evaluation_stage_fraction == last.stage_fraction;
+}
+
 // A balance is staged only for an attempt whose capability row certifies
 // endpoint work, evaluated at the accepted endpoint: time_after and stage
-// fraction one.
+// fraction one, on the evaluation samples of the energy law issued for it
+// (evaluationSamplesHold).
 void requireStageableEndpointBalance(const std::string& subject,
                                      const EnergyBalanceAttemptMetadata& metadata)
 {
@@ -191,7 +228,7 @@ void requireStageableEndpointBalance(const std::string& subject,
         !finite(metadata.physical_evaluation_time) ||
         !finite(metadata.physical_evaluation_stage_fraction) ||
         metadata.physical_evaluation_time != metadata.time_after ||
-        metadata.physical_evaluation_stage_fraction != 1.0) {
+        metadata.physical_evaluation_stage_fraction != 1.0 || !evaluationSamplesHold(metadata)) {
         throw std::invalid_argument(
             "A staged " + subject +
             " balance requires explicit backward-Euler physical evaluation at the accepted endpoint.");
@@ -2246,9 +2283,9 @@ EnergyBalanceCandidate EnergyBalanceCandidateBuilder::candidate(EnergyBalanceAtt
 namespace {
 
 /// The metadata of a balance from @p before to @p after: the step and times
-/// of the endpoints, the capability row and stage fraction of the issued
-/// level, the physical evaluation at the time after, and both endpoints'
-/// revisions without extension maps.
+/// of the endpoints, the capability row, record name, state time and stage
+/// fraction of the issued level and the attempt's evaluation samples (the
+/// physical evaluation), and both endpoints' revisions without extension maps.
 EnergyBalanceAttemptMetadata endpointBalanceMetadata(const EndpointBalanceFacts& facts,
                                                      const EnergyBalanceEndpoint& before,
                                                      const EnergyBalanceEndpoint& after)
@@ -2261,8 +2298,10 @@ EnergyBalanceAttemptMetadata endpointBalanceMetadata(const EndpointBalanceFacts&
         .time_after = after.accepted_time,
         .dt = after.dt,
         .stage_capabilities = facts.residual_work_level.capabilities,
-        .physical_evaluation_time = after.accepted_time,
+        .level_record_name = facts.residual_work_level.scheme_name,
+        .physical_evaluation_time = facts.residual_work_level.state_time,
         .physical_evaluation_stage_fraction = facts.residual_work_level.stage_fraction,
+        .evaluation_samples = facts.evaluation_samples,
         .algebraic_state_revision_before = before.state_revision,
         .physical_endpoint_algebraic_state_revision = after.state_revision,
         .algebraic_state_revision_after = after.state_revision,
@@ -2835,7 +2874,7 @@ void EnergyBalanceLedger::commitAttempt()
     trial_balance_->accepted_balance_residual = trial_balance_->trial_balance_residual;
     accepted_attempts_.push_back(std::move(*trial_balance_));
     last_published_status_ = EnergyBalanceAttemptStatus::Accepted;
-    last_published_metadata_ = accepted_attempts_.back().metadata;
+    last_published_metadata_ = std::move(active_attempt_);
     trial_balance_.reset();
     active_attempt_.reset();
 }
@@ -2861,7 +2900,7 @@ void EnergyBalanceLedger::rejectAttempt(EnergyBalanceRejectionReason reason)
     trial_balance_->accepted_balance_residual = 0.0;
     rejected_attempts_.push_back(std::move(*trial_balance_));
     last_published_status_ = EnergyBalanceAttemptStatus::Rejected;
-    last_published_metadata_ = rejected_attempts_.back().metadata;
+    last_published_metadata_ = std::move(active_attempt_);
     trial_balance_.reset();
     active_attempt_.reset();
 }
@@ -2910,7 +2949,7 @@ void EnergyBalanceLedger::rejectUnstagedAttempt(EnergyBalanceRejectionReason rea
         .accepted_balance_residual = 0.0,
     });
     last_published_status_ = EnergyBalanceAttemptStatus::Rejected;
-    last_published_metadata_ = rejected_attempts_.back().metadata;
+    last_published_metadata_ = std::move(active_attempt_);
     active_attempt_.reset();
 }
 

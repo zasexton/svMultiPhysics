@@ -1010,6 +1010,10 @@ void EnergyBalanceStepParticipant::publishAcceptedEnergy(timestepping::TimeHisto
                 residual_work_rows[0] = pending_residual_work->channels;
                 facts.residual_work_state_revision = pending_residual_work->algebraic_state_revision;
                 facts.residual_work_level = pending_residual_work->time_level;
+                if (attempt_energy_law.has_value()) {
+                    facts.evaluation_samples =
+                        timestepping::energyLawEvaluationSamples(*attempt_energy_law, facts.residual_work_level);
+                }
             }
             using State = systems::EnergyBalanceRecordState;
             const std::array<systems::EndpointRecordRead, 5> reads{{

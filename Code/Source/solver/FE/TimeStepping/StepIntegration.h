@@ -315,6 +315,13 @@ struct StagePath {
 [[nodiscard]] bool energyLawMatchesTimeLevel(const DiscreteEnergyLaw& law,
                                              const systems::OperatorStageMeasurementMetadata& level) noexcept;
 
+/// The evaluation samples of @p law at @p level, the data a consumer that reads no law checks a balance against: one
+/// per pairing term, in order, with the state time and stage fraction of the level's own stage (a level without
+/// evaluation samples) or of the listed sample the term matches, and the term's weight divided by law.step as its
+/// weight.  Empty unless energyLawMatchesTimeLevel(@p law, @p level).
+[[nodiscard]] std::vector<systems::OperatorStageSample>
+energyLawEvaluationSamples(const DiscreteEnergyLaw& law, const systems::OperatorStageMeasurementMetadata& level);
+
 /// The outcome of resolveAttemptTimeLevel.
 enum class AttemptTimeLevelStatus : std::uint8_t {
     Resolved,           ///< level holds the attempt's level

@@ -14205,6 +14205,11 @@ buildCompleteEnergyCandidate(
   svmp::FE::RecordValues source_facts;
   source_facts.set(svmp::FE::level_set::kStageEvaluatedGroupFact, stage_evaluated_group)
       .set(svmp::FE::level_set::kAggregationPresentFact, aggregation_present);
+  // The samples the participant states: those of backward Euler's law of the level's step at the level.
+  const auto law = svmp::FE::timestepping::issuedEnergyLaw(
+                       svmp::FE::timestepping::test::schemeOptions(svmp::FE::timestepping::SchemeKind::BackwardEuler),
+                       1, residual_work_level.dt, residual_work_level.dt)
+                       .law;
   return build.endpointBalance(
       post::freeSurfaceEnergyBalanceRequirements(),
       {.transaction_id = transaction_id,
@@ -14212,6 +14217,9 @@ buildCompleteEnergyCandidate(
        .preceding_history_complete = preceding_history_complete,
        .residual_work_state_revision = residual_work_state_revision,
        .residual_work_level = residual_work_level,
+       .evaluation_samples =
+           law.has_value() ? svmp::FE::timestepping::energyLawEvaluationSamples(*law, residual_work_level)
+                           : std::vector<svmp::FE::systems::OperatorStageSample>{},
        .numerical_maintenance_absent = numerical_maintenance_absent,
        .aggregation_neutral = aggregation_neutral,
        .aggregation_rootless = aggregation_rootless},

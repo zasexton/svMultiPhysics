@@ -124,6 +124,7 @@ EnergyBalanceAttemptMetadata metadata(std::uint64_t transaction_id,
         .stage_capabilities = ts::test::issuedRow(ts::SchemeKind::BackwardEuler).capabilities,
         .physical_evaluation_time = time_before + 0.25,
         .physical_evaluation_stage_fraction = 1.0,
+        .evaluation_samples = {{.state_time = time_before + 0.25, .stage_fraction = 1.0, .weight = 1.0}},
         .algebraic_state_revision_before = revision + 1u,
         .physical_endpoint_algebraic_state_revision = revision + 12u,
         .algebraic_state_revision_after = revision + 11u,
@@ -253,6 +254,65 @@ TEST(EnergyBalanceLedger, StagingRequiresTheEndpointEvaluationOfTheAttempt)
         row.physical_evaluation_time = time;
         rows.emplace_back("evaluation time " + std::to_string(time), row);
     }
+    for (const auto& [name, row] : rows) {
+        EXPECT_EQ(stage(row), refused) << name;
+    }
+}
+
+// A balance is staged only on the evaluation samples of the energy law issued
+// for the attempt, as data the level carried: no samples, weights that do not
+// sum to one, a sample at fraction one away from time_after or at fraction
+// zero away from time_before, a sample time outside the attempt, a weight that
+// is not positive, a fraction outside [0, 1], and evaluation fields that are
+// not the last sample's are each refused with the staging text; the two
+// samples of a starting step whose last sample is the endpoint are staged.
+TEST(EnergyBalanceLedger, StagingRequiresTheEvaluationSamplesOfAnIssuedLaw)
+{
+    const auto stage = [](const EnergyBalanceAttemptMetadata& attempt) {
+        EnergyBalanceLedger ledger(catalogue());
+        ledger.beginAttempt(attempt);
+        try {
+            ledger.stageBalance(values({1.0, 2.0}, {1.0, 2.0}), produced(ledger.catalogue()), inputs());
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("staged");
+    };
+    const std::string refused =
+        "A staged test energy balance requires explicit backward-Euler physical evaluation at the accepted "
+        "endpoint.";
+    using Sample = systems::OperatorStageSample;
+    const auto with = [](std::vector<Sample> samples) {
+        auto row = metadata(1u);
+        row.evaluation_samples = std::move(samples);
+        return row;
+    };
+    // The fixture's attempt: [0.75, 1.0].
+    EXPECT_EQ(stage(metadata(1u)), "staged");
+    EXPECT_EQ(stage(with({{.state_time = 0.75, .stage_fraction = 0.0, .weight = 0.5},
+                          {.state_time = 1.0, .stage_fraction = 1.0, .weight = 0.5}})),
+              "staged");
+    const std::vector<std::pair<std::string, EnergyBalanceAttemptMetadata>> rows{
+        {"no samples", with({})},
+        {"weights summing to 0.75", with({{.state_time = 0.75, .stage_fraction = 0.0, .weight = 0.25},
+                                          {.state_time = 1.0, .stage_fraction = 1.0, .weight = 0.5}})},
+        {"a fraction-one sample away from time_after",
+         with({{.state_time = std::nextafter(1.0, 0.0), .stage_fraction = 1.0, .weight = 1.0}})},
+        {"a fraction-zero sample away from time_before",
+         with({{.state_time = 0.8, .stage_fraction = 0.0, .weight = 0.5},
+               {.state_time = 1.0, .stage_fraction = 1.0, .weight = 0.5}})},
+        {"a sample time outside the attempt",
+         with({{.state_time = 0.5, .stage_fraction = 0.5, .weight = 0.5},
+               {.state_time = 1.0, .stage_fraction = 1.0, .weight = 0.5}})},
+        {"a weight that is not positive",
+         with({{.state_time = 0.75, .stage_fraction = 0.0, .weight = 0.0},
+               {.state_time = 1.0, .stage_fraction = 1.0, .weight = 1.0}})},
+        {"a fraction above one", with({{.state_time = 1.0, .stage_fraction = 1.5, .weight = 1.0}})},
+        {"a NaN weight", with({{.state_time = 1.0, .stage_fraction = 1.0, .weight = kNaN}})},
+        {"evaluation fields that are not the last sample's",
+         with({{.state_time = 1.0, .stage_fraction = 1.0, .weight = 0.5},
+               {.state_time = 0.875, .stage_fraction = 0.5, .weight = 0.5}})},
+    };
     for (const auto& [name, row] : rows) {
         EXPECT_EQ(stage(row), refused) << name;
     }
@@ -3911,8 +3971,10 @@ struct BalanceInputs {
     EndpointBalanceFacts facts{
         .transaction_id = 71u, .attempt = 1u, .preceding_history_complete = true,
         .residual_work_state_revision = 502u,
-        .residual_work_level = {.stage_fraction = 1.0,
+        .residual_work_level = {.state_time = 1.25,
+                                .stage_fraction = 1.0,
                                 .capabilities = ts::test::issuedRow(ts::SchemeKind::BackwardEuler).capabilities},
+        .evaluation_samples = {{.state_time = 1.25, .stage_fraction = 1.0, .weight = 1.0}},
         .numerical_maintenance_absent = true, .aggregation_neutral = true, .aggregation_rootless = false};
     EnergyBalanceEndpoint before{.accepted_step = 4u, .accepted_time = 1.0, .dt = 0.25,
                                  .pre_maintenance_endpoint_state_revision = 501u, .state_revision = 501u,
@@ -4024,6 +4086,28 @@ TEST(EnergyBalanceCandidateBuilder, EndpointBalanceReadsTheRecordsAndGivesEachCh
     const auto words = sourceWords(*off_built);
     EXPECT_EQ(words[3], "not_applicable o.none");
     EXPECT_EQ(words.back(), "not_applicable o.projection");
+}
+
+// The endpoint balance's metadata takes the physical evaluation from the level
+// of the residual work and the samples its participant states: the level's
+// state time, stage fraction and record name, and the facts' evaluation
+// samples, element by element.
+TEST(EnergyBalanceCandidateBuilder, EndpointBalanceCarriesTheLevelAndSamplesOfTheResidualWork)
+{
+    BalanceInputs inputs;
+    inputs.facts.residual_work_level.state_time = std::nextafter(1.25, 0.0);
+    inputs.facts.residual_work_level.scheme_name = "a record name";
+    inputs.facts.evaluation_samples = {{.state_time = 1.0, .stage_fraction = 0.0, .weight = 0.5},
+                                       {.state_time = 1.25, .stage_fraction = 1.0, .weight = 0.5}};
+    const auto declared = sourcedCatalogue();
+    EnergyBalanceCandidateBuilder builder(declared);
+    const auto built = inputs.build(builder);
+    ASSERT_TRUE(built.has_value());
+    const auto& metadata = built->metadata;
+    EXPECT_TRUE(sameBits(metadata.physical_evaluation_time, std::nextafter(1.25, 0.0)));
+    EXPECT_TRUE(sameBits(metadata.physical_evaluation_stage_fraction, 1.0));
+    EXPECT_EQ(metadata.level_record_name, "a record name");
+    EXPECT_EQ(metadata.evaluation_samples, inputs.facts.evaluation_samples);
 }
 
 TEST(EnergyBalanceCandidateBuilder, EndpointBalanceReportsEachMissingRequirementAlone)

@@ -941,10 +941,22 @@ struct EnergyBalanceAttemptMetadata {
     // (all false when unknown); a balance is staged only on a row that
     // certifies endpoint work.
     OperatorStageCapabilities stage_capabilities{};
-    // May remain unavailable only for an unstaged rejected attempt.
+    // The record name of the level at which the attempt's residual work was
+    // evaluated (the issuing integrator's); empty when unknown.
+    std::string level_record_name{};
+    // The state time of the level at which the attempt's residual work was
+    // evaluated (its own stage, the last evaluation sample).  May remain
+    // unavailable only for an unstaged rejected attempt.
     double physical_evaluation_time{std::numeric_limits<double>::quiet_NaN()};
-    // One is the accepted endpoint; other stages are not supported here.
+    // The stage fraction of that level.  One is the accepted endpoint; other
+    // stages are not supported here.
     double physical_evaluation_stage_fraction{std::numeric_limits<double>::quiet_NaN()};
+    // The evaluation samples of the energy law the integrator issued for the
+    // attempt, at the level of its residual work: one per pairing term, with
+    // its state time, its stage fraction and its weight as a step fraction
+    // (w / k), the level's own stage last.  A balance is staged only on
+    // samples of an issued law.  Empty for an unstaged rejected attempt.
+    std::vector<OperatorStageSample> evaluation_samples{};
     std::uint64_t algebraic_state_revision_before{0};
     // May remain zero only for an unstaged rejected attempt.
     std::uint64_t physical_endpoint_algebraic_state_revision{0};
@@ -1133,6 +1145,9 @@ struct EndpointBalanceFacts {
     bool preceding_history_complete{false};
     std::uint64_t residual_work_state_revision{0};
     OperatorStageMeasurementMetadata residual_work_level{};
+    /// The evaluation samples of the attempt's energy law at residual_work_level, as the participant that issued the
+    /// residual work states them (timestepping::energyLawEvaluationSamples).
+    std::vector<OperatorStageSample> evaluation_samples{};
     bool numerical_maintenance_absent{false};
     bool aggregation_neutral{false};
     bool aggregation_rootless{false};

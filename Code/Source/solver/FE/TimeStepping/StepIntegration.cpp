@@ -396,6 +396,28 @@ bool energyLawMatchesTimeLevel(const DiscreteEnergyLaw& law, const systems::Oper
     return true;
 }
 
+std::vector<systems::OperatorStageSample>
+energyLawEvaluationSamples(const DiscreteEnergyLaw& law, const systems::OperatorStageMeasurementMetadata& level)
+{
+    std::vector<systems::OperatorStageSample> samples;
+    if (!energyLawMatchesTimeLevel(law, level)) {
+        return samples;
+    }
+    const auto step = static_cast<Real>(law.step);
+    if (level.evaluation_samples.empty()) {
+        samples.push_back(systems::OperatorStageSample{.state_time = level.state_time,
+                                                       .stage_fraction = level.stage_fraction,
+                                                       .weight = law.pairing.front().weight / step});
+        return samples;
+    }
+    for (std::size_t k = 0; k < law.pairing.size(); ++k) {
+        samples.push_back(systems::OperatorStageSample{.state_time = level.evaluation_samples[k].state_time,
+                                                       .stage_fraction = level.evaluation_samples[k].stage_fraction,
+                                                       .weight = law.pairing[k].weight / step});
+    }
+    return samples;
+}
+
 AttemptTimeLevel resolveAttemptTimeLevel(const systems::OperatorStageCapabilities& capabilities,
                                          std::string_view record_name, int temporal_order, const TimeHistory& history,
                                          int attempt, const systems::OperatorStageMeasurementMetadata* captured)

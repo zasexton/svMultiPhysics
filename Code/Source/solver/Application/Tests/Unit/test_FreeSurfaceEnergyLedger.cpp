@@ -82,6 +82,7 @@ FreeSurfaceEnergyAttemptMetadata metadata(
           issuedRow(SchemeKind::BackwardEuler).capabilities,
       .physical_evaluation_time = 1.0,
       .physical_evaluation_stage_fraction = 1.0,
+      .evaluation_samples = {{1.0, 1.0, 1.0}},
       .algebraic_state_revision_before = 11u,
       .physical_endpoint_algebraic_state_revision = 12u,
       .algebraic_state_revision_after = 13u,
@@ -115,6 +116,7 @@ FreeSurfaceEnergyAttemptMetadata continuationMetadata(
           issuedRow(SchemeKind::BackwardEuler).capabilities,
       .physical_evaluation_time = 1.25,
       .physical_evaluation_stage_fraction = 1.0,
+      .evaluation_samples = {{1.25, 1.0, 1.0}},
       .algebraic_state_revision_before = 13u,
       .physical_endpoint_algebraic_state_revision = 14u,
       .algebraic_state_revision_after = 15u,
@@ -827,6 +829,7 @@ TEST(FreeSurfaceEnergyLedger,
       issuedRow(SchemeKind::GeneralizedAlpha).capabilities;
   generalized_alpha_retry.physical_evaluation_time = 0.875;
   generalized_alpha_retry.physical_evaluation_stage_fraction = 1.0;
+  generalized_alpha_retry.evaluation_samples = {{0.875, 1.0, 1.0}};
   ledger.beginAttempt(generalized_alpha_retry);
   EXPECT_THROW(
       stageWithoutMaintenance(ledger,
@@ -844,6 +847,7 @@ TEST(FreeSurfaceEnergyLedger,
   backward_euler_retry.time_after = 0.8125;
   backward_euler_retry.dt = 0.0625;
   backward_euler_retry.physical_evaluation_time = 0.8125;
+  backward_euler_retry.evaluation_samples = {{0.8125, 1.0, 1.0}};
   ledger.beginAttempt(backward_euler_retry);
   stageWithoutMaintenance(ledger,
       storedEnergy(2.0, 3.0, 4.0, -1.0),
