@@ -1253,6 +1253,14 @@ struct TraceRedistributionRetry {
     bool refill_ring{false};
 };
 
+// The rows of a traced solve: each integration appends the rows of its own
+// fixed-point iterations under the next attempt number.  Tracing only reads
+// the solver's state, so a traced solve returns what an untraced one does.
+struct KinematicIterationTrace {
+    int attempts{0};
+    std::vector<LevelSetKinematicIterationRecord> rows{};
+};
+
 // A read-only endpoint measurement stops after the first trace integration.
 // A supplied flag enables the connected-patch search for a shared node and
 // records whether any of its volume was distributed beyond the first ring.
@@ -1274,7 +1282,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     const LevelSetComponentHandoffOptions* handoff = nullptr,
     bool* used_connected_shared_patch = nullptr,
     bool* stopped_above_nodal_roundoff = nullptr,
-    TraceRedistributionRetry* retry = nullptr)
+    TraceRedistributionRetry* retry = nullptr,
+    KinematicIterationTrace* iteration_trace = nullptr)
 {
     LevelSetKinematicReconciliationResult result;
     const auto context = systems::activeCollectiveCommunicator(level_set_dofs);
@@ -1980,11 +1989,14 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     for (const auto value : previous.f) {
         previous_flux += value;
     }
-    const auto solver_tolerance = [&](Real reconciled_volume, Real correction_volume) {
+    // The roundoff and correction terms of the attainable volume tolerance.
+    const auto roundoff_tolerance = [&](Real reconciled_volume, Real correction_volume) {
         const Real volume_scale = std::abs(previous_volume.negative_volume) + std::abs(reconciled_volume)
                                 + dt * (std::abs(previous_flux) + std::abs(current_flux)) + correction_volume;
-        return kGeometryRelativeTolerance * correction_volume
-             + Real{128} * std::numeric_limits<Real>::epsilon() * volume_scale;
+        return Real{128} * std::numeric_limits<Real>::epsilon() * volume_scale;
+    };
+    const auto solver_tolerance = [&](Real reconciled_volume, Real correction_volume) {
+        return kGeometryRelativeTolerance * correction_volume + roundoff_tolerance(reconciled_volume, correction_volume);
     };
     Real prior_change = std::numeric_limits<Real>::infinity();
     Real correction_volume = 0;
@@ -2059,11 +2071,54 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     // the first endpoint that passes it.
     bool balance_pending = false;
     bool ring_left_capacity = false;
+    // A traced integration records each iteration once its iterate has been
+    // evaluated (with its budget): at the next iteration, or after the loop
+    // for the last one.  The row reads the acceptance test of the returned
+    // endpoint on that iterate.
+    const int attempt = iteration_trace ? ++iteration_trace->attempts : 0;
+    std::optional<LevelSetKinematicIterationRecord> pending_row;
+    const auto record_iterate = [&](const std::vector<Real>& endpoint) {
+        if (!iteration_trace || !pending_row) {
+            return;
+        }
+        auto row = *pending_row;
+        pending_row.reset();
+        std::size_t changed = 0u;
+        for (std::size_t c = 0; c < cells.size(); ++c) {
+            if (cutClass(cells[c], endpoint, isovalue, geometry_tolerance, minimum_fraction) !=
+                transported_cut_class[c]) {
+                ++changed;
+            }
+        }
+        row.changed_cut_class_cells = systems::collectiveSumSize(changed, context);
+        const auto volume = computeLevelSetCutCellVolume(
+            mesh, level_set_dofs, volume_options, std::span<const Real>(endpoint.data(), endpoint.size()));
+        row.remainder_term = std::abs(temporal_volume_remainder);
+        row.correction_term = kGeometryRelativeTolerance * row.correction_volume;
+        for (std::size_t c = 0; c < component.count; ++c) {
+            if (!any_donor || !donor[c]) {
+                row.largest_component_defect = std::max(row.largest_component_defect, component_defect(c));
+            }
+        }
+        if (volume.success && previous_volume.success) {
+            row.volume_defect = (volume.negative_volume - previous_volume.negative_volume) -
+                                Real{0.5} * dt * (previous_flux + current_flux);
+            row.roundoff_term = roundoff_tolerance(volume.negative_volume, row.correction_volume);
+            const Real solver_volume_tolerance = row.correction_term + row.roundoff_term;
+            row.balance_holds = std::abs(row.volume_defect) <= row.remainder_term + solver_volume_tolerance &&
+                                row.unplaced_volume <= solver_volume_tolerance && row.largest_component_defect == 0;
+        } else {
+            row.volume_defect = std::numeric_limits<Real>::quiet_NaN();
+            row.roundoff_term = std::numeric_limits<Real>::quiet_NaN();
+        }
+        iteration_trace->rows.push_back(row);
+    };
     for (int iteration = 0; iteration < kMaxGeometryIterations; ++iteration) {
         InterfaceSums current(n);
-        if (!evaluate_endpoint(iterate, current, false)) {
+        if (!evaluate_endpoint(iterate, current, iteration_trace != nullptr)) {
             return result;
         }
+        record_iterate(iterate);
         if (iteration == 0) {
             result.transported_interface_flux = current_flux;
         }
@@ -2571,13 +2626,25 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         Real change = 0.0;
         Real change_above_roundoff = 0.0;
         Real correction = 0.0;
+        // For a traced row: the DOF of the largest change above its roundoff
+        // (of the largest change when none is above) and how many are above.
+        std::size_t largest_dof = 0u;
+        std::size_t largest_above_dof = 0u;
+        std::size_t changing = 0u;
         for (std::size_t i = 0; i < n; ++i) {
             const Real value = transported_level_set[i] + delta[i];
             candidate[i] = value;
             const Real node_change = std::abs(value - iterate[i]);
+            if (node_change > change) {
+                largest_dof = i;
+            }
             change = std::max(change, node_change);
             if (node_change > rate[i].transported_roundoff) {
+                if (node_change > change_above_roundoff) {
+                    largest_above_dof = i;
+                }
                 change_above_roundoff = std::max(change_above_roundoff, node_change);
+                ++changing;
             }
             correction = std::max(correction, std::abs(delta[i]));
         }
@@ -2587,6 +2654,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         }
         // If the Picard map is no longer contracting, damp its update only
         // inside the same builder topology. Test the raw residual for convergence.
+        auto damping = LevelSetKinematicDamping::NotTried;
         if (iteration >= 4 && change >= Real{0.8} * prior_change) {
             for (std::size_t i = 0; i < n; ++i) {
                 trial[i] = iterate[i] + Real{0.5} * (candidate[i] - iterate[i]);
@@ -2597,11 +2665,40 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             }
             if (!systems::collectiveAnyTrue(!same_class, context)) {
                 candidate.swap(trial);
+                damping = LevelSetKinematicDamping::Applied;
+            } else {
+                damping = LevelSetKinematicDamping::Refused;
             }
         }
         prior_change = change;
         iterate.swap(candidate);
         result.iterations = iteration + 1;
+        if (iteration_trace && n > 0u) {
+            const std::size_t dof = changing > 0u ? largest_above_dof : largest_dof;
+            LevelSetKinematicIterationRecord row;
+            row.attempt = attempt;
+            row.field_roundoff_stop = stopped_above_nodal_roundoff != nullptr;
+            row.connected_patch = used_connected_shared_patch != nullptr;
+            row.shared_traces = adjust_shared;
+            row.ring_refill = refill_ring;
+            row.iteration = iteration + 1;
+            row.balance_pending = balance_pending;
+            row.largest_change = change;
+            row.largest_change_above_roundoff = change_above_roundoff;
+            row.largest_change_dof = dof;
+            row.largest_change_roundoff = rate[dof].transported_roundoff;
+            row.largest_change_weight = gbar[dof];
+            row.changing_dofs = changing;
+            row.nodal_tolerance = kGeometryRelativeTolerance * correction;
+            row.largest_correction = correction;
+            row.damping = damping;
+            row.correction_volume = correction_volume;
+            row.unplaced_volume = unplaced_volume;
+            for (std::size_t i = 0; i < n; ++i) {
+                row.nodal_roundoff_volume += gbar[i] * rate[i].transported_roundoff;
+            }
+            pending_row = row;
+        }
         const bool nodal_convergence = change_above_roundoff <= kGeometryRelativeTolerance * correction;
         if (balance_pending) {
             if (balance_holds(iterate)) {
@@ -2656,6 +2753,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     if (!evaluate_endpoint(iterate, final_sums, true)) {
         return result;
     }
+    record_iterate(iterate);
     result.current_interface_cells = static_cast<std::size_t>(current_cut_cells);
     result.sign_preserving_skipped_dofs = skipped;
     result.sign_preserving_redistributed_dofs = redistributed;
@@ -2783,15 +2881,16 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     return result;
 }
 
-} // namespace
-
-LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
+// The whole solve: the first integration and the solve's retries.  Only a
+// success writes the output; a traced solve records every iteration.
+LevelSetKinematicReconciliationResult reconcileKinematicSolve(
     const assembly::IMeshAccess& mesh, const dofs::DofHandler& level_set_dofs,
     const dofs::DofHandler& velocity_dofs, Real isovalue, Real tolerance, Real dt,
     std::span<const Real> previous_level_set, std::span<const Real> transported_level_set,
     std::span<const Real> previous_velocity, std::span<const Real> transported_velocity,
     std::vector<Real>& reconciled_level_set, const spaces::FunctionSpace* velocity_space,
-    const LevelSetComponentHandoffOptions* handoff, std::span<const std::size_t> removable_dofs)
+    const LevelSetComponentHandoffOptions* handoff, std::span<const std::size_t> removable_dofs,
+    KinematicIterationTrace* iteration_trace)
 {
     const auto solve = [&](std::span<const Real> endpoint, TraceRedistributionRetry* retry) {
         const auto reconcile = [&](bool* used_connected_shared_patch) {
@@ -2799,7 +2898,7 @@ LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
                 return integrateKinematicStep(mesh, level_set_dofs, velocity_dofs, isovalue, tolerance, dt,
                     previous_level_set, endpoint, previous_velocity, transported_velocity,
                     &reconciled_level_set, velocity_space, handoff, used_connected_shared_patch,
-                    stopped_above_nodal_roundoff, retry);
+                    stopped_above_nodal_roundoff, retry, iteration_trace);
             };
             bool stopped_above_nodal_roundoff = false;
             auto result = attempt(&stopped_above_nodal_roundoff);
@@ -2862,6 +2961,37 @@ LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
     }
     TraceRedistributionRetry retry;
     return solve(transported_level_set, &retry);
+}
+
+} // namespace
+
+LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
+    const assembly::IMeshAccess& mesh, const dofs::DofHandler& level_set_dofs,
+    const dofs::DofHandler& advection_dofs, Real isovalue, Real tolerance, Real dt,
+    std::span<const Real> previous_level_set, std::span<const Real> transported_level_set,
+    std::span<const Real> previous_advection, std::span<const Real> transported_advection,
+    std::vector<Real>& reconciled_level_set, const spaces::FunctionSpace* advection_space,
+    const LevelSetComponentHandoffOptions* handoff, std::span<const std::size_t> removable_dofs,
+    std::vector<LevelSetKinematicIterationRecord>* failed_iterations)
+{
+    if (failed_iterations) {
+        failed_iterations->clear();
+    }
+    auto result = reconcileKinematicSolve(mesh, level_set_dofs, advection_dofs, isovalue, tolerance, dt,
+        previous_level_set, transported_level_set, previous_advection, transported_advection, reconciled_level_set,
+        advection_space, handoff, removable_dofs, nullptr);
+    if (!result.success && failed_iterations) {
+        // Repeat the failed solve with a record of every iteration.  Its
+        // inputs are the same, so it takes the same path to the same failure;
+        // the output keeps what the first solve left.
+        std::vector<Real> scratch = reconciled_level_set;
+        KinematicIterationTrace trace;
+        (void)reconcileKinematicSolve(mesh, level_set_dofs, advection_dofs, isovalue, tolerance, dt,
+            previous_level_set, transported_level_set, previous_advection, transported_advection, scratch,
+            advection_space, handoff, removable_dofs, &trace);
+        *failed_iterations = std::move(trace.rows);
+    }
+    return result;
 }
 
 std::vector<Real> levelSetRepresentationSlope(const assembly::IMeshAccess& mesh,

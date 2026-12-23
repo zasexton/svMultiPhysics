@@ -447,6 +447,77 @@ TEST(LevelSetKinematicReconciliation, LeavesOutputAloneWhenTheTransportedTopolog
     EXPECT_EQ(endpoint, (std::vector<FE::Real>{3.}));
 }
 
+TEST(LevelSetKinematicReconciliation, RecordsTheIterationsOfAFailedSolveOnly)
+{
+    // Asked for its iteration rows, a reconciliation returns what it returns
+    // without them.  A failed one repeats its solve with a record of each
+    // iteration; the last row of a single-attempt solve is the acceptance
+    // test of the endpoint it returned.  A successful one records nothing.
+    SimplexSystem s(buildUnitTriangle(), 2);
+    const auto zero = s.vector([](const Point&) { return Point{}; });
+    const auto reconcile = [&](FE::Real dt, const std::vector<FE::Real>& previous,
+                               const std::vector<FE::Real>& transported, std::vector<FE::Real>& endpoint,
+                               std::vector<level_set::LevelSetKinematicIterationRecord>* rows) {
+        return level_set::reconcileLevelSetWithKinematicFlux(
+            s.system.meshAccess(), s.phiDofs(), s.velocityDofs(), 0.0, 1.0e-12, dt, previous, transported, zero,
+            zero, endpoint, s.system.fieldRecord(s.velocity).space.get(), nullptr, {}, rows);
+    };
+    const auto same = [](const level_set::LevelSetKinematicReconciliationResult& a,
+                         const level_set::LevelSetKinematicReconciliationResult& b) {
+        EXPECT_EQ(a.success, b.success);
+        EXPECT_EQ(a.converged, b.converged);
+        EXPECT_EQ(a.iterations, b.iterations);
+        EXPECT_EQ(a.retryable_failure, b.retryable_failure);
+        EXPECT_EQ(a.volume_balance_satisfied, b.volume_balance_satisfied);
+        EXPECT_EQ(a.diagnostic, b.diagnostic);
+        EXPECT_EQ(a.reconciled_volume_error, b.reconciled_volume_error);
+        EXPECT_EQ(a.volume_tolerance, b.volume_tolerance);
+        EXPECT_EQ(a.max_abs_correction, b.max_abs_correction);
+    };
+    {
+        SCOPED_TRACE("converged");
+        const auto previous = s.scalar([](const Point& x) { return x[0] - 0.25; });
+        const auto transported = s.scalar([](const Point& x) { return -0.24 + 0.79 * x[0] - 0.02 * x[1]; });
+        std::vector<FE::Real> plain, traced;
+        const auto untraced = reconcile(0.05, previous, transported, plain, nullptr);
+        std::vector<level_set::LevelSetKinematicIterationRecord> rows(3);
+        const auto result = reconcile(0.05, previous, transported, traced, &rows);
+        ASSERT_TRUE(result.success) << result.diagnostic;
+        same(untraced, result);
+        EXPECT_EQ(plain, traced);
+        EXPECT_TRUE(rows.empty());
+    }
+    {
+        SCOPED_TRACE("unattainable");
+        const auto previous = s.scalar([](const Point&) { return -1.; });
+        const auto transported = s.scalar([](const Point&) { return 1.; });
+        std::vector<FE::Real> plain{3.}, traced{3.};
+        const auto untraced = reconcile(0.1, previous, transported, plain, nullptr);
+        std::vector<level_set::LevelSetKinematicIterationRecord> rows;
+        const auto result = reconcile(0.1, previous, transported, traced, &rows);
+        ASSERT_FALSE(result.success);
+        same(untraced, result);
+        EXPECT_EQ(traced, (std::vector<FE::Real>{3.}));
+        ASSERT_EQ(rows.size(), static_cast<std::size_t>(result.iterations));
+        for (std::size_t k = 0; k < rows.size(); ++k) {
+            EXPECT_EQ(rows[k].attempt, 1);
+            EXPECT_EQ(rows[k].iteration, static_cast<int>(k + 1u));
+            EXPECT_TRUE(rows[k].field_roundoff_stop);
+            EXPECT_TRUE(rows[k].connected_patch);
+            EXPECT_FALSE(rows[k].shared_traces);
+            EXPECT_FALSE(rows[k].ring_refill);
+        }
+        const auto& last = rows.back();
+        EXPECT_EQ(last.volume_defect, result.reconciled_volume_error);
+        EXPECT_DOUBLE_EQ(last.remainder_term + (last.correction_term + last.roundoff_term), result.volume_tolerance);
+        EXPECT_EQ(last.balance_holds, result.volume_balance_satisfied);
+        EXPECT_EQ(last.largest_correction, result.max_abs_correction);
+        EXPECT_GT(last.roundoff_term, 0.0);
+        EXPECT_EQ(last.changed_cut_class_cells, 0u);
+        EXPECT_EQ(last.damping, level_set::LevelSetKinematicDamping::NotTried);
+    }
+}
+
 TEST(LevelSetKinematicReconciliation, ReportsWhenAnAdvectedPocketFallsBetweenAllP1Vertices)
 {
     SimplexSystem system(buildStructuredTriangleMesh(2), 2);
@@ -1010,13 +1081,39 @@ TEST(LevelSetKinematicReconciliation, ReconcilesACandidateWithoutTheCrossingThat
         config->transport.advection.field_name = "w";
         config->transport.kinematic_reconciliation.enabled = true;
         config->transport.sign_definite_patch_bounds.enabled = bounds;
+        // A rejected candidate prints one record per iteration of its failed
+        // solve before the rejection is reported; an accepted one prints none.
+        testing::internal::CaptureStdout();
         const auto rejection = level_set::levelSetKinematicCandidateRejection(
             s.system, *config, 1, 0.001, state, {&baseline, 1});
+        const auto printed = testing::internal::GetCapturedStdout();
+        std::vector<std::string> rows;
+        for (std::size_t begin = 0; begin < printed.size();) {
+            const auto end = std::min(printed.find('\n', begin), printed.size());
+            const auto line = printed.substr(begin, end - begin);
+            if (line.find("diagnostic=level_set_kinematic_reconciliation_iteration") != std::string::npos) {
+                rows.push_back(line);
+            }
+            begin = end + 1u;
+        }
         if (!bounds) {
             EXPECT_TRUE(rejection.has_value());
+            ASSERT_FALSE(rows.empty()) << printed;
+            EXPECT_NE(rows.front().find("LevelSetMaintenancePipeline: kinematic reconciliation iteration "
+                                        "diagnostic=level_set_kinematic_reconciliation_iteration field='phi' "
+                                        "step=1 attempt=1 field_roundoff_stop=true connected_patch=true "
+                                        "shared_traces=false ring_refill=false iteration=1 "),
+                      std::string::npos)
+                << rows.front();
+            for (const auto key : {" volume_defect=", " remainder_term=", " correction_term=", " roundoff_term=",
+                                   " nodal_roundoff_volume=", " changed_cut_class_cells=", " damping=",
+                                   " balance_holds=false"}) {
+                EXPECT_NE(rows.back().find(key), std::string::npos) << key << " in " << rows.back();
+            }
             continue;
         }
         ASSERT_FALSE(rejection.has_value()) << *rejection;
+        EXPECT_TRUE(rows.empty()) << printed;
         std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
         std::vector<FE::LogRecord> logs;
         ASSERT_TRUE(level_set::applyLevelSetMaintenance({.fe_system = &s.system}, history, requests, {}, {},

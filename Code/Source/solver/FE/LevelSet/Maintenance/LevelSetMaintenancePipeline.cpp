@@ -278,11 +278,62 @@ std::vector<std::size_t> rootlessFeatureCoefficients(
   return systems::collectiveIndexUnion(std::move(local), level_set.size(), comm, "rootless feature coefficients");
 }
 
+// The rows of a failed reconciliation (LevelSetKinematicIterationRecord), one
+// record per fixed-point iteration, printed where the failure is reported.
+void logFailedKinematicIterations(std::string_view field, int step,
+                                  std::span<const LevelSetKinematicIterationRecord> rows)
+{
+  const auto damping = [](LevelSetKinematicDamping value) {
+    switch (value) {
+      case LevelSetKinematicDamping::Applied: return "applied";
+      case LevelSetKinematicDamping::Refused: return "refused";
+      case LevelSetKinematicDamping::NotTried: break;
+    }
+    return "none";
+  };
+  for (const auto& row : rows) {
+    LogRecord record("LevelSetMaintenancePipeline", "kinematic reconciliation iteration");
+    record.diagnostic("level_set_kinematic_reconciliation_iteration")
+        .rootOnly()
+        .quoted("field", field)
+        .value("step", step)
+        .value("attempt", row.attempt)
+        .boolean("field_roundoff_stop", row.field_roundoff_stop)
+        .boolean("connected_patch", row.connected_patch)
+        .boolean("shared_traces", row.shared_traces)
+        .boolean("ring_refill", row.ring_refill)
+        .value("iteration", row.iteration)
+        .boolean("balance_pending", row.balance_pending)
+        .value("largest_change", row.largest_change)
+        .value("largest_change_above_roundoff", row.largest_change_above_roundoff)
+        .value("largest_change_dof", row.largest_change_dof)
+        .value("largest_change_roundoff", row.largest_change_roundoff)
+        .value("largest_change_weight", row.largest_change_weight)
+        .value("changing_dofs", row.changing_dofs)
+        .value("nodal_tolerance", row.nodal_tolerance)
+        .value("max_abs_correction", row.largest_correction)
+        .text("damping", damping(row.damping))
+        .value("correction_volume", row.correction_volume)
+        .value("unplaced_volume", row.unplaced_volume)
+        .value("nodal_roundoff_volume", row.nodal_roundoff_volume)
+        .value("volume_defect", row.volume_defect)
+        .value("remainder_term", row.remainder_term)
+        .value("correction_term", row.correction_term)
+        .value("roundoff_term", row.roundoff_term)
+        .value("largest_component_defect", row.largest_component_defect)
+        .value("changed_cut_class_cells", row.changed_cut_class_cells)
+        .boolean("balance_holds", row.balance_holds);
+    logRecord(record);
+  }
+}
+
 // One physical correction for both the reversible gate and accepted publication.
+// A failed correction also returns its iteration rows in @p failed_iterations.
 LevelSetKinematicReconciliationResult solveKinematicCandidate(
     const systems::FESystem& system, const LevelSetMaintenanceConfiguration& configuration,
     FieldId field, int prospective_step, Real dt, std::span<const Real> fe_solution,
-    std::span<const LevelSetKinematicBaseline> baselines, std::vector<Real>& reconciled)
+    std::span<const LevelSetKinematicBaseline> baselines, std::vector<Real>& reconciled,
+    std::vector<LevelSetKinematicIterationRecord>& failed_iterations)
 {
   const auto baseline = std::find_if(baselines.begin(), baselines.end(),
       [field](const auto& candidate) { return candidate.level_set_field == field; });
@@ -363,7 +414,8 @@ LevelSetKinematicReconciliationResult solveKinematicCandidate(
   auto result = reconcileLevelSetWithKinematicFlux(system.meshAccess(), system.fieldDofHandler(field),
       system.fieldDofHandler(baseline->advection_field), volume_options.isovalue, volume_options.tolerance,
       dt, baseline->level_set, transported, baseline->advection, advection, reconciled,
-      system.fieldRecord(baseline->advection_field).space.get(), handoff.enabled ? &handoff : nullptr, removable);
+      system.fieldRecord(baseline->advection_field).space.get(), handoff.enabled ? &handoff : nullptr, removable,
+      &failed_iterations);
   result.spurious_crossings_removed = spurious_crossings;
   if (result.success && spurious_crossings > 0u) {
     result.applied = true;
@@ -388,9 +440,12 @@ LevelSetKinematicReconciliationResult reconcileMaintainedLevelSetStep(
   const auto before_reconciliation = fe_solution;
   const auto offset = host.fe_system->fieldDofOffset(field);
   std::vector<Real> reconciled;
+  std::vector<LevelSetKinematicIterationRecord> failed_iterations;
   const auto result = solveKinematicCandidate(*host.fe_system, *request.configuration, field,
-      completed_step, history.dt(), fe_solution, kinematic_baselines, reconciled);
+      completed_step, history.dt(), fe_solution, kinematic_baselines, reconciled, failed_iterations);
   if (!result.success) {
+    logFailedKinematicIterations(request.configuration->transport.level_set.field_name, completed_step,
+                                 failed_iterations);
     throw std::runtime_error(
         "[svMultiPhysics::Application] Level-set kinematic reconciliation "
         "failed for field '" +
@@ -1040,11 +1095,13 @@ std::optional<std::string> levelSetKinematicCandidateRejection(
 {
   const auto field = system.findFieldByName(configuration.transport.level_set.field_name);
   std::vector<Real> reconciled;
+  std::vector<LevelSetKinematicIterationRecord> failed_iterations;
   const auto result = solveKinematicCandidate(system, configuration, field, prospective_step,
-                                              dt, fe_solution, baselines, reconciled);
+                                              dt, fe_solution, baselines, reconciled, failed_iterations);
   if (result.success) {
     return std::nullopt;
   }
+  logFailedKinematicIterations(configuration.transport.level_set.field_name, prospective_step, failed_iterations);
   if (result.retryable_failure) {
     return result.diagnostic;
   }

@@ -19,6 +19,66 @@
 
 namespace svmp::FE::level_set {
 
+/// Damping of a fixed-point update that no longer contracts.
+enum class LevelSetKinematicDamping {
+    NotTried,  ///< the update contracted, or the iteration was too early to judge
+    Applied,   ///< the half step kept every cell's transported cut class
+    Refused,   ///< the half step would have changed a cell's cut class
+};
+
+/**
+ * @brief One fixed-point iteration of a reconciliation that failed.
+ *
+ * A row describes the iterate that the iteration produced, with the
+ * acceptance test of the returned endpoint (balance, unplaced volume,
+ * connected-interface budgets) evaluated as if the iteration had stopped
+ * there.  The volume tolerance is the sum of its three terms
+ * (remainder_term + correction_term + roundoff_term).  All values are
+ * communicator-global and identical on every rank.
+ */
+struct LevelSetKinematicIterationRecord {
+    // 1-based index of the integration within the solve (the first attempt,
+    // then each retry in the order the solve makes them) and how it runs.
+    int attempt{0};
+    bool field_roundoff_stop{false};  // may stop at the field's coefficient roundoff
+    bool connected_patch{false};      // searches the connected cut-cell patch for a shared node
+    bool shared_traces{false};        // varies the shared interior traces
+    bool ring_refill{false};          // refills a partly saturated ring
+    int iteration{0};                 // 1-based
+    bool balance_pending{false};      // the nodal test had passed earlier; iterating on for the balance
+    // Largest nodal change of the iteration, and of those above the node's
+    // own roundoff 64 eps |phi_t,i - c|: its DOF, that roundoff and its weight
+    // gbar_i; the number of nodes that changed above their roundoff.
+    Real largest_change{0};
+    Real largest_change_above_roundoff{0};
+    std::size_t largest_change_dof{0};
+    Real largest_change_roundoff{0};
+    Real largest_change_weight{0};
+    std::size_t changing_dofs{0};
+    // The nodal test passes when largest_change_above_roundoff <= nodal_tolerance,
+    // the relative solver tolerance times largest_correction = max_i |delta_i|.
+    Real nodal_tolerance{0};
+    Real largest_correction{0};
+    LevelSetKinematicDamping damping{LevelSetKinematicDamping::NotTried};
+    // sum_i gbar_i |delta_i| and the volume that no node could take.
+    Real correction_volume{0};
+    Real unplaced_volume{0};
+    // sum_i gbar_i 64 eps |phi_t,i - c|: the nodal roundoff carried through
+    // the interface weights.
+    Real nodal_roundoff_volume{0};
+    // V - V_prev - dt (F_prev + F) / 2 of the iterate, and the three terms of
+    // its volume tolerance: |temporal remainder|, the relative solver
+    // tolerance times correction_volume, and 128 eps times the volume scale.
+    Real volume_defect{0};
+    Real remainder_term{0};
+    Real correction_term{0};
+    Real roundoff_term{0};
+    Real largest_component_defect{0};
+    // Owned cells (summed) whose cut class differs from the transported one.
+    std::size_t changed_cut_class_cells{0};
+    bool balance_holds{false};
+};
+
 /**
  * @brief Outcome of one kinematic reconciliation.
  *
@@ -251,6 +311,11 @@ struct LevelSetKinematicEndpoint {
  *                    if it reconciles with at least one component handed off;
  *                    otherwise the transported candidate is reconciled as is
  */
+// failed_iterations: when given, a reconciliation that fails repeats its
+// solve (collectively, with the same inputs, so with the same outcome) and
+// stores one row per fixed-point iteration of every attempt of that solve
+// there; a reconciliation that succeeds leaves it empty.  The result is the
+// same with or without it.
 [[nodiscard]] LevelSetKinematicReconciliationResult
 reconcileLevelSetWithKinematicFlux(
     const assembly::IMeshAccess& mesh,
@@ -266,6 +331,7 @@ reconcileLevelSetWithKinematicFlux(
     std::vector<Real>& reconciled_level_set,
     const spaces::FunctionSpace* velocity_space = nullptr,
     const LevelSetComponentHandoffOptions* handoff = nullptr,
-    std::span<const std::size_t> removable_dofs = {});
+    std::span<const std::size_t> removable_dofs = {},
+    std::vector<LevelSetKinematicIterationRecord>* failed_iterations = nullptr);
 
 } // namespace svmp::FE::level_set
