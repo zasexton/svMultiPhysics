@@ -488,3 +488,34 @@ def test_runner_records_spatial_sessile_history_and_shape_metrics(tmp_path):
             "sessile_final_base_radius_relative_error",
             "sessile_final_apex_height_relative_error"):
         assert math.isfinite(metrics[name])
+
+
+def test_energy_decay_fit_recovers_the_rate_of_a_decaying_energy():
+    times = np.linspace(0.0, 4.0, 101)
+    totals = 3.0 + 0.5 * np.exp(-0.7 * times) + 1.0e-5 * np.cos(30.0 * times)
+    fit = energy.fit_energy_decay(list(times), list(totals))
+    assert fit["rate"] == pytest.approx(0.7, rel=1.0e-3)
+    assert fit["asymptote"] == pytest.approx(3.0, rel=1.0e-5)
+    assert fit["amplitude"] == pytest.approx(0.5, rel=1.0e-3)
+    assert fit["rate_at_scan_bound"] is False
+    with pytest.raises(ValueError):
+        energy.fit_energy_decay([0.0, 1.0, 2.0], [1.0, 0.9, 0.8])
+
+
+def test_output_energy_history_reads_the_outputs_in_time_order(tmp_path):
+    entries = []
+    for index, (time, speed) in enumerate(((0.2, 0.0), (0.1, 0.5))):
+        grid = planar_quad([-1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                           velocity=np.tile([speed, 0.0, 0.0], (9, 1)))
+        name = f"result_{index:03d}.vtu"
+        grid.save(tmp_path / name)
+        entries.append(f'<DataSet timestep="{time}" group="" part="0" file="{name}"/>')
+    (tmp_path / "result.pvd").write_text(
+        '<?xml version="1.0"?><VTKFile type="Collection"><Collection>'
+        + "".join(entries) + "</Collection></VTKFile>\n")
+    history = energy.output_energy_history(tmp_path, density=2.0, surface_tension=1.0)
+    assert [record["time"] for record in history] == pytest.approx([0.0, 0.1])
+    assert history[0]["state_source"].endswith("result_001.vtu")
+    assert history[0]["kinetic_energy_proxy"] > 0.0
+    assert history[1]["kinetic_energy_proxy"] == pytest.approx(0.0)
+    assert history[0]["interface_measure"] == pytest.approx(1.0)

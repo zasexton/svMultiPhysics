@@ -515,3 +515,106 @@ def energy_history_gate_errors(
             f"{max_above_initial_relative:.6g}"
         )
     return errors
+
+
+def output_energy_history(
+        run_dir,
+        *,
+        density: float,
+        surface_tension: float,
+        level_set_name: str = "phi",
+        velocity_name: str = "Velocity",
+        active_domain: str = "LevelSetNegative",
+) -> list[dict[str, Any]]:
+    """Energy states of every saved output of one run, at the times of result.pvd.
+
+    The outputs are the files the run's ``result.pvd`` lists, in time order.
+    A mesh whose points span the third coordinate uses the 3-D measures.
+    """
+    import xml.etree.ElementTree as ET
+    from pathlib import Path
+
+    run_dir = Path(run_dir)
+    collection = ET.parse(run_dir / "result.pvd").getroot().find("Collection")
+    if collection is None:
+        raise ValueError(f"{run_dir}/result.pvd lists no outputs")
+    entries = sorted(
+        ((float(item.get("timestep")), run_dir / item.get("file"))
+         for item in collection.iter("DataSet")),
+        key=lambda entry: entry[0])
+    history: list[dict[str, Any]] = []
+    for time, path in entries:
+        dataset = pv.read(path)
+        bounds = dataset.bounds
+        state_function = (
+            free_surface_energy_state_3d if bounds[5] - bounds[4] > 0.0
+            else free_surface_energy_state_2d
+        )
+        state = state_function(
+            dataset,
+            density=density,
+            surface_tension=surface_tension,
+            level_set_name=level_set_name,
+            velocity_name=velocity_name,
+            active_domain=active_domain,
+        )
+        history.append({**state, "time": time, "state_source": str(path)})
+    if len(history) < 2:
+        raise ValueError(f"{run_dir}: an energy history needs at least two outputs")
+    # summarize_energy_history measures from an initial state at time 0.
+    start = history[0]["time"]
+    for record in history:
+        record["time"] = record["time"] - start
+    return history
+
+
+def fit_energy_decay(times: list[float], totals: list[float]) -> dict[str, Any]:
+    """Fit E(t) = E_inf + C exp(-rate t) to an energy history by least squares.
+
+    For each trial rate the asymptote and amplitude are a linear least-squares
+    solve, so only the rate is searched (a logarithmic scan, then a golden
+    section).  The fitted rate of a damped mode's mechanical energy is twice
+    the mode's amplitude damping rate.  Reported only: the outputs' energies
+    are proxies, not the method's discrete energy.
+    """
+    t = np.asarray(times, dtype=float)
+    e = np.asarray(totals, dtype=float)
+    if t.size < 4 or t.size != e.size or not np.all(np.isfinite(t)) or not np.all(np.isfinite(e)):
+        raise ValueError("an energy decay fit needs at least four finite samples")
+    span = float(t[-1] - t[0])
+    if span <= 0.0:
+        raise ValueError("an energy decay fit needs increasing times")
+    t = t - t[0]
+
+    def solve(rate: float) -> tuple[float, np.ndarray]:
+        basis = np.column_stack([np.ones_like(t), np.exp(-rate * t)])
+        coefficients, *_ = np.linalg.lstsq(basis, e, rcond=None)
+        residual = e - basis @ coefficients
+        return float(np.dot(residual, residual)), coefficients
+
+    rates = np.geomspace(1.0e-3 / span, 1.0e3 / span, 241)
+    costs = [solve(rate)[0] for rate in rates]
+    best = int(np.argmin(costs))
+    low = rates[max(best - 1, 0)]
+    high = rates[min(best + 1, len(rates) - 1)]
+    ratio = (math.sqrt(5.0) - 1.0) / 2.0
+    a, b = low, high
+    c, d = b - ratio * (b - a), a + ratio * (b - a)
+    for _ in range(80):
+        if solve(c)[0] < solve(d)[0]:
+            b = d
+        else:
+            a = c
+        c, d = b - ratio * (b - a), a + ratio * (b - a)
+    rate = 0.5 * (a + b)
+    cost, (asymptote, amplitude) = solve(rate)
+    scale = max(float(np.max(np.abs(e - asymptote))), 1.0e-300)
+    return {
+        "rate": float(rate),
+        "asymptote": float(asymptote),
+        "amplitude": float(amplitude),
+        "rms_residual_over_amplitude": math.sqrt(cost / t.size) / scale,
+        "samples": int(t.size),
+        "rate_at_scan_bound": best in (0, len(rates) - 1),
+        "model": "E_inf + C exp(-rate t)",
+    }
