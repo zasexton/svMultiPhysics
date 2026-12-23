@@ -18,7 +18,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 
@@ -326,6 +328,72 @@ bool energyLawSampledAtObservedEnd(const DiscreteEnergyLaw& law,
                                    const systems::OperatorStageMeasurementMetadata& level) noexcept
 {
     return energyLawIsEndpointDifference(law) && law.step == level.dt && timeLevelObservesAttemptEnd(level);
+}
+
+namespace {
+
+/// Whether @p combination is the blend of @p kind levels at @p f: 1 - f on lag 1 and f on lag 0, a lag it does not
+/// name holding 0; each lag named once and no other level.
+[[nodiscard]] bool combinationIsBlendAt(const EnergyLevelCombination& combination, EnergyLevelKind kind,
+                                        Real f) noexcept
+{
+    std::array<bool, 2> named{false, false};
+    std::array<Real, 2> coefficient{Real{0.0}, Real{0.0}};
+    for (const auto& term : combination) {
+        if (term.level.kind != kind || term.level.lag < 0 || term.level.lag > 1 ||
+            named[static_cast<std::size_t>(term.level.lag)]) {
+            return false;
+        }
+        named[static_cast<std::size_t>(term.level.lag)] = true;
+        coefficient[static_cast<std::size_t>(term.level.lag)] = term.coefficient;
+    }
+    return coefficient[0] == f && coefficient[1] == Real{1.0} - f;
+}
+
+/// Whether the pairing term @p term of a law of step @p step matches the sample at stage fraction @p fraction with
+/// step fraction @p weight, rate fraction @p rate_fraction, and a rate taken at its own fraction when
+/// @p rate_at_own_fraction (energyLawMatchesTimeLevel).
+[[nodiscard]] bool pairingTermMatchesSample(const EnergyPairingTerm& term, Real fraction, Real weight,
+                                            Real rate_fraction, bool rate_at_own_fraction, double step) noexcept
+{
+    if (std::bit_cast<std::uint64_t>(term.time_fraction) != std::bit_cast<std::uint64_t>(fraction) ||
+        !systems::finiteValuesAgree(term.weight, weight * static_cast<Real>(step), Real{64.0}) ||
+        !combinationIsBlendAt(term.state, EnergyLevelKind::State, fraction)) {
+        return false;
+    }
+    const bool reads_rate = std::any_of(term.rate.begin(), term.rate.end(), [](const EnergyLevelTerm& level_term) {
+        return level_term.level.kind == EnergyLevelKind::Rate;
+    });
+    return reads_rate ? combinationIsBlendAt(term.rate, EnergyLevelKind::Rate, rate_fraction) : rate_at_own_fraction;
+}
+
+} // namespace
+
+bool energyLawMatchesTimeLevel(const DiscreteEnergyLaw& law, const systems::OperatorStageMeasurementMetadata& level) noexcept
+{
+    if (!(law.step == level.dt) || !std::isfinite(level.state_time) ||
+        !(level.state_time == utils::stageCoordinateTime(level.stage_fraction, level.step_start_time, level.dt,
+                                                         level.step_end_time))) {
+        return false;
+    }
+    const auto& samples = level.evaluation_samples;
+    if (samples.empty()) {
+        const bool rate_at_own_fraction =
+            std::bit_cast<std::uint64_t>(level.rate_fraction) == std::bit_cast<std::uint64_t>(level.stage_fraction);
+        return law.pairing.size() == 1u &&
+               pairingTermMatchesSample(law.pairing.front(), level.stage_fraction, Real{1.0}, level.rate_fraction,
+                                        rate_at_own_fraction, law.step);
+    }
+    if (law.pairing.size() != samples.size()) {
+        return false;
+    }
+    for (std::size_t k = 0; k < samples.size(); ++k) {
+        if (!pairingTermMatchesSample(law.pairing[k], samples[k].stage_fraction, samples[k].weight,
+                                      samples[k].stage_fraction, true, law.step)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 AttemptTimeLevel resolveAttemptTimeLevel(const systems::OperatorStageCapabilities& capabilities,

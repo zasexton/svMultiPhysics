@@ -1513,6 +1513,128 @@ TEST(TimeLevel, TheEnergyLawSampledAtTheObservedEndAnswersTheEndpointWorkTable)
     EXPECT_FALSE(ts::energyLawSampledAtObservedEnd(off, eligible));
 }
 
+// The energy law and the time level of an attempt agree where the integrator
+// issues both: for every scheme, steps 0-2 and step ratios {1, 0.5, 2}, the law
+// the run's source issues for the history of a run that carries its rate
+// matches the level the integrator issues for that attempt, with the source's
+// samples (the observed level of nextAttemptTimeLevel, or the endpoint level of
+// a row that certifies an endpoint stage without an observation): backward
+// Euler's endpoint law, the generalized-alpha law at its stage, the BDF2
+// starter's two samples and BDF2's one-leg law.  Each conjunct refuses its
+// mismatch; the capability row is not read.
+TEST(TimeLevel, TheEnergyLawMatchesTheLevelTheIntegratorIssues)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeSteppingUtils tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    auto factory = ts_test::createTestFactory();
+    ASSERT_NE(factory.get(), nullptr);
+    std::size_t matched = 0u;
+    std::size_t with_samples = 0u;
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto options = ts_test::schemeOptions(scheme, 0.5);
+        const auto source = ts::stepIntegrationSource(options);
+        const auto row = ts::operatorStageCapabilities(options, 1);
+        for (const int step : {0, 1, 2}) {
+            for (const double ratio : {1.0, 0.5, 2.0}) {
+                SCOPED_TRACE(::testing::Message() << static_cast<int>(scheme) << " step " << step << " ratio " << ratio);
+                const double dt = 0.1;
+                ts::TimeHistory history = rateHistoryAt(*factory, 1.0, step, dt, 1.0 + dt);
+                history.setPrevDt(ratio * dt);
+                const auto issued = source.energyLaw(history);
+                if (!issued.law.has_value() || !(row.observation_available || row.endpoint_stage)) {
+                    continue;
+                }
+                auto level = row.observation_available
+                                 ? ts::nextAttemptTimeLevel(options, 1, history, dt, 1.0 + dt, 0u)
+                                 : ts::endpointTimeLevel(row, ts::operatorStageRecordName(options), 1, history, 0);
+                level.evaluation_samples = source.samples(level, step);
+                with_samples += level.evaluation_samples.empty() ? 0u : 1u;
+                EXPECT_TRUE(ts::energyLawMatchesTimeLevel(*issued.law, level));
+                ++matched;
+            }
+        }
+    }
+    EXPECT_GT(matched, 0u);
+    EXPECT_GT(with_samples, 0u);
+
+    const auto lawOf = [](ts::SchemeKind scheme, int step, double dt, double rho_inf = 0.5) {
+        return ts::energyLawForStep(ts_test::schemeOptions(scheme, rho_inf), step, dt, dt);
+    };
+    // Backward Euler: its law of the level's step at its endpoint level, and the carried table of its level terms.
+    const auto backward_euler = lawOf(ts::SchemeKind::BackwardEuler, 1, 0.1);
+    const auto eligible = ts_test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler);
+    ASSERT_TRUE(ts::energyLawMatchesTimeLevel(backward_euler, eligible));
+    const auto matches = [&](const ts::DiscreteEnergyLaw& law, auto change) {
+        auto level = eligible;
+        change(level);
+        return ts::energyLawMatchesTimeLevel(law, level);
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    EXPECT_TRUE(matches(backward_euler, [](Level& l) { l.capabilities = {}; }));
+    EXPECT_FALSE(matches(backward_euler, [](Level& l) { l.dt = 0.0; }));
+    EXPECT_FALSE(matches(backward_euler, [](Level& l) { l.dt = -0.1; }));
+    EXPECT_FALSE(matches(backward_euler, [&](Level& l) { l.dt = inf; }));
+    EXPECT_FALSE(matches(backward_euler, [&](Level& l) { l.dt = nan; }));
+    EXPECT_FALSE(matches(backward_euler, [&](Level& l) { l.state_time = l.step_end_time = inf; }));
+    EXPECT_FALSE(matches(backward_euler, [&](Level& l) { l.state_time = l.step_end_time = nan; }));
+    EXPECT_FALSE(matches(backward_euler, [](Level& l) { l.state_time = std::nextafter(l.step_end_time, 0.0); }));
+    EXPECT_FALSE(matches(backward_euler, [](Level& l) { l.stage_fraction = std::nextafter(1.0, 0.0); }));
+    EXPECT_FALSE(matches(backward_euler, [](Level& l) { l.rate_fraction = 0.5; }));
+    EXPECT_TRUE(matches(backward_euler, [&](Level& l) {
+        l.step_start_time = nan;
+        l.rate_time = nan;
+        l.rate_stencil_time = nan;
+    }));
+    EXPECT_TRUE(matches(backward_euler, [](Level& l) {
+        l.state_time = 0.0;
+        l.step_end_time = -0.0;
+    }));
+    // The law of another step.
+    EXPECT_FALSE(ts::energyLawMatchesTimeLevel(lawOf(ts::SchemeKind::BackwardEuler, 1, 0.2), eligible));
+    auto off = backward_euler;
+    off.step = std::nextafter(off.step, 1.0);
+    EXPECT_FALSE(ts::energyLawMatchesTimeLevel(off, eligible));
+
+    // Generalized alpha: its law at its stage, not backward Euler's; backward Euler's law not at its stage; a rate
+    // fraction or a state time one ulp off refused.
+    for (const double rho_inf : {1.0, 0.5, 0.0}) {
+        SCOPED_TRACE(rho_inf);
+        const auto alpha = lawOf(ts::SchemeKind::GeneralizedAlpha, 1, 0.1, rho_inf);
+        const auto level = ts_test::issuedParameterLevel(rho_inf);
+        EXPECT_TRUE(ts::energyLawMatchesTimeLevel(alpha, level));
+        EXPECT_FALSE(ts::energyLawMatchesTimeLevel(backward_euler, level));
+        EXPECT_FALSE(ts::energyLawMatchesTimeLevel(alpha, eligible));
+        auto moved_rate = level;
+        moved_rate.rate_fraction = std::nextafter(moved_rate.rate_fraction, 2.0);
+        EXPECT_FALSE(ts::energyLawMatchesTimeLevel(alpha, moved_rate));
+        auto moved_time = level;
+        moved_time.state_time = std::nextafter(moved_time.state_time, 2.0);
+        EXPECT_FALSE(ts::energyLawMatchesTimeLevel(alpha, moved_time));
+    }
+
+    // The BDF2 starter: its law at the level with its two samples, not at a level without them, and not with other
+    // weights; a one-term law is not sampled at two samples.
+    const auto bdf2 = ts_test::schemeOptions(ts::SchemeKind::BDF2);
+    const auto starter = lawOf(ts::SchemeKind::BDF2, 0, 0.1);
+    auto starter_level = ts_test::issuedEndpointLevel(ts::SchemeKind::BDF2);
+    starter_level.evaluation_samples = ts::stepIntegrationSource(bdf2).samples(starter_level, 0);
+    ASSERT_EQ(starter_level.evaluation_samples.size(), 2u);
+    EXPECT_TRUE(ts::energyLawMatchesTimeLevel(starter, starter_level));
+    EXPECT_FALSE(ts::energyLawMatchesTimeLevel(starter, ts_test::issuedEndpointLevel(ts::SchemeKind::BDF2)));
+    EXPECT_FALSE(ts::energyLawMatchesTimeLevel(backward_euler, starter_level));
+    auto reweighted = starter_level;
+    reweighted.evaluation_samples[0].weight = 0.25;
+    reweighted.evaluation_samples[1].weight = 0.75;
+    EXPECT_FALSE(ts::energyLawMatchesTimeLevel(starter, reweighted));
+    auto moved_sample = starter_level;
+    moved_sample.evaluation_samples[0].stage_fraction = std::nextafter(0.0, 1.0);
+    EXPECT_FALSE(ts::energyLawMatchesTimeLevel(starter, moved_sample));
+    EXPECT_TRUE(ts::energyLawMatchesTimeLevel(lawOf(ts::SchemeKind::BDF2, 1, 0.1),
+                                              ts_test::issuedEndpointLevel(ts::SchemeKind::BDF2)));
+}
+
 // Resolution of the current attempt's level from the capabilities: an
 // endpoint stage resolves to the attempt interval's endpoint level without a
 // captured level, and to the captured level when that level belongs to the

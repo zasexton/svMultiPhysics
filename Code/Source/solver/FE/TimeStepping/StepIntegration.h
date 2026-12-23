@@ -295,6 +295,26 @@ struct StagePath {
 [[nodiscard]] bool energyLawSampledAtObservedEnd(const DiscreteEnergyLaw& law,
                                                  const systems::OperatorStageMeasurementMetadata& level) noexcept;
 
+/**
+ * @brief Whether @p law, the energy law of an attempt, is sampled where @p level states the attempt's operator
+ *        evaluated its residual and sampled its rate
+ *
+ * law.step == level.dt, and level.state_time is finite and the stage-coordinate time of its stage fraction
+ * (utils::stageCoordinateTime(stage_fraction, step_start_time, dt, step_end_time)).  Then either the level lists
+ * evaluation samples (systems::OperatorStageSample) and the law's pairing terms are those samples in order, or the
+ * level lists none and the law has one pairing term at the level's own stage (weight one, the level's stage and rate
+ * fractions).  A term matches a sample when: its time fraction is the sample's stage fraction f bit for bit; its
+ * weight agrees with the sample's weight times law.step (systems::finiteValuesAgree, factor 64); its state
+ * combination is the stage state f names, State levels with 1 - f on lag 1 and f on lag 0 (a lag it does not name
+ * holds 0, so lag 0 alone at f = 1 and lag 1 alone at f = 0); and its rate combination either reads no Rate level,
+ * where the sample's rate is taken at its own fraction (a listed sample, or the level's own stage when its rate
+ * fraction is its stage fraction), or is the same blend of Rate levels at r, the rate fraction the level states for
+ * that sample (level.rate_fraction for the level's own stage, the sample's stage fraction for a listed sample).
+ * Reads only @p law and @p level: no scheme, row or parameter list.
+ */
+[[nodiscard]] bool energyLawMatchesTimeLevel(const DiscreteEnergyLaw& law,
+                                             const systems::OperatorStageMeasurementMetadata& level) noexcept;
+
 /// The outcome of resolveAttemptTimeLevel.
 enum class AttemptTimeLevelStatus : std::uint8_t {
     Resolved,           ///< level holds the attempt's level
