@@ -22,6 +22,7 @@ from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 RUNNER = REPOSITORY / "tests/cases/fluid/open_vessel_free_surface/unfitted_level_set/run_validation_matrix.py"
+SET_FILE = REPOSITORY / "tests/cases/fluid/free_surface_benchmarks/benchmark_sets.json"
 
 _spec = importlib.util.spec_from_file_location("run_validation_matrix_under_test", RUNNER)
 rvm = importlib.util.module_from_spec(_spec)
@@ -336,6 +337,27 @@ class VerifyAndReportTests(BenchmarkSetFixture):
         rows = {row["case"]: row for row in result["rows"] if row["metric"] == "passed"}
         self.assertTrue(rows["runner_case:a"]["passed"])
         self.assertEqual(rows["runner_case:b"]["failed_checks"], ["initializer"])
+
+
+class RepositorySetFileTests(unittest.TestCase):
+    def test_the_repository_set_file_resolves(self) -> None:
+        data = rvm.load_benchmark_sets(SET_FILE)
+        self.assertIn("gate", data["sets"])
+        self.assertIn("full", data["sets"])
+        gates = {data["studies"][study_id].get("gate") for study_id in data["sets"]["gate"]}
+        self.assertEqual(gates, {f"G{index}" for index in range(1, 16)})
+
+    def test_fs16_studies_never_hold_two_runs_of_one_spec_and_mesh(self) -> None:
+        # refinement_summary groups static runs by angle and sorts them by mesh: a second
+        # run at the same mesh (a positive-side run, say) would divide by log(h/h) = 0.
+        data = rvm.load_benchmark_sets(SET_FILE)
+        for study_id, study in data["studies"].items():
+            if study["kind"] != "fs16_refinement" or not study.get("groups"):
+                continue
+            keys = [(data["cases"][case_id].get("spec"), data["cases"][case_id].get("mesh"))
+                    for case_id in study["cases"]]
+            self.assertEqual(len(keys), len(set(keys)), study_id)
+            self.assertFalse(any(data["cases"][case_id].get("extra_args") for case_id in study["cases"]), study_id)
 
 
 if __name__ == "__main__":
