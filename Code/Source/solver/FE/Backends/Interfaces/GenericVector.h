@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace svmp {
@@ -127,6 +129,26 @@ inline void copyOwnedEntriesBetweenLayouts(
     destination_view->setVectorEntries(common_owned_rows, values);
     destination_view->finalizeAssembly();
     destination.markModified();
+}
+
+/**
+ * @brief Zero rows @p dofs of @p vec in one assembly phase.
+ *
+ * Every rank of the vector's communicator calls it, also with no rows: a
+ * distributed backend's finalization can be collective, so every rank begins
+ * and finalizes the phase, and a rank with no rows writes nothing.
+ * @p view_name names the view in the failure for a null view
+ * (InvalidArgumentException "<view_name> is null").
+ */
+inline void zeroVectorEntries(std::span<const GlobalIndex> dofs, GenericVector& vec, std::string_view view_name)
+{
+    auto view = vec.createAssemblyView();
+    FE_CHECK_NOT_NULL(view.get(), view_name);
+    view->beginAssemblyPhase();
+    if (!dofs.empty()) {
+        view->zeroVectorEntries(dofs);
+    }
+    view->finalizeAssembly();
 }
 
 } // namespace backends

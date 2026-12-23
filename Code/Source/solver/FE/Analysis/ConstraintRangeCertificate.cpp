@@ -83,18 +83,8 @@ void axpy(backends::GenericVector& y, Real alpha, const backends::GenericVector&
     }
 }
 
-void zeroVectorEntries(std::span<const GlobalIndex> dofs, backends::GenericVector& vec)
-{
-    auto view = vec.createAssemblyView();
-    FE_CHECK_NOT_NULL(view.get(), "ConstraintRangeCertificate: zeroVectorEntries view");
-    view->beginAssemblyPhase();
-    if (!dofs.empty()) {
-        view->zeroVectorEntries(dofs);
-    }
-    // Distributed backends may require every communicator rank to finalize,
-    // including ranks whose local constrained-row list is empty.
-    view->finalizeAssembly();
-}
+/// The view name of the constrained-row zeroing's null-view failure (backends::zeroVectorEntries).
+constexpr std::string_view kZeroingViewName = "ConstraintRangeCertificate: zeroVectorEntries view";
 
 // The one cut-volume side on which every term of @p pair in @p field lives.
 struct ConstantFieldCutVolumeBinding {
@@ -900,7 +890,7 @@ ConstantFieldKktResult evaluateConstantFieldKkt(
             owned_primary_dofs.push_back(dof);
         }
     }
-    zeroVectorEntries(owned_primary_dofs, unit_field);
+    backends::zeroVectorEntries(owned_primary_dofs, unit_field, kZeroingViewName);
     unit_field.updateGhosts();
     const double off_primary_action_norm = unit_field.norm();
     const double subspace_tolerance =
@@ -1749,7 +1739,7 @@ void ConstraintRangeCertificate::observe(timestepping::NewtonObservation& observ
         // diagnostic operators contain primary-test rows only; the
         // vector norm therefore is exactly their global constrained
         // virtual-work coefficient norm.
-        zeroVectorEntries(constrained_dofs, diagnostic_vector);
+        backends::zeroVectorEntries(constrained_dofs, diagnostic_vector, kZeroingViewName);
         norms[i] = diagnostic_vector.norm();
         if (i == 4u && representability_storage_usable) {
             diagnostic_vector.updateGhosts();
@@ -2017,9 +2007,9 @@ void ConstraintRangeCertificate::observe(timestepping::NewtonObservation& observ
         constrained_pair_view->zeroRows(
             constrained_dofs, /*set_diagonal=*/false);
         constrained_pair_view->finalizeAssembly();
-        zeroVectorEntries(
+        backends::zeroVectorEntries(
             constrained_dofs,
-            *storage.vectors.load);
+            *storage.vectors.load, kZeroingViewName);
         storage.vectors.load->updateGhosts();
 
         range =
@@ -2374,7 +2364,7 @@ bool ConstraintRangeCertificate::propose(timestepping::NewtonInitialization& ini
 
     transferOwnedEntries(pair_layout_work, current, system_communicator);
     correction_load.copyFrom(pair_layout_work);
-    zeroVectorEntries(constraint_field_dofs, correction_load);
+    backends::zeroVectorEntries(constraint_field_dofs, correction_load, kZeroingViewName);
     axpy(pair_layout_work, Real{-1.0}, correction_load);
     pair_layout_work.updateGhosts();
 
@@ -2382,7 +2372,7 @@ bool ConstraintRangeCertificate::propose(timestepping::NewtonInitialization& ini
     pair_matrix.mult(pair_layout_work, correction_load);
     correction_load.markModified();
     axpy(correction_load, Real{1.0}, *storage->vectors.load);
-    zeroVectorEntries(constrained_dofs, correction_load);
+    backends::zeroVectorEntries(constrained_dofs, correction_load, kZeroingViewName);
     correction_load.updateGhosts();
     correction_state.load_norm = correction_load.norm();
     const auto correction_iteration_cap = static_cast<int>(
@@ -2430,7 +2420,7 @@ bool ConstraintRangeCertificate::propose(timestepping::NewtonInitialization& ini
     // monolithic state is touched; this prevents an accidentally polluted
     // diagnostic pair from changing primary or any auxiliary field.
     pair_layout_work.copyFrom(compatible_constraint_field);
-    zeroVectorEntries(constraint_field_dofs, pair_layout_work);
+    backends::zeroVectorEntries(constraint_field_dofs, pair_layout_work, kZeroingViewName);
     const double other_field_solution_norm = pair_layout_work.norm();
     const double constraint_field_solution_norm = compatible_constraint_field.norm();
     const double subspace_tolerance =

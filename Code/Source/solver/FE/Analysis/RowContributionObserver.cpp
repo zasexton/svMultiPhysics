@@ -956,19 +956,8 @@ void logRowOperatorMatrixSummaryDiagnostic(
     FE_LOG_INFO(oss.str());
 }
 
-
-void zeroVectorEntries(std::span<const GlobalIndex> dofs, backends::GenericVector& vec)
-{
-    auto view = vec.createAssemblyView();
-    FE_CHECK_NOT_NULL(view.get(), "NewtonSolver: zeroVectorEntries view");
-    view->beginAssemblyPhase();
-    if (!dofs.empty()) {
-        view->zeroVectorEntries(dofs);
-    }
-    // Distributed backends may require every communicator rank to finalize,
-    // including ranks whose local constrained-row list is empty.
-    view->finalizeAssembly();
-}
+/// The view name of the constrained-row zeroing's null-view failure (backends::zeroVectorEntries).
+constexpr std::string_view kZeroingViewName = "NewtonSolver: zeroVectorEntries view";
 
 /// The Jacobian-pattern scratch matrix of the row-contribution observer.
 class RowContributionStorage final : public timestepping::NewtonExtensionStorage {
@@ -1167,7 +1156,7 @@ void RowContributionObserver::observe(timestepping::NewtonObservation& observati
             observation.solve_time,
             observation.dt);
 
-        zeroVectorEntries(observation.constrained_dofs, residual_scratch);
+        backends::zeroVectorEntries(observation.constrained_dofs, residual_scratch, kZeroingViewName);
 
         const std::string post_phase =
             options_.phase_prefix + "_post_constraints:" + op;

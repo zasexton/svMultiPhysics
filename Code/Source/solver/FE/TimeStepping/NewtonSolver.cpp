@@ -1273,15 +1273,7 @@ void applyJacobianCheckComponentFilter(const systems::FESystem& sys,
             zero_dofs.push_back(dof);
         }
     }
-    auto view = direction.createAssemblyView();
-    FE_CHECK_NOT_NULL(view.get(), "NewtonSolver: Jacobian check component filter view");
-    view->beginAssemblyPhase();
-    if (!zero_dofs.empty()) {
-        view->zeroVectorEntries(zero_dofs);
-    }
-    // A distributed assembly finalization can be collective even when this
-    // rank has no selected entries to zero.
-    view->finalizeAssembly();
+    backends::zeroVectorEntries(zero_dofs, direction, "NewtonSolver: Jacobian check component filter view");
 
     unsigned long long zeroed_count = static_cast<unsigned long long>(zero_dofs.size());
     selected_count = systems::collectiveSumSize(selected_count, communicator);
@@ -1511,18 +1503,8 @@ struct FieldResidualNormSample {
     };
 }
 
-void zeroVectorEntries(std::span<const GlobalIndex> dofs, backends::GenericVector& vec)
-{
-    auto view = vec.createAssemblyView();
-    FE_CHECK_NOT_NULL(view.get(), "NewtonSolver: zeroVectorEntries view");
-    view->beginAssemblyPhase();
-    if (!dofs.empty()) {
-        view->zeroVectorEntries(dofs);
-    }
-    // Distributed backends may require every communicator rank to finalize,
-    // including ranks whose local constrained-row list is empty.
-    view->finalizeAssembly();
-}
+/// The view name of the constrained-row zeroing's null-view failure (backends::zeroVectorEntries).
+constexpr std::string_view kZeroingViewName = "NewtonSolver: zeroVectorEntries view";
 
 void syncOwnedRowHaloIfNeeded(backends::GenericVector& vec)
 {
@@ -8842,7 +8824,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
 
                     // Populate a deterministic pseudo-random direction in `du` (will be overwritten by the linear solve).
                     fillJacobianCheckDirection(du, sweep_index);
-                    zeroVectorEntries(constrained_dofs, du);
+                    backends::zeroVectorEntries(constrained_dofs, du, kZeroingViewName);
                     applyJacobianCheckComponentFilter(transient.system(),
                                                       du,
                                                       component_filter,
@@ -8854,7 +8836,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                     if (residual_addition != nullptr) {
                         axpy(vec, static_cast<Real>(1.0), *residual_addition);
                     }
-                    zeroVectorEntries(constrained_dofs, vec);
+                    backends::zeroVectorEntries(constrained_dofs, vec, kZeroingViewName);
                 };
 
                 // A finite-difference residual evaluation is a speculative
@@ -9172,7 +9154,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                     copyVector(u_backup, residual_minus);
                     axpy(u_backup, static_cast<Real>(1.0), residual_scratch);
                     axpy(u_backup, static_cast<Real>(-2.0), residual_base);
-                    zeroVectorEntries(constrained_dofs, u_backup);
+                    backends::zeroVectorEntries(constrained_dofs, u_backup, kZeroingViewName);
                     fd_curvature_norm = u_backup.norm();
 
                     residual_scratch.scale(static_cast<Real>(1.0 / (2.0 * h)));
@@ -9198,13 +9180,13 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                 // u_backup <- r_used - r_base (will overwrite u_backup).
                 copyVector(u_backup, r);
                 axpy(u_backup, static_cast<Real>(-1.0), residual_base);
-                zeroVectorEntries(constrained_dofs, u_backup);
+                backends::zeroVectorEntries(constrained_dofs, u_backup, kZeroingViewName);
                 const double r_diff_norm = residualNormForConvergence(u_backup, residual_base);
 
                 // u_backup <- J_matrix*v (without the pending low-rank outlet correction).
                 u_backup.zero();
                 J.mult(du, u_backup);
-                zeroVectorEntries(constrained_dofs, u_backup);
+                backends::zeroVectorEntries(constrained_dofs, u_backup, kZeroingViewName);
                 const double matrix_jv_norm = u_backup.norm();
                 matrix_component_norms = componentNormSnapshot(transient.system(), u_backup);
 
@@ -9235,7 +9217,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                         u_backup,
                         system_communicator);
                 }
-                zeroVectorEntries(constrained_dofs, u_backup);
+                backends::zeroVectorEntries(constrained_dofs, u_backup, kZeroingViewName);
                 const double jv_norm = u_backup.norm();
                 full_component_norms = componentNormSnapshot(transient.system(), u_backup);
 
@@ -9283,7 +9265,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                 // diagnostic after using `residual_base` as a rank-one scratch.
                 residual_base.zero();
                 J.mult(du, residual_base);
-                zeroVectorEntries(constrained_dofs, residual_base);
+                backends::zeroVectorEntries(constrained_dofs, residual_base, kZeroingViewName);
                 axpy(residual_base, static_cast<Real>(-1.0), residual_scratch);
 
 	                if (mpiRank() == 0) {
@@ -10163,7 +10145,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                             "NewtonSolver: cell-local condensation with a reduced auxiliary right-hand side");
                 copyVector(residual_scratch, r);
                 cell_condensation->applyToRightHandSide(residual_scratch);
-                zeroVectorEntries(constrained_dofs, residual_scratch);
+                backends::zeroVectorEntries(constrained_dofs, residual_scratch, kZeroingViewName);
                 linear_rhs = &residual_scratch;
             }
             const bool mpi_runtime_analysis =
@@ -10479,14 +10461,14 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                 }
                 copyVector(u_backup, residual_scratch);
                 axpy(u_backup, static_cast<Real>(-1.0), residual_base);
-                zeroVectorEntries(constrained_dofs, residual_scratch);
-                zeroVectorEntries(constrained_dofs, residual_base);
-                zeroVectorEntries(constrained_dofs, u_backup);
+                backends::zeroVectorEntries(constrained_dofs, residual_scratch, kZeroingViewName);
+                backends::zeroVectorEntries(constrained_dofs, residual_base, kZeroingViewName);
+                backends::zeroVectorEntries(constrained_dofs, u_backup, kZeroingViewName);
                 const double matrix_only_norm = residual_base.norm();
                 const double rank_one_only_norm = u_backup.norm();
 
                 copyVector(residual_base, *linear_rhs);
-                zeroVectorEntries(constrained_dofs, residual_base);
+                backends::zeroVectorEntries(constrained_dofs, residual_base, kZeroingViewName);
                 copyVector(u_backup, residual_scratch);
                 axpy(u_backup, static_cast<Real>(-1.0), residual_base);
                 const double matrix_minus_rhs_norm = u_backup.norm();

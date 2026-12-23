@@ -11,12 +11,16 @@
 #include "Assembly/AssemblyConstraintDistributor.h"
 #include "Constraints/AffineConstraints.h"
 #include "Backends/Interfaces/BackendFactory.h"
+#include "Backends/Interfaces/GenericVector.h"
 #include "Backends/Utils/BackendOptions.h"
 #include "Core/FEException.h"
 #include "Sparsity/SparsityPattern.h"
 
 #include <array>
 #include <cmath>
+#include <memory>
+#include <string>
+#include <vector>
 
 #if defined(FE_HAS_EIGEN)
 #include "Backends/Eigen/EigenFactory.h"
@@ -195,6 +199,70 @@ TEST(EigenBackend, VectorValueRevisionTracksMutations)
     auto span = v->localSpan();
     span[1] = 8.0;
     EXPECT_GT(v->valueRevision(), view_revision);
+#endif
+}
+
+#if defined(FE_HAS_EIGEN)
+/// A vector whose assembly view is null: every other member is the wrapped vector's.
+class NullViewVector final : public GenericVector {
+public:
+    explicit NullViewVector(std::unique_ptr<GenericVector> inner) : inner_(std::move(inner)) {}
+    [[nodiscard]] BackendKind backendKind() const noexcept override { return inner_->backendKind(); }
+    [[nodiscard]] GlobalIndex size() const noexcept override { return inner_->size(); }
+    [[nodiscard]] std::uint64_t valueRevision() const noexcept override { return inner_->valueRevision(); }
+    void markModified() noexcept override { inner_->markModified(); }
+    void zero() override { inner_->zero(); }
+    void set(Real value) override { inner_->set(value); }
+    void add(Real value) override { inner_->add(value); }
+    void scale(Real alpha) override { inner_->scale(alpha); }
+    void copyFrom(const GenericVector& other) override { inner_->copyFrom(other); }
+    [[nodiscard]] Real dot(const GenericVector& other) const override { return inner_->dot(other); }
+    [[nodiscard]] Real norm() const override { return inner_->norm(); }
+    void updateGhosts() override { inner_->updateGhosts(); }
+    [[nodiscard]] std::unique_ptr<assembly::GlobalSystemView> createAssemblyView() override { return nullptr; }
+    [[nodiscard]] std::span<Real> localSpan() override { return inner_->localSpan(); }
+    [[nodiscard]] std::span<const Real> localSpan() const override
+    {
+        return static_cast<const GenericVector&>(*inner_).localSpan();
+    }
+    [[nodiscard]] std::vector<GlobalIndex> ownedGlobalRows() const override { return inner_->ownedGlobalRows(); }
+
+private:
+    std::unique_ptr<GenericVector> inner_;
+};
+#endif
+
+TEST(EigenBackend, ZeroVectorEntriesZeroesTheListedRowsInOnePhase)
+{
+#if !defined(FE_HAS_EIGEN)
+    GTEST_SKIP() << "FE_HAS_EIGEN not enabled";
+#else
+    EigenFactory factory;
+    auto v = factory.createVector(4);
+    ASSERT_TRUE(v);
+    {
+        auto span = v->localSpan();
+        for (std::size_t i = 0; i < span.size(); ++i) {
+            span[i] = static_cast<Real>(i + 1);
+        }
+    }
+    const std::array<GlobalIndex, 2> rows{1, 3};
+    zeroVectorEntries(rows, *v, "test view");
+    EXPECT_EQ(std::vector<Real>(v->localSpan().begin(), v->localSpan().end()),
+              (std::vector<Real>{1.0, 0.0, 3.0, 0.0}));
+
+    // A rank with no rows still begins and finalizes the phase, and writes nothing.
+    zeroVectorEntries(std::span<const GlobalIndex>{}, *v, "test view");
+    EXPECT_EQ(std::vector<Real>(v->localSpan().begin(), v->localSpan().end()),
+              (std::vector<Real>{1.0, 0.0, 3.0, 0.0}));
+
+    NullViewVector null_view(factory.createVector(4));
+    try {
+        zeroVectorEntries(rows, null_view, "test view");
+        ADD_FAILURE() << "a null view was accepted";
+    } catch (const InvalidArgumentException& error) {
+        EXPECT_NE(std::string(error.what()).find("test view is null"), std::string::npos) << error.what();
+    }
 #endif
 }
 
