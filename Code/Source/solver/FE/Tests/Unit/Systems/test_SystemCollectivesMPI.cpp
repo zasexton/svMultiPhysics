@@ -1042,6 +1042,14 @@ TEST(SystemCollectivesMPI, BoundaryIncidenceFingerprintIsOrderFreeAndElementGene
     const std::vector<int> three_five{5, 3};
     EXPECT_EQ(rs::boundaryFaceIncidenceFingerprint(tetra, three_five, tag, texts), expected.nonzeroValue());
 
+    // The set with no marker: the header of tag and a zero count, never zero.
+    svmp::FE::WordDigest empty(svmp::FE::kWordsShortBasis);
+    empty.append(tag);
+    empty.append(std::uint64_t{0});
+    EXPECT_EQ(rs::emptyBoundaryIncidenceFingerprint(tag), empty.nonzeroValue());
+    EXPECT_NE(rs::emptyBoundaryIncidenceFingerprint(tag), 0u);
+    EXPECT_NE(rs::emptyBoundaryIncidenceFingerprint(tag), rs::emptyBoundaryIncidenceFingerprint(tag + 1u));
+
     const std::vector<int> none;
     const std::vector<int> negative{3, -1};
     try {

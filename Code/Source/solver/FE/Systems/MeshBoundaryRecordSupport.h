@@ -132,6 +132,17 @@ struct BoundaryIncidenceTexts {
     std::uint64_t tag,
     const BoundaryIncidenceTexts& texts);
 
+/**
+ * @brief The fingerprint of a marker set with no marker: the digest
+ *        boundaryFaceIncidenceFingerprint would form from @p tag and a zero
+ *        marker count, never zero.
+ *
+ * For a caller whose evaluation reads no boundary, so that no incidence can
+ * change between a capture and its use; boundaryFaceIncidenceFingerprint
+ * itself refuses an empty set.
+ */
+[[nodiscard]] std::uint64_t emptyBoundaryIncidenceFingerprint(std::uint64_t tag);
+
 [[nodiscard]] bool coordinateMeshBoundaryLocalFailure(
     const CollectiveCommunicator& comm,
     bool local_failed,

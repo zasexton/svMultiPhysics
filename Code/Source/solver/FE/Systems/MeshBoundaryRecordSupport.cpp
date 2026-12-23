@@ -292,6 +292,19 @@ bool operatorStageBaseGeometryMatches(
                mesh.coordinateConfigurationKey();
 }
 
+namespace {
+
+/// The header of an incidence fingerprint: the tag, then the marker count.
+WordDigest boundaryIncidenceDigestHeader(std::uint64_t tag, std::size_t marker_count)
+{
+    WordDigest fingerprint(kWordsShortBasis);
+    fingerprint.append(tag);
+    fingerprint.append(static_cast<std::uint64_t>(marker_count));
+    return fingerprint;
+}
+
+} // namespace
+
 std::uint64_t boundaryFaceIncidenceFingerprint(
     const assembly::IMeshAccess& mesh,
     std::span<const int> markers,
@@ -312,9 +325,7 @@ std::uint64_t boundaryFaceIncidenceFingerprint(
         throw std::invalid_argument(std::string(texts.empty_set));
     }
 
-    WordDigest fingerprint(kWordsShortBasis);
-    fingerprint.append(tag);
-    fingerprint.append(static_cast<std::uint64_t>(sorted.size()));
+    auto fingerprint = boundaryIncidenceDigestHeader(tag, sorted.size());
     for (const auto marker : sorted) {
         std::vector<std::pair<GlobalIndex, GlobalIndex>> faces;
         mesh.forEachBoundaryFace(
@@ -336,6 +347,11 @@ std::uint64_t boundaryFaceIncidenceFingerprint(
         }
     }
     return fingerprint.nonzeroValue();
+}
+
+std::uint64_t emptyBoundaryIncidenceFingerprint(std::uint64_t tag)
+{
+    return boundaryIncidenceDigestHeader(tag, 0u).nonzeroValue();
 }
 
 [[nodiscard]] bool coordinateMeshBoundaryLocalFailure(
