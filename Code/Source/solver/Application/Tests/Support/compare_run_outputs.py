@@ -67,7 +67,9 @@ Tolerance mode (the default).  Two numbers a and b agree when |a - b| <= max(rto
     other run's, and from it on the cut line is the beginning of the other run's line.
   - VTK files: each value of a floating-point data array (appended or ascii) is compared within the tolerance;
     integer arrays (ids, connectivity, offsets, cell types), the array list and sizes and everything else in the
-    file stay exact.  Equal values with other bits (0.0 and -0.0, two NaNs) agree.
+    file stay exact, but for the whitespace between the values of an ascii array, which is not compared (a file
+    whose only change is that whitespace is reported identical).  Equal values with other bits (0.0 and -0.0, two
+    NaNs) agree.
   - Any other file that is not UTF-8 text is compared byte for byte.
   A case agrees when each of its files is identical or agrees.  The report names each case identical, within the
   tolerance or DIFFERS, and lists the failures under the case; it then lists, separately, every file that differs
