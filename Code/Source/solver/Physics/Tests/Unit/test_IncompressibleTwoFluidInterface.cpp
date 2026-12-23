@@ -1664,6 +1664,123 @@ TEST(IncompressibleTwoFluidDiagnostics,
           accumulator, parameters));
 }
 
+// The finalize on overflowed operands (OD-F3-3 (b) pins).  Each accumulator
+// holds only finite values, and one bound, identity or expansion of the
+// finalize compares against an expected value that overflows.  The finalize
+// accepts each of them: a bound or a residual compared with an infinite
+// tolerance never exceeds it.
+namespace finalize_overflow {
+
+namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
+
+tf::IncompressibleTwoFluidDiagnosticParameters parameters() {
+  return tf::IncompressibleTwoFluidDiagnosticParameters{
+      .dimension = 2,
+      .interface_marker = 71,
+      .negative_density = FE::Real{1.0},
+      .positive_density = FE::Real{1.0},
+      .negative_viscosity = FE::Real{2.0},
+      .positive_viscosity = FE::Real{1.0},
+      .nitsche_gamma = FE::Real{6.0},
+      .surface_tension = FE::Real{0.0},
+      .include_transient_penalty = false,
+  };
+}
+
+tf::IncompressibleTwoFluidDiagnosticAccumulator accumulator() {
+  tf::IncompressibleTwoFluidDiagnosticAccumulator value;
+  value.snapshot_revision_key = 91u;
+  value.owned_interface_quadrature_point_count = 1u;
+  value.interface_measure = FE::Real{1.0};
+  value.negative_phase.owned_quadrature_point_count = 1u;
+  value.negative_phase.volume = FE::Real{1.0};
+  value.positive_phase.owned_quadrature_point_count = 1u;
+  value.positive_phase.volume = FE::Real{1.0};
+  return value;
+}
+
+std::string finalize(const tf::IncompressibleTwoFluidDiagnosticAccumulator& value,
+                     const tf::IncompressibleTwoFluidDiagnosticParameters& with) {
+  try {
+    (void)tf::finalizeIncompressibleTwoFluidDiagnostics(value, with);
+  } catch (const std::invalid_argument& error) {
+    return error.what();
+  }
+  return "finalized";
+}
+
+constexpr FE::Real kHuge = FE::Real{1.0e308};
+
+}  // namespace finalize_overflow
+
+// The normal-flux bound measure * |[u].n|^2 = 2 * 1e308 overflows.
+TEST(IncompressibleTwoFluidDiagnostics, FinalizeAcceptsAnInterfaceBoundWhoseProductOverflows) {
+  using namespace finalize_overflow;
+  auto value = accumulator();
+  value.interface_measure = FE::Real{2.0};
+  value.velocity_jump_squared = kHuge;
+  value.normal_velocity_jump_squared = kHuge;
+  ASSERT_TRUE(std::isinf(value.interface_measure * value.normal_velocity_jump_squared));
+  EXPECT_EQ(finalize(value, parameters()), "finalized");
+}
+
+// The negative phase's velocity bound volume * int |u|^2 = 2 * 1e308 and its
+// largest-speed bound volume * max |u|^2 overflow.
+TEST(IncompressibleTwoFluidDiagnostics, FinalizeAcceptsAPhaseBoundWhoseProductOverflows) {
+  using namespace finalize_overflow;
+  auto value = accumulator();
+  value.negative_phase.volume = FE::Real{2.0};
+  value.negative_phase.velocity_squared_integral = kHuge;
+  value.negative_phase.maximum_velocity_squared = kHuge;
+  ASSERT_TRUE(std::isinf(value.negative_phase.volume * value.negative_phase.velocity_squared_integral));
+  EXPECT_EQ(finalize(value, parameters()), "finalized");
+}
+
+// The negative phase's hydrostatic identity expects int grad p - rho b V =
+// 1e308 - (-1e308), which overflows; every operand is finite.
+TEST(IncompressibleTwoFluidDiagnostics, FinalizeAcceptsAHydrostaticIdentityWhoseExpectationOverflows) {
+  using namespace finalize_overflow;
+  auto with = parameters();
+  with.body_force = {{-kHuge, FE::Real{0.0}, FE::Real{0.0}}};
+  auto value = accumulator();
+  value.negative_phase.pressure_gradient_integral = {{kHuge, FE::Real{0.0}, FE::Real{0.0}}};
+  value.negative_phase.hydrostatic_residual_integral = {{FE::Real{1.0e154}, FE::Real{0.0}, FE::Real{0.0}}};
+  value.negative_phase.hydrostatic_residual_squared = kHuge;
+  value.positive_phase.pressure_gradient_integral = {{-kHuge, FE::Real{0.0}, FE::Real{0.0}}};
+  ASSERT_TRUE(std::isinf(value.negative_phase.pressure_gradient_integral[0] -
+                         with.negative_density * with.body_force[0] * value.negative_phase.volume));
+  EXPECT_EQ(finalize(value, with), "finalized");
+}
+
+// The pressure-jump expansion's terms 2 T int [p] and T^2 measure overflow
+// for the target T = 1e308.
+TEST(IncompressibleTwoFluidDiagnostics, FinalizeAcceptsAnExpansionWhoseTermOverflows) {
+  using namespace finalize_overflow;
+  auto with = parameters();
+  with.prescribed_pressure_jump = kHuge;
+  auto value = accumulator();
+  value.pressure_jump_integral = FE::Real{1.0};
+  value.pressure_jump_squared = FE::Real{1.0};
+  value.prescribed_pressure_jump_error_squared = FE::Real{0.0};
+  value.prescribed_stress_jump_residual_squared = FE::Real{0.0};
+  ASSERT_TRUE(std::isinf(FE::Real{2.0} * kHuge * value.pressure_jump_integral));
+  EXPECT_EQ(finalize(value, with), "finalized");
+}
+
+// The negative phase's body-force moment rho b V = 1e308 * 2 overflows by
+// itself: its hydrostatic identity compares against an infinite tolerance and
+// passes, and the finalized state is refused as non-finite.
+TEST(IncompressibleTwoFluidDiagnostics, FinalizeRefusesAnOverflowedBodyForceMomentAsANonFiniteState) {
+  using namespace finalize_overflow;
+  auto with = parameters();
+  with.body_force = {{kHuge, FE::Real{0.0}, FE::Real{0.0}}};
+  auto value = accumulator();
+  value.negative_phase.volume = FE::Real{2.0};
+  value.positive_phase.pressure_gradient_integral = {{kHuge, FE::Real{0.0}, FE::Real{0.0}}};
+  ASSERT_TRUE(std::isinf(with.negative_density * with.body_force[0] * value.negative_phase.volume));
+  EXPECT_EQ(finalize(value, with), "incompressible two-fluid diagnostics produced a non-finite finalized state");
+}
+
 // The momentum reconciliation is FE's phase-integral audit
 // (FE level_set::auditPhaseIntegral; its arithmetic and its refusal order are
 // FE's PhaseIntegralAudit tests).  Each phase is a side: its density the
