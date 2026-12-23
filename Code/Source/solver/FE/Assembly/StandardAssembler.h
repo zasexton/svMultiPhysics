@@ -828,6 +828,10 @@ private:
         const CellDofTable& table,
         GlobalIndex cell_id) const;
     void ensureResolvedVectorTables(const IMeshAccess& mesh);
+    // Record the vector layout a read view binds in a slot (0: the current
+    // solution, k: history state k; a raw span records none) and keep the
+    // resolved vector tables bounded (see the definition).
+    void bindReadLayout(std::size_t slot, const GlobalSystemView* view);
     void ensureResolvedVectorTable(
         const IMeshAccess& mesh,
         const dofs::DofMap* dof_map,
@@ -1215,6 +1219,9 @@ private:
 	    const GlobalSystemView* current_solution_view_{nullptr};
 	    std::vector<std::span<const Real>> previous_solutions_{};
 	    std::vector<const GlobalSystemView*> previous_solution_views_{};
+	    // Vector layout (handle, revision) of each bound read view, taken when
+	    // it was bound; slot 0 is the current solution, slot k history state k.
+	    std::vector<std::pair<const void*, std::uint64_t>> bound_read_layouts_{};
 	    std::span<const Real> history_weights_{};
 	    std::vector<Real> local_solution_coeffs_{};
 	    std::vector<std::vector<Real>> local_prev_solution_coeffs_{};

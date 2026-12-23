@@ -64,6 +64,9 @@ public:
     [[nodiscard]] std::vector<GlobalIndex> ownedGlobalRows() const override;
 
     [[nodiscard]] const FsilsShared* shared() const noexcept { return shared_.get(); }
+    /// Process-unique identity of this vector's own layout, for a vector built
+    /// without an FSILS layout (its assembly views name the vector itself).
+    [[nodiscard]] std::uint64_t ownLayoutStamp() const noexcept { return own_layout_stamp_; }
     [[nodiscard]] bool usesOwnedRowLayout() const noexcept;
     [[nodiscard]] bool ownsFeDof(GlobalIndex fe_dof) const noexcept;
     [[nodiscard]] std::vector<GlobalIndex> ownedFeDofs() const;
@@ -87,6 +90,7 @@ private:
 
     GlobalIndex global_size_{0};
     std::shared_ptr<const FsilsShared> shared_{};
+    std::uint64_t own_layout_stamp_{nextFsilsLayoutStamp()};
     std::vector<Real> data_;
     mutable std::vector<double> halo_internal_work_{};
     std::uint64_t value_revision_{0};

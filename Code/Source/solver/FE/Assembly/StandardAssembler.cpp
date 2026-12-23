@@ -1328,49 +1328,18 @@ public:
         return base_ ? base_->vectorLayoutRevision() : 0u;
     }
 
+    // The handle above names the base's layout, so this resolves as the
+    // base does: the assembler's resolved tables are shared by every view of
+    // a layout, the gathers of the current solution among them.  Rows this
+    // rank does not own are dropped where entries are inserted
+    // (addVectorEntriesResolved filters by DOF).
     void resolveVectorEntries(std::span<const GlobalIndex> dofs,
                               std::span<GlobalIndex> resolved) const override
     {
         FE_CHECK_NOT_NULL(base_, "OwnedRowOnlyView::base");
         FE_THROW_IF(resolved.size() != dofs.size(), FEException,
                     "OwnedRowOnlyView::resolveVectorEntries: size mismatch");
-
-        bool all_owned = true;
-        for (const auto dof : dofs) {
-            if (!isOwnedRow(dof)) {
-                all_owned = false;
-                break;
-            }
-        }
-        if (all_owned) {
-            base_->resolveVectorEntries(dofs, resolved);
-            return;
-        }
-
-        std::fill(resolved.begin(), resolved.end(), INVALID_GLOBAL_INDEX);
-        std::vector<GlobalIndex> owned_dofs;
-        owned_dofs.reserve(dofs.size());
-        std::vector<std::size_t> owned_idx;
-        owned_idx.reserve(dofs.size());
-        for (std::size_t i = 0; i < dofs.size(); ++i) {
-            const auto dof = dofs[i];
-            if (!isOwnedRow(dof)) {
-                continue;
-            }
-            owned_dofs.push_back(dof);
-            owned_idx.push_back(i);
-        }
-        if (owned_dofs.empty()) {
-            return;
-        }
-
-        std::vector<GlobalIndex> owned_resolved(owned_dofs.size(), INVALID_GLOBAL_INDEX);
-        base_->resolveVectorEntries(
-            std::span<const GlobalIndex>(owned_dofs),
-            std::span<GlobalIndex>(owned_resolved));
-        for (std::size_t i = 0; i < owned_idx.size(); ++i) {
-            resolved[owned_idx[i]] = owned_resolved[i];
-        }
+        base_->resolveVectorEntries(dofs, resolved);
     }
 
     void addVectorEntriesResolved(std::span<const GlobalIndex> dofs,
@@ -2891,17 +2860,61 @@ void StandardAssembler::setCurrentSolution(std::span<const Real> solution)
 {
     current_solution_ = solution;
     current_solution_view_ = nullptr;
-    cell_resolved_vector_tables_.clear();
-    cell_table_stamp_.renew();
+    bindReadLayout(0u, nullptr);
 }
 
 void StandardAssembler::setCurrentSolutionView(const GlobalSystemView* solution_view)
 {
-    if (current_solution_view_ != solution_view) {
-        cell_resolved_vector_tables_.clear();
-        cell_table_stamp_.renew();
-    }
     current_solution_view_ = solution_view;
+    bindReadLayout(0u, solution_view);
+}
+
+void StandardAssembler::bindReadLayout(std::size_t slot, const GlobalSystemView* view)
+{
+    // A resolved vector table is keyed on the layout it was resolved for, not
+    // on the view object: every view of one layout (the solution, its history
+    // states, the residual) reads it, so binding a view keeps every table.  A
+    // raw span (view == nullptr) is read without tables and leaves the slot's
+    // last layout recorded.
+    if (view != nullptr) {
+        if (bound_read_layouts_.size() <= slot) {
+            bound_read_layouts_.resize(slot + 1u, {nullptr, 0u});
+        }
+        const void* handle = view->vectorLayoutHandle();
+        bound_read_layouts_[slot] = {handle, handle != nullptr ? view->vectorLayoutRevision() : 0u};
+    }
+
+    // The list stays bounded when views of other layouts come and go (default
+    // views name themselves): besides the layouts the slots name, the tables
+    // of the kKeptUnboundLayouts layouts built most recently are kept and the
+    // rest dropped.  A system's operators read and write a handful of layouts
+    // (six in the profiled decks), which this keeps whole.  Dropping
+    // happens only here, between assemblies, never while tables are read.
+    constexpr std::size_t kKeptUnboundLayouts = 8;
+    using Layout = std::pair<const void*, std::uint64_t>;
+    const auto bound = [this](const Layout& layout) {
+        return std::find(bound_read_layouts_.begin(), bound_read_layouts_.end(), layout) !=
+               bound_read_layouts_.end();
+    };
+    std::vector<Layout> recent;  // unbound layouts, the most recently built first
+    for (auto it = cell_resolved_vector_tables_.rbegin(); it != cell_resolved_vector_tables_.rend(); ++it) {
+        const Layout layout{it->layout_handle, it->layout_revision};
+        if (!bound(layout) && std::find(recent.begin(), recent.end(), layout) == recent.end()) {
+            recent.push_back(layout);
+        }
+    }
+    if (recent.size() <= kKeptUnboundLayouts) {
+        return;
+    }
+    recent.resize(kKeptUnboundLayouts);
+    const auto first = std::remove_if(
+        cell_resolved_vector_tables_.begin(), cell_resolved_vector_tables_.end(),
+        [&](const CellResolvedVectorTable& table) {
+            const Layout layout{table.layout_handle, table.layout_revision};
+            return !bound(layout) && std::find(recent.begin(), recent.end(), layout) == recent.end();
+        });
+    cell_resolved_vector_tables_.erase(first, cell_resolved_vector_tables_.end());
+    cell_table_stamp_.renew();
 }
 
 void StandardAssembler::setFieldSolutionAccess(std::span<const FieldSolutionAccess> fields)
@@ -3189,8 +3202,7 @@ void StandardAssembler::setPreviousSolutionK(int k, std::span<const Real> soluti
         previous_solution_views_.resize(static_cast<std::size_t>(k), nullptr);
     }
     previous_solution_views_[static_cast<std::size_t>(k - 1)] = nullptr;
-    cell_resolved_vector_tables_.clear();
-    cell_table_stamp_.renew();
+    bindReadLayout(static_cast<std::size_t>(k), nullptr);
 }
 
 void StandardAssembler::setPreviousSolutionViewK(int k, const GlobalSystemView* solution_view)
@@ -3199,17 +3211,12 @@ void StandardAssembler::setPreviousSolutionViewK(int k, const GlobalSystemView* 
     if (previous_solution_views_.size() < static_cast<std::size_t>(k)) {
         previous_solution_views_.resize(static_cast<std::size_t>(k), nullptr);
     }
-    const bool view_changed =
-        (previous_solution_views_[static_cast<std::size_t>(k - 1)] != solution_view);
     previous_solution_views_[static_cast<std::size_t>(k - 1)] = solution_view;
 
     if (previous_solutions_.size() < static_cast<std::size_t>(k)) {
         previous_solutions_.resize(static_cast<std::size_t>(k));
     }
-    if (view_changed) {
-        cell_resolved_vector_tables_.clear();
-        cell_table_stamp_.renew();
-    }
+    bindReadLayout(static_cast<std::size_t>(k), solution_view);
 }
 
 void StandardAssembler::setHistoryWeights(std::span<const Real> weights) noexcept
@@ -3517,6 +3524,7 @@ void StandardAssembler::reset()
     diagnostic_context_.reset();
     current_solution_ = {};
     previous_solutions_.clear();
+    bound_read_layouts_.clear();
     local_solution_coeffs_.clear();
     local_prev_solution_coeffs_.clear();
     field_solution_access_.clear();

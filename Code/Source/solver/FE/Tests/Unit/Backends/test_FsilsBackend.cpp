@@ -5324,6 +5324,18 @@ TEST(FsilsBackend, LayoutRevisionsNeverRepeatAcrossLayouts)
         vector->createAssemblyView()->vectorLayoutRevision();
     EXPECT_GT(second_matrix_revision, first_matrix_revision);
     EXPECT_NE(second_vector_revision, first_vector_revision);
+
+    // A vector built without an FSILS layout names itself as the handle and
+    // its entries depend on its size, so its revision is its own as well.
+    FsilsVector own_a(/*size=*/4);
+    FsilsVector own_b(/*size=*/6);
+    const auto own_a_view = own_a.createAssemblyView();
+    const auto own_b_view = own_b.createAssemblyView();
+    EXPECT_EQ(own_a_view->vectorLayoutHandle(), &own_a);
+    EXPECT_NE(own_a_view->vectorLayoutRevision(), 0u);
+    EXPECT_NE(own_b_view->vectorLayoutRevision(), 0u);
+    EXPECT_NE(own_a_view->vectorLayoutRevision(), own_b_view->vectorLayoutRevision());
+    EXPECT_NE(own_a_view->vectorLayoutRevision(), second_vector_revision);
 }
 
 namespace {

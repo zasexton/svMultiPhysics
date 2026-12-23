@@ -57,6 +57,7 @@
 #include "Mesh/Mesh.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -9516,6 +9517,212 @@ TEST(StandardAssemblerResolvedEntries, LookupMemoReturnsWhatTheTableScanFinds)
     const auto memoized = run(/*memo=*/true);
     EXPECT_FALSE(scanned.empty());
     EXPECT_EQ(memoized, scanned);
+}
+
+namespace {
+
+// A vector layout that several view objects share (as a backend's vectors of
+// one layout do): the views name it as their handle, and it counts the
+// resolutions made for it.
+struct SharedTestLayout {
+    std::uint64_t revision{0};
+    mutable int vector_resolve_calls{0};
+};
+
+// A read view of a shared layout whose backend slots rotate with the layout
+// revision, so a gather through a table resolved for another revision, or a
+// table with unresolved entries, reads a wrong value or NaN.
+class SharedLayoutSolutionView final : public TestDenseSystemView {
+public:
+    SharedLayoutSolutionView(const SharedTestLayout& layout, std::vector<Real> fe_values)
+        : TestDenseSystemView(static_cast<GlobalIndex>(fe_values.size()))
+        , layout_(&layout)
+        , fe_(std::move(fe_values))
+    {
+    }
+
+    [[nodiscard]] const void* vectorLayoutHandle() const noexcept override { return layout_; }
+    [[nodiscard]] std::uint64_t vectorLayoutRevision() const noexcept override { return layout_->revision; }
+
+    void resolveVectorEntries(std::span<const GlobalIndex> dofs,
+                              std::span<GlobalIndex> resolved) const override
+    {
+        ++layout_->vector_resolve_calls;
+        const auto n = static_cast<GlobalIndex>(fe_.size());
+        for (std::size_t i = 0; i < dofs.size(); ++i) {
+            resolved[i] = (dofs[i] + 3 * static_cast<GlobalIndex>(layout_->revision)) % n;
+        }
+    }
+
+    void getVectorEntriesResolved(std::span<const GlobalIndex> resolved,
+                                  std::span<Real> out) const override
+    {
+        const auto n = static_cast<GlobalIndex>(fe_.size());
+        const auto shift = (3 * static_cast<GlobalIndex>(layout_->revision)) % n;
+        for (std::size_t i = 0; i < resolved.size(); ++i) {
+            out[i] = (resolved[i] >= 0 && resolved[i] < n)
+                         ? fe_[static_cast<std::size_t>((resolved[i] - shift + n) % n)]
+                         : std::numeric_limits<Real>::quiet_NaN();
+        }
+    }
+
+    void getVectorEntries(std::span<const GlobalIndex> dofs, std::span<Real> out) const override
+    {
+        for (std::size_t i = 0; i < dofs.size(); ++i) {
+            out[i] = fe_[static_cast<std::size_t>(dofs[i])];
+        }
+    }
+
+    [[nodiscard]] Real getVectorEntry(GlobalIndex dof) const override
+    {
+        return fe_[static_cast<std::size_t>(dof)];
+    }
+
+private:
+    const SharedTestLayout* layout_;
+    std::vector<Real> fe_;
+};
+
+// Every gathered coefficient of the two disjoint cells is the FE value of its DOF.
+void expectGatheredFeValues(const CoefficientRecordingKernel& kernel, const std::vector<Real>& fe,
+                            GlobalIndex n_cell)
+{
+    ASSERT_EQ(kernel.recorded.size(), static_cast<std::size_t>(2 * (n_cell + 1)));
+    for (std::size_t c = 0; c < 2; ++c) {
+        const auto base = c * static_cast<std::size_t>(n_cell + 1);
+        const auto cell = static_cast<std::size_t>(kernel.recorded[base]);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(n_cell); ++i) {
+            EXPECT_EQ(kernel.recorded[base + 1 + i],
+                      setterBits(fe[cell * static_cast<std::size_t>(n_cell) + i]))
+                << "cell " << cell << " dof " << i;
+        }
+    }
+}
+
+} // namespace
+
+TEST(StandardAssemblerResolvedEntries, TablesOutliveRebindingViewsOfOneLayout)
+{
+    // A resolved table is keyed on the layout it was resolved for: binding a
+    // new view object of that layout (after a raw span, as a system binds its
+    // state for every assembly, or as a history state) resolves nothing again.
+    MockMeshAccess mesh;
+    spaces::H1Space space(ElementType::Tetra4, /*order=*/1);
+    constexpr GlobalIndex n_cell = 4;
+    auto dof_map = createTwoCellDisjointDofMap(n_cell);
+    std::vector<Real> fe(static_cast<std::size_t>(2 * n_cell));
+    for (std::size_t d = 0; d < fe.size(); ++d) {
+        fe[d] = Real(0.75) * Real(d) - Real(2.5);
+    }
+
+    StandardAssembler assembler;
+    assembler.setDofMap(dof_map);
+    assembler.initialize();
+    // The output names one layout of its own, so the tables it adds do not
+    // depend on where the view object lives.
+    SharedTestLayout output_layout;
+    const auto assemble = [&](const GlobalSystemView& solution, bool span_first = true) {
+        CoefficientRecordingKernel kernel;
+        SharedLayoutSolutionView system(output_layout, std::vector<Real>(fe.size(), Real(0)));
+        if (span_first) {
+            assembler.setCurrentSolution(std::span<const Real>(fe));
+        }
+        assembler.setCurrentSolutionView(&solution);
+        const auto result = assembler.assembleBoth(mesh, space, space, kernel, system, system);
+        EXPECT_TRUE(result.success);
+        expectGatheredFeValues(kernel, fe, n_cell);
+    };
+
+    SharedTestLayout layout;
+    {
+        SharedLayoutSolutionView first(layout, fe);
+        assemble(first);
+    }
+    const int resolved_once = layout.vector_resolve_calls;
+    EXPECT_GT(resolved_once, 0);
+    {
+        SharedLayoutSolutionView second(layout, fe);
+        SharedLayoutSolutionView history(layout, fe);
+        assembler.setPreviousSolutionK(1, std::span<const Real>(fe));
+        assembler.setPreviousSolutionViewK(1, &history);
+        assemble(second);
+        assembler.setPreviousSolutionViewK(1, nullptr);
+    }
+    EXPECT_EQ(layout.vector_resolve_calls, resolved_once);
+
+    // A new revision of the layout is resolved again and read at its new slots.
+    layout.revision = 1;
+    {
+        SharedLayoutSolutionView relaid(layout, fe);
+        assemble(relaid);
+    }
+    const int resolved_twice = layout.vector_resolve_calls;
+    EXPECT_GT(resolved_twice, resolved_once);
+
+    // Views of other layouts come and go.  Each binding keeps, besides the
+    // layouts the slots name, the tables of the eight other layouts built
+    // most recently (views only here, so the count is exact): a return to the
+    // first layout after eight others resolves nothing, after nine it
+    // resolves again.
+    std::array<SharedTestLayout, 9> others{};
+    for (std::size_t i = 0; i < others.size(); ++i) {
+        {
+            SharedLayoutSolutionView elsewhere(others[i], fe);
+            assemble(elsewhere, /*span_first=*/false);
+        }
+        EXPECT_GT(others[i].vector_resolve_calls, 0);
+        if (i + 1 == 8) {
+            SharedLayoutSolutionView back(layout, fe);
+            assemble(back, /*span_first=*/false);
+            EXPECT_EQ(layout.vector_resolve_calls, resolved_twice);
+        }
+    }
+    {
+        SharedLayoutSolutionView back(layout, fe);
+        assemble(back, /*span_first=*/false);
+    }
+    EXPECT_GT(layout.vector_resolve_calls, resolved_twice);
+}
+
+TEST(StandardAssemblerResolvedEntries, OwnedRowFilteringResolvesTheWholeSharedLayout)
+{
+    // Owned-row filtering drops unowned rows where entries are inserted; the
+    // table it resolves is the layout's table, which the next assembly's
+    // gathers read, unowned rows included.
+    MockMeshAccess mesh;
+    spaces::H1Space space(ElementType::Tetra4, /*order=*/1);
+    constexpr GlobalIndex n_cell = 4;
+    auto dof_map = createTwoCellDisjointDofMap(n_cell);
+    std::vector<Real> fe(static_cast<std::size_t>(2 * n_cell));
+    for (std::size_t d = 0; d < fe.size(); ++d) {
+        fe[d] = Real(1.5) - Real(0.25) * Real(d);
+    }
+
+    AssemblyOptions options;
+    options.ghost_policy = GhostPolicy::OwnedRowsOnly;
+    options.row_owner_rank = [n_cell](GlobalIndex row) { return row < n_cell ? 0 : 1; };
+    StandardAssembler assembler(options);
+    assembler.setDofMap(dof_map);
+    assembler.initialize();
+
+    SharedTestLayout layout;
+    SharedLayoutSolutionView output(layout, std::vector<Real>(fe.size(), Real(0)));
+    IdentityKernel identity;
+    const auto first = assembler.assembleBoth(mesh, space, space, identity, output, output);
+    EXPECT_TRUE(first.success);
+    const auto& inserted = output.vectorData();
+    for (GlobalIndex d = 0; d < 2 * n_cell; ++d) {
+        EXPECT_EQ(inserted[static_cast<std::size_t>(d)], d < n_cell ? Real(1) : Real(0))
+            << "row " << d << ": only owned rows receive entries";
+    }
+
+    SharedLayoutSolutionView solution(layout, fe);
+    CoefficientRecordingKernel kernel;
+    TestDenseSystemView system(2 * n_cell);
+    assembler.setCurrentSolutionView(&solution);
+    const auto second = assembler.assembleBoth(mesh, space, space, kernel, system, system);
+    EXPECT_TRUE(second.success);
+    expectGatheredFeValues(kernel, fe, n_cell);
 }
 
 // ============================================================================

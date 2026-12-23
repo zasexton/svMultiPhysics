@@ -485,6 +485,8 @@ public:
 
     // The handle is an address that a later layout may reuse; the stamp
     // tells resolved-entry caches that such a layout is a different one.
+    // That holds for a vector without an FSILS layout too, whose handle is
+    // the vector and whose entries depend on its size.
     [[nodiscard]] std::uint64_t vectorLayoutRevision() const noexcept override
     {
         if (vec_ == nullptr) {
@@ -493,7 +495,7 @@ public:
         if (const auto* shared = vec_->shared()) {
             return shared->layout_stamp;
         }
-        return 0u;
+        return vec_->ownLayoutStamp();
     }
 
     [[nodiscard]] assembly::InsertionCapabilities insertionCapabilities() const noexcept override
