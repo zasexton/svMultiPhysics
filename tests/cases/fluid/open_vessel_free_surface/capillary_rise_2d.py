@@ -62,6 +62,9 @@ from typing import Any
 import numpy as np
 import pyvista as pv
 
+# NumPy 2 renamed trapz to trapezoid (the same rule), so the deck is the same on either version.
+_trapezoid = getattr(np, "trapezoid", None) or np.trapz
+
 
 HALF_GAP_M = 0.005
 DOMAIN_HEIGHT_M = 0.04
@@ -162,10 +165,10 @@ def discrete_initial_column_heights(
         wall_slope * (xs[-2:] - HALF_GAP_M)
     )
     target_area = HALF_GAP_M * NOMINAL_INITIAL_HEIGHT_M
-    unshifted_area = float(np.trapezoid(heights, xs))
+    unshifted_area = float(_trapezoid(heights, xs))
     vertical_shift = (target_area - unshifted_area) / HALF_GAP_M
     heights += vertical_shift
-    discrete_area = float(np.trapezoid(heights, xs))
+    discrete_area = float(_trapezoid(heights, xs))
     return xs, heights, {
         "apex_height_m": float(heights[0]),
         "wall_contact_height_m": float(heights[-1]),
