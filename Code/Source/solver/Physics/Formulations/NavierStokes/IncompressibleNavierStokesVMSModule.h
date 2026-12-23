@@ -2928,7 +2928,9 @@ inline constexpr FE::level_set::InterfaceStageEvaluationTexts contactStageEvalua
                                              "across the FE communicator for marker {}",
                          .revision_detail = true,
                          .storage_incomplete = "[svMultiPhysics::Application] Free-surface geometry snapshot storage "
-                                               "is incomplete across the FE communicator for marker {}."},
+                                               "is incomplete across the FE communicator for marker {}.",
+                         .stale = "[svMultiPhysics::Application] Free-surface geometry snapshot is stale or incomplete "
+                                  "on at least one rank for marker {}."},
             .snapshot_incomplete = "free-surface functional requires a revision-complete snapshot",
             .boundary_markers = {.exterior_boundary_rule_without_marker = "free-surface functional encountered "
                                                                           "exterior-boundary geometry without a "

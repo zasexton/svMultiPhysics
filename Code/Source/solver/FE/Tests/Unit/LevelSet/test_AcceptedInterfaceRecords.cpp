@@ -2092,7 +2092,8 @@ FunctionalGroupEvaluation evaluatedData()
                         .declaration_words_differ = "words differ",
                         .snapshot = {.missing = "snapshot missing {}",
                                      .revision_differs = "snapshot revisions differ {}",
-                                     .storage_incomplete = "snapshot not stored {}"},
+                                     .storage_incomplete = "snapshot not stored {}",
+                                     .stale = "snapshot stale {}"},
                         .snapshot_incomplete = "snapshot incomplete",
                         .boundary_count_differs = "boundary count {}",
                         .boundary_order_differs = "boundary order {}",
@@ -2294,6 +2295,30 @@ TEST(AcceptedInterfaceRecords, TheLayoutsHoldEveryTouchedBoundaryAndTheAlwaysCha
         }
         ASSERT_EQ(record.boundaries.front().values.size(), 1u);
         EXPECT_EQ(bitsOf(std::get<Real>(record.boundaries.front().values[0])), bitsOf(0.0));
+    });
+}
+
+// A snapshot that no longer matches its mesh: the layout step refuses it with the owner's text of the agreed
+// currency (std::runtime_error on every rank), not with the context's rank-local assertion, for the layouts and the
+// evaluation entry alike; on a quadrilateral and on a triangle.
+TEST(AcceptedInterfaceRecords, TheLayoutsRefuseAStaleSnapshotWithTheAgreedText)
+{
+    forEvaluatedSystems([](EvaluatedSystem& e) {
+        const auto refused = [](const std::function<void()>& act) -> std::string {
+            try {
+                act();
+            } catch (const std::runtime_error& error) {
+                return error.what();
+            }
+            return "accepted";
+        };
+        const auto layouts = [&] { (void)functionalGroupLayouts(e.system()); };
+        const auto evaluation = [&] { (void)evaluateFunctionalGroups(e.system(), e.state, 1.25, 0.25); };
+        ASSERT_EQ(refused(layouts), "accepted");
+        e.s.mesh->enableRevisionTracking(99u, 98u, 97u, 96u);
+        const auto stale = "snapshot stale " + std::to_string(e.s.interface_marker);
+        EXPECT_EQ(refused(layouts), stale);
+        EXPECT_EQ(refused(evaluation), stale);
     });
 }
 

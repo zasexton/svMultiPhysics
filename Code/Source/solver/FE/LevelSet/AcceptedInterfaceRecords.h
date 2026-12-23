@@ -1193,8 +1193,8 @@ struct FunctionalGroupCoverage {
  * The declarations' count agreed, a cut integration context on every rank,
  * then per declaration in declaration order: its content key and its words
  * (functionalGroupDeclarationWords) agreed; the
- * agreed snapshot of its interface (agreedInterfaceSnapshot; every snapshot's
- * currency is this rank's own assertion); whether rules were pruned on any
+ * agreed snapshot of its interface (agreedInterfaceSnapshot, with the agreed
+ * currency of every snapshot); whether rules were pruned on any
  * rank; the boundaries of the record: its declared boundaries and every
  * boundary the snapshot's domains or its retained, rank-owned rules of the
  * active side touch (interfaces::activeSideBoundaryMarkers), with their count,

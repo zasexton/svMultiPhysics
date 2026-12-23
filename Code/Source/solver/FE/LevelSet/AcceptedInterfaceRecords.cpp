@@ -2078,10 +2078,8 @@ std::vector<FunctionalGroupRecord> layoutsOf(const systems::FESystem& system, co
                                       texts.declaration_content_differs);
         systems::requireWordConsensus(functionalGroupDeclarationWords(declaration), comm,
                                       texts.declaration_words_differ);
-        // The agreed snapshot of the interface (presence, revision, storage); the currency of every snapshot is this
-        // rank's own assertion.
+        // The agreed snapshot of the interface: presence, revision, storage and the currency of every snapshot.
         const auto& snapshot = agreedInterfaceSnapshot(*context, system.meshAccess(), marker, comm, texts.snapshot);
-        context->assertAllLevelSetGeometrySnapshotsCurrent(system.meshAccess());
         const bool pruned = collectiveMaxDouble(snapshot.ledger().pruned_rule_count != 0u ? 1.0 : 0.0, comm) == 1.0;
         if (!snapshot.revision().complete()) {
             throw std::invalid_argument(texts.snapshot_incomplete);

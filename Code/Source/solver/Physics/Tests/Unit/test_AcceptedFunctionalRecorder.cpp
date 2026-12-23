@@ -11,10 +11,16 @@
 
 #include "FE/Core/LogRecord.h"
 #include "FE/Core/RankLog.h"
+#include "FE/Spaces/H1Space.h"
+#include "FE/Spaces/ProductSpace.h"
+#include "FE/Systems/FESystem.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Tests/Support/CapturedLogLines.h"
+#include "FE/Tests/Support/SnapshotSystemFixture.h"
 
 #include <cstdint>
+#include <exception>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -212,4 +218,57 @@ TEST(AcceptedFunctionalRecorderMPI, KineticWorkBindingRecordPrintsEachReasonOnTh
 #endif
     EXPECT_FALSE(svmp::FE::systems::collectiveAnyTrue(lines != expected, world))
         << "a rank printed lines other than its golden";
+}
+
+// The layout step of the records agrees the currency of the snapshots
+// (OD-P1R-1 (b)): when the snapshot of one rank no longer matches its mesh,
+// every rank refuses the layouts with the formulation's stale text, and no
+// rank throws the cut context's own assertion while the others go on into the
+// next collective.  Each rank holds the one-quadrilateral snapshot system with
+// the declared group of its interface; the last rank's mesh then moves to
+// other revisions (at one rank, the only rank's).  A rank whose outcome
+// differs fails the test on every rank.  Registered at 2 ranks in
+// Physics_Tests_MPI_2.
+TEST(AcceptedFunctionalRecorderMPI, EveryRankRefusesTheLayoutsWhenOneRankHoldsAStaleSnapshot)
+{
+#if FE_HAS_MPI
+    const svmp::FE::systems::CollectiveCommunicator world(MPI_COMM_WORLD);
+#else
+    const svmp::FE::systems::CollectiveCommunicator world;
+#endif
+    namespace FE = svmp::FE;
+    auto s = FE::testing::quad_cut::quadSystem([](FE::systems::FESystem& system) {
+        const auto scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Quad4, 1);
+        const auto vector = std::make_shared<FE::spaces::ProductSpace>(scalar, 2);
+        const auto velocity =
+            system.addField(FE::systems::FieldSpec{.name = "u", .space = vector, .components = 2});
+        const auto phi = system.addField(FE::systems::FieldSpec{.name = "phi", .space = scalar, .components = 1});
+        auto declaration = svmp::Physics::test::FunctionalGroupDeclarationBuilder(107, phi, "liquid", "test")
+                               .velocityField(velocity)
+                               .coefficient("surface_tension", FE::Real{0.07})
+                               .coefficient("volume_multiplier", FE::Real{1.0})
+                               .build();
+        (void)FE::test::capturedOutput(
+            [&] { svmp::Physics::test::declareFunctionalGroup(system, std::move(declaration)); });
+        system.setup();
+    });
+    ASSERT_EQ(s.interface_marker, 107);
+    const auto outcome = [&]() -> std::string {
+        try {
+            return "records " + std::to_string(FE::level_set::functionalGroupLayouts(*s.system).size());
+        } catch (const std::exception& error) {
+            return error.what();
+        }
+    };
+    const auto current = outcome();
+    EXPECT_EQ(current, "records 1");
+    if (world.rank() == world.size() - 1) {
+        s.mesh->enableRevisionTracking(99u, 98u, 97u, 96u);
+    }
+    const auto stale = outcome();
+    const std::string expected = "[svMultiPhysics::Application] Free-surface geometry snapshot is stale or incomplete "
+                                 "on at least one rank for marker 107.";
+    EXPECT_EQ(stale, expected);
+    EXPECT_FALSE(FE::systems::collectiveAnyTrue(current != "records 1" || stale != expected, world))
+        << "a rank's layouts differ from the agreed outcome";
 }
