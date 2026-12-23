@@ -11,8 +11,9 @@
 /**
  * @file SnapshotSystemFixture.h
  * @brief A system on a one-cell mesh whose cut integration context holds one
- *        generated interface's snapshot, and a geometry transaction that
- *        counts its refreshes.
+ *        generated interface's snapshot, a geometry transaction that counts
+ *        its refreshes, and a conservative-phase request that maintains an
+ *        interface.
  *
  * quadSystem and triangleSystem cover a tensor-product and a simplex parent
  * (QuadCutSnapshotFixture.h).  A test that needs fields or declarations on
@@ -31,6 +32,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -59,6 +61,36 @@ public:
     int refreshes{0};
     std::vector<std::vector<Real>> candidates{};
     std::function<void()> on_refresh{};
+};
+
+/// A conservative-phase request's configuration: transport enabled with
+/// geometry reconciliation on the level set "phi" at isovalue 0, advected by
+/// the phase pair of interface @p marker (71 by default).  request() holds a
+/// view of it.
+struct MaintainingConfiguration {
+    MaintainingConfiguration() : MaintainingConfiguration(71) {}
+    explicit MaintainingConfiguration(int marker)
+    {
+        transport.conservative_phase.enabled = true;
+        transport.conservative_phase.reconcile_geometry = true;
+        transport.level_set.field_name = "phi";
+        transport.advection.source = level_set::LevelSetAdvectionSource::MaterialInterfacePhasePair;
+        transport.advection.material_interface_marker = marker;
+    }
+
+    level_set::LevelSetTransportOptions transport{};
+    std::optional<level_set::ActiveCutVolumeRequest> volume_cut_request{};
+    Real isovalue{0.0};
+    bool initialized{false};
+    std::optional<level_set::LevelSetP1PhaseTransportGraph> graph{};
+    std::optional<level_set::ConservativePhaseRequest::Configuration> configuration{};
+
+    [[nodiscard]] level_set::ConservativePhaseRequest request()
+    {
+        configuration.emplace(level_set::ConservativePhaseRequest::Configuration{
+            transport, volume_cut_request, isovalue});
+        return level_set::ConservativePhaseRequest{&*configuration, {initialized, graph}};
+    }
 };
 
 } // namespace svmp::FE::test

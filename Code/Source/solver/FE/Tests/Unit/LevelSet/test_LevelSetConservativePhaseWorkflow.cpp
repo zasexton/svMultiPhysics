@@ -31,6 +31,7 @@ namespace ls = svmp::FE::level_set;
 using svmp::FE::Real;
 
 using svmp::FE::test::CountingTransaction;
+using svmp::FE::test::MaintainingConfiguration;
 
 TEST(LevelSetConservativePhaseWorkflow, MomentMismatchIsTargetMinusCurrent)
 {
@@ -435,34 +436,6 @@ TEST(PhaseIntegralAudit, RefusesAnIdentityWhoseExpectedValueOverflows)
                            std::abs(side.corrected_measure - side.raw_measure)));
     EXPECT_EQ(required(overflowed), "side gate inconsistent");
 }
-
-/// A conservative-phase request's configuration: transport enabled with
-/// geometry reconciliation on the level set "phi" at isovalue 0, advected by
-/// the phase pair of interface 71.
-struct MaintainingConfiguration {
-    MaintainingConfiguration()
-    {
-        transport.conservative_phase.enabled = true;
-        transport.conservative_phase.reconcile_geometry = true;
-        transport.level_set.field_name = "phi";
-        transport.advection.source = ls::LevelSetAdvectionSource::MaterialInterfacePhasePair;
-        transport.advection.material_interface_marker = 71;
-    }
-
-    ls::LevelSetTransportOptions transport{};
-    std::optional<ls::ActiveCutVolumeRequest> volume_cut_request{};
-    Real isovalue{0.0};
-    bool initialized{false};
-    std::optional<ls::LevelSetP1PhaseTransportGraph> graph{};
-    std::optional<ls::ConservativePhaseRequest::Configuration> configuration{};
-
-    [[nodiscard]] ls::ConservativePhaseRequest request()
-    {
-        configuration.emplace(ls::ConservativePhaseRequest::Configuration{
-            transport, volume_cut_request, isovalue});
-        return ls::ConservativePhaseRequest{&*configuration, {initialized, graph}};
-    }
-};
 
 // A request maintains an interface when every term holds: conservative
 // transport enabled, geometry reconciliation on, the interface's level-set
