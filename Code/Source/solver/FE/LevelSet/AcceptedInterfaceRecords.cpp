@@ -1501,14 +1501,13 @@ void enterStageMeans(RecordValues& table, const std::string& instance,
     for (const auto& moment : data.moments) {
         const auto width = interfaces::sampleMomentWidth(moment.moment);
         if (!moment.mean.empty()) {
-            const auto channel = std::find_if(
-                stage_catalogue.channels.begin(), stage_catalogue.channels.end(),
-                [&moment](const systems::ChannelDeclaration& candidate) { return candidate.name == moment.mean; });
-            if (channel == stage_catalogue.channels.end()) {
+            const auto channel = systems::catalogueChannelPosition(stage_catalogue, moment.mean);
+            if (!channel.has_value()) {
                 throw std::invalid_argument("The stage data names a mean '" + moment.mean +
                                             "' that its stage catalogue does not declare.");
             }
-            const bool zero_when_absent = channel->presence == systems::ChannelPresence::Always;
+            const bool zero_when_absent =
+                stage_catalogue.channels[*channel].presence == systems::ChannelPresence::Always;
             const auto first = summary.means.begin() + static_cast<std::ptrdiff_t>(offset);
             const auto last = first + static_cast<std::ptrdiff_t>(width);
             const auto name = RecordValues::instanceText(moment.mean, instance);

@@ -32,14 +32,13 @@ using Status = systems::EnergyBalanceAttemptStatus;
 using Stage = LevelSetMaintenanceScheduleStage;
 using StepFlags = std::vector<std::vector<systems::ChannelDeclaration>>;
 
-/// The position of channel @p name in @p catalogue; a schema defect when it
-/// is not declared.
+/// The position of channel @p name in @p catalogue
+/// (systems::catalogueChannelPosition); a schema defect when it is not
+/// declared.
 std::size_t channelPosition(const systems::RecordCatalogue& catalogue, const std::string& name)
 {
-    for (std::size_t i = 0; i < catalogue.channels.size(); ++i) {
-        if (catalogue.channels[i].name == name) {
-            return i;
-        }
+    if (const auto position = systems::catalogueChannelPosition(catalogue, name)) {
+        return *position;
     }
     throw std::invalid_argument("The maintenance ledger schema's catalogue '" + catalogue.subject +
                                 "' declares no channel '" + name + "'.");

@@ -583,6 +583,11 @@ struct RecordCatalogue {
 [[nodiscard]] std::vector<std::size_t> catalogueRowChannels(const RecordCatalogue& catalogue,
                                                             bool instance_row = false);
 
+/// The position in catalogue.channels of the channel named @p name, the
+/// first of that name; std::nullopt when @p catalogue declares none.
+[[nodiscard]] std::optional<std::size_t> catalogueChannelPosition(const RecordCatalogue& catalogue,
+                                                                 std::string_view name) noexcept;
+
 /**
  * @brief Enters each entry of the positional row @p row of @p catalogue into
  *        @p values under its name, the absent entry as the absent value.

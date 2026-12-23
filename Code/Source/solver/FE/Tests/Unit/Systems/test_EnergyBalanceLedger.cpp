@@ -3154,6 +3154,23 @@ TEST(RecordCatalogueRows, EachRowFormListsItsChannelsInDeclaredOrder)
     EXPECT_TRUE(systems::catalogueRowChannels(systems::RecordCatalogue{}).empty());
 }
 
+// catalogueChannelPosition: a declared name gives its position in catalogue.channels (an instance channel by its
+// "{}" spelling), a repeated name its first position, and a name the catalogue does not declare none.
+TEST(RecordCatalogueRows, AChannelNameGivesItsFirstCataloguePosition)
+{
+    auto catalogue = rowCatalogue();
+    for (std::size_t i = 0; i < catalogue.channels.size(); ++i) {
+        EXPECT_EQ(systems::catalogueChannelPosition(catalogue, catalogue.channels[i].name),
+                  std::optional<std::size_t>(i));
+    }
+    EXPECT_EQ(systems::catalogueChannelPosition(catalogue, "{}mean"), std::optional<std::size_t>(3u));
+    EXPECT_EQ(systems::catalogueChannelPosition(catalogue, "mean"), std::nullopt);
+    EXPECT_EQ(systems::catalogueChannelPosition(catalogue, ""), std::nullopt);
+    EXPECT_EQ(systems::catalogueChannelPosition(systems::RecordCatalogue{}, "measure"), std::nullopt);
+    catalogue.channels.push_back({.name = "count"});
+    EXPECT_EQ(systems::catalogueChannelPosition(catalogue, "count"), std::optional<std::size_t>(2u));
+}
+
 TEST(RecordCatalogueRows, ReplayEqualityComparesEveryEntryButTheExcluded)
 {
     const auto catalogue = rowCatalogue();

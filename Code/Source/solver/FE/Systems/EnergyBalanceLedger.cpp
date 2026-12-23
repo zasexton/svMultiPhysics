@@ -1573,6 +1573,15 @@ std::vector<std::size_t> catalogueRowChannels(const RecordCatalogue& catalogue, 
     return positions;
 }
 
+std::optional<std::size_t> catalogueChannelPosition(const RecordCatalogue& catalogue, std::string_view name) noexcept
+{
+    const ChannelDeclaration* named = declarationNamed(catalogue.channels, name);
+    if (named == nullptr) {
+        return std::nullopt;
+    }
+    return static_cast<std::size_t>(named - catalogue.channels.data());
+}
+
 namespace {
 
 /// The one body of both setRowValues entries: RecordValues::set enters a
