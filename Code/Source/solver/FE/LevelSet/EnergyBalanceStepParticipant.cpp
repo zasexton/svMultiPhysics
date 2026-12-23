@@ -342,6 +342,10 @@ EnergyBalanceStepParticipant::EnergyBalanceStepParticipant(const timestepping::S
         }
         energy_law_evaluated = law.has_value() && timestepping::energyLawIsEndpointDifference(*law);
     }
+    interface_stage_need_ = interfaceStageCaptureNeed(
+        declarations,
+        interfaceStageLawSampling(context_.transient_scheme.stage_capabilities,
+                                  context_.transient_scheme.integration_source, energy_law_evaluated));
     coverage = requireFunctionalGroupCoverage(declarations, comm, *sources_.coverage_texts);
     has_functional = coverage.has_group;
     has_stage_evaluated_group = coverage.has_stage_group;
@@ -678,8 +682,14 @@ void EnergyBalanceStepParticipant::bindAcceptedEndpoint(timestepping::TimeHistor
         const auto endpoint_solution = systems::captureFeOrderedVectorCollectively(h.u(), comm);
         pending_pre_maintenance_endpoint_state_revision =
             collectiveLevelSetMaintenanceAlgebraicRevision(endpoint_solution, comm);
+        // The accepted attempt's step: the one beginAttempt held (acceptStep has advanced the history's index).
+        const int attempt_step_index = attempt_step.has_value() ? *attempt_step : h.stepIndex() - 1;
+        const bool attempt_evaluated = interfaceStageEvaluatedAtStep(
+            interface_stage_need_, context_.transient_scheme.stage_capabilities,
+            context_.transient_scheme.integration_source, attempt_step_index);
         functionalGroupHistory(*context_.sim.fe_system)
-            .bindPendingStagesToEndpoint(endpoint_solution, pending_pre_maintenance_endpoint_state_revision, comm);
+            .bindPendingStagesToEndpoint(endpoint_solution, pending_pre_maintenance_endpoint_state_revision, comm,
+                                         attempt_evaluated);
     }
 }
 

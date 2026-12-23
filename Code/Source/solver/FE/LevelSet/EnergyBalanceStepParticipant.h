@@ -406,8 +406,9 @@ public:
     void requireAcceptedResidualWorkStage(const timestepping::TimeHistory& h);
 
     /// Records the pre-maintenance endpoint revision of the accepted step and
-    /// binds the pending stages of the functional group store to it
-    /// (collective).
+    /// binds the pending stages of the functional group store to it when the
+    /// accepted attempt was evaluated at its stage points
+    /// (interfaceStageEvaluatedAtStep for the attempt's step) (collective).
     void bindAcceptedEndpoint(timestepping::TimeHistory& h);
 
     /// Aggregates the step's maintenance account from @p ledger and evaluates
@@ -472,6 +473,9 @@ public:
 private:
     const timestepping::StepContext context_;
     EnergyBalanceStepSources sources_;
+    /// What the declarations need at the stage points of each attempt under the run's law sampling
+    /// (interfaceStageLawSampling with energy_law_evaluated).
+    InterfaceStageCaptureNeed interface_stage_need_{};
     /// The names of the residual-work record's channels, in its order.
     std::vector<std::string> residual_work_names_{};
     /// True when a support was installed after the residual scratch was

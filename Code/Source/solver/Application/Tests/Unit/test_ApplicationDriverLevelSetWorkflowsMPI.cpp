@@ -5294,13 +5294,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       endpoint_state_revision,
       std::span<const svmp::FE::Real>(solution.data(), solution.size()));
   ASSERT_EQ(contact_stage_lists.size(), 1u);
-  auto& contact_stages = contact_stage_lists.front();
+  auto& contact_stages = contact_stage_lists.front().stages;
   ASSERT_EQ(contact_stages.size(), 1u);
   const auto contact_stage_constraints =
       svmp::FE::level_set::captureAcceptedStageBoundaryConstraints(
           *sim.fe_system,
           declarations,
-          svmp::FE::level_set::stageOnlyRecords(declarations, contact_stage_lists));
+          svmp::FE::level_set::stageOnlyRecords(declarations, contact_stage_lists, {}));
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration contact_protection_request_configuration;
   contact_protection_request_configuration.transport.conservative_phase.phase_indicator.field_name =
       "phi";
@@ -5402,7 +5402,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       {.stamp = {.step = 2u, .time = svmp::FE::Real{0.10}, .dt = svmp::FE::Real{0.05}},
        .pre_maintenance_state_revision = pre_maintenance_endpoint_state_revision,
        .state_revision = accepted_state_revision},
-      svmp::FE::level_set::stageOnlyRecords(declarations, contact_stage_lists),
+      svmp::FE::level_set::stageOnlyRecords(declarations, contact_stage_lists, {}),
       {},
       {},
       functionalGroupCoverageTexts));
@@ -6306,7 +6306,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       svmp::FE::level_set::stageCaptureContext(
           *context.sim.fe_system, ts::candidateStageRun(context),
           energy->declarations,
-          fitted_ale->fitted_ale_operator_stage_state_size));
+          fitted_ale->fitted_ale_operator_stage_state_size, energy->energy_law_evaluated));
   EXPECT_EQ(contact->hooks(), ts::StepHook::None);
   EXPECT_EQ(fitted_ale->hooks(), ts::StepHook::None);
   EXPECT_EQ(two_fluid->hooks(), ts::StepHook::CandidateStage);

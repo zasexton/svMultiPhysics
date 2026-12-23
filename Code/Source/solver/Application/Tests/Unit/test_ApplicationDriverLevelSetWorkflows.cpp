@@ -106,7 +106,8 @@ namespace {
 // groups, as the driver builds it (level_set::stageCaptureContext), for a run
 // of temporal order one with the row and integration source the integrator of
 // @p scheme answers (by default a row that requires exact capture of its
-// stages).
+// stages).  The context of the contact stage alone: the run's energy
+// participant evaluates no energy law for it, so no law sample is captured.
 svmp::FE::timestepping::AttemptStageContext contactCaptureContext(
     const svmp::FE::systems::FESystem& system,
     svmp::FE::timestepping::SchemeKind scheme =
@@ -120,11 +121,12 @@ svmp::FE::timestepping::AttemptStageContext contactCaptureContext(
                             .integration_source = row.integration_source},
        .comm = activeFESystemCommunicator(system)},
       svmp::FE::level_set::functionalGroupHistory(system).declarations(),
-      system.dofHandler().getNumDofs());
+      system.dofHandler().getNumDofs(), /*energy_laws_evaluated=*/false);
 }
 
 // The context of the contact-stage participant of a run with step context
-// @p context, as the driver builds it (level_set::stageCaptureContext).
+// @p context, as the driver builds it (level_set::stageCaptureContext), for the
+// contact stage alone (no energy law evaluated, so no law sample captured).
 svmp::FE::timestepping::AttemptStageContext contactStageContext(
     const svmp::FE::timestepping::StepContext& context,
     std::span<const svmp::FE::level_set::FunctionalGroupDeclaration> declarations,
@@ -133,7 +135,7 @@ svmp::FE::timestepping::AttemptStageContext contactStageContext(
   return svmp::FE::level_set::stageCaptureContext(
       *context.sim.fe_system,
       svmp::FE::timestepping::candidateStageRun(context), declarations,
-      state_size);
+      state_size, /*energy_laws_evaluated=*/false);
 }
 
 // The declarations of @p system with a dynamic contact wall on boundary 1, as
@@ -3147,7 +3149,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const svmp::FE::timestepping::AttemptStageSnapshot observation{
       .stamp = captured,
       .boundary_fingerprint =
-          svmp::FE::level_set::interfaceStageBoundaryFingerprint(live_mesh, declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture),
+          svmp::FE::level_set::interfaceStageBoundaryFingerprint(live_mesh, declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture, {}),
   };
   // The base-mesh match and the provenance check of the attempt-stage
   // participant with the live wall fingerprint of the declarations.
@@ -3158,7 +3160,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto provenance_matches = [&] {
     return svmp::FE::timestepping::attemptStageProvenanceMatches(
         observation, live_mesh, [&] {
-          return svmp::FE::level_set::interfaceStageBoundaryFingerprint(live_mesh, declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture);
+          return svmp::FE::level_set::interfaceStageBoundaryFingerprint(live_mesh, declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture, {});
         });
   };
   EXPECT_TRUE(base_matches());
@@ -9380,7 +9382,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
                   contact_stage_mesh.coordinateConfigurationKey(),
           },
           .boundary_fingerprint =
-              svmp::FE::level_set::interfaceStageBoundaryFingerprint(contact_stage_mesh, contact_stage_declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture),
+              svmp::FE::level_set::interfaceStageBoundaryFingerprint(contact_stage_mesh, contact_stage_declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture, {}),
       };
   auto exact_operator_stage_history =
       svmp::FE::timestepping::TimeHistory::allocate(
@@ -9393,7 +9395,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   exact_operator_stage_observation.slices =
       svmp::FE::systems::captureFieldSlicesCollectively(
           *sim.fe_system,
-          svmp::FE::level_set::interfaceStageCapturedFields(contact_stage_declarations),
+          svmp::FE::level_set::interfaceStageCapturedFields(contact_stage_declarations, {}),
           exact_operator_stage_history.u(),
           activeFESystemCommunicator(*sim.fe_system),
           svmp::Physics::formulations::navier_stokes::free_surface::contactStageSliceTexts);
@@ -9763,7 +9765,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
        .state_revision = next_state_revision},
       svmp::FE::level_set::stageOnlyRecords(
           svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
-          next_contact_stage_lists),
+          next_contact_stage_lists, {}),
       {},
       {},
       functionalGroupCoverageTexts));
@@ -9849,7 +9851,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
        .state_revision = next_state_revision},
       svmp::FE::level_set::stageOnlyRecords(
           svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
-          next_contact_stage_lists),
+          next_contact_stage_lists, {}),
       {},
       {},
       functionalGroupCoverageTexts));
@@ -10101,11 +10103,11 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
           .coordinate_configuration_key = live_mesh.coordinateConfigurationKey(),
       },
       .boundary_fingerprint =
-          svmp::FE::level_set::interfaceStageBoundaryFingerprint(live_mesh, declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture),
+          svmp::FE::level_set::interfaceStageBoundaryFingerprint(live_mesh, declarations, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture, {}),
   };
   observation.slices = svmp::FE::systems::captureFieldSlicesCollectively(
       *sim.fe_system,
-      svmp::FE::level_set::interfaceStageCapturedFields(declarations),
+      svmp::FE::level_set::interfaceStageCapturedFields(declarations, {}),
       operator_stage_history.u(), comm,
       svmp::Physics::formulations::navier_stokes::free_surface::contactStageSliceTexts);
   const auto generalized_alpha_stage = buildAcceptedFreeSurfaceContactStageCandidate(
@@ -11365,7 +11367,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
          .pre_maintenance_state_revision = revision,
          .state_revision = revision},
         svmp::FE::level_set::stageOnlyRecords(
-            svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(), stage_lists),
+            svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(), stage_lists,
+            {}),
         std::span<const svmp::FE::Real>(solution.data(), solution.size()), {}, functionalGroupCoverageTexts));
   });
   const std::vector<std::string> expected{

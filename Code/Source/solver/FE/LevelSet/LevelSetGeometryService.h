@@ -704,8 +704,10 @@ public:
     /// Transient: the attempt tracker provides the epoch hooks.
     bool track_topology{false};
     /// Transient: keep the context replaced at the endpoint candidate so
-    /// the final candidate gate of a dynamic-contact stage can reinstall it.
-    bool reinstall_after_contact_stage_endpoint{false};
+    /// that the final candidate gate's stage evaluation, which installs the
+    /// geometry of an attempt's stage points and then the endpoint's again,
+    /// can reinstall it.
+    bool reinstall_after_stage_endpoint{false};
     /// Transient: the request policy key every refresh must report.
     std::uint64_t expected_request_policy_key{0u};
     /// The host installs the trial cut before each frozen inner solve.

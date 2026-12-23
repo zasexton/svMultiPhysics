@@ -4253,7 +4253,10 @@ buildAcceptedFreeSurfaceContactStageCandidate(
     std::span<const svmp::FE::Real> endpoint_solution,
     LevelSetMaintenanceGeometryTransaction* active_transaction,
     const svmp::FE::timestepping::AttemptStageContext& capture_context,
-    const std::optional<svmp::FE::timestepping::AttemptStageSnapshot>& capture)
+    const std::optional<svmp::FE::timestepping::AttemptStageSnapshot>& capture,
+    // The run's law sampling; the default states none (the contact stages
+    // alone).
+    const svmp::FE::level_set::InterfaceStageLawSampling& law_sampling = {})
 {
   const auto comm = activeFESystemCommunicator(*sim.fe_system);
   ConservativePhaseContactStageCandidate contact_stage;
@@ -4311,7 +4314,7 @@ buildAcceptedFreeSurfaceContactStageCandidate(
   std::exception_ptr local_stage_failure;
   try {
     // The geometry of each evaluation point is installed through the
-    // transaction before its stage blocks are evaluated.
+    // transaction before its stage and law-sample blocks are evaluated.
     const auto declarations =
         svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
     contact_stage.records = svmp::FE::level_set::stageOnlyRecords(
@@ -4319,7 +4322,8 @@ buildAcceptedFreeSurfaceContactStageCandidate(
         svmp::FE::level_set::evaluateAcceptedInterfaceStages(
             *sim.fe_system, declarations, contact_stage.evidence.stage_states,
             active_transaction, step_length, previous_state_revision,
-            endpoint_state_revision));
+            endpoint_state_revision, law_sampling),
+        law_sampling);
     contact_stage.evidence.boundary_constraints =
         svmp::FE::level_set::captureAcceptedStageBoundaryConstraints(
             *sim.fe_system, declarations, contact_stage.records);
@@ -7195,7 +7199,9 @@ void ApplicationDriver::runSteadyState(SimulationComponents& sim, const Paramete
             /*transaction=*/nullptr,
             sim.time_history->dt(),
             steady_state_revision,
-            steady_state_revision));
+            steady_state_revision,
+            {}),
+        {});
     // A steady solve is no attempt: it records with no level.
     (void)svmp::FE::level_set::recordAcceptedFunctionalGroups(
         *sim.fe_system,
@@ -7924,10 +7930,19 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   }
   const auto& free_surface_declarations = energy.declarations;
   const bool& has_dynamic_contact_stage = energy.has_stage_evaluated_group;
-  // What the declarations need at the stage points of each attempt (FE's one
-  // statement; agreed through the declarations' coverage).
+  // What the declarations need at the stage points of each attempt under the
+  // run's law sampling (FE's one statement; agreed through the declarations'
+  // coverage, the run's row and source and the energy participant's run fact).
+  const auto& free_surface_transient_scheme =
+      free_surface_step_context.transient_scheme;
+  const auto interface_stage_sampling =
+      svmp::FE::level_set::interfaceStageLawSampling(
+          free_surface_transient_scheme.stage_capabilities,
+          free_surface_transient_scheme.integration_source,
+          energy.energy_law_evaluated);
   const auto interface_stage_need =
-      svmp::FE::level_set::interfaceStageCaptureNeed(free_surface_declarations);
+      svmp::FE::level_set::interfaceStageCaptureNeed(
+          free_surface_declarations, interface_stage_sampling);
   const bool& evaluate_free_surface_residual_work =
       energy.evaluate_residual_work;
   const std::optional<svmp::FE::timestepping::DiscreteEnergyLaw>& attempt_energy_law =
@@ -7944,7 +7959,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
               *sim.fe_system,
               svmp::FE::timestepping::candidateStageRun(free_surface_step_context),
               free_surface_declarations,
-              fitted_ale_operator_stage_state_size));
+              fitted_ale_operator_stage_state_size,
+              energy.energy_law_evaluated));
   auto& contact_stage = *contact_stage_participant;
   const int& dynamic_contact_solve_attempt_index =
       contact_stage.attemptIndex();
@@ -8038,7 +8054,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           svmp::FE::level_set::LevelSetGeometryParticipant::Options{
               .solve = svmp::FE::timestepping::GeneratedStateSolve::Transient,
               .track_topology = track_transient_cut_topology,
-              .reinstall_after_contact_stage_endpoint =
+              .reinstall_after_stage_endpoint =
                   interface_stage_need.evaluates() &&
                   !parseBoolEnv("SVMP_DISABLE_CUT_CONTEXT_REINSTALL", false),
               .expected_request_policy_key = expected_cut_request_policy_key,
@@ -8418,7 +8434,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     endpoint_solution,
                     active_transaction,
                     contact_stage.context(),
-                    contact_stage.pendingCapture());
+                    contact_stage.pendingCapture(),
+                    // Contact stages only: the law-sample blocks are made at
+                    // the final candidate.
+                    {});
               };
           ConservativePhaseContactStageBuilder contact_stage_builder;
           if (has_dynamic_contact_stage) {
@@ -8548,7 +8567,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           const svmp::FE::timestepping::NewtonReport& newton_report)
           -> std::optional<svmp::FE::timestepping::StepRejectReason> {
         try {
-          if (interface_stage_need.evaluates()) {
+          // The attempt's step (before acceptStep) evaluates its stage points.
+          if (svmp::FE::level_set::interfaceStageEvaluatedAtStep(
+                  interface_stage_need,
+                  free_surface_transient_scheme.stage_capabilities,
+                  free_surface_transient_scheme.integration_source,
+                  h.stepIndex())) {
             std::vector<svmp::FE::Real> endpoint_solution;
             std::vector<svmp::FE::Real> previous_solution;
             std::exception_ptr local_state_preparation_failure;
@@ -8594,7 +8618,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     driverGeometryTransaction(
                         pending_phase_candidate.geometry_transaction.get()),
                     contact_stage.context(),
-                    contact_stage.pendingCapture());
+                    contact_stage.pendingCapture(),
+                    interface_stage_sampling);
             svmp::FE::level_set::functionalGroupHistory(*sim.fe_system)
                 .stagePendingStages(
                     std::move(candidate.records),

@@ -432,8 +432,9 @@ private:
 };
 
 /// The stage blocks of @p declarations at the one evaluation point (@p level, @p state) on the installed geometry
-/// (FE::level_set::evaluateAcceptedInterfaceStages without a geometry transaction): one list per declaration.
-inline std::vector<std::vector<FE::level_set::AcceptedInterfaceStage>> interfaceStagesAt(
+/// (FE::level_set::evaluateAcceptedInterfaceStages without a geometry transaction and without law sampling): the
+/// blocks of each declaration.
+inline std::vector<FE::level_set::InterfaceStageBlocks> interfaceStagesAt(
     const FE::systems::FESystem& system, std::span<const FE::level_set::FunctionalGroupDeclaration> declarations,
     const FE::systems::OperatorStageMeasurementMetadata& level, FE::Real step_length,
     std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision, std::span<const FE::Real> state)
@@ -442,16 +443,16 @@ inline std::vector<std::vector<FE::level_set::AcceptedInterfaceStage>> interface
                                                     .state = std::vector<FE::Real>(state.begin(), state.end())};
     return FE::level_set::evaluateAcceptedInterfaceStages(system, declarations, std::span(&point, 1u), nullptr,
                                                           step_length, previous_state_revision,
-                                                          endpoint_state_revision);
+                                                          endpoint_state_revision, {});
 }
 
-/// The blocks of @p lists in declaration order.
+/// The stage blocks of @p lists in declaration order.
 inline std::vector<FE::level_set::AcceptedInterfaceStage> stageBlocks(
-    const std::vector<std::vector<FE::level_set::AcceptedInterfaceStage>>& lists)
+    const std::vector<FE::level_set::InterfaceStageBlocks>& lists)
 {
     std::vector<FE::level_set::AcceptedInterfaceStage> blocks;
     for (const auto& list : lists) {
-        blocks.insert(blocks.end(), list.begin(), list.end());
+        blocks.insert(blocks.end(), list.stages.begin(), list.stages.end());
     }
     return blocks;
 }

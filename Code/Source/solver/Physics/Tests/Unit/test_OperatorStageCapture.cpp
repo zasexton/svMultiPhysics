@@ -524,7 +524,7 @@ TEST(OperatorStageCapture, WallBoundaryFingerprintGoldens)
     const SingleQuadBoundaryMesh one_face(/*marker=*/7);
     const std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> one_wall{
         contactDeclaration({7})};
-    EXPECT_EQ(svmp::FE::level_set::interfaceStageBoundaryFingerprint(one_face, one_wall, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture),
+    EXPECT_EQ(svmp::FE::level_set::interfaceStageBoundaryFingerprint(one_face, one_wall, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture, {}),
               0x1ccd8e7184669dfdu);
 
     const SingleQuadBoundaryMesh two_faces(/*marker=*/7, /*rank=*/0, /*size=*/1,
@@ -533,7 +533,7 @@ TEST(OperatorStageCapture, WallBoundaryFingerprintGoldens)
                                            /*expose_opposite_face=*/true);
     const std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> two_walls{
         contactDeclaration({9, 7}), contactDeclaration({7})};
-    EXPECT_EQ(svmp::FE::level_set::interfaceStageBoundaryFingerprint(two_faces, two_walls, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture),
+    EXPECT_EQ(svmp::FE::level_set::interfaceStageBoundaryFingerprint(two_faces, two_walls, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceFunctionalGroupTexts().stage_capture, {}),
               0x0f9dcd3c614c0d11u);
 }
 
@@ -595,7 +595,7 @@ TEST(OperatorStageCapture, OverlayWritesTheCapturedSlicesBitForBit)
     ts::test::setVectorByDof(*state, exact);
 
     const auto captured = systems::captureFieldSlicesCollectively(
-        system, svmp::FE::level_set::interfaceStageCapturedFields(declarations), *state, systems::CollectiveCommunicator{},
+        system, svmp::FE::level_set::interfaceStageCapturedFields(declarations, {}), *state, systems::CollectiveCommunicator{},
         free_surface::contactStageSliceTexts);
     ASSERT_EQ(captured.full_state_size, static_cast<svmp::FE::GlobalIndex>(size));
     ASSERT_EQ(captured.slices.size(), 2u);
@@ -614,7 +614,7 @@ TEST(OperatorStageCapture, OverlayWritesTheCapturedSlicesBitForBit)
         stage[i] = (Real{1.0} - theta) * previous[i] + theta * edited_endpoint[i];
     }
     const auto interpolated = stage;
-    systems::overlayFieldSlices(system, svmp::FE::level_set::interfaceStageCapturedFields(declarations), captured, stage,
+    systems::overlayFieldSlices(system, svmp::FE::level_set::interfaceStageCapturedFields(declarations, {}), captured, stage,
                                 free_surface::contactStageSliceTexts);
     for (std::size_t i = 0u; i < size; ++i) {
         SCOPED_TRACE(i);
@@ -658,7 +658,7 @@ TEST(OperatorStageCapture, SliceCaptureAndOverlayRefusalsKeepTheirTexts)
     const auto capture = [&](std::span<const svmp::FE::level_set::FunctionalGroupDeclaration> fields,
                              const svmp::FE::backends::GenericVector& state) {
         try {
-            (void)systems::captureFieldSlicesCollectively(system, svmp::FE::level_set::interfaceStageCapturedFields(fields),
+            (void)systems::captureFieldSlicesCollectively(system, svmp::FE::level_set::interfaceStageCapturedFields(fields, {}),
                                                           state, one_rank, free_surface::contactStageSliceTexts);
         } catch (const std::invalid_argument& error) {
             return std::string("invalid_argument: ") + error.what();
@@ -719,12 +719,12 @@ TEST(OperatorStageCapture, SliceCaptureAndOverlayRefusalsKeepTheirTexts)
               "non-finite owned value.");
 
     const auto captured =
-        systems::captureFieldSlicesCollectively(system, svmp::FE::level_set::interfaceStageCapturedFields(declarations), *state,
+        systems::captureFieldSlicesCollectively(system, svmp::FE::level_set::interfaceStageCapturedFields(declarations, {}), *state,
                                                 one_rank, free_surface::contactStageSliceTexts);
     const auto overlay = [&](const auto& snapshot, std::size_t stage_size) {
         std::vector<Real> stage(stage_size, Real{0.0});
         try {
-            systems::overlayFieldSlices(system, svmp::FE::level_set::interfaceStageCapturedFields(declarations), snapshot, stage,
+            systems::overlayFieldSlices(system, svmp::FE::level_set::interfaceStageCapturedFields(declarations, {}), snapshot, stage,
                                         free_surface::contactStageSliceTexts);
         } catch (const std::invalid_argument& error) {
             return std::string(error.what());
@@ -1006,7 +1006,7 @@ TEST(OperatorStageCapture, StageEvaluationRefusesAnIncompleteProvenance)
         try {
             const std::vector<ts::AttemptStageState> points{{.level = level, .state = solution}};
             (void)svmp::FE::level_set::evaluateAcceptedInterfaceStages(system, declarations, points, nullptr,
-                                                                       step_length, previous, endpoint);
+                                                                       step_length, previous, endpoint, {});
         } catch (const std::runtime_error& error) {
             return std::string(error.what());
         }

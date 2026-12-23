@@ -258,7 +258,7 @@ TEST(LevelSetGeometryService, ParticipantPreparesTheCacheAsEachSolveDid)
   ls::LevelSetGeometryParticipant contact(
       service,
       {.solve = ts::GeneratedStateSolve::Transient,
-       .reinstall_after_contact_stage_endpoint = true});
+       .reinstall_after_stage_endpoint = true});
   contact.prepare(sync_at(Point::ProjectedEndpointCandidateState));
   EXPECT_FALSE(cache.reinstall_window_open);
   contact.prepare(sync_at(Point::EndpointCandidateState));

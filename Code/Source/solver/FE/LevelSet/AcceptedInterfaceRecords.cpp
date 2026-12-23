@@ -1299,9 +1299,10 @@ void FunctionalGroupHistory::discardPendingStages() noexcept
 
 void FunctionalGroupHistory::bindPendingStagesToEndpoint(std::span<const Real> endpoint_state,
                                                          std::uint64_t endpoint_revision,
-                                                         const systems::CollectiveCommunicator& comm)
+                                                         const systems::CollectiveCommunicator& comm,
+                                                         bool attempt_evaluated)
 {
-    if (!interfaceStageCaptureNeed(store_->groups.declarations).stage_boundaries) {
+    if (!attempt_evaluated) {
         return;
     }
     // The first declaration gave the owner's texts.
@@ -1345,19 +1346,27 @@ void FunctionalGroupHistory::bindPendingStagesToEndpoint(std::span<const Real> e
 // ---------------------------------------------------------------------------
 
 std::vector<FunctionalGroupRecord> stageOnlyRecords(std::span<const FunctionalGroupDeclaration> declarations,
-                                                    std::vector<std::vector<AcceptedInterfaceStage>> stages)
+                                                    std::vector<InterfaceStageBlocks> blocks,
+                                                    const InterfaceStageLawSampling& sampling)
 {
-    bool shaped = stages.size() == declarations.size();
+    bool shaped = blocks.size() == declarations.size();
     for (std::size_t i = 0; shaped && i < declarations.size(); ++i) {
-        shaped = hasStageBoundary(declarations[i]) != stages[i].empty();
+        shaped = hasStageBoundary(declarations[i]) != blocks[i].stages.empty();
     }
     if (!shaped) {
         throw std::invalid_argument("stageOnlyRecords: each declaration with a stage boundary has its stage blocks, "
                                     "and every other declaration none.");
     }
+    for (std::size_t i = 0; i < declarations.size(); ++i) {
+        if (!blocks[i].law_samples.empty() && !interfaceStageCaptureNeed(declarations[i], sampling).law_samples) {
+            throw std::invalid_argument("stageOnlyRecords: only a declaration whose step means read law samples has "
+                                        "law-sample blocks.");
+        }
+    }
     std::vector<FunctionalGroupRecord> records(declarations.size());
     for (std::size_t i = 0; i < declarations.size(); ++i) {
-        records[i].stages = std::move(stages[i]);
+        records[i].stages = std::move(blocks[i].stages);
+        records[i].law_samples = std::move(blocks[i].law_samples);
     }
     return records;
 }
@@ -1779,7 +1788,7 @@ AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
 void evaluateStagesAtPoint(const systems::FESystem& system, std::span<const FunctionalGroupDeclaration> declarations,
                            const timestepping::AttemptStageState& point, Real step_length,
                            std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
-                           std::vector<std::vector<AcceptedInterfaceStage>>& stages)
+                           std::vector<InterfaceStageBlocks>& blocks)
 {
     const auto comm = systems::activeCollectiveCommunicator(system);
     const FunctionalGroupDeclaration* first = nullptr;
@@ -1797,7 +1806,7 @@ void evaluateStagesAtPoint(const systems::FESystem& system, std::span<const Func
     systems::runCollectivePreparation(comm, texts.preparation_phase, [&] {
         for (std::size_t i = 0; i < declarations.size(); ++i) {
             if (hasStageBoundary(declarations[i])) {
-                stages[i].reserve(stages[i].size() + 1u);
+                blocks[i].stages.reserve(blocks[i].stages.size() + 1u);
             }
         }
     });
@@ -1828,9 +1837,26 @@ void evaluateStagesAtPoint(const systems::FESystem& system, std::span<const Func
         if (!hasStageBoundary(declarations[i])) {
             continue;
         }
-        stages[i].push_back(evaluateGroupStage(system, declarations[i], *context, point, step_length,
-                                               previous_state_revision, endpoint_state_revision, comm, texts));
+        blocks[i].stages.push_back(evaluateGroupStage(system, declarations[i], *context, point, step_length,
+                                                      previous_state_revision, endpoint_state_revision, comm, texts));
     }
+}
+
+/// The law-sample blocks of the declarations at @p point, appended to @p blocks (evaluateAcceptedInterfaceStages;
+/// defined with the evaluation of the records).  Collective.
+void evaluateLawSampleBlocksAtPoint(const systems::FESystem& system,
+                                    std::span<const FunctionalGroupDeclaration> declarations,
+                                    const timestepping::AttemptStageState& point, Real step_length,
+                                    std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
+                                    const InterfaceStageLawSampling& sampling,
+                                    std::vector<InterfaceStageBlocks>& blocks);
+
+/// Whether @p catalogue declares a channel of its row form (the instance row when @p instance_row) as a step mean.
+bool catalogueRowFlagsStepMean(const RecordCatalogue& catalogue, bool instance_row)
+{
+    const auto positions = systems::catalogueRowChannels(catalogue, instance_row);
+    return std::any_of(positions.begin(), positions.end(),
+                       [&](std::size_t position) { return catalogue.channels[position].step_mean; });
 }
 
 } // namespace
@@ -1914,49 +1940,91 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
     takeStageRows(stage, table, names, stage_catalogue);
 }
 
-std::vector<std::vector<AcceptedInterfaceStage>> evaluateAcceptedInterfaceStages(
+std::vector<InterfaceStageBlocks> evaluateAcceptedInterfaceStages(
     const systems::FESystem& system, std::span<const FunctionalGroupDeclaration> declarations,
     std::span<const timestepping::AttemptStageState> points, ConservativePhaseGeometryTransaction* transaction,
-    Real step_length, std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision)
+    Real step_length, std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
+    const InterfaceStageLawSampling& sampling)
 {
-    std::vector<std::vector<AcceptedInterfaceStage>> stages(declarations.size());
+    std::vector<InterfaceStageBlocks> blocks(declarations.size());
+    const bool stage_blocks = std::any_of(declarations.begin(), declarations.end(),
+                                          [](const FunctionalGroupDeclaration& d) { return hasStageBoundary(d); });
+    const bool law_sample_blocks = interfaceStageCaptureNeed(declarations, sampling).law_samples;
     for (const auto& point : points) {
-        if (transaction != nullptr) {
+        // A point's geometry is installed only where a block is evaluated.
+        const bool off_end = law_sample_blocks && !timestepping::timeLevelStateIsAttemptEnd(point.level);
+        if (transaction != nullptr && (stage_blocks || off_end)) {
             (void)transaction->refresh(point.state);
         }
         evaluateStagesAtPoint(system, declarations, point, step_length, previous_state_revision,
-                              endpoint_state_revision, stages);
+                              endpoint_state_revision, blocks);
+        if (off_end) {
+            evaluateLawSampleBlocksAtPoint(system, declarations, point, step_length, previous_state_revision,
+                                           endpoint_state_revision, sampling, blocks);
+        }
     }
-    return stages;
+    return blocks;
 }
 
-InterfaceStageCaptureNeed interfaceStageCaptureNeed(const FunctionalGroupDeclaration& declaration)
+InterfaceStageLawSampling interfaceStageLawSampling(const systems::OperatorStageCapabilities& row,
+                                                    const timestepping::StepIntegrationSource& source,
+                                                    bool energy_laws_evaluated) noexcept
 {
-    return InterfaceStageCaptureNeed{.stage_boundaries = hasStageBoundary(declaration)};
+    const bool off_end = energy_laws_evaluated && timestepping::issuedLevelsMaySampleOffTheEndState(row, source);
+    return InterfaceStageLawSampling{.off_end = off_end, .exact_capture = off_end && row.exact_capture_required};
 }
 
-InterfaceStageCaptureNeed interfaceStageCaptureNeed(std::span<const FunctionalGroupDeclaration> declarations)
+InterfaceStageCaptureNeed interfaceStageCaptureNeed(const FunctionalGroupDeclaration& declaration,
+                                                    const InterfaceStageLawSampling& sampling)
+{
+    InterfaceStageCaptureNeed need{.stage_boundaries = hasStageBoundary(declaration)};
+    need.law_samples = sampling.off_end && catalogueRowFlagsStepMean(catalogueOf(declaration), false);
+    need.law_sample_capture = need.law_samples && sampling.exact_capture;
+    return need;
+}
+
+InterfaceStageCaptureNeed interfaceStageCaptureNeed(std::span<const FunctionalGroupDeclaration> declarations,
+                                                    const InterfaceStageLawSampling& sampling)
 {
     InterfaceStageCaptureNeed need;
     for (const auto& declaration : declarations) {
-        need.stage_boundaries = need.stage_boundaries || interfaceStageCaptureNeed(declaration).stage_boundaries;
+        const auto one = interfaceStageCaptureNeed(declaration, sampling);
+        need.stage_boundaries = need.stage_boundaries || one.stage_boundaries;
+        need.law_samples = need.law_samples || one.law_samples;
+        need.law_sample_capture = need.law_sample_capture || one.law_sample_capture;
     }
     return need;
 }
 
-std::vector<FieldId> interfaceStageCapturedFields(std::span<const FunctionalGroupDeclaration> declarations)
+bool interfaceStageEvaluatedAtStep(const InterfaceStageCaptureNeed& need, const systems::OperatorStageCapabilities& row,
+                                   const timestepping::StepIntegrationSource& source, int step_index) noexcept
+{
+    return need.stage_boundaries ||
+           (need.law_samples && timestepping::issuedLevelSamplesOffTheEndState(row, source, step_index));
+}
+
+std::vector<FieldId> interfaceStageCapturedFields(std::span<const FunctionalGroupDeclaration> declarations,
+                                                  const InterfaceStageLawSampling& sampling)
 {
     std::vector<FieldId> fields;
     for (const auto& declaration : declarations) {
-        if (!interfaceStageCaptureNeed(declaration).captures()) {
+        const auto declaration_need = interfaceStageCaptureNeed(declaration, sampling);
+        if (!declaration_need.captures()) {
             continue;
         }
         const auto boundaries = stageBoundaries(declaration);
         fields.push_back(declaration.interface.level_set_field);
         for (const auto& need : catalogueOf(declaration).slot_needs) {
-            if (std::none_of(boundaries.begin(), boundaries.end(), [&](const GroupBoundaryDeclaration* boundary) {
-                    return boundaryNeedsSlot(need, *boundary);
-                })) {
+            const bool stage_needed =
+                std::any_of(boundaries.begin(), boundaries.end(),
+                            [&](const GroupBoundaryDeclaration* boundary) { return boundaryNeedsSlot(need, *boundary); });
+            // A capture for law samples keeps every slot the declaration needs (the install rule).
+            const bool sample_needed =
+                declaration_need.law_sample_capture &&
+                ((declaration.switches & need.switches) != 0u ||
+                 std::any_of(declaration.boundaries.begin(), declaration.boundaries.end(),
+                             [&](const GroupBoundaryDeclaration& boundary) { return boundaryNeedsSlot(need, boundary); }));
+            if (!stage_needed && !sample_needed) {
                 continue;
             }
             const auto* slot = namedSlot(declaration, need.slot);
@@ -1972,16 +2040,33 @@ std::vector<FieldId> interfaceStageCapturedFields(std::span<const FunctionalGrou
 
 std::uint64_t interfaceStageBoundaryFingerprint(const assembly::IMeshAccess& mesh,
                                                 std::span<const FunctionalGroupDeclaration> declarations,
-                                                const InterfaceStageCaptureData& data)
+                                                const InterfaceStageCaptureData& data,
+                                                const InterfaceStageLawSampling& sampling)
 {
     std::vector<int> markers;
+    bool captured = false;
     for (const auto& declaration : declarations) {
-        if (!interfaceStageCaptureNeed(declaration).captures()) {
+        const auto need = interfaceStageCaptureNeed(declaration, sampling);
+        if (!need.captures()) {
             continue;
         }
-        for (const auto* boundary : stageBoundaries(declaration)) {
+        captured = true;
+        const auto boundaries = stageBoundaries(declaration);
+        for (const auto* boundary : boundaries) {
             markers.push_back(boundary->marker);
         }
+        if (need.law_sample_capture && catalogueRowFlagsStepMean(catalogueOf(declaration), true)) {
+            for (const auto& boundary : declaration.boundaries) {
+                if (std::find(boundaries.begin(), boundaries.end(), &boundary) == boundaries.end()) {
+                    markers.push_back(boundary.marker);
+                }
+            }
+        }
+    }
+    // A stage boundary always has a marker, so an empty list of a capture is one that law samples alone need: its
+    // evaluation reads no boundary.
+    if (captured && markers.empty()) {
+        return systems::record_support::emptyBoundaryIncidenceFingerprint(data.boundary_fingerprint_tag);
     }
     return systems::record_support::boundaryFaceIncidenceFingerprint(mesh, markers, data.boundary_fingerprint_tag,
                                                                     data.boundary_fingerprint_texts);
@@ -1990,9 +2075,11 @@ std::uint64_t interfaceStageBoundaryFingerprint(const assembly::IMeshAccess& mes
 timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& system,
                                                       const timestepping::CandidateStageRun& run,
                                                       std::span<const FunctionalGroupDeclaration> declarations,
-                                                      GlobalIndex state_size)
+                                                      GlobalIndex state_size, bool energy_laws_evaluated)
 {
-    const bool declared = interfaceStageCaptureNeed(declarations).captures();
+    const auto sampling = interfaceStageLawSampling(run.transient_scheme.stage_capabilities,
+                                                    run.transient_scheme.integration_source, energy_laws_evaluated);
+    const bool declared = interfaceStageCaptureNeed(declarations, sampling).captures();
     const auto* store = system.findAttachment<FunctionalGroupStore>();
     const bool owner_data = store != nullptr && store->texts.has_value();
     if (declared && !owner_data) {
@@ -2005,10 +2092,10 @@ timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& s
         .run = run,
         .declared = declared,
         .state_size = state_size,
-        .captured_fields = interfaceStageCapturedFields(declarations),
+        .captured_fields = interfaceStageCapturedFields(declarations, sampling),
         .boundary_fingerprint =
-            [declarations, data](const assembly::IMeshAccess& mesh) {
-                return interfaceStageBoundaryFingerprint(mesh, declarations, data);
+            [declarations, data, sampling](const assembly::IMeshAccess& mesh) {
+                return interfaceStageBoundaryFingerprint(mesh, declarations, data, sampling);
             },
         .identity_factor = data.identity_factor,
         .texts = data.texts,
@@ -3428,6 +3515,12 @@ std::span<const FunctionalGroupRecord> ConstFunctionalGroupHistory::history() co
                              : std::span<const FunctionalGroupRecord>(store_->groups.history);
 }
 
+std::span<const FunctionalGroupRecord> ConstFunctionalGroupHistory::pendingStages() const noexcept
+{
+    return store_ == nullptr ? std::span<const FunctionalGroupRecord>{}
+                             : std::span<const FunctionalGroupRecord>(store_->groups.pending);
+}
+
 FunctionalGroupHistory functionalGroupHistory(systems::FESystem& system)
 {
     return FunctionalGroupHistory(system);
@@ -4044,14 +4137,18 @@ using DeclaredMasses = std::vector<DeclaredFunctionalMass>;
 /// at (@p time, @p dt) on @p state into its channels, the endpoint-difference group's quantity on @p previous and on
 /// the difference of the states, the step means under @p law when given (the record's own values at the points of
 /// @p level that are its own state, its law-sample blocks elsewhere) with the absolute masses of the means, and the
-/// derive rows (collective).  Returns each record's absolute masses.
+/// derive rows (collective).  Returns each record's absolute masses.  With @p step_mean_quantities_only, only the
+/// quantities that write a channel declared a step mean (quantityWritesStepMean) are evaluated and written, and the
+/// record's own checks of required quantities and its derive rows are left to the record at its own state: the
+/// values of a law sample.
 std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& system,
                                                        const FunctionalGroupEvaluation& evaluation,
                                                        std::span<const Real> state, std::span<const Real> previous,
                                                        std::span<FunctionalGroupRecord> records, Real time, Real dt,
                                                        const timestepping::DiscreteEnergyLaw* law,
                                                        double step_start_time,
-                                                       const systems::OperatorStageMeasurementMetadata* level)
+                                                       const systems::OperatorStageMeasurementMetadata* level,
+                                                       bool step_mean_quantities_only = false)
 {
     std::vector<DeclaredMasses> out;
     const auto declared = systems::functionalForms(system);
@@ -4088,6 +4185,9 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
             if (state.empty() && post::collectFieldReads(*functional.form.node()).any()) {
                 continue;
             }
+            if (step_mean_quantities_only && !quantityWritesStepMean(evaluation, catalogue, quantity, false)) {
+                continue;
+            }
             if (quantity == difference.quantity) {
                 difference_form = &functional;
             }
@@ -4096,7 +4196,8 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
             boundary_of.emplace_back();
         }
         for (const auto& required : evaluation.required_quantities) {
-            if (!required.when_present.empty() && !holdsChannel(record, required.when_present)) {
+            if (step_mean_quantities_only ||
+                (!required.when_present.empty() && !holdsChannel(record, required.when_present))) {
                 continue;
             }
             const bool found = std::any_of(names.begin(), names.end(), [&](const std::string& name) {
@@ -4118,7 +4219,9 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
             for (const auto& pass : evaluation.boundary_passes) {
                 std::vector<std::string_view> quantities;
                 for (const auto& entry : pass) {
-                    if (!entry.channels.empty() && boundaryRowsHold(record, entry.channels.front())) {
+                    if (!entry.channels.empty() && boundaryRowsHold(record, entry.channels.front()) &&
+                        (!step_mean_quantities_only ||
+                         quantityWritesStepMean(evaluation, catalogue, entry.quantity, true))) {
                         quantities.push_back(entry.quantity);
                     }
                 }
@@ -4134,6 +4237,9 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
                 // A required per-boundary quantity on each boundary the interface meets.
                 const auto& contact_domains = snapshot->contactDomains();
                 for (const auto& row : record.boundaries) {
+                    if (step_mean_quantities_only) {
+                        break;
+                    }
                     const bool meets = std::any_of(contact_domains.begin(), contact_domains.end(),
                                                    [&](const auto& domain) { return domain.boundaryMarker() == row.marker; });
                     if (!meets) {
@@ -4248,14 +4354,17 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
             }
         }
         const std::vector<std::string_view> instance_names(instances.begin(), instances.end());
-        systems::deriveChannels(evaluation.derives, table, instance_names);
-        for (const auto& group : evaluation.channel_groups) {
-            if (!group.derives.empty() && !group.channels.empty() && holdsChannel(record, group.channels.front())) {
-                systems::deriveChannels(group.derives, table, instance_names);
+        if (!step_mean_quantities_only) {
+            systems::deriveChannels(evaluation.derives, table, instance_names);
+            for (const auto& group : evaluation.channel_groups) {
+                if (!group.derives.empty() && !group.channels.empty() &&
+                    holdsChannel(record, group.channels.front())) {
+                    systems::deriveChannels(group.derives, table, instance_names);
+                }
             }
-        }
-        if (difference_present) {
-            systems::deriveChannels(difference.derives, table, instance_names);
+            if (difference_present) {
+                systems::deriveChannels(difference.derives, table, instance_names);
+            }
         }
         record.values = systems::rowFromValues<RecordValue>(catalogue, table);
         for (std::size_t i = 0; i < record.boundaries.size(); ++i) {
@@ -4327,6 +4436,96 @@ const std::uint64_t* groupRevision(const FunctionalGroupRecord& record, std::str
     return position < record.values.size() ? std::get_if<std::uint64_t>(&record.values[position]) : nullptr;
 }
 
+/// @p row, one row form of @p catalogue (the instance row when @p instance_row), with every channel that is not
+/// declared a step mean absent.
+std::vector<RecordValue> stepMeanChannelsOf(const RecordCatalogue& catalogue, std::vector<RecordValue> row,
+                                            bool instance_row)
+{
+    const auto positions = systems::catalogueRowChannels(catalogue, instance_row);
+    for (std::size_t i = 0; i < positions.size() && i < row.size(); ++i) {
+        if (!catalogue.channels[positions[i]].step_mean) {
+            row[i] = RecordValue{};
+        }
+    }
+    return row;
+}
+
+/// Each record of @p records whose declaration is one of @p declarations at the same position, taken from the
+/// stage-only records @p stage_records (one per declaration, declaration order): its law-sample blocks, which name
+/// its interface.  A list of another shape, or a block of another interface, is a defect of the caller.
+void takeLawSampleBlocks(std::span<FunctionalGroupRecord> records,
+                         std::span<const FunctionalGroupDeclaration> declarations,
+                         std::span<const FunctionalGroupRecord> stage_records)
+{
+    const bool any = std::any_of(stage_records.begin(), stage_records.end(),
+                                 [](const FunctionalGroupRecord& record) { return !record.law_samples.empty(); });
+    if (!any) {
+        return;
+    }
+    if (stage_records.size() != declarations.size() || records.size() != declarations.size()) {
+        throw std::logic_error("The law-sample blocks of an attempt are not one stage-only record per declaration.");
+    }
+    for (std::size_t i = 0; i < declarations.size(); ++i) {
+        for (const auto& block : stage_records[i].law_samples) {
+            if (block.geometry_revision.interface_marker != declarations[i].interface.interface_marker) {
+                throw std::logic_error("A law-sample block names another interface than its declaration's.");
+            }
+        }
+        records[i].law_samples = stage_records[i].law_samples;
+    }
+}
+
+void evaluateLawSampleBlocksAtPoint(const systems::FESystem& system,
+                                    std::span<const FunctionalGroupDeclaration> declarations,
+                                    const timestepping::AttemptStageState& point, Real step_length,
+                                    std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
+                                    const InterfaceStageLawSampling& sampling,
+                                    std::vector<InterfaceStageBlocks>& blocks)
+{
+    const auto& evaluation = ownerData(system).evaluation;
+    // The records of the installed geometry, laid out and attached at the point's state as a record is at its own.
+    auto records = layoutsOf(system, evaluation.texts);
+    if (records.size() != declarations.size()) {
+        throw std::logic_error("The law-sample blocks are asked of declarations the system does not hold.");
+    }
+    for (const auto& group : evaluation.channel_groups) {
+        attachChannelGroup(system, group, point.state, records, declarations);
+    }
+    std::vector<std::size_t> sampled;
+    std::vector<FunctionalGroupRecord> sampled_records;
+    for (std::size_t i = 0; i < declarations.size(); ++i) {
+        if (interfaceStageCaptureNeed(declarations[i], sampling).law_samples) {
+            sampled.push_back(i);
+            sampled_records.push_back(std::move(records[i]));
+        }
+    }
+    const auto masses = evaluateDeclaredQuantities(system, evaluation, point.state, {}, sampled_records,
+                                                   point.level.state_time, step_length, nullptr, 0.0, nullptr,
+                                                   /*step_mean_quantities_only=*/true);
+    for (std::size_t k = 0; k < sampled.size(); ++k) {
+        const auto& record = sampled_records[k];
+        const auto& catalogue = catalogueOf(declarations[sampled[k]]);
+        AcceptedInterfaceStage block;
+        static_cast<systems::AcceptedStageProvenance&>(block) = systems::AcceptedStageProvenance{
+            .stage_level = point.level,
+            .sample_index = point.sample_index,
+            .previous_state_revision = previous_state_revision,
+            .endpoint_state_revision = endpoint_state_revision,
+            .stage_state_revision = systems::acceptedStageRevision(previous_state_revision, endpoint_state_revision,
+                                                                   record.geometry_revision.snapshot_revision_key,
+                                                                   point.level, point.state),
+            .geometry_revision = record.geometry_revision,
+        };
+        block.values = stepMeanChannelsOf(catalogue, record.values, false);
+        for (const auto& row : record.boundaries) {
+            block.boundaries.push_back(
+                GroupBoundaryRow{.marker = row.marker, .values = stepMeanChannelsOf(catalogue, row.values, true)});
+        }
+        block.declared_functional_masses = masses[k];
+        blocks[sampled[k]].law_samples.push_back(std::move(block));
+    }
+}
+
 } // namespace
 
 std::vector<FunctionalGroupRecord> functionalGroupLayouts(const systems::FESystem& system)
@@ -4342,7 +4541,8 @@ std::vector<FunctionalGroupRecord> functionalGroupLayouts(const systems::FESyste
 
 std::vector<FunctionalGroupRecord> evaluateFunctionalGroups(const systems::FESystem& system,
                                                             std::span<const Real> state, Real time, Real dt,
-                                                            const timestepping::DiscreteEnergyLaw* law)
+                                                            const timestepping::DiscreteEnergyLaw* law,
+                                                            const systems::OperatorStageMeasurementMetadata* level)
 {
     auto records = functionalGroupLayouts(system);
     if (records.empty()) {
@@ -4355,10 +4555,16 @@ std::vector<FunctionalGroupRecord> evaluateFunctionalGroups(const systems::FESys
             attachChannelGroup(system, group, state, records, declarations);
         }
     }
-    const bool law_evaluated = law != nullptr && timestepping::energyLawIsEndpointDifference(*law) && law->step == dt;
-    // The records are at the attempt's end state (or a maintenance edit of it), the one point of the law admitted.
+    const bool law_evaluated = law != nullptr && level != nullptr &&
+                               timestepping::energyLawMatchesTimeLevel(*law, *level) && law->step == dt;
+    if (law_evaluated) {
+        // The records are at the attempt's end state or a maintenance edit of it: a term at the end state reads the
+        // value at @p state, every other term the attempt's law-sample block.
+        takeLawSampleBlocks(records, declarations, functionalGroupHistory(system).pendingStages());
+    }
     (void)evaluateDeclaredQuantities(system, evaluation, state, {}, records, time, dt, law_evaluated ? law : nullptr,
-                                     time - dt, /*level=*/nullptr);
+                                     law_evaluated ? level->step_start_time : time - dt,
+                                     law_evaluated ? level : nullptr);
     return records;
 }
 
@@ -4503,6 +4709,8 @@ std::vector<FunctionalGroupRecord> recordAcceptedFunctionalGroups(
         endpoint.level == nullptr || law_evaluated ? previous_state : std::span<const Real>{};
     attachEndpointDifference(system, evaluation, previous, endpoint_state, records, declarations);
     const double step_start_time = endpoint.level != nullptr ? endpoint.level->step_start_time : 0.0;
+    // The law-sample blocks of the attempt, which the records' step means read.
+    takeLawSampleBlocks(records, declarations, stage_records);
     const auto masses =
         evaluateDeclaredQuantities(system, evaluation, endpoint_state, previous, records, endpoint.stamp.time,
                                    endpoint.stamp.dt, law_evaluated ? endpoint.law : nullptr, step_start_time,
@@ -4609,8 +4817,10 @@ void recordInitialFunctionalGroups(systems::FESystem& system, std::uint64_t step
         .level = timestepping::endpointTimeLevel(time),
         .state = std::vector<Real>(state.begin(), state.end())};
     const auto stage_records = stageOnlyRecords(
-        declarations, evaluateAcceptedInterfaceStages(system, declarations, std::span(&initial_point, 1u),
-                                                      /*transaction=*/nullptr, Real{0.0}, revision, revision));
+        declarations,
+        evaluateAcceptedInterfaceStages(system, declarations, std::span(&initial_point, 1u),
+                                        /*transaction=*/nullptr, Real{0.0}, revision, revision, {}),
+        {});
     (void)recordAcceptedFunctionalGroups(
         system,
         FunctionalGroupEndpoint{.stamp = {.step = step, .time = time, .dt = Real{0.0}},

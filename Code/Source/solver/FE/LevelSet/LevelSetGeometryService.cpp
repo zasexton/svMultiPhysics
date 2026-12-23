@@ -4896,10 +4896,10 @@ void LevelSetGeometryParticipant::prepare(
     cache.closeReinstallWindow();
   }
   if (sync.point == StateSyncPoint::EndpointCandidateState &&
-      options_.reinstall_after_contact_stage_endpoint) {
-    // The final candidate gate reconstructs the dynamic-contact stage:
-    // it refreshes the stage geometry, which the last outer pass
-    // generated from the same level set, and then the endpoint again.
+      options_.reinstall_after_stage_endpoint) {
+    // The final candidate gate evaluates the attempt's stage points: it
+    // refreshes the stage geometry, which the last outer pass generated
+    // from the same level set, and then the endpoint again.
     // Keep the context replaced by the endpoint rebuild so that both
     // refreshes can reinstall geometry instead of rebuilding it.
     cache.reinstall_candidate.reset();
