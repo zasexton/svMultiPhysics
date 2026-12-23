@@ -118,6 +118,14 @@ public:
     [[nodiscard]] std::vector<systems::OperatorStageSample>
     samples(const systems::OperatorStageMeasurementMetadata& level, int step_index) const;
 
+    /// Whether samples lists samples for a level of the step with index @p step_index (TimeHistory::stepIndex() of
+    /// its attempt): the step is the starting step of a run whose starting step is a theta step
+    /// (startingThetaAtStep).  By the class contract this depends only on the run's options and the step index.
+    [[nodiscard]] bool listsSamples(int step_index) const noexcept;
+
+    /// Whether listsSamples(k) holds for some step index k >= 0: the run's starting step is a theta step.
+    [[nodiscard]] bool mayListSamples() const noexcept;
+
     /// The energy law of the attempt @p history holds at its start, or why there is none: issuedEnergyLaw(options,
     /// history), which reads TimeHistory::stepIndex(), dt() and dtPrev() as the time loop sets them before
     /// on_step_start and the carried-rate rule of the attempt's time level.  A default source issues none
@@ -294,6 +302,18 @@ struct StagePath {
 /// operator's state, not the accepted end state, even at fraction one).  @p level is an issued level or the level of
 /// one of its evaluation samples (systems::operatorStageSampleLevel).  Reads only @p level.
 [[nodiscard]] bool timeLevelStateIsAttemptEnd(const systems::OperatorStageMeasurementMetadata& level) noexcept;
+
+/// Whether the level the run's integrator issues for an attempt of the step with index @p step_index names an
+/// evaluation point whose state is not the attempt's end state: its own stage is one that only a capture holds
+/// (row.exact_capture_required), or @p source lists samples for that step (StepIntegrationSource::listsSamples; a
+/// listed level has at least two samples with increasing fractions, so one lies before the end).  Reads only the
+/// row, the source's presence rule and the step index, so every rank of a run answers alike.
+[[nodiscard]] bool issuedLevelSamplesOffTheEndState(const systems::OperatorStageCapabilities& row,
+                                                    const StepIntegrationSource& source, int step_index) noexcept;
+
+/// The same for some step of the run: the row's exact capture, or StepIntegrationSource::mayListSamples.
+[[nodiscard]] bool issuedLevelsMaySampleOffTheEndState(const systems::OperatorStageCapabilities& row,
+                                                       const StepIntegrationSource& source) noexcept;
 
 /// Whether @p law, the energy law of an attempt, is sampled at that attempt's observed end @p level: the law has the
 /// endpoint-difference form (energyLawIsEndpointDifference), its step is the level's step (law.step == level.dt)

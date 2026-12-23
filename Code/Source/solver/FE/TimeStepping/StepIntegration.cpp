@@ -92,6 +92,16 @@ StepIntegrationSource::samples(const systems::OperatorStageMeasurementMetadata& 
     };
 }
 
+bool StepIntegrationSource::listsSamples(int step_index) const noexcept
+{
+    return startingThetaAtStep(starting_theta_, step_index).has_value();
+}
+
+bool StepIntegrationSource::mayListSamples() const noexcept
+{
+    return starting_theta_.has_value();
+}
+
 IssuedEnergyLaw StepIntegrationSource::energyLaw(const TimeHistory& history) const
 {
     if (!scheme_and_radius_.has_value()) {
@@ -328,6 +338,18 @@ bool timeLevelStateIsAttemptEnd(const systems::OperatorStageMeasurementMetadata&
 {
     return std::bit_cast<std::uint64_t>(level.stage_fraction) == std::bit_cast<std::uint64_t>(Real{1.0}) &&
            !level.capabilities.exact_capture_required;
+}
+
+bool issuedLevelSamplesOffTheEndState(const systems::OperatorStageCapabilities& row,
+                                      const StepIntegrationSource& source, int step_index) noexcept
+{
+    return row.exact_capture_required || source.listsSamples(step_index);
+}
+
+bool issuedLevelsMaySampleOffTheEndState(const systems::OperatorStageCapabilities& row,
+                                         const StepIntegrationSource& source) noexcept
+{
+    return row.exact_capture_required || source.mayListSamples();
 }
 
 bool energyLawSampledAtObservedEnd(const DiscreteEnergyLaw& law,

@@ -1671,6 +1671,48 @@ TEST(TimeLevel, TheStateIsTheAttemptsEndStateAtFractionOneWithoutExactCapture)
     EXPECT_EQ(systems::ownStageSampleIndex(starter), std::optional<std::size_t>{1u});
 }
 
+// Where the levels the run's integrator issues name a point whose state is not the attempt's end state, over every
+// integrator and the steps 0-2: the source lists samples exactly where samples() returns some (the BDF2 starter's
+// step), and a level names such a point exactly where its row requires exact capture (every generalized-alpha step)
+// or the source lists samples (then its start sample is off the end state).  Every other issued level's state is the
+// attempt's end state.  The run form holds where some step's does.  A default source lists none.
+TEST(TimeLevel, TheIssuedLevelSamplesOffTheEndStateUnderExactCaptureOrListedSamples)
+{
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto row = ts_test::issuedRow(scheme);
+        SCOPED_TRACE(std::string(row.record_name));
+        const auto& source = row.integration_source;
+        const auto level = ts_test::issuedEndpointLevel(scheme);
+        bool some_step_lists = false;
+        bool some_step_samples_off_end = false;
+        for (const int step_index : {0, 1, 2}) {
+            const bool lists = source.listsSamples(step_index);
+            EXPECT_EQ(lists, !source.samples(level, step_index).empty()) << "step " << step_index;
+            EXPECT_EQ(lists, scheme == ts::SchemeKind::BDF2 && step_index == 0) << "step " << step_index;
+            const bool off_end = ts::issuedLevelSamplesOffTheEndState(row.capabilities, source, step_index);
+            EXPECT_EQ(off_end, row.capabilities.exact_capture_required || lists) << "step " << step_index;
+            if (lists) {
+                auto sampled = level;
+                sampled.evaluation_samples = source.samples(level, step_index);
+                EXPECT_FALSE(ts::timeLevelStateIsAttemptEnd(systems::operatorStageSampleLevel(sampled, 0)));
+            } else if (!row.capabilities.exact_capture_required) {
+                EXPECT_TRUE(ts::timeLevelStateIsAttemptEnd(level)) << "step " << step_index;
+            }
+            some_step_lists = some_step_lists || lists;
+            some_step_samples_off_end = some_step_samples_off_end || off_end;
+        }
+        EXPECT_EQ(source.mayListSamples(), some_step_lists);
+        EXPECT_EQ(ts::issuedLevelsMaySampleOffTheEndState(row.capabilities, source), some_step_samples_off_end);
+    }
+    EXPECT_TRUE(ts::issuedLevelSamplesOffTheEndState(ts_test::issuedParameterLevel(0.5).capabilities,
+                                                     ts::StepIntegrationSource{}, 1));
+    const ts::StepIntegrationSource none{};
+    EXPECT_FALSE(none.mayListSamples());
+    EXPECT_FALSE(none.listsSamples(0));
+    EXPECT_FALSE(ts::issuedLevelsMaySampleOffTheEndState(ts_test::issuedRow(ts::SchemeKind::BackwardEuler).capabilities,
+                                                         none));
+}
+
 // Resolution of the current attempt's level from the capabilities: an
 // endpoint stage resolves to the attempt interval's endpoint level without a
 // captured level, and to the captured level when that level belongs to the
