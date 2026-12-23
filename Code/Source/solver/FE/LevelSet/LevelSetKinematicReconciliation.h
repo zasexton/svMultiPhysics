@@ -86,8 +86,11 @@ struct LevelSetKinematicIterationRecord {
  * communicator-global and identical on every rank.
  */
 struct LevelSetKinematicReconciliationResult {
-    // A converged correction whose sharp volume attains the kinematic target.
-    // On failure the caller's endpoint vector is unchanged.
+    // A correction whose sharp volume attains the kinematic target: a
+    // converged one, or the first endpoint at or past the iteration limit
+    // that met the acceptance test (converged false, diagnostic "reconciled
+    // on balance at the iteration limit").  On failure the caller's endpoint
+    // vector is unchanged.
     bool success{false};
     // True when at least one coefficient changed.
     bool applied{false};
@@ -311,6 +314,21 @@ struct LevelSetKinematicEndpoint {
  *                    if it reconciles with at least one component handed off;
  *                    otherwise the transported candidate is reconciled as is
  */
+// Stopping and acceptance.  The fixed point stops when the largest nodal
+// change above the node's roundoff is at most the relative solver tolerance
+// times the largest correction, and is accepted when the returned endpoint
+// meets its volume budget (the acceptance test: sharp volume change against
+// the trapezoidal flux within the attainable volume tolerance, nothing
+// unplaced, every connected interface within its own budget).  A node of
+// nearly vanishing interface weight, whose coefficient the volume barely
+// determines, can keep the nodal test from being met after the volume has
+// settled.  So an iteration that reaches its limit accepts the first
+// endpoint, from the limit on and for a bounded number of further
+// iterations, that meets the acceptance test with the tolerance's correction
+// term taken from the smallest correction volume of the solve (an iterate
+// cannot widen its own tolerance); it reports it as not converged.  An
+// iteration that finds none fails.
+//
 // failed_iterations: when given, a reconciliation that fails repeats its
 // solve (collectively, with the same inputs, so with the same outcome) and
 // stores one row per fixed-point iteration of every attempt of that solve

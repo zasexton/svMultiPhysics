@@ -40,6 +40,13 @@ namespace {
 // parameters: the result is the converged fixed point.
 constexpr int kMaxGeometryIterations = 64;
 constexpr Real kGeometryRelativeTolerance = 1.0e-10;
+// An iteration that reaches the limit without meeting its nodal test may
+// still produce an endpoint that meets the acceptance test of the returned
+// endpoint: a node of nearly vanishing interface weight whose coefficient the
+// volume barely determines can keep moving after the volume has settled.
+// From the limit on, the first such endpoint is accepted, for at most this
+// many more iterations.
+constexpr int kBalanceIterations = 64;
 
 using Point = std::array<Real, 3>;
 
@@ -2032,17 +2039,21 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     // The acceptance test of the returned endpoint (below): its sharp volume
     // change meets the trapezoidal flux within the attainable tolerance,
     // nothing remains unplaced and every connected interface meets its own
-    // budget. Evaluating it leaves the endpoint sums of that endpoint.
-    const auto component_defect = [&](std::size_t c) {
+    // budget. Evaluating it leaves the endpoint sums of that endpoint.  The
+    // tolerance's correction term is the relative solver tolerance times
+    // @p correction: the endpoint's own correction volume, or past the
+    // iteration limit the smallest correction volume of the solve, so that an
+    // iterate that wanders cannot widen its own tolerance.
+    const auto component_defect = [&](std::size_t c, Real correction) {
         const Real* terms = &budget[kBudgetTerms * c];
         const Real error = terms[0] - Real{0.5} * dt * (terms[1] + terms[2]) - received[c];
-        const Real allowed = std::abs(terms[3]) + kGeometryRelativeTolerance * correction_volume +
+        const Real allowed = std::abs(terms[3]) + kGeometryRelativeTolerance * correction +
                              Real{128} * std::numeric_limits<Real>::epsilon() *
                                  (terms[4] + dt * (std::abs(terms[1]) + std::abs(terms[2])) +
                                   std::abs(received[c]));
         return std::abs(error) <= allowed ? Real{0} : std::abs(error);
     };
-    const auto balance_holds = [&](const std::vector<Real>& endpoint) {
+    const auto balance_holds = [&](const std::vector<Real>& endpoint, Real correction) {
         InterfaceSums sums(n);
         if (!evaluate_endpoint(endpoint, sums, true)) {
             return false;
@@ -2054,13 +2065,13 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         }
         const Real error = (volume.negative_volume - previous_volume.negative_volume) -
                            Real{0.5} * dt * (previous_flux + current_flux);
-        const Real solver_volume_tolerance = solver_tolerance(volume.negative_volume, correction_volume);
+        const Real solver_volume_tolerance = solver_tolerance(volume.negative_volume, correction);
         if (!(std::abs(error) <= std::abs(temporal_volume_remainder) + solver_volume_tolerance) ||
             !(unplaced_volume <= solver_volume_tolerance)) {
             return false;
         }
         for (std::size_t c = 0; c < component.count; ++c) {
-            if ((!any_donor || !donor[c]) && component_defect(c) > 0) {
+            if ((!any_donor || !donor[c]) && component_defect(c, correction) > 0) {
                 return false;
             }
         }
@@ -2071,6 +2082,11 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     // the first endpoint that passes it.
     bool balance_pending = false;
     bool ring_left_capacity = false;
+    // Set when the endpoint returned is the first that met the acceptance test
+    // at or past the iteration limit (kBalanceIterations): reported as not
+    // converged, accepted on its balance.
+    bool accepted_on_balance = false;
+    Real smallest_correction_volume = std::numeric_limits<Real>::infinity();
     // A traced integration records each iteration once its iterate has been
     // evaluated (with its budget): at the next iteration, or after the loop
     // for the last one.  The row reads the acceptance test of the returned
@@ -2097,7 +2113,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         row.correction_term = kGeometryRelativeTolerance * row.correction_volume;
         for (std::size_t c = 0; c < component.count; ++c) {
             if (!any_donor || !donor[c]) {
-                row.largest_component_defect = std::max(row.largest_component_defect, component_defect(c));
+                row.largest_component_defect =
+                    std::max(row.largest_component_defect, component_defect(c, row.correction_volume));
             }
         }
         if (volume.success && previous_volume.success) {
@@ -2113,7 +2130,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         }
         iteration_trace->rows.push_back(row);
     };
-    for (int iteration = 0; iteration < kMaxGeometryIterations; ++iteration) {
+    for (int iteration = 0; iteration < kMaxGeometryIterations + kBalanceIterations; ++iteration) {
         InterfaceSums current(n);
         if (!evaluate_endpoint(iterate, current, iteration_trace != nullptr)) {
             return result;
@@ -2652,6 +2669,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         for (std::size_t i = 0; i < n; ++i) {
             correction_volume += gbar[i] * std::abs(delta[i]);
         }
+        smallest_correction_volume = std::min(smallest_correction_volume, correction_volume);
         // If the Picard map is no longer contracting, damp its update only
         // inside the same builder topology. Test the raw residual for convergence.
         auto damping = LevelSetKinematicDamping::NotTried;
@@ -2700,8 +2718,20 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             pending_row = row;
         }
         const bool nodal_convergence = change_above_roundoff <= kGeometryRelativeTolerance * correction;
+        if (iteration >= kMaxGeometryIterations) {
+            // Past the limit (below): the first endpoint that meets the
+            // acceptance test, with the solve's smallest correction volume.
+            if (balance_holds(iterate, smallest_correction_volume)) {
+                accepted_on_balance = true;
+                break;
+            }
+            if (!(change > 0)) {
+                break;
+            }
+            continue;
+        }
         if (balance_pending) {
-            if (balance_holds(iterate)) {
+            if (balance_holds(iterate, correction_volume)) {
                 result.converged = true;
                 break;
             }
@@ -2739,7 +2769,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 // with the correction volume. If that residual is all that
                 // fails while the endpoint still moves, iterate on.
                 if (nodal_convergence && change_above_roundoff > 0 && unplaced_volume <= limit &&
-                    iteration + 1 < kMaxGeometryIterations && !balance_holds(iterate)) {
+                    iteration + 1 < kMaxGeometryIterations && !balance_holds(iterate, correction_volume)) {
                     balance_pending = true;
                     continue;
                 }
@@ -2747,6 +2777,15 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 break;
             }
             prior_change = std::numeric_limits<Real>::infinity();
+        }
+        // At the iteration limit the nodal test has not been met.  An endpoint
+        // that meets the acceptance test of the returned endpoint is accepted
+        // as it is (A01: an explicitly accepted, quantified defect under the
+        // documented tolerance); otherwise the next kBalanceIterations look
+        // for the first one that does.
+        if (iteration + 1 == kMaxGeometryIterations && balance_holds(iterate, smallest_correction_volume)) {
+            accepted_on_balance = true;
+            break;
         }
     }
     InterfaceSums final_sums(n);
@@ -2792,7 +2831,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         (reconciled_volume.negative_volume - previous_volume.negative_volume) -
         result.kinematic_volume_change;
 
-    const Real solver_volume_tolerance = solver_tolerance(reconciled_volume.negative_volume, correction_volume);
+    const Real tolerance_correction = accepted_on_balance ? smallest_correction_volume : correction_volume;
+    const Real solver_volume_tolerance = solver_tolerance(reconciled_volume.negative_volume, tolerance_correction);
     result.volume_tolerance = std::abs(temporal_volume_remainder) + solver_volume_tolerance;
     if (!std::isfinite(result.reconciled_volume_error) || !std::isfinite(result.volume_tolerance) ||
         !std::isfinite(unplaced_volume)) {
@@ -2807,7 +2847,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     for (std::size_t c = 0; c < component.count; ++c) {
         // A donor's volume is booked on its recipient.
         if (any_donor && donor[c]) continue;
-        const Real defect = component_defect(c);
+        const Real defect = component_defect(c, tolerance_correction);
         if (defect > worst_component) {
             worst_component = defect;
             worst_component_index = c;
@@ -2815,13 +2855,13 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     }
     result.volume_balance_satisfied = std::abs(result.reconciled_volume_error) <= result.volume_tolerance &&
                                       unplaced_volume <= solver_volume_tolerance && worst_component == 0;
-    if (!result.converged || !result.volume_balance_satisfied) {
+    if ((!result.converged && !accepted_on_balance) || !result.volume_balance_satisfied) {
         result.retryable_failure = true;
         if (retry && ring_left_capacity) retry->ring_available = true;
         if (retry && !adjust_shared) {
             for (const auto& [origin, k] : component.splits) {
                 const auto [i, label] = origin;
-                if (movable_shared_trace(i) && split_g[k] > 0 && component_defect(label) > 0) {
+                if (movable_shared_trace(i) && split_g[k] > 0 && component_defect(static_cast<std::size_t>(label), tolerance_correction) > 0) {
                     retry->shared_available = true;
                     break;
                 }
@@ -2877,7 +2917,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     *reconciled_level_set = std::move(iterate);
     result.applied = result.corrected_dofs > 0u;
     result.success = true;
-    result.diagnostic = "reconciled";
+    result.diagnostic = accepted_on_balance ? "reconciled on balance at the iteration limit" : "reconciled";
     return result;
 }
 

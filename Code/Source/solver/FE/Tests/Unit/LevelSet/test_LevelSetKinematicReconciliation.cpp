@@ -2303,4 +2303,61 @@ TEST(LevelSetKinematicReconciliation, RejectsNonSimplexCellsAndBadInput)
     EXPECT_NE(result.diagnostic.find("time step"), std::string::npos) << result.diagnostic;
 }
 
+TEST(LevelSetKinematicReconciliation, AcceptsABalancedEndpointPastTheIterationLimit)
+{
+    // A circle transported across a cellular field that is tangential to
+    // every boundary facet, with a perturbed transported field: one draw of a
+    // seeded family whose fixed point keeps moving at a node after its volume
+    // has settled, so that the nodal test is not met within the iteration
+    // limit.  The first endpoint past the limit that meets the acceptance
+    // test is returned, reported as not converged.
+    SimplexSystem s(buildStructuredTriangleMesh(6), 2);
+    std::uint64_t state = 0x9E3779B97F4A7C15ull;
+    const auto uniform = [&]() {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<FE::Real>((state >> 11) * 0x1.0p-53);
+    };
+    const std::size_t draws_per_case = 6u + static_cast<std::size_t>(s.phiDofs().getNumDofs());
+    for (std::size_t k = 0; k < 129u * draws_per_case; ++k) {
+        (void)uniform();
+    }
+    const FE::Real cx = 0.2 + 0.6 * uniform();
+    const FE::Real cy = 0.2 + 0.6 * uniform();
+    const FE::Real radius = 0.15 + 0.3 * uniform();
+    const FE::Real amplitude = 0.5 + 2.0 * uniform();
+    const FE::Real dt = 0.01 + 0.08 * uniform();
+    const FE::Real noise = (0.002 + 0.05 * uniform()) / 6.0;
+    const FE::Real pi = 3.14159265358979323846;
+    const auto circle = [&](const Point& x, FE::Real t) {
+        return std::hypot(x[0] - cx - 0.3 * t, x[1] - cy) - radius;
+    };
+    const auto previous = s.scalar([&](const Point& x) { return circle(x, 0.); });
+    auto transported = s.scalar([&](const Point& x) { return circle(x, dt); });
+    for (auto& value : transported) {
+        value += noise * (2. * uniform() - 1.);
+    }
+    const auto w = s.vector([&](const Point& x) {
+        return Point{amplitude * std::sin(pi * x[0]) * std::cos(pi * x[1]),
+                     -amplitude * std::cos(pi * x[0]) * std::sin(pi * x[1]), 0.};
+    });
+    std::vector<FE::Real> endpoint;
+    std::vector<level_set::LevelSetKinematicIterationRecord> rows;
+    const auto result = level_set::reconcileLevelSetWithKinematicFlux(
+        s.system.meshAccess(), s.phiDofs(), s.velocityDofs(), 0.0, 1.0e-12, dt, previous, transported, w, w,
+        endpoint, s.system.fieldRecord(s.velocity).space.get(), nullptr, {}, &rows);
+    ASSERT_TRUE(result.success) << result.diagnostic;
+    EXPECT_TRUE(rows.empty());
+    EXPECT_TRUE(result.volume_balance_satisfied);
+    EXPECT_LE(std::abs(result.reconciled_volume_error), result.volume_tolerance);
+    EXPECT_NEAR(s.negativeVolume(endpoint) - s.negativeVolume(previous), result.kinematic_volume_change,
+                result.volume_tolerance + 1.0e-15);
+    // On this build the nodal test is not met within the 64 iterations.
+    EXPECT_FALSE(result.converged);
+    if (!result.converged) {
+        EXPECT_GT(result.iterations, 64);
+        EXPECT_LE(result.iterations, 128);
+        EXPECT_EQ(result.diagnostic, "reconciled on balance at the iteration limit");
+    }
+}
+
 #endif
