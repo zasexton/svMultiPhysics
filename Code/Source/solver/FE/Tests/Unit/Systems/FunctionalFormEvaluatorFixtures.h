@@ -18,13 +18,17 @@
  * with the wall and its wetted wall (the wall where phi < 0), imported into a
  * cut integration context as one geometry snapshot.  Every rank sees every
  * cell; cell c is owned by rank c % size.  The functional assembler reads one
- * Q1 field with the given nodal values.
+ * Q1 field with the given nodal values.  A recording kernel lists the
+ * integrand value and the weight at every quadrature point of a measure, as
+ * the evaluator's interpreted kernel sees them.
  */
 
 #include "Assembly/Assembler.h"
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/FunctionalAssembler.h"
 #include "Dofs/DofMap.h"
+#include "Forms/BoundaryFunctional.h"
+#include "Forms/FormExpr.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Interfaces/GeneratedActiveBoundaryDomain.h"
 #include "Interfaces/GeneratedInterfaceBoundaryIntersectionDomain.h"
@@ -417,6 +421,133 @@ void setMeshRevisions(const assembly::IMeshAccess& mesh, Request& request)
                                                         std::move(scalar),
                                                         "functional_form_evaluator",
                                                         std::move(collective));
+}
+
+/// The integrand value f_q and the weight w_q at one quadrature point.
+struct QuadraturePointValue {
+    Real value{0.0};
+    Real weight{0.0};
+};
+
+/// Records f_q and w_q at every quadrature point of an integrand on cells
+/// and one-sided faces; the totals it returns are zero.
+class RecordingKernel final : public assembly::FunctionalKernel {
+public:
+    RecordingKernel(std::shared_ptr<assembly::FunctionalKernel> integrand, std::vector<QuadraturePointValue>& points)
+        : integrand_(std::move(integrand))
+        , points_(points)
+    {
+    }
+
+    [[nodiscard]] assembly::RequiredData getRequiredData() const noexcept override
+    {
+        return integrand_->getRequiredData();
+    }
+    [[nodiscard]] std::vector<assembly::FieldRequirement> fieldRequirements() const override
+    {
+        return integrand_->fieldRequirements();
+    }
+    [[nodiscard]] bool hasCell() const noexcept override { return integrand_->hasCell(); }
+    [[nodiscard]] bool hasBoundaryFace() const noexcept override { return integrand_->hasBoundaryFace(); }
+
+    [[nodiscard]] Real evaluateCell(const assembly::AssemblyContext& ctx, LocalIndex q) override
+    {
+        return integrand_->evaluateCell(ctx, q);
+    }
+    [[nodiscard]] Real evaluateCellTotal(const assembly::AssemblyContext& ctx) override
+    {
+        for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
+            points_.push_back({integrand_->evaluateCell(ctx, q), ctx.integrationWeight(q)});
+        }
+        return Real{0.0};
+    }
+    [[nodiscard]] Real evaluateBoundaryFace(const assembly::AssemblyContext& ctx, LocalIndex q, int marker) override
+    {
+        return integrand_->evaluateBoundaryFace(ctx, q, marker);
+    }
+    [[nodiscard]] Real evaluateBoundaryFaceTotal(const assembly::AssemblyContext& ctx, int marker) override
+    {
+        for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
+            points_.push_back({integrand_->evaluateBoundaryFace(ctx, q, marker), ctx.integrationWeight(q)});
+        }
+        return Real{0.0};
+    }
+
+private:
+    std::shared_ptr<assembly::FunctionalKernel> integrand_;
+    std::vector<QuadraturePointValue>& points_;
+};
+
+/// The measures recordQuadraturePoints integrates over.
+enum class Measure : std::uint8_t { Cell, Boundary, CutVolume, Interface };
+
+/// The integral of @p integrand over @p measure (dx, ds(marker),
+/// dCutVolume(marker, side), dI(marker)), whose points recordQuadraturePoints
+/// lists.
+[[nodiscard]] inline forms::FormExpr integralOver(Measure measure,
+                                                  int marker,
+                                                  geometry::CutIntegrationSide side,
+                                                  const forms::FormExpr& integrand)
+{
+    switch (measure) {
+    case Measure::Cell:
+        return integrand.dx();
+    case Measure::Boundary:
+        return integrand.ds(marker);
+    case Measure::CutVolume:
+        return integrand.dCutVolume(marker,
+                                    side == geometry::CutIntegrationSide::Negative ? forms::CutVolumeSide::Negative
+                                                                                   : forms::CutVolumeSide::Positive);
+    case Measure::Interface:
+        break;
+    }
+    return integrand.dI(marker);
+}
+
+/**
+ * The quadrature points of the integral of @p integrand over @p measure (with
+ * @p marker and @p side where it has them) on @p assembler, through the
+ * interpreted kernel of the evaluator (the JIT is off) and its unreduced
+ * passes (LocalRaw): the points of this rank.  A one-sided interface
+ * integrand only.
+ */
+[[nodiscard]] inline std::vector<QuadraturePointValue> recordQuadraturePoints(
+    assembly::FunctionalAssembler& assembler,
+    const assembly::CutIntegrationContext* cut_context,
+    Measure measure,
+    int marker,
+    geometry::CutIntegrationSide side,
+    const forms::FormExpr& integrand)
+{
+    forms::SymbolicOptions options;
+    options.jit.enable = false;
+    std::shared_ptr<assembly::FunctionalKernel> compiled;
+    if (measure == Measure::Cell || measure == Measure::CutVolume) {
+        forms::BoundaryFunctional functional;
+        functional.integrand = integrand;
+        functional.is_domain_functional = true;
+        compiled = forms::compileBoundaryFunctionalKernel(functional, options);
+    } else {
+        compiled = forms::compileBoundaryFunctionalKernel(integrand, marker, options);
+    }
+    std::vector<QuadraturePointValue> points;
+    RecordingKernel kernel(compiled, points);
+    constexpr auto local = assembly::FunctionalReduction::LocalRaw;
+    switch (measure) {
+    case Measure::Cell:
+        (void)assembler.assembleScalar(kernel, local);
+        break;
+    case Measure::Boundary:
+        (void)assembler.assembleBoundaryScalar(kernel, marker, local);
+        break;
+    case Measure::CutVolume:
+        (void)assembler.assembleCutVolumeScalar(kernel, *cut_context, marker, side, local);
+        break;
+    case Measure::Interface:
+        (void)assembler.assembleGeneratedInterfaceScalar(kernel, *cut_context, marker, local);
+        break;
+    }
+    return points;
 }
 
 /// A cut integration context holding the snapshot of phi on the strip.

@@ -139,7 +139,7 @@ struct CapView {
     [[nodiscard]] FormExpr u() const { return FormExpr::discreteField(fixture::kField, space, "u"); }
 };
 
-enum class Measure { Cell, Boundary, CutVolume, Interface };
+using fixture::Measure;
 
 /// One signed integral of a form, for the long-double reference.
 struct Term {
@@ -152,20 +152,7 @@ struct Term {
 
 [[nodiscard]] FormExpr integral(const Term& term)
 {
-    switch (term.measure) {
-    case Measure::Cell:
-        return term.integrand.dx();
-    case Measure::Boundary:
-        return term.integrand.ds(term.marker);
-    case Measure::CutVolume:
-        return term.integrand.dCutVolume(term.marker,
-                                         term.side == svmp::FE::geometry::CutIntegrationSide::Negative
-                                             ? forms::CutVolumeSide::Negative
-                                             : forms::CutVolumeSide::Positive);
-    case Measure::Interface:
-        break;
-    }
-    return term.integrand.dI(term.marker);
+    return fixture::integralOver(term.measure, term.marker, term.side, term.integrand);
 }
 
 [[nodiscard]] FormExpr form(const std::vector<Term>& terms)
@@ -182,93 +169,18 @@ struct Term {
     return sum;
 }
 
-/// Records every weighted quadrature value w_q f_q of an integrand.
-class RecordingKernel final : public svmp::FE::assembly::FunctionalKernel {
-public:
-    RecordingKernel(std::shared_ptr<svmp::FE::assembly::FunctionalKernel> integrand, std::vector<Real>& terms)
-        : integrand_(std::move(integrand))
-        , terms_(terms)
-    {
-    }
-
-    [[nodiscard]] svmp::FE::assembly::RequiredData getRequiredData() const noexcept override
-    {
-        return integrand_->getRequiredData();
-    }
-    [[nodiscard]] std::vector<svmp::FE::assembly::FieldRequirement> fieldRequirements() const override
-    {
-        return integrand_->fieldRequirements();
-    }
-    [[nodiscard]] bool hasCell() const noexcept override { return integrand_->hasCell(); }
-    [[nodiscard]] bool hasBoundaryFace() const noexcept override { return integrand_->hasBoundaryFace(); }
-
-    [[nodiscard]] Real evaluateCell(const svmp::FE::assembly::AssemblyContext& ctx, svmp::FE::LocalIndex q) override
-    {
-        return integrand_->evaluateCell(ctx, q);
-    }
-    [[nodiscard]] Real evaluateCellTotal(const svmp::FE::assembly::AssemblyContext& ctx) override
-    {
-        for (svmp::FE::LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
-            terms_.push_back(integrand_->evaluateCell(ctx, q) * ctx.integrationWeight(q));
-        }
-        return Real{0.0};
-    }
-    [[nodiscard]] Real evaluateBoundaryFace(const svmp::FE::assembly::AssemblyContext& ctx,
-                                            svmp::FE::LocalIndex q,
-                                            int marker) override
-    {
-        return integrand_->evaluateBoundaryFace(ctx, q, marker);
-    }
-    [[nodiscard]] Real evaluateBoundaryFaceTotal(const svmp::FE::assembly::AssemblyContext& ctx, int marker) override
-    {
-        for (svmp::FE::LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
-            terms_.push_back(integrand_->evaluateBoundaryFace(ctx, q, marker) * ctx.integrationWeight(q));
-        }
-        return Real{0.0};
-    }
-
-private:
-    std::shared_ptr<svmp::FE::assembly::FunctionalKernel> integrand_;
-    std::vector<Real>& terms_;
-};
-
 /// The sum of the form's terms on the one-rank view, in long double, rounded
 /// once to double.
 [[nodiscard]] Real longDoubleReference(CapView& view, const std::vector<Term>& terms)
 {
-    forms::SymbolicOptions options;
-    options.jit.enable = false;
     long double sum = 0.0L;
     for (const auto& term : terms) {
-        std::shared_ptr<svmp::FE::assembly::FunctionalKernel> integrand;
-        if (term.measure == Measure::Cell || term.measure == Measure::CutVolume) {
-            forms::BoundaryFunctional functional;
-            functional.integrand = term.integrand;
-            functional.is_domain_functional = true;
-            integrand = forms::compileBoundaryFunctionalKernel(functional, options);
-        } else {
-            integrand = forms::compileBoundaryFunctionalKernel(term.integrand, term.marker, options);
-        }
-        std::vector<Real> values;
-        RecordingKernel kernel(integrand, values);
-        switch (term.measure) {
-        case Measure::Cell:
-            (void)view.assembler.assembleScalar(kernel);
-            break;
-        case Measure::Boundary:
-            (void)view.assembler.assembleBoundaryScalar(kernel, term.marker);
-            break;
-        case Measure::CutVolume:
-            (void)view.assembler.assembleCutVolumeScalar(kernel, *view.cut_context, term.marker, term.side);
-            break;
-        case Measure::Interface:
-            (void)view.assembler.assembleGeneratedInterfaceScalar(kernel, *view.cut_context, term.marker);
-            break;
-        }
+        const auto points = fixture::recordQuadraturePoints(view.assembler, view.cut_context.get(), term.measure,
+                                                            term.marker, term.side, term.integrand);
         EXPECT_TRUE(view.assembler.getLastResult().success) << view.assembler.getLastResult().error_message;
-        EXPECT_FALSE(values.empty());
-        for (const auto value : values) {
-            sum += static_cast<long double>(term.sign) * static_cast<long double>(value);
+        EXPECT_FALSE(points.empty());
+        for (const auto& point : points) {
+            sum += static_cast<long double>(term.sign) * static_cast<long double>(point.value * point.weight);
         }
     }
     return static_cast<Real>(sum);
