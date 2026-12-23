@@ -1924,6 +1924,38 @@ inline constexpr std::array<std::string_view, 7> residualWorkChannelNames{
     return layout;
 }
 
+/// R2.12: the absolute mass of each declared functional of one interface by quantity, then one child line per wall
+/// with the masses of that wall's functionals (in the order the walls first appear).
+[[nodiscard]] inline const FE::RecordLayout& freeSurfaceFunctionalMassRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "AcceptedFunctionalRecorder",
+        .message = "declared functional absolute masses",
+        .diagnostic = "functional_absolute_mass",
+        .entries = {FE::recordField("accepted_step"), FE::recordField("interface_marker"),
+                    FE::recordListInstances("quantities", {FE::recordField("{}", FE::RecordFormat::ByType, "mass.{}")}),
+                    FE::recordChildren("boundaries", "functional_absolute_mass_wall",
+                                       {"accepted_step", "interface_marker"},
+                                       {FE::recordField("wall_marker", FE::RecordFormat::ByType, "boundary"),
+                                        FE::recordListInstances("quantities", {FE::recordField(
+                                                                                  "{}", FE::RecordFormat::ByType,
+                                                                                  "mass.{}")})})}};
+    return layout;
+}
+
+/// R2.113 (printed by the root): a kinetic-work binding that some rank could not establish, with this rank's reason.
+[[nodiscard]] inline const FE::RecordLayout& freeSurfaceKineticWorkBindingRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "AcceptedFunctionalRecorder",
+        .message = "backward-Euler kinetic work binding",
+        .diagnostic = "backward_euler_kinetic_work_binding",
+        .entries = {FE::recordLiteral("status", "unavailable"), FE::recordField("accepted_step"),
+                    FE::recordFieldOrText("reason", "failure_on_another_rank"),
+                    FE::recordLiteral("action", "record_unbound_and_continue")}};
+    return layout;
+}
+
 // ---------------------------------------------------------------------------
 // Two-fluid options (the two-fluid mode of IncompressibleNavierStokesVMSModule)
 // ---------------------------------------------------------------------------

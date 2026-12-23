@@ -1934,15 +1934,14 @@ svmp::FE::LogRecord kineticWorkBindingRecord(
     std::uint64_t accepted_step,
     const std::string& local_binding_failure)
 {
-  svmp::FE::LogRecord record("AcceptedFunctionalRecorder", "backward-Euler kinetic work binding");
-  record.diagnostic("backward_euler_kinetic_work_binding")
-      .rootOnly()
-      .text("status", "unavailable")
-      .value("accepted_step", accepted_step)
-      .text("reason", local_binding_failure.empty() ? std::string("failure_on_another_rank")
-                                                    : local_binding_failure)
-      .text("action", "record_unbound_and_continue");
-  return record;
+  svmp::FE::RecordValues values;
+  values.set("accepted_step", accepted_step);
+  if (local_binding_failure.empty()) {
+    values.setAbsent("reason");
+  } else {
+    values.set("reason", local_binding_failure);
+  }
+  return svmp::FE::renderRecord(freeSurfaceKineticWorkBindingRecordLayout(), values, /*root_only=*/true);
 }
 
 std::vector<FunctionalGroupRecord>
@@ -2215,15 +2214,15 @@ recordAcceptedFunctionals(
   // line, those of "free_surface.<m>.wall.<b>.<quantity>" on one child line
   // per wall (in the order the walls first appear).
   for (const auto& record : declared_masses) {
-    svmp::FE::LogRecord log_line("AcceptedFunctionalRecorder", "declared functional absolute masses");
-    log_line.diagnostic("functional_absolute_mass")
-        .value("accepted_step", accepted_step)
-        .value("interface_marker", record.interface_marker);
+    svmp::FE::RecordValues log_values;
+    log_values.set("accepted_step", accepted_step).set("interface_marker", record.interface_marker);
+    std::vector<std::string> quantities;
     std::vector<std::pair<std::string, std::vector<std::pair<std::string, svmp::FE::Real>>>> walls;
     const auto add = [&](const std::string& name, svmp::FE::Real mass) {
       const auto quantity = freeSurfaceMassQuantity(name);
       if (!quantity.wall.has_value()) {
-        log_line.value(quantity.quantity, mass);
+        quantities.push_back(quantity.quantity);
+        log_values.set("mass." + quantity.quantity, mass);
         return;
       }
       auto wall = std::find_if(walls.begin(), walls.end(),
@@ -2245,14 +2244,18 @@ recordAcceptedFunctionals(
         }
       }
     }
+    log_values.setNames("quantities", std::move(quantities));
     for (const auto& [wall, masses] : walls) {
-      auto& wall_line = log_line.child("functional_absolute_mass_wall", {"accepted_step", "interface_marker"});
-      wall_line.text("wall_marker", wall);
+      auto& wall_values = log_values.addRow("boundaries");
+      wall_values.set("boundary", wall);
+      std::vector<std::string> wall_quantities;
       for (const auto& [quantity, mass] : masses) {
-        wall_line.value(quantity, mass);
+        wall_quantities.push_back(quantity);
+        wall_values.set("mass." + quantity, mass);
       }
+      wall_values.setNames("quantities", std::move(wall_quantities));
     }
-    svmp::FE::logRecord(log_line);
+    svmp::FE::logRecord(svmp::FE::renderRecord(freeSurfaceFunctionalMassRecordLayout(), log_values));
   }
   return accepted_records;
 }
