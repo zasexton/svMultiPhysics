@@ -4292,7 +4292,6 @@ struct TwoFluidParticipantRun {
   std::unique_ptr<FE::backends::BackendFactory> backend{
       ts::test::createTestFactory()};
   std::optional<ns::IncompressibleNavierStokesVMSModule> module{};
-  std::unique_ptr<FE::systems::TransientSystem> transient{};
   std::unique_ptr<FE::backends::GenericVector> state{};
   std::unique_ptr<FE::backends::GenericVector> rate{};
   std::vector<FE::FieldId> derivative_fields{};
@@ -4322,9 +4321,6 @@ struct TwoFluidParticipantRun {
     context->addFacetSetHandle(std::move(facet_set));
     fe_system->setCutIntegrationContext(context);
     fe_system->setup({});
-    transient = std::make_unique<FE::systems::TransientSystem>(
-        *fe_system,
-        std::make_shared<FE::systems::BackwardDifferenceIntegrator>());
     if (backend != nullptr) {
       const auto dofs = fe_system->dofHandler().getNumDofs();
       state = backend->createVector(dofs);
@@ -4342,7 +4338,6 @@ struct TwoFluidParticipantRun {
     const auto run_row = ts::test::issuedRow(scheme);
     return ts::StepContext{
         .sim = *this,
-        .transient = *transient,
         .transient_scheme = {.canonical_name = "test_scheme",
                              .stage_capabilities = run_row.capabilities,
                              .stage_record_name = run_row.record_name},

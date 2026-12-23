@@ -15,7 +15,7 @@
  *        selection, the active communicator and the host services they call.
  *
  * A participant may derive from StepContext, so that code moved out of a
- * host's transient loop keeps the names it used there (sim, transient,
+ * host's transient loop keeps the names it used there (sim,
  * transient_scheme, active_comm and the service functions).  A participant
  * decides by what the run's integrator certifies about its attempts
  * (transient_scheme.stage_capabilities) and by what it issues for each
@@ -29,7 +29,6 @@
 #include "Backends/Interfaces/GenericVector.h"
 #include "Systems/FESystem.h"
 #include "Systems/OperatorStageMetadata.h"
-#include "Systems/TransientSystem.h"
 #include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
@@ -85,8 +84,6 @@ struct RunComponents {
 struct StepContext {
     /// The run's FE system, solution history and backend factory.
     RunComponents sim;
-    /// The transient system the time loop solves.
-    systems::TransientSystem& transient;
     /// The run's transient time integration, as its participants see it.
     TransientScheme transient_scheme{};
     /// The active FE communicator of the run.

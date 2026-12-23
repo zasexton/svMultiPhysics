@@ -107,6 +107,16 @@ std::optional<DiscreteEnergyLaw> StepIntegrationSource::energyLaw(const TimeHist
     }
 }
 
+StepIntegration StepIntegrationSource::integration(const TimeHistory& history) const
+{
+    FE_THROW_IF(!scheme_and_radius_.has_value(), InvalidArgumentException,
+                "StepIntegrationSource::integration: a default source issues no step integration");
+    TimeLoopOptions options;
+    options.scheme = scheme_and_radius_->first;
+    options.generalized_alpha_rho_inf = scheme_and_radius_->second;
+    return stepIntegrationForStep(options, history.stepIndex(), history.dt(), history.dtPrev());
+}
+
 StepIntegrationSource stepIntegrationSource(const TimeLoopOptions& options) noexcept
 {
     StepIntegrationSource source;
@@ -316,11 +326,6 @@ bool timeLevelObservesAttemptEnd(const systems::OperatorStageMeasurementMetadata
     return capabilitiesObserveAttemptEnd(level.capabilities) && level.integrator_parameters.empty() &&
            std::isfinite(level.dt) && level.dt > 0.0 &&
            std::isfinite(level.state_time) && level.state_time == level.step_end_time;
-}
-
-bool timeLevelCertifiesEndpointWork(const systems::OperatorStageMeasurementMetadata& level) noexcept
-{
-    return timeLevelObservesAttemptEnd(level) && level.capabilities.endpoint_work_eligible;
 }
 
 bool energyLawSampledAtObservedEnd(const DiscreteEnergyLaw& law,

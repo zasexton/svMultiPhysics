@@ -840,7 +840,9 @@ void deriveChannels(std::span<const ChannelDeclaration> channels,
  *
  * A produced channel names an installed operator (an OperatorTag) holding
  * exactly that residual component; an inapplicable one names none.  Its step
- * work is -dt R(x)[x], the residual paired with the converged state x
+ * work is -dt times the step mean, under the attempt's energy law, of the
+ * residual paired with the state at the law's samples (for an
+ * endpoint-difference law, R(x)[x] at the converged end state x)
  * (ResidualWorkPairing, evaluateResidualStepWork).
  */
 struct ResidualWorkDeclaration {
@@ -852,8 +854,9 @@ struct ResidualWorkDeclaration {
 };
 
 /**
- * @brief The pairing R(x)[x] of one declared work channel's residual with the
- *        converged state x.
+ * @brief The step mean, under the attempt's energy law, of one declared work
+ *        channel's residual paired with the state at the law's samples (for
+ *        an endpoint-difference law, R(x)[x] at the converged end state x).
  *
  * A produced channel names the operator whose residual was assembled; an
  * inapplicable one has no operator and an exact-zero pairing.
@@ -870,8 +873,9 @@ struct ResidualWorkPairing {
 };
 
 /**
- * @brief The step works -dt * R(x)[x] of @p pairings, one per name of
- *        @p channels and in that order (exact zero for an inapplicable row).
+ * @brief The step works -dt times the step-mean pairing of @p pairings (the
+ *        duration times the step-mean rate), one per name of @p channels and
+ *        in that order (exact zero for an inapplicable row).
  *
  * Every declared channel appears exactly once, with a named owner and a
  * finite pairing.  @p subject names the works in messages.

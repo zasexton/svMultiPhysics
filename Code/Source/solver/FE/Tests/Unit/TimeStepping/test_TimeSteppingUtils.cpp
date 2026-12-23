@@ -29,6 +29,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -1181,69 +1182,8 @@ TEST(TimeLevel, ObservedEndLevelIsTheObservedEndpointOfAFinitePositiveStep)
             EXPECT_EQ(ts::timeLevelObservesAttemptEnd(level),
                       ts::capabilitiesObserveAttemptEnd(row) && change.level_terms_hold)
                 << answers;
-            EXPECT_EQ(ts::timeLevelCertifiesEndpointWork(level),
-                      ts::timeLevelObservesAttemptEnd(level) && row.endpoint_work_eligible)
-                << answers;
         }
     }
-}
-
-// An endpoint-work level: of the levels the integrators issue, only the
-// endpoint level of the one that certifies endpoint work is one, and no
-// parameter level is.  Each term refuses on its own; the start time, the rate
-// time and the fractions are not read; the state time equals the step's end
-// under ==, so +0 and -0 agree.
-TEST(TimeLevel, EndpointWorkLevelIsTheEligibleEndpointOfAFinitePositiveStep)
-{
-    for (const auto scheme : ts_test::kSchemeKinds) {
-        const auto level = ts_test::issuedEndpointLevel(scheme);
-        EXPECT_EQ(ts::timeLevelCertifiesEndpointWork(level), scheme == ts::SchemeKind::BackwardEuler)
-            << static_cast<int>(scheme);
-    }
-    for (const double rho_inf : {1.0, 0.5, 0.0}) {
-        EXPECT_FALSE(ts::timeLevelCertifiesEndpointWork(ts_test::issuedParameterLevel(rho_inf))) << rho_inf;
-    }
-
-    const auto eligible = ts_test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler);
-    ASSERT_TRUE(ts::timeLevelCertifiesEndpointWork(eligible));
-    const auto certifies = [&](auto change) {
-        auto level = eligible;
-        change(level);
-        return ts::timeLevelCertifiesEndpointWork(level);
-    };
-    const double nan = std::numeric_limits<double>::quiet_NaN();
-    const double inf = std::numeric_limits<double>::infinity();
-    EXPECT_FALSE(certifies([](Level& l) { l.capabilities.endpoint_work_eligible = false; }));
-    // A level of a system of another temporal order carries the row its integrator answers for that order.
-    for (const int temporal_order : {0, 2}) {
-        EXPECT_FALSE(certifies([&](Level& l) {
-            l.temporal_order = temporal_order;
-            l.capabilities = ts_test::issuedRow(ts::SchemeKind::BackwardEuler, temporal_order).capabilities;
-        })) << temporal_order;
-    }
-    EXPECT_FALSE(certifies([](Level& l) { l.integrator_parameters.emplace_back("dt", l.dt); }));
-    EXPECT_FALSE(certifies([](Level& l) { l.dt = 0.0; }));
-    EXPECT_FALSE(certifies([](Level& l) { l.dt = -0.1; }));
-    EXPECT_FALSE(certifies([&](Level& l) { l.dt = inf; }));
-    EXPECT_FALSE(certifies([&](Level& l) { l.dt = nan; }));
-    EXPECT_FALSE(certifies([&](Level& l) { l.state_time = l.step_end_time = inf; }));
-    EXPECT_FALSE(certifies([&](Level& l) { l.state_time = l.step_end_time = nan; }));
-    EXPECT_FALSE(certifies([](Level& l) { l.state_time = std::nextafter(l.step_end_time, 0.0); }));
-    EXPECT_TRUE(certifies([&](Level& l) {
-        l.step_start_time = nan;
-        l.rate_time = nan;
-        l.stage_fraction = nan;
-        l.rate_fraction = nan;
-        l.rate_stencil_time = nan;
-    }));
-    EXPECT_TRUE(certifies([](Level& l) {
-        l.state_time = 0.0;
-        l.step_end_time = -0.0;
-    }));
-    EXPECT_TRUE(certifies([](Level& l) {
-        l.state_time = -0.0;
-        l.step_end_time = 0.0;
-    }));
 }
 
 // The source of a run's integrator issues the energy law of the attempt the
@@ -1309,11 +1249,56 @@ TEST(StepIntegrationSource, EnergyLawIsTheLawOfTheStepWhereOneIsRecorded)
                  ts::StepIntegrationSource{});
 }
 
+// The source of a run's integrator also issues the attempt's integrator and
+// stage map: stepIntegrationForStep of the run's options at the history's
+// step, step and previous step (the same integrator type, name and map
+// words), and its refusal where that refuses; a default source refuses.
+TEST(StepIntegrationSource, IntegrationIsTheStepIntegrationOfTheAttempt)
+{
+    const auto map_words = [](const svmp::FE::systems::StageEndpointMap& map) {
+        return std::array<std::uint64_t, 8>{bits(map.predictor_rate_scale), map.transforms_stage ? 1u : 0u,
+                                            bits(map.stage_scale),          bits(map.previous_scale),
+                                            bits(map.stage_lag),            map.updates_rate ? 1u : 0u,
+                                            bits(map.increment_scale),      bits(map.previous_rate_scale)};
+    };
+    std::size_t issued = 0u;
+    std::size_t refused = 0u;
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        for (const int step : {0, 1, 2}) {
+            const double dt = 0.1;
+            ts::TimeHistory history = historyAt(1.0, step, dt, 1.0 + dt);
+            history.setPrevDt(0.5 * dt);
+            const auto options = ts_test::schemeOptions(scheme, 0.5);
+            const auto source = ts::stepIntegrationSource(options);
+            SCOPED_TRACE(::testing::Message() << static_cast<int>(scheme) << " step " << step);
+            std::optional<ts::StepIntegration> expected;
+            try {
+                expected = ts::stepIntegrationForStep(options, step, dt, 0.5 * dt);
+            } catch (const svmp::FE::FEException&) {
+                EXPECT_THROW((void)source.integration(history), svmp::FE::FEException);
+                ++refused;
+                continue;
+            }
+            const auto integration = source.integration(history);
+            ASSERT_NE(integration.integrator, nullptr);
+            const auto& got = *integration.integrator;
+            const auto& want = *expected->integrator;
+            EXPECT_EQ(typeid(got), typeid(want));
+            EXPECT_EQ(got.name(), want.name());
+            EXPECT_EQ(map_words(integration.stage_map), map_words(expected->stage_map));
+            ++issued;
+        }
+    }
+    EXPECT_GT(issued, 0u);
+    EXPECT_GT(refused, 0u);
+    EXPECT_THROW((void)ts::StepIntegrationSource{}.integration(historyAt(1.0, 1, 0.1, 1.1)),
+                 svmp::FE::InvalidArgumentException);
+}
+
 // The law replaces the capability bit: energyLawSampledAtObservedEnd holds
 // for backward Euler's law of the level's step at its observed end, and
-// answers every case of the endpoint-work level's table
-// (EndpointWorkLevelIsTheEligibleEndpointOfAFinitePositiveStep), with the
-// bit itself no longer read.
+// answers every case of the table of the endpoint-work level predicate it
+// replaced, with the bit itself no longer read.
 TEST(TimeLevel, TheEnergyLawSampledAtTheObservedEndAnswersTheEndpointWorkTable)
 {
     const auto lawOf = [](ts::SchemeKind scheme, double step, double rho_inf = 1.0) {

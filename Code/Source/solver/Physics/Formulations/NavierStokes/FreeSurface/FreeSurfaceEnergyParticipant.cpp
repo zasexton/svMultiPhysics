@@ -7,6 +7,7 @@
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.h"
 
+#include "FE/Analysis/DiscreteEnergyIdentity.h"
 #include "FE/Core/LogRecord.h"
 #include "FE/Core/WordDigest.h"
 #include "FE/Core/RankLog.h"
@@ -16,6 +17,7 @@
 #include "FE/Systems/SummationRounding.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/SystemState.h"
+#include "FE/Systems/TransientSystem.h"
 #include "FE/Systems/MeshBoundaryRecordSupport.h"
 #include "FE/TimeStepping/StepController.h"
 #include "FE/TimeStepping/StepIntegration.h"
@@ -280,9 +282,7 @@ EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& 
         "[svMultiPhysics::Application] Free-surface external-boundary energy declaration differs across the active FE communicator.");
   }
   evaluate_free_surface_residual_work =
-      maximum_residual_work_declaration_count != 0u &&
-      transient_scheme.stage_capabilities.endpoint_work_eligible &&
-      sim.fe_system->temporalOrder() == 1;
+      maximum_residual_work_declaration_count != 0u && energy_law_evaluated;
   complete_free_surface_energy_connector_available =
       has_free_surface_functional &&
       evaluate_free_surface_residual_work &&
@@ -334,11 +334,12 @@ void EnergyParticipant::onCandidateStage(
     requireCollectivePhasePreparation(failure, active_comm, "create material stage residual vector");
     residual_work_scratch_stale = false;
   }
-  // The level certifies endpoint work and is the endpoint of a nonempty
-  // step; the observation holds the state and its stage stamp.
+  // The attempt's energy law is sampled at the level, which observes the
+  // attempt's end; the observation holds the state and its stage stamp.
   const auto& level = observation.time_level;
   const bool local_stage_ready =
-      svmp::FE::timestepping::timeLevelCertifiesEndpointWork(level) &&
+      attempt_energy_law.has_value() && attempt_integration.has_value() &&
+      svmp::FE::timestepping::energyLawSampledAtObservedEnd(*attempt_energy_law, level) &&
       svmp::FE::timestepping::candidateStageStateReady(
           observation, expected_size) &&
       svmp::FE::systems::record_support::operatorStageBaseGeometryMatches(
@@ -374,6 +375,9 @@ void EnergyParticipant::onCandidateStage(
   stage_state.u_history = history.uHistorySpans();
   stage_state.dt_history = history.dtHistory();
 
+  // Each residual is assembled with the attempt's integrator.
+  svmp::FE::systems::TransientSystem attempt_transient(*sim.fe_system, attempt_integration->integrator);
+  const auto& law = *attempt_energy_law;
   std::vector<svmp::FE::systems::ResidualWorkPairing>
       pairings;
   pairings.reserve(
@@ -403,7 +407,7 @@ void EnergyParticipant::onCandidateStage(
         request.suppress_constraint_inhomogeneity = true;
         request.suppress_auxiliary_coupling_assembly = true;
         request.is_nonlinear_iteration = true;
-        const auto assembled = transient.assemble(
+        const auto assembled = attempt_transient.assemble(
             request,
             stage_state,
             nullptr,
@@ -463,6 +467,15 @@ void EnergyParticipant::onCandidateStage(
         throw std::runtime_error(
             "[svMultiPhysics::Application] Free-surface residual/state pairing differs across the active FE communicator.");
       }
+      // The pairing's step mean under the attempt's energy law; the law of the
+      // endpoint-difference form samples the converged end state alone.
+      const double end_state_pairing = residual_state_pairing;
+      residual_state_pairing = svmp::FE::analysis::lawSampleSum(
+          law, level.step_start_time, svmp::FE::analysis::LawSampleWeighting::StepMean,
+          [&](const svmp::FE::timestepping::EnergyPairingTerm&, double) {
+            FE_ASSERT(svmp::FE::timestepping::energyLawIsEndpointDifference(law));
+            return end_state_pairing;
+          });
     }
     pairings.push_back(
         svmp::FE::systems::ResidualWorkPairing{
@@ -555,6 +568,12 @@ void EnergyParticipant::beginAttempt(
     attempt_energy_law = transient_scheme.integration_source.energyLaw(h);
   } else {
     attempt_energy_law.reset();
+  }
+  if (evaluate_free_surface_residual_work && attempt_energy_law.has_value() &&
+      svmp::FE::timestepping::energyLawIsEndpointDifference(*attempt_energy_law)) {
+    attempt_integration = transient_scheme.integration_source.integration(h);
+  } else {
+    attempt_integration.reset();
   }
   attempt_time_level = svmp::FE::timestepping::resolveAttemptTimeLevel(
       transient_scheme.stage_capabilities, transient_scheme.stage_record_name, sim.fe_system->temporalOrder(), h,

@@ -15075,9 +15075,9 @@ void declareWorkAndBoundaryEnergy(
 }
 
 /// What a time loop adds to a set-up FE system for its step participants:
-/// the backend, a two-slot solution history and a backward-Euler transient
-/// system.  The context carries the row the run's integrator answers for the
-/// system's temporal order, as the driver fills it.
+/// the backend and a two-slot solution history.  The context carries the row
+/// the run's integrator answers for the system's temporal order and its
+/// integration source, as the driver fills them.
 class ParticipantRun {
 public:
   [[nodiscard]] ts::StepContext context(ts::SchemeKind scheme,
@@ -15087,7 +15087,6 @@ public:
         ts::test::issuedRow(scheme, sim_->fe_system->temporalOrder());
     return ts::StepContext{
         .sim = *sim_,
-        .transient = *transient_,
         .transient_scheme = {.canonical_name = scheme_name,
                              .stage_capabilities = run_row.capabilities,
                              .stage_record_name = run_row.record_name,
@@ -15101,8 +15100,8 @@ public:
   [[nodiscard]] ts::TimeHistory& history() { return *sim_->time_history; }
 
 protected:
-  /// Adds the backend, the history and the transient system to @p sim,
-  /// whose mesh and set-up FE system are in place.
+  /// Adds the backend and the history to @p sim, whose mesh and set-up FE
+  /// system are in place.
   void start(application::core::SimulationComponents& sim)
   {
     sim_ = &sim;
@@ -15113,9 +15112,6 @@ protected:
                                   sim.fe_system->dofHandler().getNumDofs(),
                                   /*history_depth=*/2,
                                   /*allocate_second_order_state=*/true));
-    transient_ = std::make_unique<svmp::FE::systems::TransientSystem>(
-        *sim.fe_system,
-        std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
   }
 
   /// The solution history before step 1: @p previous in every slot, a zero
@@ -15136,11 +15132,10 @@ protected:
 
 private:
   application::core::SimulationComponents* sim_{nullptr};
-  std::unique_ptr<svmp::FE::systems::TransientSystem> transient_;
 };
 
 /// The components of a run that builds its own system: a base listed before
-/// ParticipantRun, so the system outlives the transient system.
+/// ParticipantRun, so the system outlives the history ParticipantRun adds.
 struct RunComponents {
   application::core::SimulationComponents sim;
 };
@@ -16151,8 +16146,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
 }
 
 // The energy participant evaluates residual work only in a run whose
-// integrator certifies endpoint work, at temporal order one: of the runs
-// below, backward Euler alone hooks the candidate stage.  DG0 and
+// integrator observes its attempts at their end and issues an
+// endpoint-difference energy law: of the runs below, backward Euler alone
+// hooks the candidate stage.  DG0 and
 // generalized-alpha, whose attempts the time loop observes, and BDF2,
 // VSVO-BDF and the theta method, whose attempts it does not, evaluate none.
 TEST(ApplicationDriverLevelSetWorkflows,
@@ -16311,6 +16307,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
     observation.time_level.expected_stage_geometry->geometry_revision += 1u;
     refused.emplace_back("stamp of another geometry", observation);
   }
+  // The attempt's energy law and integration are held from its start.
+  energy.beginAttempt(h);
   for (const auto& [name, observation] : refused) {
     EXPECT_EQ(stage(observation), not_ready) << name;
     EXPECT_FALSE(energy.pending_free_surface_residual_work_stage.has_value())

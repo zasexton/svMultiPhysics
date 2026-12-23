@@ -17,7 +17,9 @@
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
@@ -92,6 +94,33 @@ TEST(TimeIntegrator, BDFIntegrator_Order1_MatchesBackwardEuler)
     ASSERT_TRUE(ctx_bdf.dt1.has_value());
 
     expectStencilNear(ctx_bdf.dt1->a, ctx_be.dt1->a, 1e-12);
+}
+
+// The two first-order backward-difference integrators build the same dt1
+// stencil, bit for bit, on the steps below: a consumer that assembles with
+// the integrator the step integration issues uses BackwardDifferenceIntegrator,
+// the time loop solves with BDFIntegrator(1).
+TEST(TimeIntegrator, BackwardDifferenceAndFirstOrderBDFBuildTheSameStencilBits)
+{
+    for (const double dt : {1.0e-6, 0.002, 0.05, 1.0 / 3.0, 7.0}) {
+        SCOPED_TRACE(dt);
+        SystemStateView state;
+        state.dt = dt;
+        std::vector<std::vector<Real>> hist_storage = {{Real(0.0)}};
+        auto hist_spans = makeHistorySpans(hist_storage);
+        state.u_history = hist_spans;
+
+        const auto backward = BackwardDifferenceIntegrator{}.buildContext(/*max_time_derivative_order=*/1, state);
+        const auto bdf1 = BDFIntegrator(1).buildContext(/*max_time_derivative_order=*/1, state);
+        ASSERT_TRUE(backward.dt1.has_value());
+        ASSERT_TRUE(bdf1.dt1.has_value());
+        ASSERT_EQ(backward.dt1->a.size(), bdf1.dt1->a.size());
+        for (std::size_t i = 0; i < backward.dt1->a.size(); ++i) {
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(static_cast<double>(backward.dt1->a[i])),
+                      std::bit_cast<std::uint64_t>(static_cast<double>(bdf1.dt1->a[i])))
+                << i;
+        }
+    }
 }
 
 TEST(TimeIntegrator, BDFIntegrator_Order2_MatchesBDF2)

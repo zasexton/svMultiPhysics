@@ -32,6 +32,7 @@
 #include "FE/TimeStepping/StepContext.h"
 #include "FE/TimeStepping/DiscreteEnergyLaw.h"
 #include "FE/TimeStepping/StepController.h"
+#include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/StepParticipants.h"
 #include "FE/TimeStepping/TimeHistory.h"
 #include "FE/TimeStepping/TimeLoop.h"
@@ -91,8 +92,8 @@ public:
   /// Reads the free-surface functional, residual-work and exterior-boundary
   /// energy declarations and checks them on the active FE communicator
   /// (collective); allocates the residual-work vector when residual work
-  /// is evaluated: when the run's integrator certifies endpoint work, at
-  /// temporal order one.
+  /// is evaluated: when the run's energy law is evaluated
+  /// (energy_law_evaluated).
   explicit EnergyParticipant(const svmp::FE::timestepping::StepContext& context);
 
   /// CandidateStage and SupportInstalled when residual work is evaluated;
@@ -105,8 +106,9 @@ public:
   void onSupportInstalled(
       const svmp::FE::timestepping::SupportInstallation& installation) override;
 
-  /// Assembles and stages the residual work of a converged operator stage
-  /// whose time level certifies endpoint work (collective).
+  /// Assembles, with the attempt's integrator, and stages the residual work
+  /// of a converged operator stage at which the attempt's energy law is
+  /// sampled (collective).
   void onCandidateStage(
       const svmp::FE::timestepping::CandidateStageObservation& observation)
       override;
@@ -114,8 +116,9 @@ public:
   /// Requires that no residual-work stage survived into a new attempt.
   void requireNoResidualWorkStageAtStepStart() const;
 
-  /// Counts the energy attempts of the step of @p h and holds the energy law
-  /// the run's integrator issues for the attempt @p h holds and its level.
+  /// Counts the energy attempts of the step of @p h and holds the energy law,
+  /// the integration and the level the run's integrator issues for the
+  /// attempt @p h holds.
   void beginAttempt(const svmp::FE::timestepping::TimeHistory& h);
 
   /// Records the initial functional baseline once, before the first solve.
@@ -194,6 +197,10 @@ public:
   /// The energy law the run's integrator issued for the current attempt, held
   /// from beginAttempt; absent unless energy_law_evaluated.
   std::optional<svmp::FE::timestepping::DiscreteEnergyLaw> attempt_energy_law{};
+  /// The current attempt's integrator and stage map, held from beginAttempt;
+  /// absent unless residual work is evaluated and the held law has the
+  /// endpoint-difference form.
+  std::optional<svmp::FE::timestepping::StepIntegration> attempt_integration{};
   /// The level of the current attempt as the run's integrator issues it,
   /// resolved from beginAttempt (resolveAttemptTimeLevel; the default level
   /// unless Resolved); the publication records the accepted attempt at it.

@@ -101,8 +101,8 @@ struct StepIntegration {
  * the step index, never on a value of the level, so every rank of a run gets the same count.
  *
  * For the attempt a run's history holds at the attempt's start, the source also issues the attempt's energy law
- * (energyLaw), as energyLawForStep states it for that step.  A default-constructed source issues none and reads
- * nothing from the history it is given.
+ * (energyLaw) and its integrator and stage map (integration), as energyLawForStep and stepIntegrationForStep state
+ * them for that step.  A default-constructed source issues neither and reads nothing from the history it is given.
  */
 class StepIntegrationSource {
 public:
@@ -123,14 +123,19 @@ public:
     /// energyLawForStep records no law for that step (it refuses the scheme or the step).  A refusal is never thrown.
     [[nodiscard]] std::optional<DiscreteEnergyLaw> energyLaw(const TimeHistory& history) const;
 
+    /// The integrator and stage map of the attempt @p history holds at its start: stepIntegrationForStep(options,
+    /// history.stepIndex(), history.dt(), history.dtPrev()).  Throws where that refuses, and
+    /// InvalidArgumentException for a default source, which reads nothing from @p history.
+    [[nodiscard]] StepIntegration integration(const TimeHistory& history) const;
+
     [[nodiscard]] friend bool operator==(const StepIntegrationSource&, const StepIntegrationSource&) = default;
 
 private:
     friend StepIntegrationSource stepIntegrationSource(const TimeLoopOptions& options) noexcept;
     /// startingStepTheta of the run's options; absent in a default source.
     std::optional<double> starting_theta_{};
-    /// The two options energyLawForStep reads (the scheme and the generalized-alpha spectral radius); absent in a
-    /// default source.
+    /// The two options energyLawForStep and stepIntegrationForStep read (the scheme and the generalized-alpha
+    /// spectral radius); absent in a default source.
     std::optional<std::pair<SchemeKind, double>> scheme_and_radius_{};
 };
 
@@ -282,10 +287,6 @@ struct StagePath {
 /// (capabilitiesObserveAttemptEnd), and it is the end level those capabilities promise, with no parameters, over a
 /// finite positive step, with the state at the step's end (state_time == step_end_time).
 [[nodiscard]] bool timeLevelObservesAttemptEnd(const systems::OperatorStageMeasurementMetadata& level) noexcept;
-
-/// Whether @p level is an endpoint-work level: it observes its attempt's end state (timeLevelObservesAttemptEnd)
-/// and its integrator also certifies endpoint work (endpoint_work_eligible).
-[[nodiscard]] bool timeLevelCertifiesEndpointWork(const systems::OperatorStageMeasurementMetadata& level) noexcept;
 
 /// Whether @p law, the energy law of an attempt, is sampled at that attempt's observed end @p level: the law has the
 /// endpoint-difference form (energyLawIsEndpointDifference), its step is the level's step (law.step == level.dt)

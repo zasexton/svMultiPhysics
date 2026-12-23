@@ -13091,12 +13091,9 @@ TEST(FreeSurfaceCutStabilityMPI,
     const auto dofs = run.fe_system->dofHandler().getNumDofs();
     run.time_history = std::make_unique<ts::TimeHistory>(ts::TimeHistory::allocate(
         *run.backend, dofs, /*history_depth=*/2, /*allocate_second_order_state=*/true));
-    FE::systems::TransientSystem transient(
-        *run.fe_system, std::make_shared<FE::systems::BackwardDifferenceIntegrator>());
     const auto backward_euler = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
     const ts::StepContext context{
         .sim = run,
-        .transient = transient,
         .transient_scheme =
             {.canonical_name = "BackwardEuler",
              .stage_capabilities = backward_euler.capabilities,

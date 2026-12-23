@@ -6146,13 +6146,9 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   application::core::SimulationComponents sim;
   sim.primary_mesh = mesh;
   sim.fe_system = std::move(system);
-  svmp::FE::systems::TransientSystem transient(
-      *sim.fe_system,
-      std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
   const auto run_row = ts::test::issuedRow(ts::SchemeKind::GeneralizedAlpha);
   const ts::StepContext context{
       .sim = sim,
-      .transient = transient,
       .transient_scheme = {.canonical_name = "generalized_alpha",
                            .stage_capabilities = run_row.capabilities,
                            .stage_record_name = run_row.record_name},
@@ -6275,14 +6271,10 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   parameters.read_xml(directory.xml().string());
   auto sim = application::core::SimulationBuilder(parameters).build();
   ASSERT_TRUE(sim.fe_system);
-  svmp::FE::systems::TransientSystem transient(
-      *sim.fe_system,
-      std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
   const auto active_comm = activeFESystemCommunicator(*sim.fe_system);
   const auto run_row = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
   const ts::StepContext context{
       .sim = sim,
-      .transient = transient,
       .transient_scheme = {.canonical_name = "backward_euler",
                            .stage_capabilities = run_row.capabilities,
                            .stage_record_name = run_row.record_name,

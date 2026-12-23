@@ -7868,7 +7868,6 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   // selection, active FE communicator and the driver services they call.
   const svmp::FE::timestepping::StepContext free_surface_step_context{
       .sim = svmp::FE::timestepping::RunComponents(sim),
-      .transient = transient,
       .transient_scheme =
           {.canonical_name = transient_scheme.canonical_name,
            .stage_capabilities = stage_capabilities,
