@@ -119,7 +119,6 @@ svmp::FE::timestepping::AttemptStageContext contactCaptureContext(
                             .stage_record_name = row.record_name,
                             .integration_source = row.integration_source},
        .comm = activeFESystemCommunicator(system)},
-      true,
       svmp::FE::level_set::functionalGroupHistory(system).declarations(),
       system.dofHandler().getNumDofs());
 }
@@ -127,14 +126,30 @@ svmp::FE::timestepping::AttemptStageContext contactCaptureContext(
 // The context of the contact-stage participant of a run with step context
 // @p context, as the driver builds it (level_set::stageCaptureContext).
 svmp::FE::timestepping::AttemptStageContext contactStageContext(
-    const svmp::FE::timestepping::StepContext& context, bool declared,
+    const svmp::FE::timestepping::StepContext& context,
     std::span<const svmp::FE::level_set::FunctionalGroupDeclaration> declarations,
     svmp::FE::GlobalIndex state_size)
 {
   return svmp::FE::level_set::stageCaptureContext(
       *context.sim.fe_system,
-      svmp::FE::timestepping::candidateStageRun(context), declared,
-      declarations, state_size);
+      svmp::FE::timestepping::candidateStageRun(context), declarations,
+      state_size);
+}
+
+// The declarations of @p system with a dynamic contact wall on boundary 1, as
+// a run with a contact stage declares them.
+std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> contactDeclarations(
+    const svmp::FE::systems::FESystem& system)
+{
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  const auto recorded = svmp::FE::level_set::functionalGroupHistory(system).declarations();
+  std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> declarations(recorded.begin(), recorded.end());
+  for (auto& declaration : declarations) {
+    declaration = svmp::Physics::test::FunctionalGroupDeclarationBuilder(declaration)
+                      .contactWall(1, 0.0, fs::FreeSurfaceContactLaw::DynamicRenE, 0.0, 0.0, 0.0)
+                      .build();
+  }
+  return declarations;
 }
 
 // @p capture as the optional capture of an attempt.
@@ -16551,19 +16566,20 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(run.sim.fe_system->temporalOrder(), 1);
   const auto n = run.sim.fe_system->dofHandler().getNumDofs();
   std::size_t observing = 0u;
+  const auto run_contact = contactDeclarations(*run.sim.fe_system);
   for (const auto scheme : ts::test::kSchemeKinds) {
     const auto name = ts::test::issuedRow(scheme).record_name;
     SCOPED_TRACE(std::string(name));
     const bool observed =
         ts::test::issuedRow(scheme).capabilities.observation_available;
     observing += observed ? 1u : 0u;
-    const svmp::FE::timestepping::AttemptStageParticipant armed(contactStageContext(run.context(scheme, name), true,
-                                            {}, n));
+    const svmp::FE::timestepping::AttemptStageParticipant armed(contactStageContext(run.context(scheme, name),
+                                            run_contact, n));
     EXPECT_EQ(armed.hooks(), observed ? ts::StepHook::CandidateStage
                                       : ts::StepHook::None);
     EXPECT_EQ(armed.armed(), observed);
     const svmp::FE::timestepping::AttemptStageParticipant without_contact(contactStageContext(
-        run.context(scheme, name), false, {}, n));
+        run.context(scheme, name), {}, n));
     EXPECT_EQ(without_contact.hooks(), ts::StepHook::None);
   }
   EXPECT_GT(observing, 0u) << "no integrator's row observes its attempts";
@@ -16575,13 +16591,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(stationary.sim.fe_system->temporalOrder(), 0);
   const auto stationary_n =
       stationary.sim.fe_system->dofHandler().getNumDofs();
+  const auto stationary_contact = contactDeclarations(*stationary.sim.fe_system);
   {
     auto order_one_row = stationary.context(ts::SchemeKind::GeneralizedAlpha,
                                             "GeneralizedAlphaFirstOrder");
     order_one_row.transient_scheme.stage_capabilities =
         ts::test::issuedRow(ts::SchemeKind::GeneralizedAlpha, 1).capabilities;
-    const svmp::FE::timestepping::AttemptStageParticipant contact(contactStageContext(order_one_row, true, {},
-                                              stationary_n));
+    const svmp::FE::timestepping::AttemptStageParticipant contact(contactStageContext(order_one_row,
+                                              stationary_contact, stationary_n));
     EXPECT_EQ(contact.hooks(), ts::StepHook::CandidateStage)
         << "the hand-built order-one row arms it";
   }
@@ -16592,10 +16609,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
                   .stage_capabilities,
               svmp::FE::systems::OperatorStageCapabilities{});
     const svmp::FE::timestepping::AttemptStageParticipant contact(contactStageContext(
-        stationary.context(scheme, name), true, {}, stationary_n));
+        stationary.context(scheme, name), stationary_contact, stationary_n));
     EXPECT_EQ(contact.hooks(), ts::StepHook::None);
     const svmp::FE::timestepping::AttemptStageParticipant without_contact(contactStageContext(
-        stationary.context(scheme, name), false, {}, stationary_n));
+        stationary.context(scheme, name), {}, stationary_n));
     EXPECT_EQ(without_contact.hooks(), ts::StepHook::None);
   }
 #endif
@@ -16650,7 +16667,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto participant = [&](ts::SchemeKind scheme) {
     return std::make_unique<svmp::FE::timestepping::AttemptStageParticipant>(contactStageContext(
         run.context(scheme, ts::test::issuedRow(scheme).record_name),
-        true, declarations, n));
+        declarations, n));
   };
   const auto capture = [](svmp::FE::timestepping::AttemptStageParticipant& contact,
                           const ts::CandidateStageObservation& observation) {

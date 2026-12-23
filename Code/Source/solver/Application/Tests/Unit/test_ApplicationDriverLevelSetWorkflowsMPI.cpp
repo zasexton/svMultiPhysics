@@ -6305,7 +6305,6 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const auto contact = std::make_shared<svmp::FE::timestepping::AttemptStageParticipant>(
       svmp::FE::level_set::stageCaptureContext(
           *context.sim.fe_system, ts::candidateStageRun(context),
-          energy->has_stage_evaluated_group,
           energy->declarations,
           fitted_ale->fitted_ale_operator_stage_state_size));
   EXPECT_EQ(contact->hooks(), ts::StepHook::None);

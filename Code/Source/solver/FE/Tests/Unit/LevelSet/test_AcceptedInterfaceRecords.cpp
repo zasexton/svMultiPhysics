@@ -1159,6 +1159,35 @@ TEST(AcceptedInterfaceRecords, CoverageNamesTheGroupsAndTheStageGroupsOnOneRank)
     EXPECT_FALSE(unstaged.has_stage_group);
 }
 
+// What declarations need at an attempt's stage points is the one statement of
+// a boundary evaluated at a stage: per declaration its stage boundary
+// (hasStageBoundary), over declarations any of them, with evaluation and
+// capture both following it; no declaration needs nothing.  The captured
+// fields and the boundary fingerprint come from the declarations whose need
+// captures.
+TEST(AcceptedInterfaceRecords, TheStageNeedOfDeclarationsIsTheirStageBoundary)
+{
+    GroupSystem s;
+    auto without_stage = declaration(s, 30);
+    without_stage.boundaries[0].tags = 0u;
+    const auto with_stage = declaration(s, 21);
+    for (const auto& one : {with_stage, without_stage}) {
+        const auto need = interfaceStageCaptureNeed(one);
+        EXPECT_EQ(need.stage_boundaries, hasStageBoundary(one));
+        EXPECT_EQ(need.evaluates(), need.stage_boundaries);
+        EXPECT_EQ(need.captures(), need.stage_boundaries);
+    }
+    EXPECT_TRUE(interfaceStageCaptureNeed(with_stage).captures());
+    EXPECT_FALSE(interfaceStageCaptureNeed(without_stage).captures());
+    const std::vector<FunctionalGroupDeclaration> both{without_stage, with_stage};
+    const std::vector<FunctionalGroupDeclaration> neither{without_stage};
+    EXPECT_TRUE(interfaceStageCaptureNeed(both).captures());
+    EXPECT_FALSE(interfaceStageCaptureNeed(neither).evaluates());
+    EXPECT_FALSE(interfaceStageCaptureNeed(std::span<const FunctionalGroupDeclaration>{}).captures());
+    EXPECT_EQ(interfaceStageCapturedFields(both), (std::vector<FieldId>{s.phi, s.w}));
+    EXPECT_TRUE(interfaceStageCapturedFields(neither).empty());
+}
+
 // The stage blocks of an attempt: one stage-only record per declaration, the
 // block of each declaration with a stage boundary in order; the captured
 // fields (the level set and each slot the catalogue needs for a stage
@@ -1218,7 +1247,7 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
     RecordedSystem r;
     const systems::CollectiveCommunicator serial{};
     const timestepping::CandidateStageRun run{.transient_scheme = {.stage_record_name = "row"}, .comm = serial};
-    const auto context = stageCaptureContext(*r.s.system, run, true, r.history.declarations(), 3);
+    const auto context = stageCaptureContext(*r.s.system, run, r.history.declarations(), 3);
     EXPECT_EQ(context.captured_fields, (std::vector<FieldId>{r.s.phi, r.s.w}));
     EXPECT_EQ(context.boundary_fingerprint(*r.s.mesh), interfaceStageBoundaryFingerprint(*r.s.mesh, r.history.declarations(), data));
     EXPECT_EQ(context.identity_factor, 512.0);
@@ -1260,8 +1289,10 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
     GroupSystem plain;
     EXPECT_NO_THROW(functionalGroupHistory(*plain.system).bindPendingStagesToEndpoint(endpoint, 11u, serial));
     EXPECT_THROW(functionalGroupHistory(*plain.system).stagePendingStages({}, {}, serial), std::invalid_argument);
-    EXPECT_THROW((void)stageCaptureContext(*plain.system, run, true, {}, 3), std::invalid_argument);
-    const auto undeclared = stageCaptureContext(*plain.system, run, false, {}, 3);
+    // A declaration with a boundary evaluated at a stage needs a capture, which needs the owner's data.
+    EXPECT_THROW((void)stageCaptureContext(*plain.system, run, std::array{declaration(plain)}, 3),
+                 std::invalid_argument);
+    const auto undeclared = stageCaptureContext(*plain.system, run, {}, 3);
     EXPECT_TRUE(undeclared.captured_fields.empty());
     EXPECT_FALSE(undeclared.declared);
 }

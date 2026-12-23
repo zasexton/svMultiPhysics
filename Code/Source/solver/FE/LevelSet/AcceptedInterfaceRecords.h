@@ -939,8 +939,9 @@ public:
 
     /**
      * @brief Binds the pending stage blocks to the accepted endpoint
-     *        (collective over @p comm), when a declaration has a boundary
-     *        evaluated at a stage; otherwise does nothing.
+     *        (collective over @p comm), when the declarations need blocks at a
+     *        stage boundary (interfaceStageCaptureNeed::stage_boundaries);
+     *        otherwise does nothing.
      *
      * systems::requireEndpointUnchanged of the evidence's endpoint revision
      * and @p endpoint_state (the revision text of the level-set maintenance's
@@ -1074,11 +1075,35 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
     std::uint64_t endpoint_state_revision);
 
 /**
+ * @brief What declarations need at the stage points of each attempt: the one
+ *        statement of whether blocks are evaluated there and whether a
+ *        capture of the converged operator stage is needed.
+ *
+ * stage_boundaries: a boundary evaluated at a stage (hasStageBoundary).
+ * evaluates(): blocks are evaluated at the stage points of each attempt;
+ * captures(): a capture of the converged operator stage is needed.  Reads
+ * only the declarations.
+ */
+struct InterfaceStageCaptureNeed {
+    bool stage_boundaries{false};
+    [[nodiscard]] bool evaluates() const noexcept { return stage_boundaries; }
+    [[nodiscard]] bool captures() const noexcept { return stage_boundaries; }
+};
+
+/// What @p declaration needs at the stage points of each attempt.
+[[nodiscard]] InterfaceStageCaptureNeed interfaceStageCaptureNeed(const FunctionalGroupDeclaration& declaration);
+
+/// The same over @p declarations: each member is true when it is true for one of them.
+[[nodiscard]] InterfaceStageCaptureNeed interfaceStageCaptureNeed(
+    std::span<const FunctionalGroupDeclaration> declarations);
+
+/**
  * @brief The fields whose operator-stage slices a capture keeps: per
- *        declaration with a boundary evaluated at a stage, in declaration
- *        order, its level-set field and the field of each slot its catalogue
- *        needs for one of those boundaries (FieldSlotNeed::boundary_tags, all
- *        carried by the boundary), in the catalogue's order.
+ *        declaration whose need captures (interfaceStageCaptureNeed), in
+ *        declaration order, its level-set field and the field of each slot its
+ *        catalogue needs for one of its boundaries evaluated at a stage
+ *        (FieldSlotNeed::boundary_tags, all carried by the boundary), in the
+ *        catalogue's order.
  *
  * A declaration without such a slot is a defect (std::invalid_argument);
  * install refuses one.
@@ -1087,9 +1112,10 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
     std::span<const FunctionalGroupDeclaration> declarations);
 
 /// Rank-local incidence fingerprint of the boundaries evaluated at a stage of
-/// @p declarations, in declaration order (systems::record_support::
-/// boundaryFaceIncidenceFingerprint with data.boundary_fingerprint_tag and
-/// data.boundary_fingerprint_texts).
+/// each declaration of @p declarations whose need captures
+/// (interfaceStageCaptureNeed), in declaration order
+/// (systems::record_support::boundaryFaceIncidenceFingerprint with
+/// data.boundary_fingerprint_tag and data.boundary_fingerprint_texts).
 [[nodiscard]] std::uint64_t interfaceStageBoundaryFingerprint(
     const assembly::IMeshAccess& mesh,
     std::span<const FunctionalGroupDeclaration> declarations,
@@ -1097,23 +1123,23 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
 
 /**
  * @brief The context of the attempt-stage participant that captures the
- *        operator stage of the groups with a boundary evaluated at a stage.
+ *        operator stage the run's declarations need.
  *
  * The run's FE system @p system, its transient time integration (the
  * capability row, record name and integration source of the run's
- * integrator) and active communicator @p run, @p declared (the run declares
- * such a group on every rank), @p state_size, the captured fields
- * (interfaceStageCapturedFields), the boundary fingerprint
- * (interfaceStageBoundaryFingerprint over @p declarations, which must outlive
- * the context), and the factor and texts of the owner's capture data
- * (FunctionalGroupTexts::stage_capture of @p system's functional groups).  A
- * declared capture on a system whose functional groups hold no owner's data
- * is a defect (std::invalid_argument).
+ * integrator) and active communicator @p run, declared as whether
+ * @p declarations need a capture (interfaceStageCaptureNeed(@p
+ * declarations).captures(); the declarations are the same on every rank),
+ * @p state_size, the captured fields (interfaceStageCapturedFields), the
+ * boundary fingerprint (interfaceStageBoundaryFingerprint over
+ * @p declarations, which must outlive the context), and the factor and texts
+ * of the owner's capture data (FunctionalGroupTexts::stage_capture of
+ * @p system's functional groups).  A declared capture on a system whose
+ * functional groups hold no owner's data is a defect (std::invalid_argument).
  */
 [[nodiscard]] timestepping::AttemptStageContext stageCaptureContext(
     const systems::FESystem& system,
     const timestepping::CandidateStageRun& run,
-    bool declared,
     std::span<const FunctionalGroupDeclaration> declarations,
     GlobalIndex state_size);
 

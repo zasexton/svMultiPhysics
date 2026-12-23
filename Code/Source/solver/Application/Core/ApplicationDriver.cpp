@@ -7924,6 +7924,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   }
   const auto& free_surface_declarations = energy.declarations;
   const bool& has_dynamic_contact_stage = energy.has_stage_evaluated_group;
+  // What the declarations need at the stage points of each attempt (FE's one
+  // statement; agreed through the declarations' coverage).
+  const auto interface_stage_need =
+      svmp::FE::level_set::interfaceStageCaptureNeed(free_surface_declarations);
   const bool& evaluate_free_surface_residual_work =
       energy.evaluate_residual_work;
   const std::optional<svmp::FE::timestepping::DiscreteEnergyLaw>& attempt_energy_law =
@@ -7939,7 +7943,6 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           svmp::FE::level_set::stageCaptureContext(
               *sim.fe_system,
               svmp::FE::timestepping::candidateStageRun(free_surface_step_context),
-              has_dynamic_contact_stage,
               free_surface_declarations,
               fitted_ale_operator_stage_state_size));
   auto& contact_stage = *contact_stage_participant;
@@ -8036,7 +8039,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
               .solve = svmp::FE::timestepping::GeneratedStateSolve::Transient,
               .track_topology = track_transient_cut_topology,
               .reinstall_after_contact_stage_endpoint =
-                  has_dynamic_contact_stage &&
+                  interface_stage_need.evaluates() &&
                   !parseBoolEnv("SVMP_DISABLE_CUT_CONTEXT_REINSTALL", false),
               .expected_request_policy_key = expected_cut_request_policy_key,
               .externally_staged = carried_flow != nullptr}));
@@ -8147,7 +8150,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   bool pending_phase_ledger_transaction_inactive{false};
   svmp::FE::level_set::MaintenanceLedgerMark pending_phase_work_mark{};
   const auto clear_pending_contact_provenance = [&] {
-    if (has_dynamic_contact_stage) {
+    if (interface_stage_need.evaluates()) {
       svmp::FE::level_set::functionalGroupHistory(*sim.fe_system)
           .discardPendingStages();
     }
@@ -8545,7 +8548,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           const svmp::FE::timestepping::NewtonReport& newton_report)
           -> std::optional<svmp::FE::timestepping::StepRejectReason> {
         try {
-          if (has_dynamic_contact_stage) {
+          if (interface_stage_need.evaluates()) {
             std::vector<svmp::FE::Real> endpoint_solution;
             std::vector<svmp::FE::Real> previous_solution;
             std::exception_ptr local_state_preparation_failure;

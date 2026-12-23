@@ -1301,9 +1301,7 @@ void FunctionalGroupHistory::bindPendingStagesToEndpoint(std::span<const Real> e
                                                          std::uint64_t endpoint_revision,
                                                          const systems::CollectiveCommunicator& comm)
 {
-    const auto& declarations = store_->groups.declarations;
-    if (std::none_of(declarations.begin(), declarations.end(),
-                     [](const FunctionalGroupDeclaration& declaration) { return hasStageBoundary(declaration); })) {
+    if (!interfaceStageCaptureNeed(store_->groups.declarations).stage_boundaries) {
         return;
     }
     // The first declaration gave the owner's texts.
@@ -1932,14 +1930,28 @@ std::vector<std::vector<AcceptedInterfaceStage>> evaluateAcceptedInterfaceStages
     return stages;
 }
 
+InterfaceStageCaptureNeed interfaceStageCaptureNeed(const FunctionalGroupDeclaration& declaration)
+{
+    return InterfaceStageCaptureNeed{.stage_boundaries = hasStageBoundary(declaration)};
+}
+
+InterfaceStageCaptureNeed interfaceStageCaptureNeed(std::span<const FunctionalGroupDeclaration> declarations)
+{
+    InterfaceStageCaptureNeed need;
+    for (const auto& declaration : declarations) {
+        need.stage_boundaries = need.stage_boundaries || interfaceStageCaptureNeed(declaration).stage_boundaries;
+    }
+    return need;
+}
+
 std::vector<FieldId> interfaceStageCapturedFields(std::span<const FunctionalGroupDeclaration> declarations)
 {
     std::vector<FieldId> fields;
     for (const auto& declaration : declarations) {
-        const auto boundaries = stageBoundaries(declaration);
-        if (boundaries.empty()) {
+        if (!interfaceStageCaptureNeed(declaration).captures()) {
             continue;
         }
+        const auto boundaries = stageBoundaries(declaration);
         fields.push_back(declaration.interface.level_set_field);
         for (const auto& need : catalogueOf(declaration).slot_needs) {
             if (std::none_of(boundaries.begin(), boundaries.end(), [&](const GroupBoundaryDeclaration* boundary) {
@@ -1964,6 +1976,9 @@ std::uint64_t interfaceStageBoundaryFingerprint(const assembly::IMeshAccess& mes
 {
     std::vector<int> markers;
     for (const auto& declaration : declarations) {
+        if (!interfaceStageCaptureNeed(declaration).captures()) {
+            continue;
+        }
         for (const auto* boundary : stageBoundaries(declaration)) {
             markers.push_back(boundary->marker);
         }
@@ -1973,10 +1988,11 @@ std::uint64_t interfaceStageBoundaryFingerprint(const assembly::IMeshAccess& mes
 }
 
 timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& system,
-                                                      const timestepping::CandidateStageRun& run, bool declared,
+                                                      const timestepping::CandidateStageRun& run,
                                                       std::span<const FunctionalGroupDeclaration> declarations,
                                                       GlobalIndex state_size)
 {
+    const bool declared = interfaceStageCaptureNeed(declarations).captures();
     const auto* store = system.findAttachment<FunctionalGroupStore>();
     const bool owner_data = store != nullptr && store->texts.has_value();
     if (declared && !owner_data) {
