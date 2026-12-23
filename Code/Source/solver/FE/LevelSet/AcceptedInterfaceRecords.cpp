@@ -2214,6 +2214,30 @@ void appendTwoSidedRowWords(CanonicalWords& words, const TwoSidedStageRecord& re
     systems::appendCatalogueRowWords(words, catalogue, record.sides[1], true);
 }
 
+/// The words of an evaluated record: its marker, its geometry revision (the
+/// rank-local mesh revision excluded) and its rows.
+void appendEvaluatedRecordWords(CanonicalWords& words, const TwoSidedStageRecord& record)
+{
+    appendCanonicalSignExtended(words, record.geometry_revision.interface_marker);
+    interfaces::appendLevelSetGeometryRevisionWords(words, record.geometry_revision);
+    appendTwoSidedRowWords(words, record);
+}
+
+/// Whether @p record was evaluated on a revision-complete snapshot of the
+/// interface of @p declaration: its geometry revision of the interface's
+/// level-set source, marker, domain and isovalue, complete, and the snapshot
+/// key its rows record.
+bool evaluatedOnDeclaredInterface(const TwoSidedStageDeclaration& declaration, const TwoSidedStageRecord& record)
+{
+    const auto& revision = record.geometry_revision;
+    const auto source_id =
+        interfaces::LevelSetInterfaceSource::fromField(declaration.interface.level_set_field).identifier();
+    return revision.source_id == source_id && revision.interface_marker == declaration.interface.interface_marker &&
+           revision.domain_id == declaration.interface.domain_id &&
+           revision.isovalue == declaration.interface.isovalue && revision.complete() &&
+           revision.snapshot_revision_key == evaluatedSnapshotKey(recordRows(record), record.declaration);
+}
+
 void appendSideEvidenceWords(CanonicalWords& words, const SideSolveEvidence& side)
 {
     appendCanonicalZeroExtended(words, side.side);
@@ -2246,9 +2270,7 @@ void appendTwoSidedRecordWords(CanonicalWords& words, const TwoSidedStageRecord&
     const auto declaration_words = twoSidedStageDeclarationWords(record.declaration);
     words.insert(words.end(), declaration_words.begin(), declaration_words.end());
     systems::record_support::appendOperatorStageMeasurementMetadata(words, record.stage);
-    appendCanonicalSignExtended(words, record.geometry_revision.interface_marker);
-    interfaces::appendLevelSetGeometryRevisionWords(words, record.geometry_revision);
-    appendTwoSidedRowWords(words, record);
+    appendEvaluatedRecordWords(words, record);
     appendCanonicalOptional(words, record.phase_integral_audit, appendPhaseIntegralAuditWords);
     appendCanonicalOptional(words, record.solve_evidence, appendSolveEvidenceWords);
 }
@@ -2621,20 +2643,12 @@ void TwoSidedStageHistory::stage(systems::OperatorStageMeasurementMetadata level
         for (std::size_t index = 0; index < records.size(); ++index) {
             const auto& declaration = declarations[index];
             const auto& supplied = records[index];
-            const auto& revision = supplied.geometry_revision;
             const auto& local = supplied.local_mesh_revision;
             const auto& expected = *level.expected_stage_geometry;
-            const auto source_id =
-                interfaces::LevelSetInterfaceSource::fromField(declaration.interface.level_set_field).identifier();
             refuseIf((index != 0u &&
                       declaration.interface.interface_marker <= declarations[index - 1u].interface.interface_marker) ||
                          supplied.declaration.interface.interface_marker != declaration.interface.interface_marker ||
-                         revision.source_id != source_id ||
-                         revision.interface_marker != declaration.interface.interface_marker ||
-                         revision.domain_id != declaration.interface.domain_id ||
-                         revision.isovalue != declaration.interface.isovalue || !revision.complete() ||
-                         revision.snapshot_revision_key !=
-                             evaluatedSnapshotKey(recordRows(supplied), supplied.declaration) ||
+                         !evaluatedOnDeclaredInterface(declaration, supplied) ||
                          local.mesh_geometry_revision != expected.geometry_revision ||
                          local.mesh_topology_revision != expected.topology_revision ||
                          local.ownership_revision != expected.ownership_revision ||
@@ -2660,11 +2674,7 @@ void TwoSidedStageHistory::stage(systems::OperatorStageMeasurementMetadata level
         }
         systems::record_support::appendOperatorStageMeasurementMetadata(words, level);
         appendCanonicalWord(words, static_cast<std::uint64_t>(store_->groups.history.size()));
-        appendCanonicalSequence(words, records, [](CanonicalWords& out, const TwoSidedStageRecord& record) {
-            appendCanonicalSignExtended(out, record.geometry_revision.interface_marker);
-            interfaces::appendLevelSetGeometryRevisionWords(out, record.geometry_revision);
-            appendTwoSidedRowWords(out, record);
-        });
+        appendCanonicalSequence(words, records, appendEvaluatedRecordWords);
     };
     systems::requireAgreedRecordWords(collective, texts.stage_words, stage_words);
     if (declarations.empty()) {
@@ -2988,6 +2998,23 @@ PhaseIntegralState twoSidedPhaseIntegralState(const TwoSidedStageRecord& record,
     return state;
 }
 
+std::vector<TwoSidedStageRecord> evaluateAuditedTwoSidedStages(const systems::FESystem& system,
+                                                               std::span<const Real> state, Real time_word,
+                                                               const systems::CollectiveCommunicator& comm)
+{
+    const ConstTwoSidedStageHistory history(system);
+    std::vector<TwoSidedStageDeclaration> audited;
+    for (const auto& declaration : history.declarations()) {
+        if ((declaration.switches & kAuditSwitch) != 0u) {
+            audited.push_back(declaration);
+        }
+    }
+    const auto* store = system.findAttachment<TwoSidedStageStore>();
+    const auto evaluation_texts = store != nullptr && store->texts.has_value() ? store->texts->evaluation
+                                                                                : TwoSidedStageEvaluationTexts{};
+    return evaluateTwoSidedStages(system, audited, state, time_word, comm, evaluation_texts);
+}
+
 std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(const systems::FESystem& system,
                                                             std::span<const ConservativePhaseRequest> requests,
                                                             std::span<const Real> corrected_state,
@@ -2998,7 +3025,6 @@ std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(const systems::FESys
     const ConstTwoSidedStageHistory history(system);
     const auto declarations = history.declarations();
     const auto pending = history.pending();
-    std::vector<TwoSidedStageDeclaration> required;
     std::vector<std::size_t> required_indices;
     std::vector<Real> tolerances;
     systems::runCollectivePreparation(comm, texts.preparation_phase, [&] {
@@ -3023,21 +3049,19 @@ std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(const systems::FESys
             if (!std::isfinite(tolerance) || !(tolerance > Real{0.0})) {
                 throw std::runtime_error(std::string(texts.tolerance_invalid));
             }
-            required.push_back(declaration);
             required_indices.push_back(index);
             tolerances.push_back(tolerance);
         }
     });
-    if (required.empty()) {
+    if (required_indices.empty()) {
         return {};
     }
     const auto& owner_texts = storeTexts(*system.findAttachment<TwoSidedStageStore>());
-    const auto corrected =
-        evaluateTwoSidedStages(system, required, corrected_state, time_word, comm, owner_texts.evaluation);
+    const auto corrected = evaluateAuditedTwoSidedStages(system, corrected_state, time_word, comm);
     std::vector<PhaseIntegralAudit> audits;
     systems::runCollectivePreparation(comm, texts.evaluation_phase, [&] {
-        audits.reserve(required.size());
-        for (std::size_t i = 0; i < required.size(); ++i) {
+        audits.reserve(required_indices.size());
+        for (std::size_t i = 0; i < required_indices.size(); ++i) {
             const auto& raw = pending[required_indices[i]];
             audits.push_back(auditPhaseIntegral(raw.declaration.interface.interface_marker,
                                                 twoSidedPhaseIntegralState(raw, raw.stage.state_revision),

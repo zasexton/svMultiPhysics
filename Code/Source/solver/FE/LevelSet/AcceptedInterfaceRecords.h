@@ -1818,6 +1818,22 @@ private:
 [[nodiscard]] PhaseIntegralState twoSidedPhaseIntegralState(const TwoSidedStageRecord& record,
                                                             std::uint64_t algebraic_revision);
 
+/**
+ * @brief The record of each declaration of @p system that requires the
+ *        phase-integral audit, in declaration order, evaluated at the state
+ *        @p state (FE ordered) with the time word @p time_word on the snapshot
+ *        of its interface current now (evaluateTwoSidedStages with the
+ *        owner's evaluation texts).  Collective over @p comm.
+ *
+ * Evaluated at an attempt's endpoint after maintenance, these are the
+ * corrected states of the phase-integral audit (auditTwoSidedPhaseIntegrals).
+ */
+[[nodiscard]] std::vector<TwoSidedStageRecord> evaluateAuditedTwoSidedStages(
+    const systems::FESystem& system,
+    std::span<const Real> state,
+    Real time_word,
+    const systems::CollectiveCommunicator& comm);
+
 /// The texts of auditTwoSidedPhaseIntegrals (std::runtime_error, agreed in
 /// the two phases).
 struct PhaseIntegralBatchTexts {
@@ -1840,8 +1856,8 @@ struct PhaseIntegralBatchTexts {
  * (matchingConservativePhaseRequest) and the pending record repeats the
  * declaration; that request's relative tolerance finite and positive.  Then
  * the declarations are evaluated at the corrected state
- * (evaluateTwoSidedStages with the store's evaluation texts) and, in a second
- * agreed phase, audited (auditPhaseIntegral with the owner's audit texts).
+ * (evaluateAuditedTwoSidedStages) and, in a second agreed phase, audited
+ * (auditPhaseIntegral with the owner's audit texts).
  */
 [[nodiscard]] std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(
     const systems::FESystem& system,
