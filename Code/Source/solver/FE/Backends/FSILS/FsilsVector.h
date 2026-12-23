@@ -13,7 +13,6 @@
 
 #include <memory>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 namespace svmp {
@@ -76,24 +75,20 @@ public:
     }
     [[nodiscard]] const std::vector<Real>& data() const noexcept { return data_; }
 
-    // Resolve FE DOFs into backend-local vector entries and reuse the mapping
-    // across repeated element/face gathers with the same connectivity.
-    void resolveEntriesCached(std::span<const GlobalIndex> dofs,
-                              std::span<GlobalIndex> resolved) const;
+    // Resolve FE DOFs into backend-local vector entries directly from the
+    // layout: per DOF a permutation read, a division by the block size and a
+    // node-table read (FsilsShared::globalNodeToOld).  Nothing is stored, so
+    // a lookup is never dearer than the resolution itself.
+    void resolveEntries(std::span<const GlobalIndex> dofs,
+                        std::span<GlobalIndex> resolved) const;
 
 private:
-    struct ResolutionCacheEntry {
-        std::vector<GlobalIndex> dofs{};
-        std::vector<GlobalIndex> resolved{};
-    };
-
     void exchangeOwnedHalo(bool owner_to_ghost_only);
 
     GlobalIndex global_size_{0};
     std::shared_ptr<const FsilsShared> shared_{};
     std::vector<Real> data_;
     mutable std::vector<double> halo_internal_work_{};
-    mutable std::unordered_map<std::size_t, std::vector<ResolutionCacheEntry>> resolution_cache_{};
     std::uint64_t value_revision_{0};
 };
 

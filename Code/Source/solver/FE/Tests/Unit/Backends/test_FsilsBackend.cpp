@@ -4852,7 +4852,7 @@ TEST(FsilsBackend, MatrixResolutionCacheIsStableAcrossRepeatedAndReorderedQuerie
     }
 }
 
-TEST(FsilsBackend, VectorResolutionCacheAndResolvedViewAccessAreStable)
+TEST(FsilsBackend, VectorEntryResolutionAndResolvedViewAccessAreStable)
 {
     auto permutation = makePermutation({2, 0, 3, 1});
     FsilsFactory factory(/*dof_per_node=*/1, permutation);
@@ -4883,9 +4883,9 @@ TEST(FsilsBackend, VectorResolutionCacheAndResolvedViewAccessAreStable)
 
     view->beginAssemblyPhase();
     EXPECT_EQ(view->getPhase(), assembly::AssemblyPhase::Building);
-    fsils->resolveEntriesCached(dofs_a, std::span<GlobalIndex>(resolved_a_1));
-    fsils->resolveEntriesCached(dofs_b, std::span<GlobalIndex>(resolved_b));
-    fsils->resolveEntriesCached(dofs_a, std::span<GlobalIndex>(resolved_a_2));
+    fsils->resolveEntries(dofs_a, std::span<GlobalIndex>(resolved_a_1));
+    fsils->resolveEntries(dofs_b, std::span<GlobalIndex>(resolved_b));
+    fsils->resolveEntries(dofs_a, std::span<GlobalIndex>(resolved_a_2));
     EXPECT_EQ(resolved_a_2, resolved_a_1);
     EXPECT_EQ(resolved_a_1[2], INVALID_GLOBAL_INDEX);
 
@@ -4924,6 +4924,60 @@ TEST(FsilsBackend, VectorResolutionCacheAndResolvedViewAccessAreStable)
     EXPECT_EQ(view->getPhase(), assembly::AssemblyPhase::Flushing);
     view->finalizeAssembly();
     EXPECT_EQ(view->getPhase(), assembly::AssemblyPhase::Finalized);
+}
+
+TEST(FsilsBackend, VectorEntryResolutionReadsTheLayoutForSpansAndSingleEntries)
+{
+    // FE DOF d goes to backend DOF forward[d], whose node and component give
+    // the old-local storage entry.  Spans, single entries and the view's
+    // resolver must all read that layout, in any order and on every call.
+    const std::vector<GlobalIndex> forward = {6, 7, 2, 3, 0, 1, 4, 5};
+    FsilsFactory factory(/*dof_per_node=*/2, makePermutation(forward));
+    auto matrix = factory.createMatrix(make_dense_pattern(/*n=*/8));
+    ASSERT_NE(matrix, nullptr);
+    auto vector = factory.createVector(/*size=*/8);
+    auto* fsils = dynamic_cast<FsilsVector*>(vector.get());
+    ASSERT_NE(fsils, nullptr);
+    const auto* shared = fsils->shared();
+    ASSERT_NE(shared, nullptr);
+    ASSERT_EQ(shared->dof, 2);
+
+    std::vector<GlobalIndex> expected(forward.size(), INVALID_GLOBAL_INDEX);
+    for (std::size_t d = 0; d < forward.size(); ++d) {
+        const auto backend = forward[d];
+        const int old_node = shared->globalNodeToOld(static_cast<int>(backend / 2));
+        ASSERT_GE(old_node, 0);
+        expected[d] = static_cast<GlobalIndex>(old_node) * 2 + backend % 2;
+    }
+
+    const std::array<GlobalIndex, 10> dofs = {7, 0, 3, -1, 6, 1, 99, 2, 5, 4};
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        std::array<GlobalIndex, dofs.size()> resolved{};
+        fsils->resolveEntries(dofs, resolved);
+        for (std::size_t i = 0; i < dofs.size(); ++i) {
+            const auto d = dofs[i];
+            const auto want = (d >= 0 && d < 8) ? expected[static_cast<std::size_t>(d)] : INVALID_GLOBAL_INDEX;
+            EXPECT_EQ(resolved[i], want) << "dof " << d << " repeat " << repeat;
+        }
+    }
+
+    auto view = vector->createAssemblyView();
+    view->beginAssemblyPhase();
+    for (GlobalIndex d = 0; d < 8; ++d) {
+        GlobalIndex single = INVALID_GLOBAL_INDEX;
+        view->resolveVectorEntries(std::span<const GlobalIndex>(&d, 1), std::span<GlobalIndex>(&single, 1));
+        EXPECT_EQ(single, expected[static_cast<std::size_t>(d)]) << "dof " << d;
+        view->addVectorEntry(d, Real(10 + d), assembly::AddMode::Insert);
+    }
+    view->addVectorEntry(/*dof=*/99, Real(1), assembly::AddMode::Add);
+    view->finalizeAssembly();
+
+    const auto local = vector->localSpan();
+    for (GlobalIndex d = 0; d < 8; ++d) {
+        EXPECT_DOUBLE_EQ(local[static_cast<std::size_t>(expected[static_cast<std::size_t>(d)])], Real(10 + d))
+            << "dof " << d;
+        EXPECT_DOUBLE_EQ(view->getVectorEntry(d), Real(10 + d)) << "dof " << d;
+    }
 }
 
 TEST(FsilsBackend, ResolvedMatrixEntriesContiguousBlockMatchesDirectAdd)
@@ -5177,7 +5231,7 @@ TEST(FsilsBackend, ResolvedVectorEntriesContiguousBlockMatchesDirectAdd)
     direct_view->finalizeAssembly();
 
     std::vector<GlobalIndex> resolved_slots(dofs.size(), INVALID_GLOBAL_INDEX);
-    resolved_fsils->resolveEntriesCached(dofs, std::span<GlobalIndex>(resolved_slots));
+    resolved_fsils->resolveEntries(dofs, std::span<GlobalIndex>(resolved_slots));
 
     auto resolved_view = resolved->createAssemblyView();
     resolved_view->beginAssemblyPhase();
@@ -5215,7 +5269,7 @@ TEST(FsilsBackend, ResolvedVectorEntriesIrregularInsertMatchesDirectInsert)
     direct_view->finalizeAssembly();
 
     std::vector<GlobalIndex> resolved_slots(dofs.size(), INVALID_GLOBAL_INDEX);
-    resolved_fsils->resolveEntriesCached(dofs, std::span<GlobalIndex>(resolved_slots));
+    resolved_fsils->resolveEntries(dofs, std::span<GlobalIndex>(resolved_slots));
 
     auto resolved_view = resolved->createAssemblyView();
     resolved_view->beginAssemblyPhase();

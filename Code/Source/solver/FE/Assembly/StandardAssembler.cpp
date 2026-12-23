@@ -3817,7 +3817,8 @@ void StandardAssembler::ensureResolvedVectorTable(
         return;
     }
     if (table_owner_ != nullptr) {
-        // Worker: resolving entries mutates backend caches; never build here.
+        // Worker: a new table changes the owner's table list, which the other
+        // workers read; never build one here.
         requireSerial("resolved vector table missing on the threaded path");
         FE_THROW(FEException, "StandardAssembler::ensureResolvedVectorTable: worker table missing");
     }
@@ -4232,7 +4233,7 @@ void StandardAssembler::gatherCellVectorCoefficients(
     dof_map = selectedCutFieldMap(dof_map, cell_id);
     auto resolved = getResolvedCellVectorEntries(cell_id, dof_map, dof_offset, view);
     if (table_owner_ != nullptr && resolved.empty() && view != nullptr) {
-        // Worker: an unresolved read may mutate backend caches (FSILS).
+        // Worker: an unresolved read would build a table (state the workers share).
         requireSerial("solution gather without a resolved table on the threaded path");
         FE_THROW(FEException, "StandardAssembler::gatherCellVectorCoefficients: worker table missing");
     }
@@ -15641,9 +15642,9 @@ AssemblyResult StandardAssembler::assembleCellsFused(
         }
 
         // Pre-resolve vector insertion slots for the output vector view.
-        // This is critical for thread-safe parallel assembly — bypasses the
-        // resolution cache in FsilsVector::resolveEntriesCached which is not
-        // thread-safe for concurrent access.
+        // This is critical for thread-safe parallel assembly: the workers only
+        // read the resolved tables, so they are built here, before the
+        // parallel region.
         bool use_resolved_vector_insert = false;
         if (parent_term.assemble_vector && parent_term.vector_view &&
             parent_term.vector_view->insertionCapabilities().resolved_vector_entries) {
@@ -15981,8 +15982,8 @@ AssemblyResult StandardAssembler::assembleCellsFused(
 
             // Thread-safety invariants: resolved insertion tables MUST be
             // pre-built before entering the parallel region. Without them,
-            // the fallback paths call FsilsVector::resolveEntriesCached()
-            // and FsilsMatrix hash probes which have shared mutable state.
+            // the fallback paths would build tables (state the threads share)
+            // from the workers.
             FE_THROW_IF(parent_term.assemble_matrix && !use_resolved_insert, FEException,
                         "Colored parallel assembly requires pre-resolved matrix insertion tables");
             FE_THROW_IF(parent_term.assemble_vector && !use_resolved_vector_insert, FEException,
@@ -21113,7 +21114,7 @@ void StandardAssembler::insertLocalConstrained(
     // Use ConstraintDistributor for constrained assembly.
     // Buffered adapters collect expanded entries; flush eliminates per-entry
     // virtual dispatch overhead. Vector batching via addVectorEntries reduces
-    // resolveEntriesCached calls from per-DOF to per-cell.
+    // the backend's entry resolutions from per-DOF to per-cell calls.
 
     // For matrix
     if (matrix_view && output.has_matrix && constraint_distributor_) {

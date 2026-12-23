@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <limits>
 #include <mpi.h>
 #include <string>
@@ -58,29 +57,12 @@ namespace {
            same_permutation(lhs->dof_permutation, rhs->dof_permutation);
 }
 
-[[nodiscard]] std::size_t hashGlobalIndexSpan(std::span<const GlobalIndex> values) noexcept
-{
-    std::uint64_t hash = 1469598103934665603ull;
-    for (const auto value : values) {
-        const auto mixed = static_cast<std::uint64_t>(std::hash<GlobalIndex>{}(value));
-        hash ^= mixed + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
-    }
-    hash ^= static_cast<std::uint64_t>(values.size()) + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
-    return static_cast<std::size_t>(hash);
-}
-
-[[nodiscard]] bool spanMatches(std::span<const GlobalIndex> lhs,
-                               const std::vector<GlobalIndex>& rhs) noexcept
-{
-    return lhs.size() == rhs.size() && std::equal(lhs.begin(), lhs.end(), rhs.begin());
-}
-
-void resolveFsilsVectorEntriesUncached(const FsilsVector& vec,
-                                       std::span<const GlobalIndex> dofs,
-                                       std::span<GlobalIndex> resolved)
+void resolveFsilsVectorEntries(const FsilsVector& vec,
+                               std::span<const GlobalIndex> dofs,
+                               std::span<GlobalIndex> resolved)
 {
     FE_THROW_IF(dofs.size() != resolved.size(), InvalidArgumentException,
-                "resolveFsilsVectorEntriesUncached: size mismatch");
+                "resolveFsilsVectorEntries: size mismatch");
 
     const auto* shared = vec.shared();
     const GlobalIndex vec_size = vec.size();
@@ -389,7 +371,7 @@ public:
 
         thread_local std::vector<GlobalIndex> resolved;
         resolved.resize(dofs.size());
-        vec_->resolveEntriesCached(dofs, resolved);
+        vec_->resolveEntries(dofs, resolved);
         vector_requested_ += resolved.size();
         for (std::size_t i = 0; i < resolved.size(); ++i) {
             const auto idx = resolved[i];
@@ -426,8 +408,8 @@ public:
     {
         FE_CHECK_NOT_NULL(vec_, "FsilsVectorView::vec");
         GlobalIndex resolved = INVALID_GLOBAL_INDEX;
-        vec_->resolveEntriesCached(std::span<const GlobalIndex>(&dof, 1),
-                                   std::span<GlobalIndex>(&resolved, 1));
+        vec_->resolveEntries(std::span<const GlobalIndex>(&dof, 1),
+                             std::span<GlobalIndex>(&resolved, 1));
         if (resolved < 0 || static_cast<std::size_t>(resolved) >= vec_->data().size()) {
             return;
         }
@@ -475,8 +457,8 @@ public:
                         "FsilsVectorView::getVectorEntry: global index out of range");
         }
         GlobalIndex resolved = INVALID_GLOBAL_INDEX;
-        vec_->resolveEntriesCached(std::span<const GlobalIndex>(&dof, 1),
-                                   std::span<GlobalIndex>(&resolved, 1));
+        vec_->resolveEntries(std::span<const GlobalIndex>(&dof, 1),
+                             std::span<GlobalIndex>(&resolved, 1));
         const auto& data = static_cast<const FsilsVector*>(vec_)->data();
         if (resolved < 0 ||
             static_cast<std::size_t>(resolved) >= data.size()) {
@@ -528,7 +510,7 @@ public:
                               std::span<GlobalIndex> resolved) const override
     {
         FE_CHECK_NOT_NULL(vec_, "FsilsVectorView::vec");
-        vec_->resolveEntriesCached(dofs, resolved);
+        vec_->resolveEntries(dofs, resolved);
     }
 
     void getVectorEntriesResolved(std::span<const GlobalIndex> resolved,
@@ -561,7 +543,7 @@ public:
         }
         thread_local std::vector<GlobalIndex> resolved;
         resolved.resize(dofs.size());
-        vec_->resolveEntriesCached(dofs, resolved);
+        vec_->resolveEntries(dofs, resolved);
         if (locally_relevant_reads_) {
             const auto data_size =
                 static_cast<const FsilsVector*>(vec_)->data().size();
@@ -662,29 +644,10 @@ FsilsVector::FsilsVector(std::shared_ptr<const FsilsShared> shared)
     data_.assign(local_size, 0.0);
 }
 
-void FsilsVector::resolveEntriesCached(std::span<const GlobalIndex> dofs,
-                                       std::span<GlobalIndex> resolved) const
+void FsilsVector::resolveEntries(std::span<const GlobalIndex> dofs,
+                                 std::span<GlobalIndex> resolved) const
 {
-    FE_THROW_IF(dofs.size() != resolved.size(), InvalidArgumentException,
-                "FsilsVector::resolveEntriesCached: size mismatch");
-
-    const auto hash = hashGlobalIndexSpan(dofs);
-    auto bucket_it = resolution_cache_.find(hash);
-    if (bucket_it != resolution_cache_.end()) {
-        for (const auto& entry : bucket_it->second) {
-            if (spanMatches(dofs, entry.dofs)) {
-                std::copy(entry.resolved.begin(), entry.resolved.end(), resolved.begin());
-                return;
-            }
-        }
-    }
-
-    auto& bucket = resolution_cache_[hash];
-    auto& entry = bucket.emplace_back();
-    entry.dofs.assign(dofs.begin(), dofs.end());
-    entry.resolved.resize(dofs.size());
-    resolveFsilsVectorEntriesUncached(*this, dofs, entry.resolved);
-    std::copy(entry.resolved.begin(), entry.resolved.end(), resolved.begin());
+    resolveFsilsVectorEntries(*this, dofs, resolved);
 }
 
 void FsilsVector::zero()

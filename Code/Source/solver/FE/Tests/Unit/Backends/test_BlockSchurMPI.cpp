@@ -149,7 +149,7 @@ Real sparseRankOneDot(const GenericVector& x, const RankOneUpdate& update, MPI_C
     }
 
     std::vector<GlobalIndex> resolved(dofs.size(), INVALID_GLOBAL_INDEX);
-    x_fs->resolveEntriesCached(dofs, resolved);
+    x_fs->resolveEntries(dofs, resolved);
 
     const auto xs = x_fs->localSpan();
     double local_dot = 0.0;
@@ -273,7 +273,7 @@ std::vector<Real> gatherOwnedGlobalVector(const GenericVector& x,
     }
 
     std::vector<GlobalIndex> resolved(static_cast<std::size_t>(n_global), INVALID_GLOBAL_INDEX);
-    x_fs->resolveEntriesCached(dofs, resolved);
+    x_fs->resolveEntries(dofs, resolved);
 
     const auto xs = x_fs->localSpan();
     const auto* shared = x_fs->shared();
@@ -729,7 +729,7 @@ Real sparseReducedDot(const GenericVector& x,
     }
 
     std::vector<GlobalIndex> resolved(dofs.size(), INVALID_GLOBAL_INDEX);
-    x_fs->resolveEntriesCached(dofs, resolved);
+    x_fs->resolveEntries(dofs, resolved);
 
     const auto xs = x_fs->localSpan();
     double local_dot = 0.0;
