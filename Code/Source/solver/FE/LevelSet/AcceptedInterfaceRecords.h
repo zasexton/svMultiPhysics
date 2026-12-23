@@ -57,7 +57,10 @@
  * bound to the phase-integral audit of a maintenance step and to the
  * accepted solve's evidence, and published with the accepted step
  * (TwoSidedStageHistory), sharing the words and install checks of the
- * functional groups.
+ * functional groups.  The audit compares one time level, the attempt's
+ * endpoint before and after maintenance: the pending records keep the group
+ * evaluated at the endpoint before maintenance moves the level set
+ * (TwoSidedStageHistory::stagePreMaintenanceEndpoint) as its raw state.
  */
 
 #include "Core/LogRecord.h"
@@ -1502,8 +1505,10 @@ struct TwoSidedSolveEvidence {
  * rate revisions, the revision of the snapshot it was evaluated on and that
  * snapshot's rank-local mesh revision (not a word), its values (a table row
  * of the record catalogue, and one instance row per side, the negative side
- * first), and the phase-integral audit and the solve evidence its switches
- * require once bound.
+ * first), the group's phase-integral state at the attempt's endpoint before
+ * maintenance once kept (the raw state of its audit; not a word), and the
+ * phase-integral audit and the solve evidence its switches require once
+ * bound.
  */
 struct TwoSidedStageRecord {
     TwoSidedStageDeclaration declaration{};
@@ -1512,6 +1517,7 @@ struct TwoSidedStageRecord {
     interfaces::LevelSetGeometryLocalMeshRevision local_mesh_revision{};
     std::vector<RecordValue> values{};
     std::array<std::vector<RecordValue>, 2> sides{};
+    std::optional<PhaseIntegralState> pre_maintenance_endpoint{};
     std::optional<PhaseIntegralAudit> phase_integral_audit{};
     std::optional<TwoSidedSolveEvidence> solve_evidence{};
 };
@@ -1666,15 +1672,36 @@ public:
     void stage(systems::OperatorStageMeasurementMetadata level, std::span<const TwoSidedStageRecord> records);
 
     /**
+     * @brief Keeps, in each pending record whose declaration requires the
+     *        phase-integral audit, the group's phase-integral state at the
+     *        attempt's endpoint before maintenance moves the level set: the
+     *        raw state of the record's audit (collective).
+     *
+     * @p records are those groups evaluated at the endpoint on the snapshot
+     * current before maintenance (evaluateAuditedTwoSidedStages), in record
+     * order, and @p algebraic_revision is the endpoint state's revision; each
+     * record's state is twoSidedPhaseIntegralState at that revision.  In one
+     * agreed word preflight, with the texts of bindPhaseIntegralAudits: the
+     * system set up, no transaction, the pending group complete, one record
+     * per such pending record and a nonzero revision (texts.audit_coverage);
+     * no state kept and no audit bound yet (texts.audit_bound); each record of
+     * its pending record's declaration and evaluated on the declared
+     * interface's revision-complete snapshot (texts.audit_mismatch).  The
+     * words are the revision and the records' geometry revisions and rows.
+     */
+    void stagePreMaintenanceEndpoint(std::span<const TwoSidedStageRecord> records, std::uint64_t algebraic_revision);
+
+    /**
      * @brief Binds @p audits, one per pending record whose declaration
      *        requires the phase-integral audit in record order, to the pending
      *        group (collective).
      *
      * Each audit must be consistent (requireConsistentPhaseIntegralAudit),
-     * satisfied, of the record's marker, and its raw state the record's: the
-     * same geometry revision, the stage's state revision, and per side the
-     * record's coefficient, measure, weighted measure and integral
-     * (TwoSidedEvaluationData::audit_channels).
+     * satisfied, of the record's marker, and its raw state the one the record
+     * keeps for the endpoint before maintenance (stagePreMaintenanceEndpoint;
+     * a record without one is texts.audit_coverage): the same geometry
+     * revision, algebraic revision, and per side coefficient, measure,
+     * weighted measure and integral.
      */
     void bindPhaseIntegralAudits(std::span<const PhaseIntegralAudit> audits);
 
@@ -1825,8 +1852,9 @@ private:
  *        of its interface current now (evaluateTwoSidedStages with the
  *        owner's evaluation texts).  Collective over @p comm.
  *
- * Evaluated at an attempt's endpoint after maintenance, these are the
- * corrected states of the phase-integral audit (auditTwoSidedPhaseIntegrals).
+ * Evaluated at an attempt's endpoint before and after maintenance, these are
+ * the two states of the phase-integral audit (stagePreMaintenanceEndpoint,
+ * auditTwoSidedPhaseIntegrals).
  */
 [[nodiscard]] std::vector<TwoSidedStageRecord> evaluateAuditedTwoSidedStages(
     const systems::FESystem& system,
@@ -1846,16 +1874,20 @@ struct PhaseIntegralBatchTexts {
 
 /**
  * @brief The phase-integral audit of each pending record of @p system whose
- *        declaration requires it, its raw state the pending record's and its
- *        corrected state the declaration evaluated at @p corrected_state of
- *        @p corrected_revision.  Collective over @p comm.
+ *        declaration requires it at one time level, the attempt's endpoint:
+ *        its raw state the one the pending record keeps for the endpoint
+ *        before maintenance (TwoSidedStageHistory::stagePreMaintenanceEndpoint)
+ *        and its corrected state the declaration evaluated at
+ *        @p corrected_state of @p corrected_revision after maintenance.
+ *        Collective over @p comm.
  *
  * In an agreed phase: one pending record per declaration, a nonzero
  * corrected revision and a finite, positive @p time_word; per such
  * declaration exactly one of @p requests maintains its interface
  * (matchingConservativePhaseRequest) and the pending record repeats the
- * declaration; that request's relative tolerance finite and positive.  Then
- * the declarations are evaluated at the corrected state
+ * declaration; that request's relative tolerance finite and positive; the
+ * pending record keeps its raw state (texts.pending_incomplete).  Then the
+ * declarations are evaluated at the corrected state
  * (evaluateAuditedTwoSidedStages) and, in a second agreed phase, audited
  * (auditPhaseIntegral with the owner's audit texts).
  */

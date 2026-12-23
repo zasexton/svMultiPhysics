@@ -2769,6 +2769,10 @@ TEST(IncompressibleTwoFluidModule,
   EXPECT_THROW(FE::level_set::twoSidedStageHistory(fixture.system).commitAccepted(
                    1u, FE::Real{0.1}, FE::Real{0.1}),
                FE::InvalidArgumentException);
+  // The reconciliation's raw side: the group at the endpoint before
+  // maintenance (here the staged state and its revision).
+  ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(fixture.system)
+                      .stagePreMaintenanceEndpoint(raw_states, 41u));
 
   const auto corrected = two_fluid_group::onSnapshot(raw, 8u, 92u);
   const auto valid = FE::level_set::auditPhaseIntegral(
@@ -3429,7 +3433,8 @@ struct InterfaceRecordRun {
   }
 
   /// Stages @p state at @p metadata, then binds @p solve with the
-  /// aggregation evidence of @p state, and @p reconciliation when given.
+  /// aggregation evidence of @p state, and @p reconciliation when given
+  /// (its raw side @p state at the endpoint before maintenance).
   void stage(const FE::systems::OperatorStageMeasurementMetadata& metadata,
              const two_fluid_group::Record& state,
              const std::optional<FE::level_set::PhaseIntegralAudit>&
@@ -3439,6 +3444,8 @@ struct InterfaceRecordRun {
     const std::array states{state};
     records().stage(metadata, states);
     if (reconciliation.has_value()) {
+      records().stagePreMaintenanceEndpoint(
+          states, reconciliation->raw_algebraic_revision);
       const std::array reconciliations{*reconciliation};
       records().bindPhaseIntegralAudits(reconciliations);
     }
@@ -4068,6 +4075,8 @@ TEST(IncompressibleTwoFluidModule,
     if (row.reconciled) {
       const std::array reconciliations{
           makeUnchangedTwoFluidMomentumReconciliation(state, corrected)};
+      ASSERT_NO_THROW(run.records().stagePreMaintenanceEndpoint(
+          states, reconciliations.front().raw_algebraic_revision));
       ASSERT_NO_THROW(run.records().bindPhaseIntegralAudits(
           reconciliations));
     }

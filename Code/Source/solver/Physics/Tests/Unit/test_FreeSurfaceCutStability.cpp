@@ -12963,6 +12963,8 @@ TEST(FreeSurfaceCutStabilityMPI,
     const std::array accepted_states{state};
     ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(system).stage(
         metadata(1u, FE::Real{0.0}, FE::Real{0.1}), accepted_states));
+    ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(system).stagePreMaintenanceEndpoint(
+        accepted_states, 42u));
     const auto accepted_reconciliation =
         run.reconciliation(/*raw_algebraic_revision=*/42u,
                            /*corrected_algebraic_revision=*/62u);
@@ -12977,6 +12979,8 @@ TEST(FreeSurfaceCutStabilityMPI,
 
     ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(system).stage(
         metadata(2u, FE::Real{0.1}, FE::Real{0.2}), accepted_states));
+    ASSERT_NO_THROW(FE::level_set::twoSidedStageHistory(system).stagePreMaintenanceEndpoint(
+        accepted_states, 43u));
     const auto rank_divergent_corrected = two_fluid_group::onSnapshot(
         state, 9u + static_cast<std::uint64_t>(rank), 93u + static_cast<std::uint64_t>(rank));
     const auto rank_divergent_reconciliation = FE::level_set::auditPhaseIntegral(
@@ -13152,6 +13156,7 @@ TEST(FreeSurfaceCutStabilityMPI,
     const auto stage_complete_group = [&] {
         records().stage(
             run.metadata(1u, FE::Real{0.0}, FE::Real{0.1}), states);
+        records().stagePreMaintenanceEndpoint(states, 42u);
         const std::array reconciliations{run.reconciliation(42u, 62u)};
         records().bindPhaseIntegralAudits(reconciliations);
         records().bindSolveEvidence(

@@ -119,7 +119,9 @@ reconcileConservativePhaseGeometry(
 //
 // auditPhaseIntegral compares, side by side, the coefficient-weighted integral
 // of a field that maintenance does not edit before and after a maintenance
-// step moved the level set (PhaseIntegralAudit).
+// step moved the level set (PhaseIntegralAudit).  The two states are one
+// time level, the state the step started from and the state it produced, each
+// evaluated on its own snapshot with its own algebraic revision.
 // ---------------------------------------------------------------------------
 
 /// One side of a level set at one state, as a phase-integral audit reads it:
@@ -224,7 +226,8 @@ struct PhaseIntegralAuditTexts {
 /**
  * @brief Audits the coefficient-weighted integral of a field that a
  *        maintenance step does not edit, over each side of the level set
- *        @p interface_marker, between the @p raw and the @p corrected state.
+ *        @p interface_marker, between the @p raw state the step started from
+ *        and the @p corrected state it produced, at one time level.
  *
  * When maintenance moves a level set, the integral of a field it does not
  * edit may change over each side only by @p relative_tolerance times the

@@ -3607,6 +3607,23 @@ TEST(TwoSidedStages, StagingBindingAndCommitPublishAndPrintTheRecord)
                                           twoSidedTexts().audit_texts);
     EXPECT_TRUE(audit.satisfied);
     EXPECT_EQ(twoSidedRefusal([&] { history.bindPhaseIntegralAudits({}); }), "audit coverage");
+    // The audit binds only once the raw state, the group at the endpoint
+    // before maintenance, is kept: refusals, then kept (here the stage's
+    // state and revision, as under an integrator that observes the end).
+    EXPECT_EQ(twoSidedRefusal([&] { history.bindPhaseIntegralAudits(std::span(&audit, 1u)); }), "audit coverage");
+    EXPECT_EQ(twoSidedRefusal([&] { history.stagePreMaintenanceEndpoint({}, 31u); }), "audit coverage");
+    EXPECT_EQ(twoSidedRefusal([&] { history.stagePreMaintenanceEndpoint(records, 0u); }), "audit coverage");
+    EXPECT_EQ(twoSidedRefusal([&] { history.stagePreMaintenanceEndpoint(other_snapshot, 31u); }), "audit mismatch");
+    EXPECT_FALSE(history.pending()[0].pre_maintenance_endpoint.has_value());
+    EXPECT_EQ(twoSidedRefusal([&] { history.stagePreMaintenanceEndpoint(records, 31u); }), "accepted");
+    ASSERT_TRUE(history.pending()[0].pre_maintenance_endpoint.has_value());
+    EXPECT_EQ(history.pending()[0].pre_maintenance_endpoint->algebraic_revision, 31u);
+    for (std::size_t side = 0; side < 2u; ++side) {
+        const auto& kept = history.pending()[0].pre_maintenance_endpoint->sides[side];
+        EXPECT_EQ(kept.measure, raw.sides[side].measure);
+        EXPECT_EQ(kept.integral, raw.sides[side].integral);
+    }
+    EXPECT_EQ(twoSidedRefusal([&] { history.stagePreMaintenanceEndpoint(records, 31u); }), "audit bound");
     auto foreign = audit;
     foreign.raw_algebraic_revision += 1u;
     EXPECT_EQ(twoSidedRefusal([&] { history.bindPhaseIntegralAudits(std::span(&foreign, 1u)); }), "audit mismatch");
@@ -3669,6 +3686,7 @@ TEST(TwoSidedStages, StagingBindingAndCommitPublishAndPrintTheRecord)
     // A replay of the same step with the same record publishes nothing.
     records = evaluate();
     history.stage(level, records);
+    history.stagePreMaintenanceEndpoint(records, 31u);
     history.bindPhaseIntegralAudits(std::span(&audit, 1u));
     history.bindSolveEvidence(telemetry, reports);
     ::testing::internal::CaptureStdout();
@@ -3679,8 +3697,10 @@ TEST(TwoSidedStages, StagingBindingAndCommitPublishAndPrintTheRecord)
     // A replay of the step with another record is refused.
     auto other_state = state;
     other_state.front() += 1.0;
-    history.stage(level, evaluateTwoSidedStages(system, history.declarations(), other_state, level.rate_stencil_time,
-                                                comm, twoSidedTexts().evaluation));
+    const auto other_records = evaluateTwoSidedStages(system, history.declarations(), other_state,
+                                                      level.rate_stencil_time, comm, twoSidedTexts().evaluation);
+    history.stage(level, other_records);
+    history.stagePreMaintenanceEndpoint(other_records, 31u);
     const auto other_raw = twoSidedPhaseIntegralState(history.pending()[0], history.pending()[0].stage.state_revision);
     const auto other_audit = auditPhaseIntegral(107, other_raw, twoSidedPhaseIntegralState(history.pending()[0], 77u),
                                                 1.0e-8, twoSidedTexts().audit_texts);
@@ -3695,6 +3715,85 @@ TEST(TwoSidedStages, StagingBindingAndCommitPublishAndPrintTheRecord)
     history.stage(level, evaluate());
     history.discardPending();
     EXPECT_TRUE(history.pending().empty());
+}
+
+// The phase-integral audit compares one time level, the attempt's endpoint
+// before and after maintenance.  At a level whose stage lies inside the step
+// the group is staged at the stage; the audit's raw state is the group at the
+// endpoint before maintenance, on its own snapshot and with its own revision.
+// A maintenance step that leaves the audited field unchanged is satisfied;
+// the comparison of the staged stage with the corrected endpoint, two time
+// levels, is not, and an audit whose raw state is the staged stage no longer
+// binds.
+TEST(TwoSidedStages, ThePhaseIntegralAuditComparesTheEndpointBeforeAndAfterMaintenance)
+{
+    auto s = twoSidedSystem(quad_cut::quadSystem, ElementType::Quad4, kAudit);
+    auto& system = *s.system;
+    auto history = twoSidedStageHistory(system);
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    auto level = ts_test::issuedParameterLevel(0.5);
+    level.state_revision = 31u;
+    level.rate_revision = 32u;
+    level.expected_stage_geometry = systems::record_support::captureOperatorStageGeometry(system.meshAccess());
+    ASSERT_LT(level.state_time, level.step_end_time);
+    // The attempt's endpoint, and a stage state that differs from it.
+    const auto endpoint = twoSidedState(system);
+    auto stage_state = endpoint;
+    for (auto& value : stage_state) {
+        value *= 0.5;
+    }
+    history.stage(level, evaluateTwoSidedStages(system, history.declarations(), stage_state, level.rate_stencil_time,
+                                                comm, twoSidedTexts().evaluation));
+    ASSERT_EQ(history.pending().size(), 1u);
+    svmp::FE::test::MaintainingConfiguration maintaining(s.interface_marker);
+    const std::array requests{maintaining.request()};
+    const PhaseIntegralBatchTexts batch_texts{.pending_incomplete = "pending incomplete",
+                                              .no_unique_request = "no unique request",
+                                              .tolerance_invalid = "tolerance invalid",
+                                              .preparation_phase = "test/audit preparation",
+                                              .evaluation_phase = "test/audit evaluation"};
+    // Without the raw state there is no audit.
+    EXPECT_EQ(twoSidedRefusal([&] {
+                  (void)auditTwoSidedPhaseIntegrals(system, requests, endpoint, 62u, level.dt, comm, batch_texts);
+              }),
+              "pending incomplete");
+    // The raw state: the group at the endpoint before maintenance (revision 61).
+    const auto before = evaluateAuditedTwoSidedStages(system, endpoint, level.dt, comm);
+    ASSERT_EQ(before.size(), 1u);
+    EXPECT_EQ(before[0].geometry_revision.snapshot_revision_key, s.revision());
+    history.stagePreMaintenanceEndpoint(before, 61u);
+    // Maintenance left the field unchanged: the corrected endpoint (revision 62).
+    const auto audits = auditTwoSidedPhaseIntegrals(system, requests, endpoint, 62u, level.dt, comm, batch_texts);
+    ASSERT_EQ(audits.size(), 1u);
+    EXPECT_TRUE(audits[0].satisfied);
+    EXPECT_EQ(audits[0].raw_algebraic_revision, 61u);
+    EXPECT_EQ(audits[0].corrected_algebraic_revision, 62u);
+    for (const auto& side : audits[0].sides) {
+        EXPECT_EQ(side.delta_norm, 0.0);
+        EXPECT_GT(std::abs(side.raw_integral[0]), 0.0);
+    }
+    // The two-level comparison: the staged stage against the same corrected endpoint.
+    const auto& staged = history.pending()[0];
+    const auto stage_raw = twoSidedPhaseIntegralState(staged, staged.stage.state_revision);
+    const auto corrected = twoSidedPhaseIntegralState(before[0], 62u);
+    const auto tolerance = maintaining.transport.conservative_phase.phase_integral_relative_tolerance;
+    const auto two_levels =
+        auditPhaseIntegral(s.interface_marker, stage_raw, corrected, tolerance, twoSidedTexts().audit_texts);
+    EXPECT_FALSE(two_levels.satisfied);
+    // A satisfied audit whose raw state is the staged stage does not bind.
+    const auto of_the_stage = auditPhaseIntegral(s.interface_marker, stage_raw,
+                                                 twoSidedPhaseIntegralState(staged, 62u), tolerance,
+                                                 twoSidedTexts().audit_texts);
+    ASSERT_TRUE(of_the_stage.satisfied);
+    EXPECT_EQ(twoSidedRefusal([&] { history.bindPhaseIntegralAudits(std::span(&of_the_stage, 1u)); }),
+              "audit mismatch");
+    // The one-level audit binds and is published with the endpoint's revision.
+    EXPECT_EQ(twoSidedRefusal([&] { history.bindPhaseIntegralAudits(audits); }), "accepted");
+    history.commitAccepted(level.prospective_accepted_step, level.step_end_time, level.dt);
+    ASSERT_EQ(history.history().size(), 1u);
+    const auto values = twoSidedStageRecordValues(history.history()[0], 1u);
+    EXPECT_EQ(std::get<std::uint64_t>(*values.find("audit.raw_algebraic_revision")), 61u);
+    EXPECT_EQ(std::get<std::uint64_t>(*values.find("audit.corrected_algebraic_revision")), 62u);
 }
 
 // The participant: armed by declarations under an integrator that observes

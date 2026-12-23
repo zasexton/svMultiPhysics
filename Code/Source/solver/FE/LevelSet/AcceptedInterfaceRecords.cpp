@@ -2290,8 +2290,9 @@ const TwoSidedStageTexts& storeTexts(const TwoSidedStageStore& store)
  * needs a set-up system, finite values and a positive step length; a record
  * was staged for its level's stamp; a pending record repeats its declaration
  * and the group's level and carries exactly the evidence its switches
- * require, each consistent; a replay repeats the rank-local mesh revision
- * and stage geometry the words exclude.
+ * require, each consistent (an audit of the raw state the record keeps for
+ * the endpoint before maintenance); a replay repeats the rank-local mesh
+ * revision and stage geometry the words exclude.
  */
 struct TwoSidedStageFamily {
     const systems::FESystem& system;
@@ -2332,10 +2333,13 @@ struct TwoSidedStageFamily {
             } catch (const std::invalid_argument& error) {
                 throw InvalidArgumentException(texts.commit_audit_prefix + error.what());
             }
+            // The audit's raw state is the endpoint before maintenance.
             refuseIf(!pending.phase_integral_audit->satisfied ||
                          pending.phase_integral_audit->interface_marker !=
                              pending.declaration.interface.interface_marker ||
-                         pending.phase_integral_audit->raw_algebraic_revision != pending.stage.state_revision,
+                         !pending.pre_maintenance_endpoint.has_value() ||
+                         pending.phase_integral_audit->raw_algebraic_revision !=
+                             pending.pre_maintenance_endpoint->algebraic_revision,
                      texts.commit_audit);
         }
         if (pending.solve_evidence.has_value()) {
@@ -2689,6 +2693,7 @@ void TwoSidedStageHistory::stage(systems::OperatorStageMeasurementMetadata level
             auto record = records[index];
             record.declaration = declarations[index];
             record.stage = level;
+            record.pre_maintenance_endpoint.reset();
             record.phase_integral_audit.reset();
             record.solve_evidence.reset();
             staged.push_back(std::move(record));
@@ -2697,6 +2702,49 @@ void TwoSidedStageHistory::stage(systems::OperatorStageMeasurementMetadata level
     };
     groups.stagePendingCollectively(collective, staged_group, texts.stage_reserve_phase, texts.stage_reserve_remote,
                                     texts.stage_reserve_overflow);
+}
+
+void TwoSidedStageHistory::stagePreMaintenanceEndpoint(std::span<const TwoSidedStageRecord> records,
+                                                       std::uint64_t algebraic_revision)
+{
+    const auto& texts = storeTexts(*store_);
+    const auto collective = systems::activeCollectiveCommunicator(*system_);
+    systems::AcceptedStageRecords groups(store_->groups);
+    const auto& declarations = store_->groups.declarations;
+    const auto& pending = store_->groups.pending;
+    std::vector<PhaseIntegralState> states;
+    const auto endpoint_words = [&](CanonicalWords& words, bool& /*opaque*/) {
+        const auto required = static_cast<std::size_t>(
+            std::count_if(declarations.begin(), declarations.end(),
+                          [](const TwoSidedStageDeclaration& d) { return (d.switches & kAuditSwitch) != 0u; }));
+        refuseIf(!system_->isSetup() || groups.transactionActive() || pending.size() != declarations.size() ||
+                     records.size() != required || algebraic_revision == 0u,
+                 texts.audit_coverage);
+        states.clear();
+        std::size_t next = 0u;
+        for (const auto& record : pending) {
+            refuseIf(record.pre_maintenance_endpoint.has_value() || record.phase_integral_audit.has_value(),
+                     texts.audit_bound);
+            if ((record.declaration.switches & kAuditSwitch) == 0u) {
+                continue;
+            }
+            const auto& endpoint = records[next++];
+            refuseIf(!sameTwoSidedStageDeclaration(endpoint.declaration, record.declaration) ||
+                         !evaluatedOnDeclaredInterface(record.declaration, endpoint),
+                     texts.audit_mismatch);
+            states.push_back(twoSidedPhaseIntegralState(endpoint, algebraic_revision));
+        }
+        appendCanonicalWord(words, algebraic_revision);
+        appendCanonicalSequence(words, records, appendEvaluatedRecordWords);
+    };
+    systems::requireAgreedRecordWords(collective, texts.audit_words, endpoint_words);
+    static_assert(std::is_nothrow_move_constructible_v<PhaseIntegralState>);
+    std::size_t next = 0u;
+    for (auto& record : groups.mutablePending()) {
+        if ((record.declaration.switches & kAuditSwitch) != 0u) {
+            record.pre_maintenance_endpoint.emplace(std::move(states[next++]));
+        }
+    }
 }
 
 void TwoSidedStageHistory::bindPhaseIntegralAudits(std::span<const PhaseIntegralAudit> audits)
@@ -2721,30 +2769,27 @@ void TwoSidedStageHistory::bindPhaseIntegralAudits(std::span<const PhaseIntegral
             if ((record.declaration.switches & kAuditSwitch) == 0u) {
                 continue;
             }
+            // The audit's raw state is the group at the endpoint before maintenance.
+            refuseIf(!record.pre_maintenance_endpoint.has_value(), texts.audit_coverage);
+            const auto& raw = *record.pre_maintenance_endpoint;
             const auto& audit = staged[next++];
             try {
                 requireConsistentPhaseIntegralAudit(audit, texts.audit_texts);
             } catch (const std::invalid_argument& error) {
                 throw InvalidArgumentException(texts.audit_prefix + error.what());
             }
-            const auto& channels = evaluationDataOf(record.declaration).audit_channels;
-            const auto rows = recordRows(record);
             bool sides_match = true;
             for (std::size_t side = 0; side < 2u; ++side) {
                 const auto& audited = audit.sides[side];
-                const auto coefficient = sideReals(rows, record.declaration, side, channels.coefficient);
-                const auto measure = sideReals(rows, record.declaration, side, channels.measure);
-                const auto weighted = sideReals(rows, record.declaration, side, channels.weighted_measure);
-                const auto integral = sideReals(rows, record.declaration, side, channels.integral);
-                sides_match = sides_match && audited.side == kSides[side] && coefficient.size() == 1u &&
-                              audited.coefficient == coefficient[0] && measure.size() == 1u &&
-                              audited.raw_measure == measure[0] && weighted.size() == 1u &&
-                              audited.raw_weighted_measure == weighted[0] && integral.size() == 3u &&
-                              std::equal(integral.begin(), integral.end(), audited.raw_integral.begin());
+                const auto& kept = raw.sides[side];
+                sides_match = sides_match && audited.side == kept.side && audited.coefficient == kept.coefficient &&
+                              audited.raw_measure == kept.measure &&
+                              audited.raw_weighted_measure == kept.weighted_measure &&
+                              audited.raw_integral == kept.integral;
             }
             refuseIf(!audit.satisfied || audit.interface_marker != record.declaration.interface.interface_marker ||
-                         !sameGeometryRevision(audit.raw_geometry_revision, record.geometry_revision) ||
-                         audit.raw_algebraic_revision != record.stage.state_revision || !sides_match,
+                         !sameGeometryRevision(audit.raw_geometry_revision, raw.geometry_revision) ||
+                         audit.raw_algebraic_revision != raw.algebraic_revision || !sides_match,
                      texts.audit_mismatch);
         }
         appendCanonicalSequence(words, staged, appendPhaseIntegralAuditWords);
@@ -3049,6 +3094,10 @@ std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(const systems::FESys
             if (!std::isfinite(tolerance) || !(tolerance > Real{0.0})) {
                 throw std::runtime_error(std::string(texts.tolerance_invalid));
             }
+            // The raw state: the group at the endpoint before maintenance.
+            if (!pending[index].pre_maintenance_endpoint.has_value()) {
+                throw std::runtime_error(std::string(texts.pending_incomplete));
+            }
             required_indices.push_back(index);
             tolerances.push_back(tolerance);
         }
@@ -3064,7 +3113,7 @@ std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(const systems::FESys
         for (std::size_t i = 0; i < required_indices.size(); ++i) {
             const auto& raw = pending[required_indices[i]];
             audits.push_back(auditPhaseIntegral(raw.declaration.interface.interface_marker,
-                                                twoSidedPhaseIntegralState(raw, raw.stage.state_revision),
+                                                *raw.pre_maintenance_endpoint,
                                                 twoSidedPhaseIntegralState(corrected[i], corrected_revision),
                                                 tolerances[i], owner_texts.audit_texts));
         }

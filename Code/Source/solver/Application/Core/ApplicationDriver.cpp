@@ -8346,6 +8346,20 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             staged_phase_functionals =
                 maintenance_work_rows.functional_values(
                     staged_phase_solution);
+            if (reconcile_two_fluid_momentum) {
+              // The raw side of the two-fluid momentum reconciliation: the
+              // declared groups at this endpoint, on its snapshot, before
+              // maintenance moves the level set and refreshes the geometry.
+              svmp::FE::level_set::twoSidedStageHistory(*sim.fe_system)
+                  .stagePreMaintenanceEndpoint(
+                      svmp::FE::level_set::evaluateAuditedTwoSidedStages(
+                          *sim.fe_system,
+                          staged_phase_solution,
+                          static_cast<svmp::FE::Real>(h.dt()),
+                          velocity_extension_artifact_comm),
+                      collectiveMeshBoundaryStateFingerprint(
+                          h.u(), velocity_extension_artifact_comm));
+            }
           }
           const auto build_contact_stage_candidate =
               [&](std::span<const svmp::FE::Real> endpoint_solution,
