@@ -10,8 +10,9 @@ compares bytes: a one-ulp change and a VTK value's bits fail there.  A moved sou
 while its file, function or message still fail; the host's core counts in the threading line pass while every
 other value of that line, and the same counts on any other line, still fail; a stream an MPI_Abort cut short
 passes only where both launchers report the same abort, the stream is not the aborting rank's and another rank's
-streams are the same in both runs.  Also tests free_surface_rank_consistency.vtk_arrays, the VTK reader it
-uses."""
+streams agree in both runs: in the tolerance mode those streams, the cut stream's lines and its cut last line (up
+to the piece the cut stopped in) agree within the tolerance, and --exact asks for equal bytes.  Also tests
+free_surface_rank_consistency.vtk_arrays, the VTK reader it uses."""
 from __future__ import annotations
 
 import contextlib
@@ -472,6 +473,67 @@ class CompareRunOutputsTest(unittest.TestCase):
                 else:
                     self.assertIn("rank.0/stderr other line", out)
                     self.assertIn("rank.1/stderr other line", out)
+
+    def test_an_abort_cut_is_judged_within_the_tolerance(self):
+        launcher = ("--launcher-log", "harness/launch.err")
+        # Round-off on every rank, rank 1's stderr cut in the new run where rank 0 aborted: rank 0's streams agree
+        # within the tolerance, so they compare the end of the run, and the cut stream is compared up to the cut.
+        self.aborted(self.base, 0, FAILURE_R1)
+        self.aborted(self.new, 0, CUT_FAILURE_R1)
+        for rank in (0, 1):
+            self.edit(f"decks/a/rank_output/1/rank.{rank}/stdout", "value=0.25", "value=0.25000000000000006")
+        rc, out = self.compare(*launcher)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("decks/a: within the tolerance\n  rank.1/stderr: compared up to where the abort cut it in the "
+                      "new run (4 lines in the base, 1 in the new run)\n", out)
+        self.assertIn("decks/a rank.0/stdout: 1 value inside the tolerance, largest relative difference 2.22e-16 at "
+                      "line 1 (R2.6): base 0.25 new 0.25000000000000006\n", out)
+        self.assertIn("decks/a rank.1/stdout: 1 value inside the tolerance", out)
+        self.assertIn("abort_cut_streams=1", out)
+        # --exact: no rank's streams are the same in both runs, so the cut stream is compared whole.
+        rc, out = self.compare(*launcher, "--exact")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("rank.1/stderr other line 1 of 4/1", out)
+        self.assertNotIn("abort_cut_streams", out)
+        # Beyond the tolerance on rank 0, the end of the run is compared nowhere: the cut stream is compared whole.
+        self.edit("decks/a/rank_output/1/rank.0/stdout", "value=0.25000000000000006", "value=0.26")
+        rc, out = self.compare(*launcher)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("rank.0/stdout R2.6 line 1 of 1/1", out)
+        self.assertIn("rank.1/stderr other line 1 of 4/1", out)
+        self.assertNotIn("abort_cut_streams", out)
+        # The cut line: its complete pieces agree within the tolerance, the piece the cut stopped in (a word, a
+        # number) begins the base run's text there.  (new rank 1 stderr, rc, report, listing)
+        base_text = "[svMultiPhysics] residual A=1.5 B=3.5\n[svMultiPhysics] next line\n"
+        cut = ("rank.1/stderr: compared up to where the abort cut it in the new run (2 lines in the base, 1 in the "
+               "new run)")
+        listed = ("decks/a rank.1/stderr: 1 value inside the tolerance, largest relative difference 6.66e-15 at line 1 "
+                  "(cut): base 1.5 new 1.50000000000001\n")
+        for name, new_text, expected, report, listing in (
+                ("cut in a word", "[svMultiPhysics] residual A=1.50000000000001 B", 0, cut, listed),
+                ("cut in a number", "[svMultiPhysics] residual A=1.50000000000001 B=3.", 0, cut, listed),
+                ("cut after a number", "[svMultiPhysics] residual A=1.50000000000001", 0, cut, listed),
+                ("cut in a word, no number before it", "[svMultiPhysics] resid", 0, cut, None),
+                ("a number beyond the tolerance before the cut", "[svMultiPhysics] residual A=1.6 B", 1,
+                 "rank.1/stderr other line 1 of 2/1, column 29 (beyond the tolerance: base 1.5 new 1.6", None),
+                ("a word changed before the cut", "[svMultiPhysics] residual A=1.50000000000001 C", 1,
+                 "rank.1/stderr other line 1 of 2/1", None),
+                ("a number that does not begin the base run's", "[svMultiPhysics] residual A=1.5 B=3.4", 1,
+                 "rank.1/stderr other line 1 of 2/1, column 35 (beyond the tolerance: base 3.5 new 3.4", None)):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                self.aborted(self.base, 0, base_text)
+                self.aborted(self.new, 0, new_text)
+                rc, out = self.compare(*launcher)
+                self.assertEqual(rc, expected, out)
+                self.assertIn(report, out)
+                self.assertEqual("abort_cut_streams=1" in out, expected == 0, out)
+                if listing is not None:
+                    self.assertIn(listing, out)
+                # --exact asks for a byte prefix: only a cut line that is one agrees.
+                rc, out = self.compare(*launcher, "--exact")
+                self.assertEqual(rc, 0 if base_text.startswith(new_text) else 1, out)
 
     def test_a_vtk_value_is_compared_by_its_bits_not_its_repacked_value(self):
         # A signalling and a quiet NaN with the same payload in a Float32 array: unpacked into a Python float

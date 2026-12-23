@@ -36,9 +36,10 @@ the names or lies below one.  Within a case every file is compared:
   ("You may or may not see output from other processes, depending on exactly when Open MPI kills them"); which
   rank calls it first can change from run to run.  So when the launcher logs of both runs of a case hold that
   notice with the same communicator and error code, a stream of a rank the abort killed in one run (a rank
-  that run's notice does not name) may end early there: it must equal the other run's stream cut short (every
-  line equal, its last line the beginning of the other run's line), and some rank's streams must be the same
-  in both runs, so that the end of the run is compared at least once.  Each such stream is named under its
+  that run's notice does not name) may end early there: it must agree with the other run's stream cut short
+  (every line agrees, and its last line agrees with the beginning of the other run's line), and some rank's
+  streams must agree in both runs, so that the end of the run is compared at least once ("agree" is the mode's:
+  equal bytes with --exact, the tolerance below by default).  Each such stream is named under its
   case and counted as abort_cut_streams.  The streams of the rank that called MPI_Abort are compared whole.
   The launcher logs are the merged logs (a runner's capture of its launcher's stdout and stderr) and the files
   --launcher-log names; they are read for the notice only, so a file --ignore names can be one;
@@ -60,6 +61,9 @@ Tolerance mode (the default).  Two numbers a and b agree when |a - b| <= max(rto
     round-off changes them wholesale.  Two runs agree on identifiers when the new run renames the base run's
     consistently throughout a case: each base identifier is one new identifier wherever it is printed (kept or
     renamed alike), and no two base identifiers become one.
+  - A stream an abort cut short (above): its lines agree within the tolerance, and its last line agrees up to the
+    piece the cut stopped in (a number, a word): every piece before that one agrees within the tolerance with the
+    other run's, and from it on the cut line is the beginning of the other run's line.
   - VTK files: each value of a floating-point data array (appended or ascii) is compared within the tolerance;
     integer arrays (ids, connectivity, offsets, cell types), the array list and sizes and everything else in the
     file stay exact.  Equal values with other bits (0.0 and -0.0, two NaNs) agree.
@@ -83,7 +87,6 @@ import fnmatch
 import gzip
 import importlib.util
 import math
-import operator
 import re
 import struct
 import sys
@@ -173,6 +176,10 @@ class Exact:
         """(None, []) when @p x and @p y are equal, else ((column of the first differing character, ''), [])."""
         return (None, []) if x == y else ((first_column(x, y), ""), [])
 
+    def prefix(self, x: str, y: str):
+        """[] when line @p x, which the end of its stream cut short, is the beginning of line @p y, else None."""
+        return [] if y.startswith(x) else None
+
 
 class Tolerance:
     """The tolerance mode: numbers agree when |a - b| <= max(rtol max(|a|, |b|), atol); text stays exact."""
@@ -213,7 +220,31 @@ class Tolerance:
         with kind as tokens() gives it, and each identifier printed unchanged, ("kept", 0, base, new)."""
         if x == y:
             return None, []
-        px, py, agreed = pieces(x), pieces(y), []
+        px, py = pieces(x), pieces(y)
+        failure, agreed = self.judge(px, py)
+        if failure is None and len(px) != len(py):
+            failure = (first_column(x, y), " (another count of numbers)")
+        return failure, agreed
+
+    def prefix(self, x: str, y: str):
+        """What differs inside the tolerance (agreed, as lines() lists it) when line @p x, which the end of its
+        stream cut short, agrees with the beginning of line @p y, else None: for some k, the first k pieces of
+        @p x agree with those of @p y (as lines() judges them), and from its piece k on @p x is the beginning of
+        @p y from its piece k on.  So the piece the cut stopped in (a number, a word) need only begin the other
+        line's text, and every piece before it is judged by the tolerance; k = 0 is a byte prefix.  The largest
+        such k is taken, so that every complete piece is judged and listed."""
+        px, py = pieces(x), pieces(y)
+        for k in range(min(len(px), len(py)) - 1, -1, -1):
+            if y.startswith(x[px[k][0]:], py[k][0]):
+                failure, agreed = self.judge(px[:k], py[:k])
+                if failure is None:
+                    return agreed
+        return None
+
+    def judge(self, px: list, py: list):
+        """(failure, agreed) of the pieces @p px of a line against the pieces @p py of another, pair by pair, as
+        many pairs as the shorter list holds (lines() and prefix() check what lies beyond)."""
+        agreed = []
         for k, ((cx, s), (_, t)) in enumerate(zip(px, py)):
             if k % 2 == 0:
                 if s != t:
@@ -230,8 +261,6 @@ class Tolerance:
                                    f"{abs(a - b) / max(abs(a), abs(b)):.1e})")
                     return (cx, detail), agreed
                 agreed.append(how + (s, t))
-        if len(px) != len(py):
-            return (first_column(x, y), " (another count of numbers)"), agreed
         return None, agreed
 
 
@@ -437,16 +466,19 @@ def stream_rank(name: str):
     return None if m is None else int(m.group(1) or m.group(2))
 
 
-def cut_short(short: list, long: list, same=operator.eq) -> bool:
-    """True when @p short is @p long cut short: every line the same (@p same) and its last line the beginning of
-    @p long's line there (a stream can stop inside a line)."""
+def cut_short(short: list, long: list, mode=Exact()) -> bool:
+    """True when @p short is @p long cut short: every line agrees by @p mode (Exact or Tolerance) and its last line
+    agrees with the beginning of @p long's line there (mode.prefix: a stream can stop inside a line)."""
+    def agree(x: str, y: str) -> bool:
+        return mode.lines(x, y)[0] is None
+
     n = len(short)
-    if n > len(long) or (n == len(long) and all(map(same, short, long))):
+    if n > len(long) or (n == len(long) and all(map(agree, short, long))):
         return False
-    return n == 0 or (all(map(same, short[:-1], long[:n - 1])) and long[n - 1].startswith(short[-1]))
+    return n == 0 or (all(map(agree, short[:-1], long[:n - 1])) and mode.prefix(short[-1], long[n - 1]) is not None)
 
 
-def abort_cut(name: str, a: list, b: list, aborters, same=operator.eq):
+def abort_cut(name: str, a: list, b: list, aborters, mode=Exact()):
     """The run ("base" or "new") in which an abort cut stream @p name short, or None: @p aborters holds, when
     both runs ended by an MPI_Abort, the ranks that called it in each run, and a stream of any other rank may end
     where the launcher killed it."""
@@ -454,7 +486,7 @@ def abort_cut(name: str, a: list, b: list, aborters, same=operator.eq):
     if aborters is None or rank is None:
         return None
     for side, short, long, called in (("base", a, b, aborters[0]), ("new", b, a, aborters[1])):
-        if rank not in called and cut_short(short, long, same):
+        if rank not in called and cut_short(short, long, mode):
             return side
     return None
 
@@ -464,12 +496,14 @@ def compare_streams(base: dict, new: dict, families: Families, counts: dict, abo
     report = []
     names = sorted(set(base) | set(new))
     if aborters is not None:
-        # A cut stream is accepted only beside a rank whose streams are all the same in both runs.
+        # A cut stream is accepted only beside a rank whose streams all agree in both runs (by the mode).
         same = {}
         for name in names:
             rank = stream_rank(name)
             if rank is not None:
-                same[rank] = same.get(rank, True) and base.get(name) == new.get(name)
+                sa, sb = base.get(name), new.get(name)
+                same[rank] = same.get(rank, True) and sa is not None and sb is not None and (
+                    sa == sb or first_failure(sa, sb, mode) is None)
         if not any(same.values()):
             aborters = None
     for name in names:
@@ -483,15 +517,21 @@ def compare_streams(base: dict, new: dict, families: Families, counts: dict, abo
                 counts[family] = counts.get(family, 0) + 1
         if a == b:
             continue
-        cut = abort_cut(name, a, b, aborters, lambda x, y: mode.lines(x, y)[0] is None)
+        cut = abort_cut(name, a, b, aborters, mode)
         if cut is not None:
             counts["abort_cut_streams"] = counts.get("abort_cut_streams", 0) + 1
             if notes is not None:
                 notes.append(f"{name}: compared up to where the abort cut it in the {cut} run ({len(a)} lines "
                              f"in the base, {len(b)} in the new run)")
             if agreement is not None:
-                for i, (x, y) in enumerate(zip(a, b[:min(len(a), len(b)) - 1])):
+                n = min(len(a), len(b))
+                for i, (x, y) in enumerate(zip(a[:n - 1], b[:n - 1])):
                     agreement.add(name, f"line {i + 1}", mode.lines(x, y)[1])
+                if n:
+                    # The cut line, by prefix() of the cut run's line, its numbers as (base, new).
+                    agreed = (mode.prefix(a[n - 1], b[n - 1]) if cut == "base" else
+                              [(kind, size, u, v) for kind, size, v, u in mode.prefix(b[n - 1], a[n - 1])])
+                    agreement.add(name, f"line {n} (cut)", agreed)
             continue
         before = len(report)
         by_family, order = {}, ([], [])
