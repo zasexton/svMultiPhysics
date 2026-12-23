@@ -433,6 +433,26 @@ TEST(LogRecord, CapturedLinesShowThePrecisionTheCodeLeaves)
                                         kConsoleLineAfterPrecisionChange}));
 }
 
+// A record emitter's precision helper leaves the console stream at the
+// record precision, 17 digits, for the console lines that follow it.
+TEST(LogRecord, RecordConsolePrecisionLeavesTheConsoleAtSeventeenDigits)
+{
+    if (!rank_log::oopShouldLog()) {
+        GTEST_SKIP() << "This rank does not print the console line.";
+    }
+    EXPECT_EQ(rank_log::kRecordConsolePrecision, 17);
+    const auto saved = std::cout.precision();
+    EXPECT_EQ(capturedLogLinesAfterPrecisionChange(
+                  [] {
+                      rank_log::setRecordConsolePrecision();
+                      logRecord(LogRecord("svmp-log-record-capture-probe").real("x", 0.1));
+                  },
+                  kDefaultConsolePrecision),
+              (std::vector<std::string>{"[INFO] svmp-log-record-capture-probe: x=0.1",
+                                        kConsoleLineAfterPrecisionChange}));
+    EXPECT_EQ(std::cout.precision(), saved);
+}
+
 // ---------------------------------------------------------------------------
 // Record layouts: renderRecord(layout, values) prints the lines of the
 // hand-built LogRecord chain the layout describes, byte for byte.

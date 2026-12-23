@@ -37,7 +37,6 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -3209,7 +3208,7 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
       // loop's step_start, nonlinear_done, step_accepted and loop.run()
       // lines and the active-volume line), so it is set as before; it can go
       // once those lines set their own.
-      svmp::FE::rank_log::oopCout() << std::setprecision(17);
+      svmp::FE::rank_log::setRecordConsolePrecision();
       svmp::FE::logRecord(
           svmp::FE::LogRecord("LevelSetConservativePhase", "maintenance ledger")
               .diagnostic("conservative_phase_maintenance_ledger")
@@ -3272,7 +3271,7 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
       const auto emit_component_ledger =
           [&](const auto& component, std::string_view classification) {
         // As for the maintenance ledger: keep std::cout at 17 digits.
-        svmp::FE::rank_log::oopCout() << std::setprecision(17);
+        svmp::FE::rank_log::setRecordConsolePrecision();
         svmp::FE::logRecord(
             svmp::FE::LogRecord("LevelSetConservativePhase", "component ledger")
                 .diagnostic("conservative_phase_component_ledger")
@@ -3305,7 +3304,7 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
       }
       for (const auto& region : maintenance_ledger.region_ledger.regions) {
         // As for the maintenance ledger: keep std::cout at 17 digits.
-        svmp::FE::rank_log::oopCout() << std::setprecision(17);
+        svmp::FE::rank_log::setRecordConsolePrecision();
         svmp::FE::logRecord(
             svmp::FE::LogRecord("LevelSetConservativePhase", "region ledger")
                 .diagnostic("conservative_phase_region_ledger")

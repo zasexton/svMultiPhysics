@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
 #include <ostream>
 #include <streambuf>
@@ -117,6 +118,20 @@ inline bool oopShouldLog()
 inline std::ostream& oopCout()
 {
   return oopShouldLog() ? std::cout : detail::null_stream();
+}
+
+/// The precision of the reals in the console lines a record emitter leaves behind.
+inline constexpr int kRecordConsolePrecision = 17;
+
+/**
+ * Sets the precision of oopCout() to kRecordConsolePrecision.  A record
+ * emitter calls it where it replaced a streamed line that set the precision:
+ * the console lines printed after the record (TimeLoop's step lines among
+ * them) print their reals with it.
+ */
+inline void setRecordConsolePrecision()
+{
+  oopCout() << std::setprecision(kRecordConsolePrecision);
 }
 
 /**

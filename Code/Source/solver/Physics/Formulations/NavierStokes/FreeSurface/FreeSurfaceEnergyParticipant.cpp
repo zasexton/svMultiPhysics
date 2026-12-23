@@ -78,7 +78,7 @@ void setAggregationEnergy(RecordValues& values,
 // lines set it.
 void keepConsolePrecision()
 {
-  oopCout() << std::setprecision(17);
+  svmp::FE::rank_log::setRecordConsolePrecision();
 }
 
 using FunctionalChannel = post::FreeSurfaceFunctionalChannel;

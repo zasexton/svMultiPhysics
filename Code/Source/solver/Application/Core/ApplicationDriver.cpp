@@ -4423,7 +4423,7 @@ private:
   for (const auto& record : reconciliations) {
     // The streamed line this record replaces set stdout to 17 digits; the
     // unconverted stdout lines (TimeLoop, Transient solve) print with it.
-    application::core::oopCout() << std::setprecision(17);
+    svmp::FE::rank_log::setRecordConsolePrecision();
     // Map entry R1.180 (tests/cases/fluid/free_surface_log_record_map.json).
     svmp::FE::logRecord(
         svmp::FE::LogRecord("TwoFluidAcceptedStage", "momentum reconciliation")
