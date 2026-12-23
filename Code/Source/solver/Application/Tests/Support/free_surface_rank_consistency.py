@@ -25,6 +25,7 @@ Usage:
 """
 
 import argparse
+import importlib.util
 import math
 import re
 import shlex
@@ -60,26 +61,31 @@ CASES = {
 
 
 def generate(benchmarks, bench, args, edits, out, steps):
-    script = benchmarks / bench / "generate_case.py"
-    cmd = [sys.executable, str(script), *args, "--output-dir", str(out),
-           "--max-steps", str(steps), "--force"]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        if "No module named" in res.stderr:
-            print(res.stderr)
+    """Render one deck with the benchmark-set renderer of the open-vessel probe
+    runner (one rendering path in the repository): the generator capped at
+    `steps` steps, every step saved, then the case's own edits."""
+    runner_path = (benchmarks.parent / "open_vessel_free_surface" / "unfitted_level_set"
+                   / "run_validation_matrix.py")
+    spec = importlib.util.spec_from_file_location("run_validation_matrix", runner_path)
+    runner = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = runner
+    spec.loader.exec_module(runner)
+    case = {"kind": "solver", "generator": bench, "args": [*args, "--force"], "steps": steps,
+            "edits": [[r"<Number_of_time_steps>\s*\d+\s*</Number_of_time_steps>",
+                       f"<Number_of_time_steps>{steps}</Number_of_time_steps>"],
+                      [r"<Increment_in_saving_VTK_files>\s*\d+\s*</Increment_in_saving_VTK_files>",
+                       "<Increment_in_saving_VTK_files>1</Increment_in_saving_VTK_files>"],
+                      *[[pattern, replacement] for pattern, replacement in edits]]}
+    context = runner.SetContext(
+        data={"cases": {out.name: case}, "edits": {}}, source_root=benchmarks.parents[3],
+        own_root=runner.ROOT, python=sys.executable, launcher="", launcher_preflags=())
+    try:
+        runner.render_set_case(context, out.parent, out.name)
+    except RuntimeError as exc:
+        if "No module named" in str(exc):
+            print(exc)
             sys.exit(SKIP)
-        raise RuntimeError(f"generator failed: {' '.join(cmd)}\n{res.stdout}\n{res.stderr}")
-    deck = out / "solver.xml"
-    text = deck.read_text()
-    text = re.sub(r"<Number_of_time_steps>\s*\d+\s*</Number_of_time_steps>",
-                  f"<Number_of_time_steps>{steps}</Number_of_time_steps>", text)
-    text = re.sub(r"<Increment_in_saving_VTK_files>\s*\d+\s*</Increment_in_saving_VTK_files>",
-                  "<Increment_in_saving_VTK_files>1</Increment_in_saving_VTK_files>", text)
-    for pattern, replacement in edits:
-        text, count = re.subn(pattern, replacement, text)
-        if count != 1:
-            raise RuntimeError(f"deck edit {pattern!r} matched {count} times in {deck}")
-    deck.write_text(text)
+        raise
 
 
 VTK_TYPES = {"Float64": ("d", 8), "Float32": ("f", 4), "Int64": ("q", 8), "Int32": ("i", 4),
