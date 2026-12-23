@@ -573,7 +573,7 @@ void EnergyParticipant::recordInitialBaseline(
         std::span<const svmp::FE::Real>(
             initial_solution.data(), initial_solution.size()),
         energy_law_evaluated,
-        current_velocity_extension_revision(),
+        current_extension_map_revision(),
         functionalGroupCoverageTexts);
     initial_free_surface_functional_baseline_recorded = true;
   }
@@ -932,7 +932,7 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
   bool accepted_complete_energy_record_connected = false;
   if (has_free_surface_functional) {
     const auto accepted_functional_extension_map_revision =
-        current_velocity_extension_revision();
+        current_extension_map_revision();
     const auto accepted_state_solution =
         captureFeOrderedVectorCollectively(
             h.u(), active_comm);
@@ -1121,8 +1121,6 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
           svmp::FE::revisionSetDigest(current_mesh_topology_set);
       const auto current_cut_topology_set_revision =
           svmp::FE::revisionSetDigest(current_cut_topology_set);
-      const auto current_extension_map_revision =
-          accepted_functional_extension_map_revision;
       const double kinetic_energy_change =
           current_kinetic_energy.has_value()
               ? *current_kinetic_energy -
@@ -1184,7 +1182,7 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
           current_cut_topology_set_revision;
       const bool extension_revision_matches =
           maintenance_endpoint.extension_map_revision ==
-          current_extension_map_revision;
+          accepted_functional_extension_map_revision;
       const bool stored_energy_endpoint_match_available =
           modeled_energy_available;
       const bool component_energy_matches =
@@ -1226,9 +1224,9 @@ void EnergyParticipant::publishAcceptedEnergy(svmp::FE::timestepping::TimeHistor
               .text("cut_topology_source", "accepted_functional_state")
               .boolean("maintenance_extension_map_revision_available",
                        maintenance_endpoint.extension_map_revision.has_value())
-              .boolean("current_extension_map_revision_available", current_extension_map_revision.has_value())
+              .boolean("current_extension_map_revision_available", accepted_functional_extension_map_revision.has_value())
               .value("maintenance_extension_map_revision", maintenance_endpoint.extension_map_revision.value_or(0u))
-              .value("current_extension_map_revision", current_extension_map_revision.value_or(0u))
+              .value("current_extension_map_revision", accepted_functional_extension_map_revision.value_or(0u))
               .boolean("extension_revision_matches", extension_revision_matches)
               .boolean("kinetic_energy_change_available", current_kinetic_energy.has_value())
               .value("kinetic_energy_change", kinetic_energy_change)

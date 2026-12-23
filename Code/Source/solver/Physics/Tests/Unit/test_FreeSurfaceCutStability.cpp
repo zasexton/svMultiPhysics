@@ -13104,7 +13104,7 @@ TEST(FreeSurfaceCutStabilityMPI,
         .active_comm = MeshComm(comm),
         .collectiveMeshBoundaryStateFingerprint =
             [](const FE::backends::GenericVector&, const MeshComm&) { return std::uint64_t{1}; },
-        .current_velocity_extension_revision =
+        .current_extension_map_revision =
             [] { return std::optional<std::uint64_t>{}; },
     };
     FE::level_set::TwoSidedStageParticipant participant(

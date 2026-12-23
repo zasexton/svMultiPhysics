@@ -7882,7 +7882,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
              const svmp::MeshComm& comm) {
             return collectiveMeshBoundaryStateFingerprint(state, comm);
           },
-      .current_velocity_extension_revision =
+      .current_extension_map_revision =
           [&] {
             return currentLevelSetVelocityExtensionRevision(
                 *sim.fe_system, level_set_advection_velocity);

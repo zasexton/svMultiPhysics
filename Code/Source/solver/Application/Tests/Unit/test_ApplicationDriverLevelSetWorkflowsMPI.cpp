@@ -6157,7 +6157,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
                            .stage_capabilities = run_row.capabilities,
                            .stage_record_name = run_row.record_name},
       .active_comm = activeFESystemCommunicator(*sim.fe_system),
-      .current_velocity_extension_revision =
+      .current_extension_map_revision =
           [] { return std::optional<std::uint64_t>{}; },
   };
 
@@ -6293,7 +6293,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
              const svmp::MeshComm& comm) {
             return collectiveMeshBoundaryStateFingerprint(state, comm);
           },
-      .current_velocity_extension_revision =
+      .current_extension_map_revision =
           [] { return std::optional<std::uint64_t>{}; },
   };
   const auto candidate_stage_context = ts::candidateStageContext(context);

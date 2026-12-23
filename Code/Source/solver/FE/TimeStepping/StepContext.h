@@ -99,11 +99,10 @@ struct StepContext {
         const svmp::MeshComm& comm)>
         collectiveMeshBoundaryStateFingerprint{};
 
-    /// Revision of the accepted level-set velocity-extension maps of the run,
-    /// absent without extension maps (the host's velocity-extension
-    /// registry).
+    /// Revision of the accepted level-set extension maps of the run, absent
+    /// without extension maps (the host's extension registry).
     std::function<std::optional<std::uint64_t>()>
-        current_velocity_extension_revision{};
+        current_extension_map_revision{};
 };
 
 /// What a candidate-stage participant reads of the run of @p context apart

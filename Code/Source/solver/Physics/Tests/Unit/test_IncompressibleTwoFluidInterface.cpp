@@ -4353,7 +4353,7 @@ struct TwoFluidParticipantRun {
               return &vector == state.get() ? std::uint64_t{41u}
                                             : std::uint64_t{42u};
             },
-        .current_velocity_extension_revision =
+        .current_extension_map_revision =
             [] { return std::optional<std::uint64_t>{}; },
     };
   }

@@ -988,7 +988,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
                     .stage_capabilities=ts::operatorStageCapabilities(options, transient.system().temporalOrder()),
                     .stage_record_name=ts::operatorStageRecordName(options),
                     .integration_source=ts::stepIntegrationSource(options)}, .active_comm=energy_comm,
-                .current_velocity_extension_revision=[] { return std::optional<std::uint64_t>{}; }});
+                .current_extension_map_revision=[] { return std::optional<std::uint64_t>{}; }});
             ASSERT_TRUE(energy->complete_free_surface_energy_connector_available);
             energy->recordInitialBaseline(h);
         }
