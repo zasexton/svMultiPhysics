@@ -3366,6 +3366,22 @@ TEST(OpenVesselExamples,
   const ScopedCurrentPath cwd(case_dir);
   ASSERT_NO_THROW(parameters.read_xml("solver.xml"));
 
+  // The input also runs as a deck: the unit square is closed by one face,
+  // "wall", that holds both phase velocities at zero (no slip), so no phase
+  // crosses the boundary.
+  tinyxml2::XMLDocument doc;
+  ASSERT_NO_THROW(loadXml(case_dir / "solver.xml", doc));
+  const auto* root = doc.FirstChildElement("svMultiPhysicsFile");
+  ASSERT_NE(root, nullptr);
+  const auto& mesh_xml =
+      childWithAttribute(*root, "Add_mesh", "name", "triangle");
+  expectFace(case_dir, mesh_xml, "wall");
+  const auto& fluid_xml =
+      childWithAttribute(*root, "Add_equation", "type", "fluid");
+  const auto& wall_bc = expectBoundaryCondition(fluid_xml, "wall", "Dir");
+  expectText(wall_bc, "Value", "0.0");
+  EXPECT_EQ(wall_bc.FirstChildElement("Effective_direction"), nullptr);
+
   const auto cut_requests =
       application::core::activeCutVolumeRequests(parameters);
   ASSERT_EQ(cut_requests.size(), 1u);
@@ -3477,6 +3493,46 @@ TEST(OpenVesselExamples,
   }
   EXPECT_TRUE(has_full_negative_cell);
   EXPECT_TRUE(has_full_positive_cell);
+
+  // The wall is the whole boundary, the 10 edges of the 3 x 2 grid, and
+  // every velocity component of both phases is constrained at each of its
+  // vertices.
+  const auto wall_label = local_mesh.label_from_name("wall");
+  ASSERT_NE(wall_label, svmp::INVALID_LABEL);
+  const auto wall_faces = local_mesh.faces_with_label(wall_label);
+  EXPECT_EQ(wall_faces.size(), 10u);
+  EXPECT_EQ(local_mesh.n_boundary_faces(), wall_faces.size());
+  std::vector<svmp::index_t> wall_vertices;
+  for (const auto face : wall_faces) {
+    const auto face_vertices = local_mesh.face_vertices(face);
+    wall_vertices.insert(
+        wall_vertices.end(), face_vertices.begin(), face_vertices.end());
+  }
+  std::sort(wall_vertices.begin(), wall_vertices.end());
+  wall_vertices.erase(
+      std::unique(wall_vertices.begin(), wall_vertices.end()),
+      wall_vertices.end());
+  EXPECT_EQ(wall_vertices.size(), 10u);
+  const auto& constraints = components.fe_system->constraints();
+  for (const std::string_view velocity : {"u_negative", "u_positive"}) {
+    SCOPED_TRACE(velocity);
+    const auto field = components.fe_system->findFieldByName(velocity);
+    ASSERT_NE(field, svmp::FE::INVALID_FIELD_ID);
+    const auto* velocity_map =
+        components.fe_system->fieldDofHandler(field).getEntityDofMap();
+    ASSERT_NE(velocity_map, nullptr);
+    const auto offset = components.fe_system->fieldDofOffset(field);
+    for (const auto vertex : wall_vertices) {
+      const auto dofs = velocity_map->getVertexDofs(
+          static_cast<svmp::FE::GlobalIndex>(vertex));
+      ASSERT_EQ(dofs.size(), 2u) << "vertex " << vertex;
+      for (const auto dof : dofs) {
+        EXPECT_TRUE(constraints.isConstrained(offset + dof))
+            << "vertex " << vertex << " dof " << dof;
+      }
+    }
+  }
+
   const auto level_set =
       components.fe_system->findFieldByName("level_set");
   ASSERT_NE(level_set, svmp::FE::INVALID_FIELD_ID);
