@@ -16741,6 +16741,155 @@ TEST(ApplicationDriverLevelSetWorkflows,
 #endif
 }
 
+// The energy participant of a run that continues a history written with
+// another step (a restart whose step differs from the one its history holds:
+// a rate state, a step past the first, and a previous step that is not the
+// step), under an integrator whose carried-rate identity holds only on equal
+// steps (spectral radius 0.5): the run is armed, but the integrator issues no
+// energy law for the first attempt, which prints one not_evaluated_attempt
+// record with its reason at its start, holds no law and no integration, and
+// stages nothing at its observed stage.  The attempt of the next step, on
+// equal steps, holds the law and the step integration the source issues and
+// prints nothing at its start.  (A run that stages and accepts the residual
+// work of every attempt on equal steps:
+// OpenVesselExamples.CodeBuiltDropStagesAndAcceptsTheWorkOfEveryStepUnderAnInteriorStageLaw.)
+TEST(ApplicationDriverLevelSetWorkflows,
+     EnergyParticipantEvaluatesTheAttemptsOfARestartWithAnotherStepFromTheSecond)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace ts = svmp::FE::timestepping;
+  using energy_golden::linesFromDefaultPrecision;
+  energy_golden::ResidualWorkGoldenRun run;
+  auto& h = run.history();
+  const auto row = ts::test::issuedRow(ts::SchemeKind::GeneralizedAlpha);
+  ASSERT_TRUE(row.capabilities.observation_available);
+  const auto options = ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
+  auto context = run.context(ts::SchemeKind::GeneralizedAlpha, row.record_name);
+  context.transient_scheme.integration_source = ts::stepIntegrationSource(options);
+  energy_golden::EnergyParticipant energy(context, energy_golden::energySources());
+  ASSERT_TRUE(energy.evaluate_residual_work);
+  EXPECT_TRUE(energy.hooks() == (ts::StepHook::CandidateStage | ts::StepHook::SupportInstalled));
+  ASSERT_TRUE(h.hasUDotState());
+  // The history of the earlier run: three steps of 0.025, continued with steps of 0.05.
+  h.setStepIndex(3);
+  h.setTime(0.075);
+  h.setDt(0.05);
+  h.setPrevDt(0.025);
+  const auto first = linesFromDefaultPrecision([&] { energy.beginAttempt(h); });
+  const std::vector<std::string> expected_first{
+      "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+          "status=not_evaluated_attempt step=4 attempt=1 reason=energy_law_step_change",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  EXPECT_EQ(first, expected_first);
+  EXPECT_FALSE(energy.attempt_energy_law.has_value());
+  EXPECT_FALSE(energy.attempt_integration.has_value());
+  scatterFeOrderedSolution(h.u(), run.accepted);
+  const auto stamp =
+      svmp::FE::systems::record_support::captureOperatorStageGeometry(run.sim.fe_system->meshAccess());
+  energy.onCandidateStage(ts::test::issuedObservation(
+      ts::test::issuedParameterLevel(0.5, energy_golden::historyAttempt(h, 4, 0)), {}, &h.u(), &h.uDot(), stamp));
+  EXPECT_FALSE(energy.pending_residual_work.has_value());
+  energy.discardCandidate();
+
+  // The next step, on equal steps.
+  h.setStepIndex(4);
+  h.setTime(0.125);
+  h.setPrevDt(0.05);
+  const auto second = linesFromDefaultPrecision([&] { energy.beginAttempt(h); });
+  EXPECT_EQ(second, std::vector<std::string>{svmp::FE::test::kConsoleLineAtDefaultPrecision});
+  ASSERT_TRUE(energy.attempt_energy_law.has_value());
+  const auto issued = ts::issuedEnergyLaw(options, h);
+  ASSERT_TRUE(issued.law.has_value());
+  EXPECT_EQ(energy.attempt_energy_law->name, issued.law->name);
+  EXPECT_EQ(energy.attempt_energy_law->pairing.size(), issued.law->pairing.size());
+  ASSERT_TRUE(energy.attempt_integration.has_value());
+  EXPECT_NE(energy.attempt_integration->integrator, nullptr);
+  EXPECT_TRUE(energy.attempt_integration->sample_integrators.empty());
+#endif
+}
+
+// The capture participant of a run whose energy participant evaluates the
+// integrator's energy laws, in a run without a contact stage (declarations
+// with no boundary evaluated at a stage, whose records read step means at the
+// law's samples): under an integrator whose stages only a capture of the
+// converged operator holds it is armed on the law samples alone, hooks the
+// candidate stage and captures the attempt's observed stage.  A capture
+// neither consumed nor cleared is refused at the next attempt's start and at
+// the commit check; a rejection after the hook clears it (the driver's
+// rejection and discard paths call clearPendingCapture), so the next attempt
+// begins and the commit check passes.  The same declarations arm no capture
+// without the run fact (the contact stage alone) or under an integrator whose
+// levels sample nothing off the attempt's end state.
+TEST(ApplicationDriverLevelSetWorkflows,
+     LawSampleCaptureWithoutAContactStageIsClearedByARejectedAttempt)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace ts = svmp::FE::timestepping;
+  energy_golden::CompleteEnergyGoldenRun run;
+  auto& h = run.history();
+  const auto& system = *run.sim.fe_system;
+  const auto n = system.dofHandler().getNumDofs();
+  const auto declarations = svmp::FE::level_set::functionalGroupHistory(system).declarations();
+  ASSERT_EQ(declarations.size(), 1u);
+  ASSERT_FALSE(svmp::FE::level_set::hasStageBoundary(declarations.front()));
+  const auto participant = [&](ts::SchemeKind scheme, bool energy_laws_evaluated) {
+    return std::make_unique<ts::AttemptStageParticipant>(svmp::FE::level_set::stageCaptureContext(
+        system, ts::candidateStageRun(run.context(scheme, ts::test::issuedRow(scheme).record_name)), declarations,
+        n, energy_laws_evaluated));
+  };
+  for (const auto& [scheme, evaluated] :
+       {std::pair{ts::SchemeKind::GeneralizedAlpha, false}, std::pair{ts::SchemeKind::BackwardEuler, true}}) {
+    const auto unarmed = participant(scheme, evaluated);
+    EXPECT_FALSE(unarmed->armed()) << static_cast<int>(scheme);
+    EXPECT_TRUE(unarmed->hooks() == ts::StepHook::None) << static_cast<int>(scheme);
+  }
+
+  auto capture = participant(ts::SchemeKind::GeneralizedAlpha, true);
+  ASSERT_TRUE(capture->armed());
+  EXPECT_TRUE(capture->hooks() == ts::StepHook::CandidateStage);
+  scatterFeOrderedSolution(h.u(), run.solution);
+  const auto stamp = svmp::FE::systems::record_support::captureOperatorStageGeometry(system.meshAccess());
+  const auto observed = ts::test::issuedObservation(
+      ts::test::issuedParameterLevel(0.5, energy_golden::historyAttempt(h, 1, 0)), {}, &h.u(), &h.uDot(), stamp);
+  const auto survived = [&](auto&& call) {
+    try {
+      call();
+    } catch (const std::logic_error&) {
+      return true;
+    }
+    return false;
+  };
+  capture->beginAttempt(h);
+  EXPECT_FALSE(survived([&] { capture->requireCaptureConsumed(); })) << "nothing captured yet";
+  capture->onCandidateStage(observed);
+  ASSERT_TRUE(capture->pendingCapture().has_value());
+  EXPECT_EQ(capture->pendingCapture()->time_level, observed.time_level);
+  EXPECT_EQ(capture->pendingCapture()->slices.full_state_size, n);
+  EXPECT_FALSE(capture->pendingCapture()->slices.slices.empty());
+  EXPECT_TRUE(survived([&] { capture->requireCaptureConsumed(); })) << "an unconsumed capture at commit";
+  // The attempt is rejected after its candidate stage.
+  capture->clearPendingCapture();
+  EXPECT_FALSE(capture->pendingCapture().has_value());
+  EXPECT_FALSE(survived([&] { capture->requireCaptureConsumed(); }));
+  // The retry begins and captures its own stage.
+  EXPECT_FALSE(survived([&] { capture->beginAttempt(h); }));
+  const auto retried = ts::test::issuedObservation(
+      ts::test::issuedParameterLevel(0.5, energy_golden::historyAttempt(h, 1, 1)), {}, &h.u(), &h.uDot(), stamp);
+  capture->onCandidateStage(retried);
+  ASSERT_TRUE(capture->pendingCapture().has_value());
+  EXPECT_EQ(capture->pendingCapture()->time_level.prospective_attempt, 1u);
+  // A capture neither consumed nor cleared is refused at the next attempt's start.
+  EXPECT_TRUE(survived([&] { capture->beginAttempt(h); })) << "an unconsumed capture at the next attempt";
+  capture->clearPendingCapture();
+  EXPECT_FALSE(survived([&] { capture->requireCaptureConsumed(); }));
+#endif
+}
+
 // The contact-stage candidate of a stage with integrator parameters is built
 // from the captured operator stage of the same level, and the stage of a level
 // without parameters from the captured stage of its own level when one is
