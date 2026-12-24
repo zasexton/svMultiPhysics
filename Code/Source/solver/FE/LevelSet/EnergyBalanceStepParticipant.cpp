@@ -501,9 +501,17 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
         residual_work_scratch_stale_ = false;
     }
     // The attempt's energy law is sampled where the level the integrator issued states the operator evaluated; the
-    // observation holds the state, the rate and the stage stamp.
+    // observation holds the state, the rate and the stage stamp.  A level that lists evaluation samples is assembled
+    // per sample with the sample's integrator, each sample's state rebuilt from the attempt's start state and the
+    // observed end state, so its own stage must be the attempt's end state.
+    const auto& samples = level.evaluation_samples;
+    const bool integration_ready =
+        attempt_integration.has_value() &&
+        (samples.empty() ? attempt_integration->integrator != nullptr
+                         : attempt_integration->sample_integrators.size() == samples.size() &&
+                               timestepping::timeLevelStateIsAttemptEnd(level));
     const bool local_stage_ready =
-        attempt_integration.has_value() && timestepping::energyLawMatchesTimeLevel(*attempt_energy_law, level) &&
+        integration_ready && timestepping::energyLawMatchesTimeLevel(*attempt_energy_law, level) &&
         timestepping::candidateStageIssuedLevelReady(observation, expected_size, scheme.stage_capabilities) &&
         systems::record_support::operatorStageBaseGeometryMatches(*level.expected_stage_geometry,
                                                                   system.meshAccess()) &&
@@ -520,69 +528,139 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
     const timestepping::CandidateStageStateView stage_view(observation, history, system);
     const systems::SystemStateView& stage_state = stage_view.view();
 
-    // Each residual is assembled with the attempt's integrator.
-    systems::TransientSystem attempt_transient(system, attempt_integration->integrator);
+    // The pairing of one declared operator's residual, assembled through @p transient at @p view, with @p state
+    // (collective).
+    const auto constrained_dofs = system.constraints().getConstrainedDofs();
+    const auto pairing_at = [&](const systems::ResidualWorkDeclaration& declaration,
+                                systems::TransientSystem& transient, const systems::SystemStateView& view,
+                                const backends::GenericVector& state) {
+        std::exception_ptr local_assembly_failure;
+        try {
+            residual_work_scratch->zero();
+            auto residual_view = residual_work_scratch->createAssemblyView();
+            if (!residual_view) {
+                throw std::runtime_error(texts.assembly_view);
+            }
+            systems::AssemblyRequest request;
+            request.op = declaration.operator_tag;
+            request.want_vector = true;
+            request.suppress_constraint_inhomogeneity = true;
+            request.suppress_auxiliary_coupling_assembly = true;
+            request.is_nonlinear_iteration = true;
+            const auto assembled = transient.assemble(request, view, nullptr, residual_view.get());
+            if (!assembled.success) {
+                throw std::runtime_error(texts.operator_assembly + " '" + declaration.operator_tag +
+                                         "' failed assembly: " + assembled.error_message);
+            }
+            backends::zeroVectorEntries(constrained_dofs, *residual_work_scratch, kResidualProjectionViewName);
+        } catch (...) {
+            local_assembly_failure = std::current_exception();
+        }
+        systems::requireCollectivePhasePreparation(local_assembly_failure, comm, texts.assembly_phase);
+
+        double pairing = 0.0;
+        std::exception_ptr local_pairing_failure;
+        try {
+            pairing = static_cast<double>(residual_work_scratch->dot(state));
+            if (!std::isfinite(pairing)) {
+                throw std::overflow_error(texts.pairing_not_finite);
+            }
+        } catch (...) {
+            local_pairing_failure = std::current_exception();
+        }
+        systems::requireCollectivePhasePreparation(local_pairing_failure, comm, texts.pairing_phase);
+        systems::requireCoefficientWordConsensus(std::span<const Real>(&pairing, 1u), comm, texts.pairing_differs);
+        return pairing;
+    };
+
     const auto& law = *attempt_energy_law;
     std::vector<systems::ResidualWorkPairing> pairings;
     pairings.reserve(residual_work_declarations.size());
-    const auto constrained_dofs = system.constraints().getConstrainedDofs();
-    for (const auto& declaration : residual_work_declarations) {
-        const bool produced = declaration.source.applicability == systems::EnergyChannelApplicability::Produced;
-        double residual_state_pairing = 0.0;
-        if (produced) {
-            std::exception_ptr local_assembly_failure;
-            try {
-                residual_work_scratch->zero();
-                auto residual_view = residual_work_scratch->createAssemblyView();
-                if (!residual_view) {
-                    throw std::runtime_error(texts.assembly_view);
-                }
-                systems::AssemblyRequest request;
-                request.op = declaration.operator_tag;
-                request.want_vector = true;
-                request.suppress_constraint_inhomogeneity = true;
-                request.suppress_auxiliary_coupling_assembly = true;
-                request.is_nonlinear_iteration = true;
-                const auto assembled = attempt_transient.assemble(request, stage_state, nullptr, residual_view.get());
-                if (!assembled.success) {
-                    throw std::runtime_error(texts.operator_assembly + " '" + declaration.operator_tag +
-                                             "' failed assembly: " + assembled.error_message);
-                }
-                backends::zeroVectorEntries(constrained_dofs, *residual_work_scratch, kResidualProjectionViewName);
-            } catch (...) {
-                local_assembly_failure = std::current_exception();
+    if (samples.empty()) {
+        // Each residual is assembled with the attempt's integrator at the observed level's own stage.
+        systems::TransientSystem attempt_transient(system, attempt_integration->integrator);
+        for (const auto& declaration : residual_work_declarations) {
+            const bool produced = declaration.source.applicability == systems::EnergyChannelApplicability::Produced;
+            double residual_state_pairing = 0.0;
+            if (produced) {
+                // The pairing's step mean under the attempt's energy law: each pairing term reads the pairing at its
+                // stage; this attempt computed it at the observed level's own stage.
+                const double stage_pairing =
+                    pairing_at(declaration, attempt_transient, stage_state, *observation.state_vector);
+                residual_state_pairing = analysis::lawSampleSum(
+                    law, level.step_start_time, analysis::LawSampleWeighting::StepMean,
+                    [&](const timestepping::EnergyPairingTerm& term, double) {
+                        if (std::bit_cast<std::uint64_t>(term.time_fraction) !=
+                            std::bit_cast<std::uint64_t>(level.stage_fraction)) {
+                            throw std::logic_error("lawSampleSum: no value for a pairing term of the attempt's law");
+                        }
+                        return stage_pairing;
+                    });
             }
-            systems::requireCollectivePhasePreparation(local_assembly_failure, comm, texts.assembly_phase);
-
-            std::exception_ptr local_pairing_failure;
-            try {
-                residual_state_pairing = static_cast<double>(residual_work_scratch->dot(*observation.state_vector));
-                if (!std::isfinite(residual_state_pairing)) {
-                    throw std::overflow_error(texts.pairing_not_finite);
-                }
-            } catch (...) {
-                local_pairing_failure = std::current_exception();
-            }
-            systems::requireCollectivePhasePreparation(local_pairing_failure, comm, texts.pairing_phase);
-            systems::requireCoefficientWordConsensus(std::span<const Real>(&residual_state_pairing, 1u), comm,
-                                                     texts.pairing_differs);
-            // The pairing's step mean under the attempt's energy law: each pairing term reads the pairing at its
-            // stage; this attempt computed it at the observed level's own stage.
-            const double stage_pairing = residual_state_pairing;
-            residual_state_pairing = analysis::lawSampleSum(
-                law, level.step_start_time, analysis::LawSampleWeighting::StepMean,
-                [&](const timestepping::EnergyPairingTerm& term, double) {
-                    if (std::bit_cast<std::uint64_t>(term.time_fraction) !=
-                        std::bit_cast<std::uint64_t>(level.stage_fraction)) {
-                        throw std::logic_error("lawSampleSum: no value for a pairing term of the attempt's law");
-                    }
-                    return stage_pairing;
-                });
+            pairings.push_back(systems::ResidualWorkPairing{
+                .declaration = declaration,
+                .residual_state_pairing = residual_state_pairing,
+            });
         }
-        pairings.push_back(systems::ResidualWorkPairing{
-            .declaration = declaration,
-            .residual_state_pairing = residual_state_pairing,
-        });
+    } else {
+        // Each sample's residual as the solve adds it: assembled with the sample's integrator, whose time-derivative
+        // and other terms carry the sample's stage weights, at the sample's state, and paired with that state.  The
+        // other-term weight of a sample is the law's step-mean weight of its pairing term
+        // (timestepping::energyLawMatchesTimeLevel), so the step mean is the sum of the samples' pairings in sample
+        // order.  A sample other than the own stage takes the state operatorStageStateAtStage rebuilds from the
+        // attempt's start state and the observed end state, and the bordered values the same way from the committed
+        // and the observed ones.
+        const auto own = systems::ownStageSampleIndex(level);
+        std::vector<std::unique_ptr<backends::GenericVector>> sample_states(samples.size());
+        std::vector<std::vector<Real>> sample_bordered(samples.size());
+        std::exception_ptr local_sample_failure;
+        try {
+            for (std::size_t k = 0; k < samples.size(); ++k) {
+                if (own.has_value() && *own == k) {
+                    continue;
+                }
+                const auto sample_level = systems::operatorStageSampleLevel(level, k);
+                auto sample_state = context_.sim.backend->createVector(expected_size);
+                if (!sample_state) {
+                    throw std::runtime_error(texts.scratch_allocation);
+                }
+                timestepping::operatorStageStateAtStage(sample_level, history.uPrevSpan(),
+                                                        observation.state_vector->localSpan(),
+                                                        sample_state->localSpan());
+                sample_states[k] = std::move(sample_state);
+                sample_bordered[k].resize(observation.bordered_stage_values.size());
+                timestepping::operatorStageStateAtStage(sample_level, system.borderedGlobalCommittedValues(),
+                                                        observation.bordered_stage_values, sample_bordered[k]);
+            }
+        } catch (...) {
+            local_sample_failure = std::current_exception();
+        }
+        systems::requireCollectivePhasePreparation(local_sample_failure, comm, texts.assembly_phase);
+        std::vector<std::vector<double>> sample_pairings(residual_work_declarations.size());
+        for (std::size_t k = 0; k < samples.size(); ++k) {
+            const bool own_stage = own.has_value() && *own == k;
+            std::optional<timestepping::CandidateStageStateView> sample_view;
+            if (!own_stage) {
+                sample_view.emplace(observation, k, *sample_states[k], sample_bordered[k], history, system);
+            }
+            const auto& view = own_stage ? stage_state : sample_view->view();
+            const auto& state = own_stage ? *observation.state_vector : *sample_states[k];
+            systems::TransientSystem sample_transient(system, attempt_integration->sample_integrators[k]);
+            for (std::size_t d = 0; d < residual_work_declarations.size(); ++d) {
+                const auto& declaration = residual_work_declarations[d];
+                if (declaration.source.applicability == systems::EnergyChannelApplicability::Produced) {
+                    sample_pairings[d].push_back(pairing_at(declaration, sample_transient, view, state));
+                }
+            }
+        }
+        for (std::size_t d = 0; d < residual_work_declarations.size(); ++d) {
+            const auto& declaration = residual_work_declarations[d];
+            const bool produced = declaration.source.applicability == systems::EnergyChannelApplicability::Produced;
+            pairings.push_back(systems::ResidualWorkPairing{
+                .declaration = declaration,
+                .residual_state_pairing = produced ? systems::sumInOrder(sample_pairings[d]) : 0.0,
+            });
+        }
     }
 
     // Where the level's state is the attempt's end state, the residuals were evaluated on the live converged state;
@@ -733,7 +811,11 @@ void EnergyBalanceStepParticipant::beginAttempt(const timestepping::TimeHistory&
         }
     }
     if (attemptEvaluated()) {
-        attempt_integration = scheme.integration_source.integration(h);
+        // A step whose levels list evaluation samples has no one integrator: the solve assembles the residual it adds
+        // at each sample with that sample's integrator.
+        const auto& source = scheme.integration_source;
+        attempt_integration =
+            source.listsSamples(h.stepIndex()) ? source.sampleIntegration(h.stepIndex()) : source.integration(h);
     } else {
         attempt_integration.reset();
     }

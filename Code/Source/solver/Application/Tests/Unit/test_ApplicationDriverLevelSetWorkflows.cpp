@@ -15121,18 +15121,23 @@ using EnergyParticipant = svmp::FE::level_set::EnergyBalanceStepParticipant;
 
 /// The operator of the one produced residual-work channel.
 constexpr const char* kWorkOperator = "energy_golden_work";
+/// The operator of the produced channel of a run whose work has no time
+/// derivative: the mass form of the velocity.
+constexpr const char* kSpatialWorkOperator = "energy_golden_spatial_work";
 
 /// Declares the residual-work channels and the exterior-boundary energy of
 /// the energy goldens (before setup): the file's complete-energy
 /// declarations (makeCompleteEnergyResidualDeclarations,
 /// makeClosedCompleteEnergyBoundary), of which only the convection channel
 /// is produced, by the mass form of dt(velocity), which also makes the
-/// system of temporal order one; the other six channels are inapplicable.
-/// The exterior boundary does no work.
-void declareWorkAndBoundaryEnergy(
+/// system of temporal order one, or, with @p spatial_work, by the mass form
+/// of the velocity (kSpatialWorkOperator, installed beside it); the other six
+/// channels are inapplicable.  The exterior boundary does no work.
+void declareWorkOperatorAndBoundaryEnergy(
     svmp::FE::systems::FESystem& system,
     svmp::FE::FieldId velocity,
-    const svmp::FE::spaces::FunctionSpace& velocity_space)
+    const svmp::FE::spaces::FunctionSpace& velocity_space,
+    bool spatial_work)
 {
   namespace forms = svmp::FE::forms;
   svmp::FE::systems::FormInstallOptions options;
@@ -15143,12 +15148,20 @@ void declareWorkAndBoundaryEnergy(
                    forms::TestField(velocity, velocity_space, "v"))
           .dx(),
       options);
+  if (spatial_work) {
+    (void)svmp::FE::systems::installFormulation(
+        system, kSpatialWorkOperator, {velocity},
+        forms::inner(forms::StateField(velocity, velocity_space, "u"),
+                     forms::TestField(velocity, velocity_space, "v"))
+            .dx(),
+        options);
+  }
   auto records = svmp::FE::level_set::functionalGroupHistory(system);
   for (auto declaration : makeCompleteEnergyResidualDeclarations()) {
     if (declaration.channel ==
         fs::residualWorkChannelNames[static_cast<std::size_t>(
             fs::FreeSurfaceResidualWorkChannel::Convection)]) {
-      declaration.operator_tag = kWorkOperator;
+      declaration.operator_tag = spatial_work ? kSpatialWorkOperator : kWorkOperator;
     } else {
       declaration.source.applicability =
           svmp::FE::systems::EnergyChannelApplicability::NotApplicable;
@@ -15157,6 +15170,15 @@ void declareWorkAndBoundaryEnergy(
     records.declareResidualWork(declaration, fs::residualWorkChannelNames, fs::freeSurfaceResidualWorkTexts());
   }
   records.declareExternalWorkCoverage(*makeClosedCompleteEnergyBoundary(), fs::freeSurfaceExternalBoundaryEnergyTexts());
+}
+
+/// declareWorkOperatorAndBoundaryEnergy with the mass form of dt(velocity).
+void declareWorkAndBoundaryEnergy(
+    svmp::FE::systems::FESystem& system,
+    svmp::FE::FieldId velocity,
+    const svmp::FE::spaces::FunctionSpace& velocity_space)
+{
+  declareWorkOperatorAndBoundaryEnergy(system, velocity, velocity_space, /*spatial_work=*/false);
 }
 
 /// What a time loop adds to a set-up FE system for its step participants:
@@ -15338,7 +15360,9 @@ struct ResidualWorkGoldenRun : RunComponents, ParticipantRun {
   std::vector<Real> previous;
   std::vector<Real> accepted;
 
-  ResidualWorkGoldenRun()
+  /// With @p spatial_work the produced channel's operator has no time
+  /// derivative (declareWorkOperatorAndBoundaryEnergy).
+  explicit ResidualWorkGoldenRun(bool spatial_work = false)
   {
     auto mesh = makeWorkflowBiquadraticQuadMesh();
     auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
@@ -15348,7 +15372,7 @@ struct ResidualWorkGoldenRun : RunComponents, ParticipantRun {
     auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
     const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
         .name = "Velocity", .space = velocity_space, .components = 2});
-    declareWorkAndBoundaryEnergy(*system, velocity, *velocity_space);
+    declareWorkOperatorAndBoundaryEnergy(*system, velocity, *velocity_space, spatial_work);
     system->setup({});
     std::vector<Real> velocity_values(mesh->n_vertices() * 2u, 0.0);
     std::vector<Real> previous_velocity_values(mesh->n_vertices() * 2u, 0.0);
@@ -16441,6 +16465,127 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_EQ(staged.dt, attempt.dt);
   EXPECT_EQ(staged.time_level, ready.time_level);
   EXPECT_EQ(stage(ready), not_ready) << "second stage of the attempt";
+  energy.discardCandidate();
+#endif
+}
+
+// The energy participant assembles a level that lists evaluation samples at
+// each sample with the sample's own integrator, by direct calls (no time
+// loop hands an attempt whose level lists samples to the candidate stage, so
+// the run's row is given the observation): for a run whose integrator lists
+// two samples at its starting step and whose
+// produced work has no time derivative, the attempt holds the source's sample
+// integration, and the staged pairing is the sum over the samples of the
+// residual assembled at the sample's state, with the stage weights of the
+// sample, paired with that state; each equals the sample's weight times the
+// pairing assembled with unit weights.  The staged work keeps the level and
+// is -dt times that pairing.  The same level without its samples is refused
+// with the readiness text, before any assembly.
+TEST(ApplicationDriverLevelSetWorkflows,
+     EnergyParticipantAssemblesEachEvaluationSampleWithItsOwnIntegrator)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace ts = svmp::FE::timestepping;
+  energy_golden::ResidualWorkGoldenRun run(/*spatial_work=*/true);
+  auto& system = *run.sim.fe_system;
+  auto& h = run.history();
+  scatterFeOrderedSolution(h.u(), run.accepted);
+  ASSERT_TRUE(system.constraints().getConstrainedDofs().empty());
+  const auto row = ts::test::issuedRow(ts::SchemeKind::BDF2);
+  auto context = run.context(ts::SchemeKind::BDF2, row.record_name);
+  context.transient_scheme.stage_capabilities.observation_available = true;
+  const auto& source = context.transient_scheme.integration_source;
+  ASSERT_TRUE(source.listsSamples(h.stepIndex()));
+  energy_golden::EnergyParticipant energy(context, energy_golden::energySources());
+  ASSERT_TRUE(energy.evaluate_residual_work);
+  energy.beginAttempt(h);
+  ASSERT_TRUE(energy.attempt_energy_law.has_value());
+  ASSERT_TRUE(energy.attempt_integration.has_value());
+  EXPECT_EQ(energy.attempt_integration->integrator, nullptr);
+  ASSERT_EQ(energy.attempt_integration->sample_integrators.size(), 2u);
+
+  const auto attempt = energy_golden::historyAttempt(h, 1, 0);
+  auto level = ts::test::issuedEndpointLevel(ts::SchemeKind::BDF2, attempt);
+  level.capabilities = context.transient_scheme.stage_capabilities;
+  level.evaluation_samples = source.samples(level, h.stepIndex());
+  ASSERT_EQ(level.evaluation_samples.size(), 2u);
+  const auto stamp =
+      svmp::FE::systems::record_support::captureOperatorStageGeometry(system.meshAccess());
+  const auto observation =
+      ts::test::issuedObservation(level, {}, &h.u(), &h.uDot(), stamp);
+  auto without_samples = observation;
+  without_samples.time_level.evaluation_samples.clear();
+  const std::string not_ready =
+      "[svMultiPhysics::Application] Free-surface residual work requires one "
+      "fresh observed operator stage of the attempt's energy law with matching "
+      "live mesh revisions.";
+  try {
+    energy.onCandidateStage(without_samples);
+    ADD_FAILURE() << "a sampled attempt's level without its samples was staged";
+  } catch (const std::runtime_error& error) {
+    EXPECT_EQ(std::string(error.what()), not_ready);
+  }
+  EXPECT_FALSE(energy.pending_residual_work.has_value());
+
+  energy.onCandidateStage(observation);
+  ASSERT_TRUE(energy.pending_residual_work.has_value());
+  const auto& staged = *energy.pending_residual_work;
+  EXPECT_EQ(staged.time_level, observation.time_level);
+  EXPECT_EQ(staged.time, attempt.end);
+  EXPECT_EQ(staged.dt, attempt.dt);
+
+  // The pairing of the produced operator's residual at a state, assembled with unit weights.
+  auto residual = run.sim.backend->createVector(system.dofHandler().getNumDofs());
+  svmp::FE::systems::TransientSystem plain(
+      system, std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
+  const auto unit_pairing = [&](const svmp::FE::backends::GenericVector& state, double time) {
+    residual->zero();
+    auto out = residual->createAssemblyView();
+    svmp::FE::systems::AssemblyRequest request;
+    request.op = energy_golden::kSpatialWorkOperator;
+    request.want_vector = true;
+    request.suppress_constraint_inhomogeneity = true;
+    request.suppress_auxiliary_coupling_assembly = true;
+    request.is_nonlinear_iteration = true;
+    svmp::FE::systems::SystemStateView view;
+    view.time = time;
+    view.dt = h.dt();
+    view.effective_dt = h.dt();
+    view.dt_prev = h.dtPrev();
+    view.u = state.localSpan();
+    view.u_vector = &state;
+    view.u_prev = h.uPrevSpan();
+    view.u_prev_vector = &h.uPrev();
+    view.u_prev2 = h.uPrev2Span();
+    view.u_prev2_vector = &h.uPrev2();
+    view.u_history = h.uHistorySpans();
+    view.dt_history = h.dtHistory();
+    const auto assembled = plain.assemble(request, view, nullptr, out.get());
+    EXPECT_TRUE(assembled.success) << assembled.error_message;
+    return static_cast<double>(residual->dot(state));
+  };
+  const double at_start = unit_pairing(h.uPrev(), attempt.start);
+  const double at_end = unit_pairing(h.u(), attempt.end);
+  ASSERT_NE(at_start, at_end);
+  const std::array<double, 2> weighted{
+      static_cast<double>(level.evaluation_samples[0].weight) * at_start,
+      static_cast<double>(level.evaluation_samples[1].weight) * at_end};
+  const double expected = svmp::FE::systems::sumInOrder(weighted);
+  const auto produced = std::find_if(
+      staged.pairings.begin(), staged.pairings.end(),
+      [](const svmp::FE::systems::ResidualWorkPairing& pairing) { return pairing.produced(); });
+  ASSERT_NE(produced, staged.pairings.end());
+  EXPECT_DOUBLE_EQ(produced->residual_state_pairing, expected);
+  // The produced channel's step work; every other channel is inapplicable (zero).
+  const double work = -attempt.dt * expected;
+  EXPECT_EQ(std::count_if(staged.channels.begin(), staged.channels.end(),
+                          [&](const std::optional<svmp::FE::Real>& channel) {
+                            return channel.has_value() &&
+                                   std::abs(*channel - work) <= 1e-15 * std::abs(work);
+                          }),
+            1);
   energy.discardCandidate();
 #endif
 }

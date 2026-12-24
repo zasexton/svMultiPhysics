@@ -394,8 +394,14 @@ public:
     /// Takes the observed level as the attempt's where the integrator
     /// certifies no endpoint stage, then assembles, with the attempt's
     /// integrator, and stages the residual work of a converged operator stage
-    /// at which the attempt's energy law is sampled (collective).  An attempt
-    /// without a law stages nothing.
+    /// at which the attempt's energy law is sampled (collective).  A level that
+    /// lists evaluation samples is assembled at each sample with the sample's
+    /// integrator (StepIntegration::sample_integrators) at its state
+    /// (timestepping::CandidateStageStateView's sample view; a sample other
+    /// than the own stage rebuilt from the attempt's start and the observed end
+    /// state, so the own stage must be the attempt's end state), and its step
+    /// mean is the sum of the samples' pairings.  An attempt without a law
+    /// stages nothing.
     void onCandidateStage(const timestepping::CandidateStageObservation& observation) override;
 
     /// Requires that no staged residual work survived into a new attempt.
@@ -488,8 +494,10 @@ public:
     /// from beginAttempt; absent unless energy_law_evaluated and the
     /// integrator issues one for the attempt.
     std::optional<timestepping::DiscreteEnergyLaw> attempt_energy_law{};
-    /// The current attempt's integrator and stage map, held from beginAttempt;
-    /// absent unless residual work is evaluated and a law is held.
+    /// The current attempt's integrator and stage map, held from beginAttempt
+    /// (StepIntegrationSource::integration, or sampleIntegration for a step
+    /// whose levels list evaluation samples); absent unless residual work is
+    /// evaluated and a law is held.
     std::optional<timestepping::StepIntegration> attempt_integration{};
     /// The level of the current attempt as the run's integrator issues it,
     /// resolved from beginAttempt (resolveAttemptTimeLevel), and for an
