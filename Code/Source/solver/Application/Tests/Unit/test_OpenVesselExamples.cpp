@@ -40,13 +40,17 @@
 #include <cctype>
 #include <chrono>
 #include <bit>
+#include <cmath>
+#include <cstdio>
 #include "FE/Auxiliary/AuxiliaryStateManager.h"
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <limits>
+#include <locale>
 #include <map>
 #include <memory>
 #include <optional>
@@ -2474,7 +2478,8 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
   }
   testing::internal::CaptureStdout();
   EXPECT_NO_THROW(run(2, false, "results", "state"));
-  std::istringstream log(testing::internal::GetCapturedStdout());
+  const std::string captured = testing::internal::GetCapturedStdout();
+  std::istringstream log(captured);
   std::string line;
   int transfers = 0;
   while (std::getline(log, line)) {
@@ -2486,6 +2491,37 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
   }
   EXPECT_EQ(transfers, root ? (scheme == "GeneralizedAlpha" ? 4 : 2) : 0);
   if (!root) return;
+  {
+    // The carried material step stages the cut context itself, so an attempt's sample off its end state would have
+    // no geometry: a run whose integrator issues its energy law at an interior stage evaluates no residual work and
+    // says why once, at construction, and captures no stage (no reinstall at the candidate's provenance); a run whose
+    // law samples the end state evaluates it at every step.
+    std::istringstream records(captured);
+    std::size_t unevaluated = 0, staged = 0, reinstalls = 0;
+    for (std::string record; std::getline(records, record);) {
+      if (record.find(" diagnostic=free_surface_residual_work_stage ") != std::string::npos) {
+        using svmp::FE::test::lineFieldValue;
+        const auto status = lineFieldValue(record, "status");
+        if (status == "not_evaluated") {
+          ++unevaluated;
+          EXPECT_EQ(lineFieldValue(record, "scheme"), "GeneralizedAlpha");
+          EXPECT_EQ(lineFieldValue(record, "reason"), "energy_law_sample_geometry_unavailable");
+        }
+        if (status == "staged") ++staged;
+      }
+      if (record.find(" diagnostic=cut_context_reinstall ") != std::string::npos &&
+          svmp::FE::test::lineFieldValue(record, "provenance") == "accepted_step_maintenance_candidate")
+        ++reinstalls;
+    }
+    EXPECT_EQ(reinstalls, 0u);
+    if (scheme == "GeneralizedAlpha") {
+      EXPECT_EQ(unevaluated, 1u);
+      EXPECT_EQ(staged, 0u);
+    } else {
+      EXPECT_EQ(unevaluated, 0u);
+      EXPECT_EQ(staged, 2u);
+    }
+  }
   const auto output = temp / "results";
   bool checked_distance = false;
   std::size_t wet_cells = 0;
@@ -4722,4 +4758,368 @@ TEST(OpenVesselExamples, LiteratureValidationCasesDeclareGeneratedMeshes)
     }
 #endif
   }
+}
+
+namespace {
+
+// A static drop built in code: a drop of radius 0.3 at the centre of the unit square, on n x n squares of two right
+// triangles each, with one no-slip wall face around the square (on the inactive side) and the free-surface boundary
+// and capillary profile of the static_drop_2d deck (surface tension 1, density 1, viscosity 0.4), steps of 0.02 from a
+// start time, interpreted kernels, a direct linear solve.  The level set is transported by the velocity, or held as
+// data initialized from the mesh, so that the interface and the cut topology stay fixed.
+struct CodeBuiltDrop {
+  std::string scheme{"GeneralizedAlpha"};
+  int steps{4};
+  double start_time{0.0};
+  bool fixed_interface{false};
+  int cells{6};
+};
+
+/// Runs @p drop in process in a fresh directory and returns rank 0's standard output.
+std::string runCodeBuiltDrop(const CodeBuiltDrop& drop)
+{
+  ensure_mpi_initialized_for_open_vessel_builder();
+  const auto temp = fs::temp_directory_path() /
+                    ("svmp_code_built_drop_" +
+                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(temp);
+  struct Cleanup {
+    fs::path directory;
+    ~Cleanup() { std::error_code ec; fs::remove_all(directory, ec); }
+  } cleanup{temp};
+  const ScopedCurrentPath cwd(temp);
+  const int n = drop.cells;
+  {
+    std::ofstream mesh("drop.vtu");
+    mesh.imbue(std::locale::classic());
+    mesh << std::setprecision(17);
+    const int points = (n + 1) * (n + 1);
+    mesh << "<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">"
+            "<UnstructuredGrid><Piece NumberOfPoints=\"" << points << "\" NumberOfCells=\"" << 2 * n * n
+         << "\"><PointData><DataArray type=\"Int64\" Name=\"GlobalNodeID\" format=\"ascii\">";
+    for (int p = 0; p < points; ++p) mesh << p << ' ';
+    mesh << "</DataArray><DataArray type=\"Float64\" Name=\"phi\" format=\"ascii\">";
+    for (int j = 0; j <= n; ++j)
+      for (int i = 0; i <= n; ++i)
+        mesh << std::hypot(double(i) / n - .5, double(j) / n - .5) - .3 << ' ';
+    mesh << "</DataArray></PointData><CellData><DataArray type=\"Int64\" Name=\"GlobalElementID\" format=\"ascii\">";
+    for (int c = 0; c < 2 * n * n; ++c) mesh << c << ' ';
+    mesh << "</DataArray></CellData><Points><DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">";
+    for (int j = 0; j <= n; ++j)
+      for (int i = 0; i <= n; ++i)
+        mesh << double(i) / n << ' ' << double(j) / n << " 0 ";
+    mesh << "</DataArray></Points><Cells><DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">";
+    for (int j = 0; j < n; ++j)
+      for (int i = 0; i < n; ++i) {
+        const int a = j * (n + 1) + i;
+        mesh << a << ' ' << a + 1 << ' ' << a + n + 2 << ' ' << a << ' ' << a + n + 2 << ' ' << a + n + 1 << ' ';
+      }
+    mesh << "</DataArray><DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">";
+    for (int c = 1; c <= 2 * n * n; ++c) mesh << 3 * c << ' ';
+    mesh << "</DataArray><DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">";
+    for (int c = 0; c < 2 * n * n; ++c) mesh << "5 ";
+    mesh << "</DataArray></Cells></Piece></UnstructuredGrid></VTKFile>\n";
+  }
+  {
+    // The wall: every boundary edge with its two vertices (by global vertex id) and its cell (the first triangle of
+    // a square holds its bottom and right edges, the second its left and top edges).
+    std::vector<std::array<int, 3>> edges;  // vertex, vertex, cell
+    for (int i = 0; i < n; ++i) {
+      edges.push_back({i, i + 1, 2 * i});
+      const int top = n * (n + 1) + i;
+      edges.push_back({top, top + 1, 2 * ((n - 1) * n + i) + 1});
+    }
+    for (int j = 0; j < n; ++j) {
+      const int left = j * (n + 1);
+      edges.push_back({left, left + n + 1, 2 * (j * n) + 1});
+      const int right = j * (n + 1) + n;
+      edges.push_back({right, right + n + 1, 2 * (j * n + n - 1)});
+    }
+    std::map<int, int> local;
+    for (const auto& edge : edges)
+      for (int k = 0; k < 2; ++k) local.emplace(edge[k], 0);
+    int next = 0;
+    for (auto& entry : local) entry.second = next++;
+    std::ofstream face("wall.vtp");
+    face.imbue(std::locale::classic());
+    face << std::setprecision(17);
+    face << "<?xml version=\"1.0\"?>\n<VTKFile type=\"PolyData\" version=\"0.1\" byte_order=\"LittleEndian\"><PolyData>"
+            "<Piece NumberOfPoints=\"" << local.size() << "\" NumberOfVerts=\"0\" NumberOfLines=\"" << edges.size()
+         << "\" NumberOfStrips=\"0\" NumberOfPolys=\"0\"><PointData><DataArray type=\"Int64\" Name=\"GlobalNodeID\" "
+            "format=\"ascii\">";
+    for (const auto& entry : local) face << entry.first << ' ';
+    face << "</DataArray></PointData><CellData><DataArray type=\"Int64\" Name=\"GlobalElementID\" format=\"ascii\">";
+    for (const auto& edge : edges) face << edge[2] << ' ';
+    face << "</DataArray></CellData><Points><DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">";
+    for (const auto& entry : local)
+      face << double(entry.first % (n + 1)) / n << ' ' << double(entry.first / (n + 1)) / n << " 0 ";
+    face << "</DataArray></Points><Lines><DataArray type=\"Int64\" Name=\"connectivity\" format=\"ascii\">";
+    for (const auto& edge : edges) face << local.at(edge[0]) << ' ' << local.at(edge[1]) << ' ';
+    face << "</DataArray><DataArray type=\"Int64\" Name=\"offsets\" format=\"ascii\">";
+    for (std::size_t e = 1; e <= edges.size(); ++e) face << 2 * e << ' ';
+    face << "</DataArray></Lines></Piece></PolyData></VTKFile>\n";
+  }
+  {
+    std::ofstream xml("solver.xml");
+    xml.imbue(std::locale::classic());
+    xml << std::setprecision(17);
+    xml << R"xml(<?xml version="1.0"?>
+<svMultiPhysicsFile version="0.1"><GeneralSimulationParameters>
+<Use_new_OOP_solver>true</Use_new_OOP_solver><Continue_previous_simulation>false</Continue_previous_simulation>
+<Number_of_spatial_dimensions>2</Number_of_spatial_dimensions>
+<Number_of_time_steps>)xml" << drop.steps << R"xml(</Number_of_time_steps><Time_step_size>0.02</Time_step_size>
+<Start_time>)xml" << drop.start_time << R"xml(</Start_time>
+<Transient_time_integration_scheme>)xml" << drop.scheme << R"xml(</Transient_time_integration_scheme>
+<Spectral_radius_of_infinite_time_step>0.5</Spectral_radius_of_infinite_time_step>
+<Save_results_to_VTK_format>false</Save_results_to_VTK_format><Start_saving_after_time_step>0</Start_saving_after_time_step>
+<Increment_in_saving_restart_files>0</Increment_in_saving_restart_files><Verbose>1</Verbose>
+</GeneralSimulationParameters><Add_mesh name="box"><Mesh_file_path>drop.vtu</Mesh_file_path>
+<Add_face name="wall"><Face_file_path>wall.vtp</Face_file_path></Add_face></Add_mesh>
+<Add_equation type="level_set"><Coupled>true</Coupled><Min_iterations>1</Min_iterations><Max_iterations>4</Max_iterations>
+<Tolerance>1.0e-4</Tolerance><Module_options>jit=false</Module_options><Level_set_field_name>phi</Level_set_field_name>
+)xml" << (drop.fixed_interface ? "<Level_set_source>prescribed_data</Level_set_source>\n" : "") << R"xml(<LS type="Direct"><Linear_algebra type="eigen"><Preconditioner>none</Preconditioner></Linear_algebra></LS>
+</Add_equation>
+<Add_equation type="fluid"><Coupled>true</Coupled><Min_iterations>1</Min_iterations><Max_iterations>8</Max_iterations>
+<Tolerance>1.0e-4</Tolerance><Module_options>jit=false</Module_options><Density>1</Density>
+<Force_x>0.0</Force_x><Force_y>0.0</Force_y><Force_z>0.0</Force_z><Viscosity model="Constant"><Value>0.4</Value></Viscosity>
+<LS type="Direct"><Linear_algebra type="eigen"><Preconditioner>none</Preconditioner></Linear_algebra></LS>
+<Add_BC name="wall"><Type>Dir</Type><Value>0.0</Value></Add_BC>
+<Add_BC name="free_surface"><Type>Free_surface</Type><Implementation>UnfittedLevelSet</Implementation>
+<Free_surface_profile>Capillary@1</Free_surface_profile><Level_set_field_name>phi</Level_set_field_name>
+<Generated_interface_domain_id>code_built_drop</Generated_interface_domain_id><Active_domain>LevelSetNegative</Active_domain>
+<External_pressure>0</External_pressure><Surface_tension>1</Surface_tension></Add_BC>
+</Add_equation></svMultiPhysicsFile>
+)xml";
+  }
+  testing::internal::CaptureStdout();
+  try {
+    application::core::ApplicationDriver::run((temp / "solver.xml").string());
+  } catch (...) {
+    const auto partial = testing::internal::GetCapturedStdout();
+    ADD_FAILURE() << "the code-built drop run threw; its last output:\n"
+                  << partial.substr(partial.size() > 4000 ? partial.size() - 4000 : 0);
+    throw;
+  }
+  return testing::internal::GetCapturedStdout();
+}
+
+/// The lines of @p log that print the record @p diagnostic with @p status ("" for any status).
+std::vector<std::string> recordLines(const std::string& log, std::string_view diagnostic, std::string_view status = {})
+{
+  const std::string key = " diagnostic=" + std::string(diagnostic) + " ";
+  const std::string state = status.empty() ? std::string{} : " status=" + std::string(status) + " ";
+  std::vector<std::string> out;
+  std::istringstream lines(log);
+  for (std::string line; std::getline(lines, line);) {
+    if (line.find(key) == std::string::npos) continue;
+    if (!state.empty() && (line + " ").find(state) == std::string::npos) continue;
+    out.push_back(line);
+  }
+  return out;
+}
+
+/// The value of the field @p key of @p line as a real (NaN when absent).
+double recordReal(const std::string& line, std::string_view key)
+{
+  const auto text = svmp::FE::test::lineFieldValue(line, key);
+  return text.empty() ? std::numeric_limits<double>::quiet_NaN() : std::stod(text);
+}
+
+/// The steps of @p lines, read from their field @p key, in order.
+std::vector<int> recordSteps(const std::vector<std::string>& lines, std::string_view key = "step")
+{
+  std::vector<int> out;
+  for (const auto& line : lines) out.push_back(std::stoi(svmp::FE::test::lineFieldValue(line, key)));
+  return out;
+}
+
+/// The number of lines of @p log that print the record @p diagnostic at the provenance @p provenance.
+std::size_t recordsAtProvenance(const std::string& log, std::string_view diagnostic, std::string_view provenance)
+{
+  std::size_t count = 0;
+  for (const auto& line : recordLines(log, diagnostic)) {
+    if (svmp::FE::test::lineFieldValue(line, "provenance") == provenance) ++count;
+  }
+  return count;
+}
+
+/// The energy-law terms of every accepted step's functional record (R2.6) after the first: the printed identity
+/// residual is the law identity's (its row passes, or the run would have thrown), within round-off of the identity's
+/// left side; the inertia work is the difference of the pairing halves; the remainder and the halves are
+/// nonnegative.  Returns the accepted steps it read.
+std::vector<int> expectLawTermsOfEveryStep(const std::string& log)
+{
+  std::vector<int> steps;
+  for (const auto& line : recordLines(log, "free_surface_discrete_functional_history")) {
+    const int step = std::stoi(svmp::FE::test::lineFieldValue(line, "accepted_step"));
+    if (step == 0) continue;
+    SCOPED_TRACE(::testing::Message() << "accepted step " << step);
+    steps.push_back(step);
+    const double left = recordReal(line, "energy_law_identity_left");
+    const double sum = recordReal(line, "energy_law_pairing_sum_square");
+    const double difference = recordReal(line, "energy_law_pairing_difference_square");
+    const double remainder = recordReal(line, "energy_law_remainder");
+    const double after = recordReal(line, "energy_law_energy_after");
+    const double before = recordReal(line, "energy_law_energy_before");
+    bool finite = true;
+    for (const double value : {left, sum, difference, remainder, after, before}) {
+      finite = finite && std::isfinite(value);
+      EXPECT_GE(value, 0.0);
+    }
+    EXPECT_TRUE(finite) << line;
+    if (!finite) continue;
+    const double eps = std::numeric_limits<double>::epsilon();
+    EXPECT_LE(std::abs(recordReal(line, "energy_law_step_integrated_inertia_work") - (sum - difference)),
+              4.0 * eps * (sum + difference));
+    EXPECT_LE(std::abs(recordReal(line, "energy_law_kinetic_identity_residual")),
+              1.0e3 * eps * (left + after + remainder));
+    EXPECT_LE(std::abs((sum + before) - left), 4.0 * eps * left);
+  }
+  return steps;
+}
+
+/// The energy balance of every accepted step after the first, from the records the step prints, channel by channel
+/// as the free-surface energy catalogue declares it (no record publishes the complete balance: a run with interface
+/// maintenance, velocity extension and a moving cut does not meet its requirements): the stored change of the kinetic,
+/// gravitational, surface and Young-wall energies (R2.6 at n-1 and n), plus dt times the dissipation rates, minus the
+/// external works (dt times the exterior-pressure power; the body-force work of R2.133), minus the numerical works
+/// (the law's time-discretization loss and kinetic transport input, the gravitational and surface transport couplings
+/// against dt times the endpoint powers, and the residual works of R2.133).  Each step's residual is divided by its
+/// scale, the sum of the magnitudes of those terms.  Returns the relative residual of each step, printed.
+std::vector<double> stepBalances(const std::string& log)
+{
+  const auto field = [](const std::string& line, std::string_view key) {
+    const auto text = svmp::FE::test::lineFieldValue(line, key);
+    return text.empty() ? 0.0 : std::stod(text);
+  };
+  std::map<int, std::string> history;
+  for (const auto& line : recordLines(log, "free_surface_discrete_functional_history"))
+    history[std::stoi(svmp::FE::test::lineFieldValue(line, "accepted_step"))] = line;
+  std::vector<double> out;
+  for (const auto& work : recordLines(log, "free_surface_residual_work_stage", "accepted")) {
+    const int step = std::stoi(svmp::FE::test::lineFieldValue(work, "step"));
+    if (!history.contains(step) || !history.contains(step - 1)) continue;
+    const auto& a = history.at(step);
+    const auto& b = history.at(step - 1);
+    const double dt = field(a, "dt");
+    const auto stored = [&](const std::string& line) {
+      return std::array{field(line, "kinetic_energy"), field(line, "gravitational_energy"),
+                        field(line, "liquid_gas_surface_energy") + field(line, "young_wall_energy")};
+    };
+    const auto after = stored(a), before = stored(b);
+    std::vector<double> terms;  // each with the sign it enters the residual with
+    for (std::size_t k = 0; k < after.size(); ++k) terms.push_back(after[k] - before[k]);
+    for (const char* rate : {"bulk_viscous_dissipation_rate", "contact_stage_wall_slip_dissipation",
+                             "contact_stage_line_friction_dissipation"})
+      terms.push_back(dt * field(a, rate));
+    terms.push_back(-dt * field(a, "exterior_pressure_power"));
+    terms.push_back(-field(work, "accepted_state_nonconservative_body_force_work"));
+    terms.push_back(field(a, "energy_law_time_discretization_loss"));
+    terms.push_back(-(field(a, "energy_law_kinetic_transport_input") - before[0]));
+    terms.push_back(-(after[1] - before[1] - dt * field(a, "gravitational_potential_power")));
+    terms.push_back(-(after[2] - before[2] -
+                      dt * (field(a, "endpoint_liquid_gas_surface_energy_power") +
+                            field(a, "endpoint_young_wall_energy_power"))));
+    for (const char* name : {"convection", "pressure_continuity", "weak_boundary", "vms_pspg", "cut_stabilization",
+                             "ghost_penalty"})
+      terms.push_back(-field(work, "accepted_state_" + std::string(name) + "_work"));
+    double residual = 0.0, scale = 0.0;
+    for (const double term : terms) {
+      residual += term;
+      scale += std::abs(term);
+    }
+    out.push_back(scale > 0.0 ? residual / scale : 0.0);
+    std::printf("[energy] step %d balance residual %.3e of scale %.3e (%.3e)\n", step, residual, scale, out.back());
+  }
+  return out;
+}
+
+} // namespace
+
+// A generalized-alpha energy run of a code-built drop (no contact stage, a transported interface): its integrator
+// issues an energy law at an interior stage of every attempt on equal steps, so the run is armed, prints no
+// not_evaluated record at construction, captures the observed stage of every attempt (the stage geometry's install
+// and restore: two reinstall lines per step at the candidate's provenance), and stages and accepts the residual work
+// of every step; every accepted step's record holds the law's terms, whose identity row passes, and every step's
+// energy balance from its records closes to the nonlinear solve's tolerance.
+TEST(OpenVesselExamples, CodeBuiltDropStagesAndAcceptsTheWorkOfEveryStepUnderAnInteriorStageLaw)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH && FE_HAS_EIGEN)
+  GTEST_SKIP() << "Requires the native Triangle3 mesh and Eigen";
+#else
+  ensure_mpi_initialized_for_open_vessel_builder();
+  if (svmp::MeshComm::world().size() > 1) GTEST_SKIP() << "A serial run";
+  const auto log = runCodeBuiltDrop({.scheme = "GeneralizedAlpha", .steps = 4});
+  constexpr std::string_view stage = "free_surface_residual_work_stage";
+  EXPECT_TRUE(recordLines(log, stage, "not_evaluated").empty());
+  EXPECT_TRUE(recordLines(log, stage, "not_evaluated_attempt").empty());
+  EXPECT_EQ(recordSteps(recordLines(log, stage, "staged")), (std::vector<int>{1, 2, 3, 4}));
+  EXPECT_EQ(recordSteps(recordLines(log, stage, "accepted")), (std::vector<int>{1, 2, 3, 4}));
+  EXPECT_EQ(expectLawTermsOfEveryStep(log), (std::vector<int>{1, 2, 3, 4}));
+  EXPECT_EQ(recordsAtProvenance(log, "cut_context_reinstall", "accepted_step_maintenance_candidate"), 8u);
+  // What the records leave unbalanced is the nonlinear solve's: below ten times the run's Newton tolerance (1e-4)
+  // of each step's energy exchange, as under the end-state law of the twin below.
+  const auto balances = stepBalances(log);
+  ASSERT_EQ(balances.size(), 4u);
+  for (const double relative : balances) EXPECT_LE(std::abs(relative), 1.0e-3);
+#endif
+}
+
+// The backward-Euler twin of the run above: its law samples the attempt's end state, so the run evaluates the law
+// there without a capture (no reinstall line at the candidate's provenance) and every sample-domain term is the
+// record's own: the kinetic energy after the step on the sample domain is the record's, and the transport input is
+// the energy before the step on that domain.  It stages and accepts the residual work of every step.
+TEST(OpenVesselExamples, CodeBuiltDropEvaluatesAnEndStateLawWithoutACapture)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH && FE_HAS_EIGEN)
+  GTEST_SKIP() << "Requires the native Triangle3 mesh and Eigen";
+#else
+  ensure_mpi_initialized_for_open_vessel_builder();
+  if (svmp::MeshComm::world().size() > 1) GTEST_SKIP() << "A serial run";
+  const auto log = runCodeBuiltDrop({.scheme = "BackwardEuler", .steps = 4});
+  constexpr std::string_view stage = "free_surface_residual_work_stage";
+  EXPECT_TRUE(recordLines(log, stage, "not_evaluated").empty());
+  EXPECT_EQ(recordSteps(recordLines(log, stage, "staged")), (std::vector<int>{1, 2, 3, 4}));
+  EXPECT_EQ(recordSteps(recordLines(log, stage, "accepted")), (std::vector<int>{1, 2, 3, 4}));
+  EXPECT_EQ(expectLawTermsOfEveryStep(log), (std::vector<int>{1, 2, 3, 4}));
+  EXPECT_EQ(recordsAtProvenance(log, "cut_context_reinstall", "accepted_step_maintenance_candidate"), 0u);
+  const auto balances = stepBalances(log);
+  ASSERT_EQ(balances.size(), 4u);
+  for (const double relative : balances) EXPECT_LE(std::abs(relative), 1.0e-3);
+  for (const auto& line : recordLines(log, "free_surface_discrete_functional_history")) {
+    if (svmp::FE::test::lineFieldValue(line, "accepted_step") == "0") continue;
+    using svmp::FE::test::lineFieldValue;
+    EXPECT_EQ(lineFieldValue(line, "energy_law_kinetic_after_on_sample_domain"),
+              lineFieldValue(line, "energy_law_kinetic_after"));
+    EXPECT_EQ(lineFieldValue(line, "energy_law_kinetic_transport_input"),
+              lineFieldValue(line, "energy_law_kinetic_before_on_sample_domain"));
+  }
+#endif
+}
+
+// A generalized-alpha run whose last step is adjusted (three steps of 0.02 from t = 1000: the clock lands the last
+// step on the end time, more than round-off away from the step): the integrator issues no energy law for that
+// attempt (its identity holds only on equal steps), which prints one not_evaluated_attempt record with its reason and
+// stages no residual work; the earlier steps stage and accept theirs, and every step still prints its complete
+// energy record, so the record chain is reported to the end.
+TEST(OpenVesselExamples, CodeBuiltDropPrintsAnAdjustedLastStepAsNotEvaluated)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH && FE_HAS_EIGEN)
+  GTEST_SKIP() << "Requires the native Triangle3 mesh and Eigen";
+#else
+  ensure_mpi_initialized_for_open_vessel_builder();
+  if (svmp::MeshComm::world().size() > 1) GTEST_SKIP() << "A serial run";
+  const auto log = runCodeBuiltDrop({.scheme = "GeneralizedAlpha", .steps = 3, .start_time = 1000.0});
+  constexpr std::string_view stage = "free_surface_residual_work_stage";
+  EXPECT_TRUE(recordLines(log, stage, "not_evaluated").empty());
+  const auto unevaluated = recordLines(log, stage, "not_evaluated_attempt");
+  ASSERT_EQ(unevaluated.size(), 1u);
+  using svmp::FE::test::lineFieldValue;
+  EXPECT_EQ(lineFieldValue(unevaluated[0], "step"), "3");
+  EXPECT_EQ(lineFieldValue(unevaluated[0], "attempt"), "1");
+  EXPECT_EQ(lineFieldValue(unevaluated[0], "reason"), "energy_law_step_change");
+  EXPECT_EQ(recordSteps(recordLines(log, stage, "staged")), (std::vector<int>{1, 2}));
+  EXPECT_EQ(recordSteps(recordLines(log, stage, "accepted")), (std::vector<int>{1, 2}));
+  EXPECT_EQ(recordSteps(recordLines(log, "free_surface_complete_energy_record")), (std::vector<int>{1, 2, 3}));
+#endif
 }
