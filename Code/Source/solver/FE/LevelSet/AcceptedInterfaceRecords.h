@@ -301,9 +301,10 @@ struct FunctionalGroupEndpoint {
     const timestepping::DiscreteEnergyLaw* law{nullptr};
     /// The law's recorded levels at the record's state, the newest last
     /// (analysis::EnergyStateSequence, FE-ordered like the endpoint state),
-    /// for the law's kinetic terms where the level's own stage is the
-    /// attempt's end state; null: the previous state and the endpoint state are
-    /// the two newest states, and the law reads no rate.
+    /// for the law's terms on the declared quadratic quantity where the
+    /// level's own stage is the attempt's end state; null: the previous state
+    /// and the endpoint state are the two newest states, and the law reads no
+    /// rate.
     const analysis::EnergyStateSequence* law_levels{nullptr};
 };
 
@@ -397,8 +398,8 @@ struct EndpointDifferenceTexts {
 
 /**
  * @brief The group of a record evaluated on the levels of an accepted step:
- *        the kinetic terms of the attempt's energy law on the declared
- *        quadratic quantity (the endpoint-difference group).
+ *        the terms of the attempt's energy law on the declared quadratic
+ *        quantity (the endpoint-difference group).
  *
  * Present, when the record is evaluated with a previous state that its gate
  * admits (recordAcceptedFunctionalGroups), in the record of every declaration
@@ -1115,8 +1116,8 @@ struct InterfaceStageLawSampling {
 
 /// The energy law of an attempt and its recorded levels at the attempt's
 /// candidate, the newest last (analysis::EnergyStateSequence, FE-ordered like
-/// the points' states), for the law's kinetic terms in the law-sample block at
-/// the level's own stage (EndpointDifferenceGroup).
+/// the points' states), for the law's terms on the declared quadratic quantity
+/// in the law-sample block at the level's own stage (EndpointDifferenceGroup).
 struct InterfaceStageLawLevels {
     const timestepping::DiscreteEnergyLaw* law{nullptr};
     analysis::EnergyStateSequence levels{};
@@ -1204,9 +1205,9 @@ struct InterfaceStageCaptureNeed {
  * step-mean channels of the table row and of each boundary row (every other
  * channel absent), the absolute masses of those quantities, and the provenance
  * of a stage block.  At the point of the level's own stage, with @p law_levels
- * (its law and levels), the block also holds the kinetic terms of the law on
- * that point's geometry (EndpointDifferenceGroup) for a record that carries
- * the group.
+ * (its law and levels), the block also holds the law's terms on the declared
+ * quadratic quantity on that point's geometry (EndpointDifferenceGroup) for a
+ * record that carries the group.
  *
  * One InterfaceStageBlocks per declaration, in declaration order, each list in
  * point order; each block carries its point's level and sample index.

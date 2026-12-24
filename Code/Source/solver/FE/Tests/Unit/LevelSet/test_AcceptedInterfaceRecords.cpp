@@ -2170,7 +2170,7 @@ TEST(AcceptedInterfaceRecords, WorkDeclarationsKeepOneOwnerEach)
 
 /// The catalogue of the evaluated records: two evaluated table channels and their total, a channel group's rate (a
 /// step mean) and point count, the endpoint-difference group's two revisions, point count, four values and the energy
-/// law's kinetic terms on the sample domain, and one instance channel per boundary row.
+/// law's terms on the declared quadratic quantity on the sample domain, and one instance channel per boundary row.
 /// The evaluated record's catalogue; when @p staged, its boundaries tagged "evaluated" carry a stage block.
 std::shared_ptr<const RecordCatalogue> evaluatedCatalogue(bool staged = false)
 {
@@ -2646,13 +2646,13 @@ TEST(AcceptedInterfaceRecords, TheEndpointDifferenceGateFollowsTheAttemptsEnergy
     }
 }
 
-// The kinetic terms of the attempt's law on the declared quadratic quantity: at a level whose state is the attempt's
+// The terms of the attempt's law on the declared quadratic quantity: at a level whose state is the attempt's
 // end state they are the identity evaluator's terms on the record's snapshot with q = 2K over the previous and the
 // endpoint state (the newest state's value is the record's own), with the record's point count; off the end state
 // (a captured stage) the per-point loop evaluates them on the stage's geometry over the levels it is given, into the
 // law-sample block of the level's own stage, and the record reads them from it, with their masses.  On a
 // quadrilateral and on a triangle.
-TEST(AcceptedInterfaceRecords, TheKineticTermsAreTheLawsAtItsOwnStage)
+TEST(AcceptedInterfaceRecords, TheQuadraticTermsAreTheLawsAtItsOwnStage)
 {
     const ts_test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 1.0, .end = 1.25, .dt = 0.25};
     const auto endpoint_level = ts_test::issuedEndpointLevel(timestepping::SchemeKind::BackwardEuler, attempt);
@@ -2722,7 +2722,7 @@ TEST(AcceptedInterfaceRecords, TheKineticTermsAreTheLawsAtItsOwnStage)
         EXPECT_EQ(real_at(block.values, "after_on_sample"),
                   bitsOf(declaredValues(e, e.state, stage_level.state_time, 0.25, {"kinetic"})[0].value));
         EXPECT_TRUE(std::holds_alternative<std::uint64_t>(block.values.at(channelAt("sample_count"))));
-        // Without the levels no kinetic term is evaluated.
+        // Without the levels no term of the law is evaluated.
         const auto bare = evaluateAcceptedInterfaceStages(e.system(), declarations, points, nullptr, 0.25, 3u, 7u,
                                                           sampling);
         EXPECT_TRUE(std::holds_alternative<std::monostate>(bare[0].law_samples[0].values.at(channelAt("energy_after"))));
@@ -2754,7 +2754,8 @@ TEST(AcceptedInterfaceRecords, RatesKeepTheirBitsUnderTheAttemptsEnergyLaw)
     const auto law = timestepping::energyLawForStep(options(timestepping::SchemeKind::BackwardEuler), 1, 0.25, 0.25);
     const ts_test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 1.0, .end = 1.25, .dt = 0.25};
     const auto level = ts_test::issuedEndpointLevel(timestepping::SchemeKind::BackwardEuler, attempt);
-    // The channels outside the endpoint-difference group, which under a law holds the law's kinetic terms.
+    // The channels outside the endpoint-difference group, which under a law holds the law's terms on the declared
+    // quadratic quantity.
     const auto words = [](const FunctionalGroupRecord& record) {
         std::vector<RecordValue> outside;
         for (const char* name : {"volume", "area", "total", "rate", "count"}) {

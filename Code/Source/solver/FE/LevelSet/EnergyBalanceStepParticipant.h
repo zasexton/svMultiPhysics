@@ -404,8 +404,8 @@ public:
     /// The current attempt's energy law and its recorded levels at the attempt's candidate, before acceptance
     /// (collective): states lag L = TimeHistory::uPrevK(L) (lag 0 the state), and, when the law reads rates, lag 0
     /// the rate (uDot) and lag 1 the start rate the observed stage read (held from the candidate stage), FE-ordered;
-    /// an empty law when the attempt holds none.  For the law's kinetic terms in the law-sample block at the
-    /// level's own stage (InterfaceStageLawLevels).
+    /// an empty law when the attempt holds none.  For the law's terms on the declared quadratic quantity in the
+    /// law-sample block at the level's own stage (InterfaceStageLawLevels).
     [[nodiscard]] InterfaceStageLawLevels candidateLawLevels(const timestepping::TimeHistory& h) const;
 
     /// Counts the attempts of the step of @p h and holds the energy law, the
@@ -476,8 +476,8 @@ public:
     /// integrator issues.  The integrator hands every converged attempt to the
     /// candidate-stage hook (observation_available on the issued row), the
     /// history it holds at construction has a law or states a step change
-    /// (EnergyLawAbsence None or StepChange; a run of DG0, which issues none,
-    /// or a history with no valid step stays unevaluated), and no declaration
+    /// (EnergyLawAbsence None or StepChange; an integrator that issues no law,
+    /// or a history with no valid step, stays unevaluated), and no declaration
     /// evaluates a law sample off an attempt's end state of a run whose cut
     /// context the host stages (the geometry of such a point cannot be
     /// installed from its state).  The history and the source are read only

@@ -471,7 +471,8 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
                                    "attempt the participant counts.");
         }
     }
-    // The start rate the stage read, which the law's kinetic terms read at the step's start.
+    // The start rate the stage read, which the law's terms on the declared quadratic quantity read at the step's
+    // start.
     attempt_start_rate_.clear();
     if (attempt_energy_law.has_value() && observation.start_rate_vector != nullptr) {
         systems::SystemStateView start_rate;
