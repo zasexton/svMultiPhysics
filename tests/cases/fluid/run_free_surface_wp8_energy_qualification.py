@@ -67,7 +67,7 @@ DEFAULT_REGISTRY = SCRIPT_PATH.with_name(
     "free_surface_wp8_energy_qualification_matrix.json"
 )
 EXPECTED_REGISTRY_SHA256 = (
-    "f59caa5d679140ed6b2cf0907effeefa0d5bac971c1a2ebbe6137374675df258"
+    "9f105f0f5ad5034e91f4b8365aff696de46540d2edcf618f3907cafee1ccb729"
 )
 SHARED_RUNNER_PATH = Path(strict_runner.__file__).resolve()
 SHARED_RUNNER_SHA256 = strict_runner.sha256_file(SHARED_RUNNER_PATH)
@@ -109,6 +109,9 @@ EXPECTED_SOURCE_TEST_FILES = {
     "ApplicationDriverLevelSetWorkflowsMPI": (
         "Code/Source/solver/Application/Tests/Unit/"
         "test_ApplicationDriverLevelSetWorkflowsMPI.cpp"
+    ),
+    "OpenVesselExamples": (
+        "Code/Source/solver/Application/Tests/Unit/test_OpenVesselExamples.cpp"
     ),
 }
 EXPECTED_FREEZE_SCOPE = (
@@ -266,6 +269,19 @@ EXPECTED_GROUP_TESTS = {
             "ApplicationDriverLevelSetWorkflows.ConvergedMaintenanceAppliesOneRepresentationDeltaToEveryHistoryLevel",
             "ApplicationDriverConservativePhaseCandidatesTest.StagesAndCommitsTheTransportedPhaseAgainstAuthoritativeGeometry",
             "ApplicationDriverLevelSetVolumeCorrection.CandidateGeometryFailureRestoresCompleteMaintenanceTransaction",
+        ],
+    ),
+    "energy_law_accounting_serial": (
+        "application",
+        1,
+        1,
+        [
+            "OpenVesselExamples.CodeBuiltDropStagesAndAcceptsTheWorkOfEveryStepUnderAnInteriorStageLaw",
+            "OpenVesselExamples.CodeBuiltDropEvaluatesAnEndStateLawWithoutACapture",
+            "OpenVesselExamples.CodeBuiltDropPrintsAnAdjustedLastStepAsNotEvaluated",
+            "OpenVesselExamples.CarriedFreeSurfaceAdvancesARealXmlDeckToItsFirstOutputs",
+            "ApplicationDriverLevelSetWorkflows.EnergyParticipantEvaluatesTheAttemptsOfARestartWithAnotherStepFromTheSecond",
+            "ApplicationDriverLevelSetWorkflows.LawSampleCaptureWithoutAContactStageIsClearedByARejectedAttempt",
         ],
     ),
     "distributed_geometry_refresh_prerequisite": (

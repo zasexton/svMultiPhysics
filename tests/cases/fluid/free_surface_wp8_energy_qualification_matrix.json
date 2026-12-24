@@ -19,7 +19,8 @@
     "ApplicationDriverConservativePhaseCandidatesTest": "Code/Source/solver/Application/Tests/Unit/test_ApplicationDriverLevelSetWorkflows.cpp",
     "ApplicationDriverLevelSetVolumeCorrection": "Code/Source/solver/Application/Tests/Unit/test_ApplicationDriverLevelSetWorkflows.cpp",
     "FreeSurfaceEnergyLedger": "Code/Source/solver/Application/Tests/Unit/test_FreeSurfaceEnergyLedger.cpp",
-    "ApplicationDriverLevelSetWorkflowsMPI": "Code/Source/solver/Application/Tests/Unit/test_ApplicationDriverLevelSetWorkflowsMPI.cpp"
+    "ApplicationDriverLevelSetWorkflowsMPI": "Code/Source/solver/Application/Tests/Unit/test_ApplicationDriverLevelSetWorkflowsMPI.cpp",
+    "OpenVesselExamples": "Code/Source/solver/Application/Tests/Unit/test_OpenVesselExamples.cpp"
   },
   "selected_ad5_strategy": {
     "strategy": "energy_stable_partitioned_outer_iteration_target",
@@ -200,6 +201,25 @@
       }
     },
     {
+      "id": "energy_law_accounting_serial",
+      "binary": "application",
+      "mpi_ranks": 1,
+      "gtest_output_copies": 1,
+      "tests": [
+        "OpenVesselExamples.CodeBuiltDropStagesAndAcceptsTheWorkOfEveryStepUnderAnInteriorStageLaw",
+        "OpenVesselExamples.CodeBuiltDropEvaluatesAnEndStateLawWithoutACapture",
+        "OpenVesselExamples.CodeBuiltDropPrintsAnAdjustedLastStepAsNotEvaluated",
+        "OpenVesselExamples.CarriedFreeSurfaceAdvancesARealXmlDeckToItsFirstOutputs",
+        "ApplicationDriverLevelSetWorkflows.EnergyParticipantEvaluatesTheAttemptsOfARestartWithAnotherStepFromTheSecond",
+        "ApplicationDriverLevelSetWorkflows.LawSampleCaptureWithoutAContactStageIsClearedByARejectedAttempt"
+      ],
+      "execution": {
+        "wall_time_seconds": 900,
+        "memory_mib": 4096,
+        "output_mib": 128
+      }
+    },
+    {
       "id": "distributed_geometry_refresh_prerequisite",
       "binary": "application_mpi",
       "mpi_ranks": 2,
@@ -282,8 +302,8 @@
     }
   ],
   "gates": {
-    "expected_group_count": 5,
-    "expected_distinct_test_count": 40,
+    "expected_group_count": 6,
+    "expected_distinct_test_count": 46,
     "expected_quantitative_evidence_count": 9,
     "expected_failures": 0,
     "expected_errors": 0,
