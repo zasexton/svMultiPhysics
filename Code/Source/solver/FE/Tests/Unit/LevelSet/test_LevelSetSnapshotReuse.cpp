@@ -1149,6 +1149,115 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTetrahedronCertificate)
     EXPECT_GT(prechecked_rejections, 5000u);
 }
 
+// The zero-distance shortcut of the triangle and segment certificates (a
+// point in the triangle's plane or on the segment's line needs no distance
+// norm) must never change a certificate either.  Triangles in a coordinate
+// plane, where every in-plane point has a zero offset, and tilted ones, where
+// the norms are taken; segments along an axis and tilted ones; the points of
+// the tetrahedron test above around each simplex (with an apex off its
+// plane), and the same points dropped into the plane.
+TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTriangleAndSegmentCertificate)
+{
+    using R = FE::Real;
+    using P = std::array<R, 3>;
+    const R tolerances[] = {R{0.0}, R{1.0e-14}, R{1.0e-10}, R{1.0e-6},
+                            R{0.25}};
+    const std::vector<std::array<P, 3>> triangles{
+        {{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}},
+        {{{1, 0, 0}, {0, 0, 0}, {0, 1, 0}}},
+        {{{R{0.1}, R{0.2}, 0}, {R{0.9}, R{0.15}, 0}, {R{0.3}, R{0.8}, 0}}},
+        {{{0, 0, 0}, {1, 0, 0}, {R{0.3}, R{1.0e-9}, 0}}},
+        {{{0, 0, 0}, {1, 0, 0}, {R{0.3}, R{1.0e-15}, 0}}},
+        {{{0, 0, 0}, {1, 0, 0}, {2, 0, 0}}},
+        {{{-100, -50, 0}, {300, 20, 0}, {-20, 250, 0}}},
+        {{{0, 0, R{0.5}}, {1, 0, R{0.5}}, {0, 1, R{0.5}}}},
+        {{{R{0.1}, R{0.2}, R{0.05}}, {R{0.9}, R{0.15}, R{0.1}},
+          {R{0.3}, R{0.8}, R{0.2}}}},
+        {{{0, 0, 0}, {0, 1, 0}, {0, 0, 1}}},
+    };
+    const std::vector<std::array<P, 2>> segments{
+        {{{0, 0, 0}, {1, 0, 0}}},
+        {{{R{0.1}, 0, 0}, {R{-0.7}, 0, 0}}},
+        {{{0, R{0.2}, 0}, {0, R{0.9}, 0}}},
+        {{{R{0.1}, R{0.2}, 0}, {R{0.9}, R{0.15}, 0}}},
+        {{{R{0.1}, R{0.2}, R{0.05}}, {R{0.9}, R{0.15}, R{0.1}}}},
+        {{{0, 0, 0}, {R{1.0e-9}, 0, 0}}},
+    };
+    std::size_t accepted = 0;
+    std::size_t zero_offset_points = 0;
+    std::uint64_t seed = 54321u;
+    const auto check = [&](const interfaces::CutInterfaceReferenceSimplex& simplex,
+                           int dimension,
+                           const Tetrahedron& around,
+                           const auto& on_hull) {
+        auto points = adversarialPoints(around, ++seed);
+        const auto count = points.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            auto dropped = points[i];
+            dropped[2] = simplex.vertices[0][2];
+            points.push_back(dropped);
+            if (dimension == 1) {
+                dropped[1] = simplex.vertices[0][1];
+                points.push_back(dropped);
+            }
+        }
+        for (const auto& point : points) {
+            if (on_hull(point)) {
+                ++zero_offset_points;
+            }
+            for (const R tolerance : tolerances) {
+                std::array<R, 4> with{};
+                std::array<R, 4> without{};
+                const bool accepted_with =
+                    interfaces::snapshot_detail::representedSimplexCoordinates(
+                        simplex, point, dimension, tolerance, with, true);
+                const bool accepted_without =
+                    interfaces::snapshot_detail::representedSimplexCoordinates(
+                        simplex, point, dimension, tolerance, without, false);
+                ASSERT_EQ(accepted_with, accepted_without)
+                    << "dimension " << dimension << " point (" << point[0]
+                    << ", " << point[1] << ", " << point[2] << ") tolerance "
+                    << tolerance;
+                if (accepted_without) {
+                    ++accepted;
+                    EXPECT_TRUE(sameCoordinateBits(with, without));
+                }
+            }
+        }
+    };
+    for (const auto& triangle : triangles) {
+        interfaces::CutInterfaceReferenceSimplex simplex;
+        simplex.vertex_count = 3u;
+        for (std::size_t v = 0; v < 3; ++v) {
+            simplex.vertices[v] = triangle[v];
+        }
+        const P apex{{(triangle[0][0] + triangle[1][0] + triangle[2][0]) / 3,
+                      (triangle[0][1] + triangle[1][1] + triangle[2][1]) / 3,
+                      triangle[0][2] + R{1.0}}};
+        const bool planar = triangle[0][2] == triangle[1][2] &&
+                            triangle[0][2] == triangle[2][2];
+        check(simplex, 2, Tetrahedron{{triangle[0], triangle[1], triangle[2], apex}},
+              [&](const P& point) {
+                  return planar && std::isfinite(point[0]) &&
+                         std::isfinite(point[1]) && point[2] == triangle[0][2];
+              });
+    }
+    for (const auto& segment : segments) {
+        interfaces::CutInterfaceReferenceSimplex simplex;
+        simplex.vertex_count = 2u;
+        simplex.vertices[0] = segment[0];
+        simplex.vertices[1] = segment[1];
+        const P off{{segment[0][0], segment[0][1] + R{1.0}, segment[0][2]}};
+        const P up{{segment[0][0], segment[0][1], segment[0][2] + R{1.0}}};
+        check(simplex, 1, Tetrahedron{{segment[0], segment[1], off, up}},
+              [](const P&) { return false; });
+    }
+    // Both outcomes occur, and the shortcut's case (a finite in-plane point
+    // of a planar triangle) is common.
+    EXPECT_GT(accepted, 1000u);
+    EXPECT_GT(zero_offset_points, 1000u);
+}
+
 // The containment search of the represented-phase check takes the first
 // subcell, in order, that contains the point.  With and without the pre-check
 // it must match the same subcell with the same coordinates, including points

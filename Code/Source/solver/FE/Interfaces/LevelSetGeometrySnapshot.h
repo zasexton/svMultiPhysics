@@ -608,16 +608,18 @@ namespace snapshot_detail {
 /// the barycentric coordinates of `point`, when `point` lies in `simplex`
 /// (every coordinate within [-t, 1 + t], t = max(tolerance, 128 eps)).
 /// The snapshot always lets a double-precision pre-check reject points that
-/// the extended-precision solve certainly rejects;
-/// `allow_double_rejection` = false disables it, so that a test can show the
-/// certificate is the same either way.
+/// the extended-precision solve certainly rejects (tetrahedra), and skips the
+/// distance norms of a point on a segment's line or in a triangle's plane
+/// (zero distance, which no tolerance rejects); `allow_shortcuts` = false
+/// disables both, so that a test can show the certificate is the same either
+/// way.
 [[nodiscard]] bool representedSimplexCoordinates(
     const CutInterfaceReferenceSimplex& simplex,
     const std::array<Real, 3>& point,
     int ambient_dimension,
     Real tolerance,
     std::array<Real, 4>& coordinates,
-    bool allow_double_rejection) noexcept;
+    bool allow_shortcuts) noexcept;
 
 /// The pre-check itself, for a tetrahedron: true only when the
 /// extended-precision solve rejects `point` for `coordinate_tolerance`.

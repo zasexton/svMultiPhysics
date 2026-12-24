@@ -2091,15 +2091,16 @@ makeMomentCertificateFromSamples(
     return false;
 }
 
-// `allow_double_rejection` = false is for tests only: it disables the
-// pre-check so that a test can show the certificate is the same with it.
+// `allow_shortcuts` = false is for tests only: it disables the
+// double-precision pre-check and the zero-distance shortcut below, so that a
+// test can show the certificate is the same with them.
 [[nodiscard]] bool representedSimplexCoordinates(
     const CutInterfaceReferenceSimplex& simplex,
     const std::array<Real, 3>& point,
     int ambient_dimension,
     Real tolerance,
     std::array<Real, 4>& coordinates,
-    bool allow_double_rejection = true) noexcept
+    bool allow_shortcuts = true) noexcept
 {
     if (simplex.vertex_count !=
         static_cast<std::uint8_t>(ambient_dimension + 1)) {
@@ -2108,7 +2109,7 @@ makeMomentCertificateFromSamples(
     // Most (point, subcell) pairs of a 3D containment search are far from
     // containment; reject those without the extended-precision solve (on
     // arm64 long double is software binary128).
-    if (allow_double_rejection && ambient_dimension == 3 &&
+    if (allow_shortcuts && ambient_dimension == 3 &&
         tetrahedronCertainlyRejectsPoint(
             simplex.vertices,
             point,
@@ -2176,8 +2177,16 @@ makeMomentCertificateFromSamples(
         const Wide t = ap[dominant] / denominator;
         const auto residual =
             subtract_wide(ap, scaled_wide(ab, t));
-        if (norm_wide(residual) >
-            coordinate_tolerance * std::max(Wide{1.0}, norm_wide(ab))) {
+        // A zero residual (the point on the segment's line) has norm zero,
+        // which does not exceed the tolerance, so the norms are taken only
+        // for a nonzero residual.  A NaN residual is not zero and takes the
+        // comparison, as before.
+        const bool on_line = residual[0] == Wide{0.0} &&
+                             residual[1] == Wide{0.0} &&
+                             residual[2] == Wide{0.0};
+        if ((!on_line || !allow_shortcuts) &&
+            norm_wide(residual) >
+                coordinate_tolerance * std::max(Wide{1.0}, norm_wide(ab))) {
             return false;
         }
         wide_coordinates =
@@ -2209,12 +2218,20 @@ makeMomentCertificateFromSamples(
         };
         const Wide b = projected_cross(ap, ac) / denominator;
         const Wide c = projected_cross(ab, ap) / denominator;
-        const Wide distance_from_plane =
-            std::abs(dot_wide(normal, ap)) / norm_wide(normal);
-        if (distance_from_plane >
-            coordinate_tolerance *
-                std::max({Wide{1.0}, norm_wide(ab), norm_wide(ac)})) {
-            return false;
+        // A point in the triangle's plane (every point of a problem posed in
+        // a coordinate plane) has a zero offset.  Its distance is then zero,
+        // or NaN where the norm of the normal underflows, and neither exceeds
+        // the tolerance, so the norms are taken only off the plane.  A NaN
+        // offset is not zero and takes the comparison, as before.
+        const Wide offset = dot_wide(normal, ap);
+        if (offset != Wide{0.0} || !allow_shortcuts) {
+            const Wide distance_from_plane =
+                std::abs(offset) / norm_wide(normal);
+            if (distance_from_plane >
+                coordinate_tolerance *
+                    std::max({Wide{1.0}, norm_wide(ab), norm_wide(ac)})) {
+                return false;
+            }
         }
         wide_coordinates =
             {{Wide{1.0} - b - c, b, c, Wide{0.0}}};
@@ -4045,14 +4062,14 @@ bool representedSimplexCoordinates(
     int ambient_dimension,
     Real tolerance,
     std::array<Real, 4>& coordinates,
-    bool allow_double_rejection) noexcept
+    bool allow_shortcuts) noexcept
 {
     return interfaces::representedSimplexCoordinates(simplex,
                                                      point,
                                                      ambient_dimension,
                                                      tolerance,
                                                      coordinates,
-                                                     allow_double_rejection);
+                                                     allow_shortcuts);
 }
 
 bool tetrahedronCertainlyRejectsPoint(
