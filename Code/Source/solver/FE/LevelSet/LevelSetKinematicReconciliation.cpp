@@ -63,27 +63,80 @@ using Collective = systems::CollectiveCommunicator;
 }
 #endif
 
-void sumInPlace(const Collective& context, std::vector<Real>& values)
+// Gather every rank's values in rank order on every rank.
+template <typename T>
+[[nodiscard]] std::vector<T> gatherAll(const Collective& context, const std::vector<T>& local)
 {
+    static_assert(std::is_same_v<T, Real> || std::is_same_v<T, GlobalIndex>);
 #if FE_HAS_MPI
-    if (context.isParallel() && !values.empty()) {
-        if (values.size() >
-            static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-            throw std::overflow_error(
-                "level-set kinematic reconciliation exceeds the MPI count range");
+    if (context.isParallel()) {
+        const int size = context.size();
+        const bool fits = local.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max());
+        int count = fits ? static_cast<int>(local.size()) : -1;
+        std::vector<int> counts(static_cast<std::size_t>(size));
+        MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, context.native());
+        std::vector<int> displacements(counts.size());
+        long long total = 0;
+        for (std::size_t r = 0; r < counts.size(); ++r) {
+            if (counts[r] < 0 || total > std::numeric_limits<int>::max() - counts[r]) {
+                throw std::overflow_error("level-set kinematic reconciliation exceeds the MPI count range");
+            }
+            displacements[r] = static_cast<int>(total);
+            total += counts[r];
         }
-        MPI_Allreduce(MPI_IN_PLACE,
-                      values.data(),
-                      static_cast<int>(values.size()),
-                      realType(),
-                      MPI_SUM,
-                      context.native());
+        const auto type = std::is_same_v<T, GlobalIndex> ? MPI_INT64_T : realType();
+        std::vector<T> all(static_cast<std::size_t>(total));
+        MPI_Allgatherv(local.data(), count, type, all.data(), counts.data(),
+                       displacements.data(), type, context.native());
+        return all;
     }
 #else
     (void)context;
-    (void)values;
 #endif
+    return local;
 }
+
+// Per-label sums of per-cell contributions, added in increasing global cell ID
+// on every rank.  A label is an interface component, a node (its DOF) or any
+// other index, and a cell appends at most one contribution per label.  The
+// rank that owns a cell computes its contribution from replicated data, so a
+// sum is the same for every partition.  IDs and physical values travel in
+// their respective native MPI types.
+template <std::size_t Width>
+struct OrderedCellContributions {
+    std::vector<GlobalIndex> keys; // (label, global cell ID) per contribution
+    std::vector<Real> values;
+
+    void append(GlobalIndex label, GlobalIndex id, const std::array<Real, Width>& terms)
+    {
+        keys.insert(keys.end(), {label, id});
+        values.insert(values.end(), terms.begin(), terms.end());
+    }
+
+    // Width sums per label, label-major; @p cell_ids receives the global cell
+    // ID of every contribution in the order they were added.
+    [[nodiscard]] std::vector<Real> orderedSums(const Collective& context, std::size_t labels,
+                                                std::vector<GlobalIndex>* cell_ids = nullptr) const
+    {
+        const auto all_keys = gatherAll(context, keys);
+        const auto all_values = gatherAll(context, values);
+        std::vector<std::size_t> order(all_keys.size() / 2u);
+        std::iota(order.begin(), order.end(), std::size_t{0});
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            return std::pair{all_keys[2u * a], all_keys[2u * a + 1u]} <
+                   std::pair{all_keys[2u * b], all_keys[2u * b + 1u]};
+        });
+        std::vector<Real> sums(Width * labels, 0);
+        for (const auto record : order) {
+            const auto label = static_cast<std::size_t>(all_keys[2u * record]);
+            for (std::size_t k = 0; k < Width; ++k) {
+                sums[Width * label + k] += all_values[Width * record + k];
+            }
+            if (cell_ids) cell_ids->push_back(all_keys[2u * record + 1u]);
+        }
+        return sums;
+    }
+};
 
 [[nodiscard]] Point sub(const Point& a, const Point& b) noexcept
 {
@@ -121,6 +174,7 @@ struct CellTrace {
 
 struct SimplexCell {
     GlobalIndex id{};
+    GlobalIndex global_id{};  // partition-independent (IMeshAccess::getCellGlobalId)
     int corners{0};
     std::array<Point, 4> x{};
     std::array<Point, 4> xi{};
@@ -175,9 +229,12 @@ struct SimplexCell {
     return true;
 }
 
-// Nodal interface integrals of one cell for one geometry:
-//   g_i += int N_i / |grad phi|,  f_i += int N_i (w . grad phi) / |grad phi|,
-//   m_i += int N_i d / |grad phi|   (d = transported rate).
+// Nodal interface integrals of one geometry, the sums over the cells of each
+// cell's own integrals (CellTrace):
+//   g_i = sum_K int_K N_i / |grad phi|,  f_i = sum_K int_K N_i (w . grad phi) / |grad phi|,
+//   m_i = sum_K int_K N_i d / |grad phi|   (d = transported rate).
+// add() keeps a cell's integrals; reduce() sums them per node in global cell
+// order (OrderedCellContributions), identically on every rank and partition.
 struct InterfaceSums {
     std::vector<Real> g;
     std::vector<Real> f;
@@ -185,20 +242,26 @@ struct InterfaceSums {
 
     explicit InterfaceSums(std::size_t n) : g(n, 0.0), f(n, 0.0), m(n, 0.0) {}
 
+    void add(const SimplexCell& cell, const CellTrace& trace)
+    {
+        for (std::size_t j = 0; j < static_cast<std::size_t>(cell.corners); ++j) {
+            cells_.append(static_cast<GlobalIndex>(cell.dof[j]), cell.global_id, {trace.g[j], trace.f[j], trace.m[j]});
+        }
+    }
+
     void reduce(const Collective& context)
     {
-        std::vector<Real> packed;
-        packed.reserve(3u * g.size());
-        packed.insert(packed.end(), g.begin(), g.end());
-        packed.insert(packed.end(), f.begin(), f.end());
-        packed.insert(packed.end(), m.begin(), m.end());
-        sumInPlace(context, packed);
-        const auto n = g.size();
-        std::copy(packed.begin(), packed.begin() + static_cast<std::ptrdiff_t>(n), g.begin());
-        std::copy(packed.begin() + static_cast<std::ptrdiff_t>(n),
-                  packed.begin() + static_cast<std::ptrdiff_t>(2u * n), f.begin());
-        std::copy(packed.begin() + static_cast<std::ptrdiff_t>(2u * n), packed.end(), m.begin());
+        const auto sums = cells_.orderedSums(context, g.size());
+        for (std::size_t i = 0; i < g.size(); ++i) {
+            g[i] = sums[3u * i];
+            f[i] = sums[3u * i + 1u];
+            m[i] = sums[3u * i + 2u];
+        }
+        cells_ = {};
     }
+
+private:
+    OrderedCellContributions<3> cells_;
 };
 
 struct NodalKinematicRate {
@@ -207,15 +270,14 @@ struct NodalKinematicRate {
     Real transported_roundoff{};
 };
 
-// Accumulate the interface integrals of one cell.  Returns true when the
-// cell is cut by {phi = c}.
+// Accumulate the interface integrals of one cell into its trace.  Returns
+// true when the cell is cut by {phi = c}.
 bool accumulateCell(const SimplexCell& cell,
                     std::span<const Real> phi,
                     std::span<const NodalKinematicRate> rate,
                     bool previous,
                     Real isovalue,
                     Real dt,
-                    InterfaceSums& sums,
                     CellTrace& trace)
 {
     const int n = cell.corners;
@@ -292,13 +354,9 @@ bool accumulateCell(const SimplexCell& cell,
                                     std::abs(advective + rate_value) <= evaluation_roundoff;
         for (int i = 0; i < n; ++i) {
             const auto li = lambda[static_cast<std::size_t>(i)];
-            const auto dof = cell.dof[static_cast<std::size_t>(i)];
             trace.g[static_cast<std::size_t>(i)] += scaled * li;
             trace.f[static_cast<std::size_t>(i)] += scaled * li * advective;
             trace.m[static_cast<std::size_t>(i)] += scaled * li * rate_value;
-            sums.g[dof] += scaled * li;
-            sums.f[dof] += scaled * li * advective;
-            sums.m[dof] += scaled * li * rate_value;
         }
     };
     const auto midpoint = [&](const Bary& a, const Bary& b) {
@@ -556,39 +614,6 @@ void maxInPlace(const Collective& context, std::vector<Real>& values)
     return 0;
 }
 
-// Gather every rank's values in rank order on every rank.
-template <typename T>
-[[nodiscard]] std::vector<T> gatherAll(const Collective& context, const std::vector<T>& local)
-{
-    static_assert(std::is_same_v<T, Real> || std::is_same_v<T, GlobalIndex>);
-#if FE_HAS_MPI
-    if (context.isParallel()) {
-        const int size = context.size();
-        const bool fits = local.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max());
-        int count = fits ? static_cast<int>(local.size()) : -1;
-        std::vector<int> counts(static_cast<std::size_t>(size));
-        MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, context.native());
-        std::vector<int> displacements(counts.size());
-        long long total = 0;
-        for (std::size_t r = 0; r < counts.size(); ++r) {
-            if (counts[r] < 0 || total > std::numeric_limits<int>::max() - counts[r]) {
-                throw std::overflow_error("level-set kinematic reconciliation exceeds the MPI count range");
-            }
-            displacements[r] = static_cast<int>(total);
-            total += counts[r];
-        }
-        const auto type = std::is_same_v<T, GlobalIndex> ? MPI_INT64_T : realType();
-        std::vector<T> all(static_cast<std::size_t>(total));
-        MPI_Allgatherv(local.data(), count, type, all.data(), counts.data(),
-                       displacements.data(), type, context.native());
-        return all;
-    }
-#else
-    (void)context;
-#endif
-    return local;
-}
-
 void minCellIdsInPlace(const Collective& context, std::vector<GlobalIndex>& ids)
 {
 #if FE_HAS_MPI
@@ -604,42 +629,6 @@ void minCellIdsInPlace(const Collective& context, std::vector<GlobalIndex>& ids)
     (void)ids;
 #endif
 }
-
-// Sum each component's contributions in global cell order on every rank.
-// IDs and physical values travel in their respective native MPI types.
-template <std::size_t Width>
-struct HandoffCellContributions {
-    std::vector<GlobalIndex> keys; // (component label, global cell ID) per contribution
-    std::vector<Real> values;
-
-    void append(GlobalIndex label, GlobalIndex id, const std::array<Real, Width>& terms)
-    {
-        keys.insert(keys.end(), {label, id});
-        values.insert(values.end(), terms.begin(), terms.end());
-    }
-
-    [[nodiscard]] std::vector<Real> orderedSums(const Collective& context, std::size_t labels,
-                                                std::vector<GlobalIndex>* donor_cells = nullptr) const
-    {
-        const auto all_keys = gatherAll(context, keys);
-        const auto all_values = gatherAll(context, values);
-        std::vector<std::size_t> order(all_keys.size() / 2u);
-        std::iota(order.begin(), order.end(), std::size_t{0});
-        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            return std::pair{all_keys[2u * a], all_keys[2u * a + 1u]} <
-                   std::pair{all_keys[2u * b], all_keys[2u * b + 1u]};
-        });
-        std::vector<Real> sums(Width * labels, 0);
-        for (const auto record : order) {
-            const auto label = static_cast<std::size_t>(all_keys[2u * record]);
-            for (std::size_t k = 0; k < Width; ++k) {
-                sums[Width * label + k] += all_values[Width * record + k];
-            }
-            if (donor_cells) donor_cells->push_back(all_keys[2u * record + 1u]);
-        }
-        return sums;
-    }
-};
 
 // ---- wall-trace kinematics ---------------------------------------------------
 // On an impermeable boundary facet (w . n = 0 at both time levels) the trace of
@@ -1380,6 +1369,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 }
                 SimplexCell cell;
                 cell.id = cell_id;
+                cell.global_id = mesh.getCellGlobalId(cell_id);
                 cell.corners = corners;
                 const auto phi_cell = level_set_dofs.getDofMap().getCellDofs(cell_id);
                 if (phi_cell.size() != static_cast<std::size_t>(corners)) {
@@ -1482,7 +1472,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     try {
         for (auto& cell : cells) {
             if (cell.previous_has_surface && accumulateCell(cell, previous_level_set, rate,
-                               true, isovalue, dt, previous, cell.previous_trace)) {
+                               true, isovalue, dt, cell.previous_trace)) {
+                previous.add(cell, cell.previous_trace);
                 ++previous_cut_cells;
             }
         }
@@ -1656,7 +1647,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             }
             maxInPlace(context, swept_outside);
             // Erased measure, -h_C and swept flag per label; erased points as (label, x, y, z).
-            HandoffCellContributions<1> erased_records;
+            OrderedCellContributions<1> erased_records;
             std::vector<Real> extent(2u * count, -std::numeric_limits<Real>::infinity());
             std::vector<Real> local_points;
             for (std::size_t c = 0; c < cells.size(); ++c) {
@@ -1672,7 +1663,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 const auto on_side = [&](std::size_t i) {
                     return (born[d] ? transported_negative(i) : previous_negative(i)) == negative_side;
                 };
-                erased_records.append(label, mesh.getCellGlobalId(cell.id),
+                erased_records.append(label, cell.global_id,
                                       {cell.measure * (negative_side ? fraction : Real{1} - fraction)});
                 extent[2u * d] = std::max(extent[2u * d], -std::pow(cell.measure, Real{1} / dimension));
                 const auto append = [&](const Point& x) {
@@ -1808,21 +1799,23 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     std::vector<Real> budget;
     // When set, every owned cell of a donor appends (label, cell id, volume
     // change, previous flux, current flux) to it.
-    HandoffCellContributions<3>* donor_cell_terms = nullptr;
+    OrderedCellContributions<3>* donor_cell_terms = nullptr;
     auto evaluate_endpoint = [&](std::span<const Real> endpoint, InterfaceSums& current, bool with_budget) {
         unsigned long long local_cut_cells = 0;
-        std::vector<Real> remainder(1, 0);
-        std::vector<Real> split_terms(2u * splits, 0);
-        budget.assign(with_budget ? kBudgetTerms * component.count : 0u, 0);
+        // Exact sums: the remainder, then the budget terms of each component.
+        std::vector<systems::ExactAccumulator> scalar_sums(1u + (with_budget ? kBudgetTerms * component.count : 0u));
+        OrderedCellContributions<2> split_terms;
         try {
             for (std::size_t c = 0; c < cells.size(); ++c) {
                 const auto& cell = cells[c];
                 CellTrace trace;
                 Real fraction = 0;
                 const auto classification = cutClass(cell, endpoint, isovalue, geometry_tolerance, minimum_fraction, &fraction);
+                bool contributes = false;
                 if (hasCutSurface(classification) &&
-                    accumulateCell(cell, endpoint, rate, false, isovalue, dt, current, trace)) {
+                    accumulateCell(cell, endpoint, rate, false, isovalue, dt, trace)) {
                     ++local_cut_cells;
+                    contributes = true;
                 }
                 Real defect = cell.measure * (fraction - cell.previous_fraction);
                 Real weight = 0;
@@ -1839,32 +1832,35 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 const bool exact = !corrected && trace.kinematically_exact &&
                                    cell.previous_trace.kinematically_exact;
                 if (exact && weight > 0) {
-                    remainder[0] += defect;
+                    scalar_sums[0].add(defect);
                 } else if (weight > 0) {
                     for (int j = 0; j < cell.corners; ++j) {
                         const Real share = defect * (cell.previous_trace.g[j] + trace.g[j]) / (dt * weight);
-                        current.m[cell.dof[j]] -= share;
                         trace.m[j] -= share;
                     }
+                    contributes = true;
                 }
+                if (contributes) current.add(cell, trace);
                 const auto label = component.cell[c];
                 if (label < 0) continue;
-                for (int j = 0; j < cell.corners; ++j) {
+                const auto corners = static_cast<std::size_t>(cell.corners);
+                for (std::size_t j = 0; j < corners; ++j) {
                     if (!component.shared[cell.dof[j]]) continue;
                     const auto k = component.splits.at({cell.dof[j], label});
-                    split_terms[k] += Real{0.5} * (cell.previous_trace.g[j] + trace.g[j]);
-                    split_terms[splits + k] += Real{0.5} * (cell.previous_trace.m[j] + trace.m[j] +
-                                                            cell.previous_trace.f[j] + trace.f[j]);
+                    split_terms.append(static_cast<GlobalIndex>(k), cell.global_id,
+                                       {Real{0.5} * (cell.previous_trace.g[j] + trace.g[j]),
+                                        Real{0.5} * (cell.previous_trace.m[j] + trace.m[j] +
+                                                     cell.previous_trace.f[j] + trace.f[j])});
                 }
                 if (with_budget) {
-                    Real* terms = &budget[kBudgetTerms * static_cast<std::size_t>(label)];
-                    terms[0] += cell.measure * (fraction - cell.previous_fraction);
-                    for (int j = 0; j < cell.corners; ++j) {
-                        terms[1] += cell.previous_trace.f[j];
-                        terms[2] += trace.f[j];
+                    auto* terms = &scalar_sums[1u + kBudgetTerms * static_cast<std::size_t>(label)];
+                    terms[0].add(cell.measure * (fraction - cell.previous_fraction));
+                    for (std::size_t j = 0; j < corners; ++j) {
+                        terms[1].add(cell.previous_trace.f[j]);
+                        terms[2].add(trace.f[j]);
                     }
-                    terms[3] += exact && weight > 0 ? defect : Real{0};
-                    terms[4] += cell.measure * (fraction + cell.previous_fraction);
+                    if (exact && weight > 0) terms[3].add(defect);
+                    terms[4].add(cell.measure * (fraction + cell.previous_fraction));
                     if (donor_cell_terms && donor[static_cast<std::size_t>(label)]) {
                         Real previous_cell_flux = 0;
                         Real current_cell_flux = 0;
@@ -1872,7 +1868,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                             previous_cell_flux += cell.previous_trace.f[j];
                             current_cell_flux += trace.f[j];
                         }
-                        donor_cell_terms->append(label, mesh.getCellGlobalId(cell.id),
+                        donor_cell_terms->append(label, cell.global_id,
                                                  {cell.measure * (fraction - cell.previous_fraction),
                                                   previous_cell_flux, current_cell_flux});
                     }
@@ -1886,12 +1882,14 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                                                       : "level-set kinematic reconciliation " + local_failure;
             return false;
         }
-        sumInPlace(context, remainder);
-        temporal_volume_remainder = remainder.front();
-        sumInPlace(context, split_terms);
-        std::copy(split_terms.begin(), split_terms.begin() + static_cast<std::ptrdiff_t>(splits), split_g.begin());
-        std::copy(split_terms.begin() + static_cast<std::ptrdiff_t>(splits), split_terms.end(), split_r.begin());
-        sumInPlace(context, budget);
+        const auto scalars = systems::collectiveExactSums(scalar_sums, context);
+        temporal_volume_remainder = scalars.front();
+        budget.assign(scalars.begin() + 1, scalars.end());
+        const auto split_sums = split_terms.orderedSums(context, splits);
+        for (std::size_t k = 0; k < splits; ++k) {
+            split_g[k] = split_sums[2u * k];
+            split_r[k] = split_sums[2u * k + 1u];
+        }
         current.reduce(context);
         current_cut_cells = systems::collectiveSumSize(static_cast<std::size_t>(local_cut_cells), context);
         current_flux = 0.0;
@@ -1971,10 +1969,12 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     // Lumped measure of the cut cells around every wall-trace node: the weight
     // of its change in the crossing projection below.  A vertex of a cut wall
     // facet lies in at least the cut cell of that facet, so it is positive.
-    // The crossings are identical on every rank, so every rank reduces.
+    // The crossings are identical on every rank, so every rank sums it, per
+    // node in global cell order, at every node of a cut cell; the projection
+    // reads it at its trace nodes only.
     std::vector<Real> cut_cell_mass;
     if (!wall.crossings.empty()) {
-        cut_cell_mass.assign(n, Real{0});
+        OrderedCellContributions<1> cut_cell_measures;
         for (const auto& cell : cells) {
             bool negative = false;
             bool other = false;
@@ -1984,11 +1984,11 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             }
             if (!(negative && other)) continue;
             for (int k = 0; k < cell.corners; ++k) {
-                const auto i = cell.dof[static_cast<std::size_t>(k)];
-                if (wall_node[i]) cut_cell_mass[i] += cell.measure / static_cast<Real>(cell.corners);
+                cut_cell_measures.append(static_cast<GlobalIndex>(cell.dof[static_cast<std::size_t>(k)]), cell.global_id,
+                                         {cell.measure / static_cast<Real>(cell.corners)});
             }
         }
-        sumInPlace(context, cut_cell_mass);
+        cut_cell_mass = cut_cell_measures.orderedSums(context, n);
     }
     const auto previous_volume = computeLevelSetCutCellVolume(
         mesh, level_set_dofs, volume_options, previous_level_set);
@@ -2015,7 +2015,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         // T = K_d - dV_d is fixed: the donor's cells keep their uncut classes.
         // It is summed cell by cell in global cell order, so that the
         // transfer does not depend on the partition.
-        HandoffCellContributions<3> local_donor_terms;
+        OrderedCellContributions<3> local_donor_terms;
         donor_cell_terms = &local_donor_terms;
         InterfaceSums probe(n);
         if (!evaluate_endpoint(iterate, probe, true)) {
@@ -2376,26 +2376,48 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         std::vector<Real> frozen_flag(n, 0);
         std::vector<Real> unplaced(n, 0);
         std::vector<Real> split_unplaced(splits, 0);
+        // Each cell's part of a patch weight and of a received share is summed
+        // over the cell's corners, then per node in global cell order.
+        const auto receives = [&](std::size_t j) { return eligible[j] && !frozen_flag[j]; };
+        const auto corner_count = [](const SimplexCell& cell) { return static_cast<std::size_t>(cell.corners); };
         const auto scatter = [&](const std::vector<Real>& shares) {
-            std::vector<Real> patch(n, 0), added(n, 0);
-            const auto visit_receivers = [&](const auto& add) {
-                for (std::size_t c = 0; c < cells.size(); ++c) {
-                    if (!supported_cell[c]) continue;
-                    const auto& cell = cells[c];
-                    for (int a = 0; a < cell.corners; ++a) {
-                        const auto i = cell.dof[a];
-                        if (shares[i] == 0) continue;
-                        for (int b = 0; b < cell.corners; ++b) {
-                            const auto j = cell.dof[b];
-                            if (i != j && eligible[j] && !frozen_flag[j]) add(i, j);
-                        }
+            OrderedCellContributions<1> patch_terms, added_terms;
+            for (std::size_t c = 0; c < cells.size(); ++c) {
+                if (!supported_cell[c]) continue;
+                const auto& cell = cells[c];
+                for (std::size_t a = 0; a < corner_count(cell); ++a) {
+                    const auto i = cell.dof[a];
+                    if (shares[i] == 0) continue;
+                    Real weight = 0;
+                    bool any = false;
+                    for (std::size_t b = 0; b < corner_count(cell); ++b) {
+                        const auto j = cell.dof[b];
+                        if (i == j || !receives(j)) continue;
+                        weight += gbar[j];
+                        any = true;
                     }
+                    if (any) patch_terms.append(static_cast<GlobalIndex>(i), cell.global_id, {weight});
                 }
-            };
-            visit_receivers([&](auto i, auto j) { patch[i] += gbar[j]; });
-            sumInPlace(context, patch);
-            visit_receivers([&](auto i, auto j) { added[j] += shares[i] / patch[i]; });
-            sumInPlace(context, added);
+            }
+            const auto patch = patch_terms.orderedSums(context, n);
+            for (std::size_t c = 0; c < cells.size(); ++c) {
+                if (!supported_cell[c]) continue;
+                const auto& cell = cells[c];
+                for (std::size_t b = 0; b < corner_count(cell); ++b) {
+                    const auto j = cell.dof[b];
+                    if (!receives(j)) continue;
+                    Real share = 0;
+                    bool any = false;
+                    for (std::size_t a = 0; a < corner_count(cell); ++a) {
+                        const auto i = cell.dof[a];
+                        if (i == j || shares[i] == 0) continue;
+                        share += shares[i] / patch[i];
+                        any = true;
+                    }
+                    if (any) added_terms.append(static_cast<GlobalIndex>(j), cell.global_id, {share});
+                }
+            }
+            auto added = added_terms.orderedSums(context, n);
             for (std::size_t i = 0; i < n; ++i) {
                 if (shares[i] == 0) continue;
                 if (patch[i] > 0) ++redistributed;
@@ -2406,27 +2428,49 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         // The same for each component's part of a shared node, on its cells only.
         const auto scatter_split = [&](const std::vector<Real>& shares, std::vector<Real>& added) {
             if (splits == 0) return;
-            std::vector<Real> patch(splits, 0), extra(n, 0);
-            const auto visit_receivers = [&](const auto& add) {
-                for (std::size_t c = 0; c < cells.size(); ++c) {
-                    const auto label = component.cell[c];
-                    if (!supported_cell[c] || label < 0) continue;
-                    const auto& cell = cells[c];
-                    for (int a = 0; a < cell.corners; ++a) {
-                        if (!component.shared[cell.dof[a]]) continue;
-                        const auto k = component.splits.at({cell.dof[a], label});
-                        if (shares[k] == 0) continue;
-                        for (int b = 0; b < cell.corners; ++b) {
-                            const auto j = cell.dof[b];
-                            if (eligible[j] && !frozen_flag[j]) add(k, j);
-                        }
-                    }
-                }
+            // The split of each shared corner of a cell, or splits when the corner is not shared.
+            const auto split_of = [&](const SimplexCell& cell, long long label, std::size_t a) {
+                return component.shared[cell.dof[a]] ? component.splits.at({cell.dof[a], label}) : splits;
             };
-            visit_receivers([&](std::size_t k, std::size_t j) { patch[k] += gbar[j]; });
-            sumInPlace(context, patch);
-            visit_receivers([&](std::size_t k, std::size_t j) { extra[j] += shares[k] / patch[k]; });
-            sumInPlace(context, extra);
+            OrderedCellContributions<1> patch_terms, extra_terms;
+            for (std::size_t c = 0; c < cells.size(); ++c) {
+                const auto label = component.cell[c];
+                if (!supported_cell[c] || label < 0) continue;
+                const auto& cell = cells[c];
+                for (std::size_t a = 0; a < corner_count(cell); ++a) {
+                    const auto k = split_of(cell, label, a);
+                    if (k == splits || shares[k] == 0) continue;
+                    Real weight = 0;
+                    bool any = false;
+                    for (std::size_t b = 0; b < corner_count(cell); ++b) {
+                        const auto j = cell.dof[b];
+                        if (!receives(j)) continue;
+                        weight += gbar[j];
+                        any = true;
+                    }
+                    if (any) patch_terms.append(static_cast<GlobalIndex>(k), cell.global_id, {weight});
+                }
+            }
+            const auto patch = patch_terms.orderedSums(context, splits);
+            for (std::size_t c = 0; c < cells.size(); ++c) {
+                const auto label = component.cell[c];
+                if (!supported_cell[c] || label < 0) continue;
+                const auto& cell = cells[c];
+                for (std::size_t b = 0; b < corner_count(cell); ++b) {
+                    const auto j = cell.dof[b];
+                    if (!receives(j)) continue;
+                    Real share = 0;
+                    bool any = false;
+                    for (std::size_t a = 0; a < corner_count(cell); ++a) {
+                        const auto k = split_of(cell, label, a);
+                        if (k == splits || shares[k] == 0) continue;
+                        share += shares[k] / patch[k];
+                        any = true;
+                    }
+                    if (any) extra_terms.append(static_cast<GlobalIndex>(j), cell.global_id, {share});
+                }
+            }
+            const auto extra = extra_terms.orderedSums(context, n);
             for (const auto& [key, k] : component.splits) {
                 if (shares[k] == 0) continue;
                 if (patch[k] > 0) ++redistributed;
@@ -3041,7 +3085,8 @@ std::vector<Real> levelSetRepresentationSlope(const assembly::IMeshAccess& mesh,
 {
     const auto context = systems::activeCollectiveCommunicator(level_set_dofs);
     const auto n = static_cast<std::size_t>(level_set_dofs.getNumDofs());
-    std::vector<Real> sums(2u * n, 0);
+    // Per node: the measure-weighted gradient ratio and the measure, summed in global cell order.
+    OrderedCellContributions<2> cell_terms;
     std::string local_failure;
     try {
         const auto* map = level_set_dofs.getEntityDofMap();
@@ -3078,9 +3123,9 @@ std::vector<Real> levelSetRepresentationSlope(const assembly::IMeshAccess& mesh,
             const auto e2 = sub(cell.x[2], cell.x[0]);
             const Real measure = dimension == 2 ? norm(cross(e1, e2))
                                                : std::abs(dot(cross(e1, e2), sub(cell.x[3], cell.x[0])));
+            const auto id = mesh.getCellGlobalId(cell_id);
             for (std::size_t k = 0; k < static_cast<std::size_t>(cell.corners); ++k) {
-                sums[cell.dof[k]] += measure * norm(gb) / norm(ga);
-                sums[n + cell.dof[k]] += measure;
+                cell_terms.append(static_cast<GlobalIndex>(cell.dof[k]), id, {measure * norm(gb) / norm(ga), measure});
             }
         });
     } catch (const std::exception& error) {
@@ -3091,10 +3136,10 @@ std::vector<Real> levelSetRepresentationSlope(const assembly::IMeshAccess& mesh,
                                      ? "another rank failed to measure the level-set representation slope"
                                      : "level-set representation slope " + local_failure);
     }
-    sumInPlace(context, sums);
+    const auto sums = cell_terms.orderedSums(context, n);
     std::vector<Real> slope(n, 1);
     for (std::size_t i = 0; i < n; ++i) {
-        if (sums[n + i] > 0) slope[i] = sums[i] / sums[n + i];
+        if (sums[2u * i + 1u] > 0) slope[i] = sums[2u * i] / sums[2u * i + 1u];
     }
     return slope;
 }
