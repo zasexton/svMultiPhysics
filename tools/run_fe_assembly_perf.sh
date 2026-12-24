@@ -11,6 +11,12 @@ set -euo pipefail
 #   tools/run_fe_assembly_perf.sh
 #   CASES="pipe_simple:solver_perf_oop.xml Channel2D:solver_perf_oop.xml" REPS=5 tools/run_fe_assembly_perf.sh
 #   MODES="serial mpi2 mpi4" RUN_RECORD=0 tools/run_fe_assembly_perf.sh
+#
+# The perf record runs set SVMP_JIT_PERF_MAP=1, so every solver process names
+# its JIT-compiled kernels in /tmp/perf-<pid>.map and perf report shows them
+# under their symbols.  The maps are moved next to each profile
+# (record/<run>.perf-maps/; copy them back to /tmp to report that profile
+# again), and jit_kernels.csv lists the samples of every named kernel.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${REPO:-}" ]]; then
@@ -72,6 +78,7 @@ perf_events=$PERF_EVENTS
 perf_record_events=$PERF_RECORD_EVENTS
 perf_freq=$PERF_FREQ
 perf_callgraph=$PERF_CALLGRAPH
+perf_record_env=SVMP_JIT_PERF_MAP=1
 OMP_NUM_THREADS=$OMP_NUM_THREADS
 SVMP_ASSEMBLY_TIMING=$SVMP_ASSEMBLY_TIMING
 SVMP_FSILS_GMRES_PROFILE=$SVMP_FSILS_GMRES_PROFILE
@@ -200,6 +207,7 @@ run_one() {
     echo "record mode=$mode case=$case_name rep=$rep xml=$xml"
     (
       cd "$work_dir"
+      export SVMP_JIT_PERF_MAP=1
       if [[ "$np" == "1" ]]; then
         perf record -F "$PERF_FREQ" -g --call-graph "$PERF_CALLGRAPH" \
           -e "$PERF_RECORD_EVENTS" -o "${record_stem}.perf.data" -- \
@@ -219,6 +227,19 @@ run_one() {
       -i "${record_stem}.perf.data" > "${record_stem}.perf-report-children.txt" || true
     perf annotate --stdio -i "${record_stem}.perf.data" \
       > "${record_stem}.perf-annotate.txt" 2>"${record_stem}.perf-annotate.stderr.log" || true
+    # Every symbol, JIT kernels included, without call chains: the input of jit_kernels.csv.
+    perf report --stdio --no-children -F overhead,sample,dso,sym -g none --percent-limit 0 \
+      -i "${record_stem}.perf.data" > "${record_stem}.perf-report-symbols.txt" || true
+
+    # perf report has read the JIT maps of the recorded processes; keep them with the profile.
+    local map_dir="${record_stem}.perf-maps"
+    local pid
+    mkdir -p "$map_dir"
+    for pid in $(perf script -F pid -i "${record_stem}.perf.data" 2>/dev/null | sort -un); do
+      if [[ -f "/tmp/perf-${pid}.map" ]]; then
+        mv "/tmp/perf-${pid}.map" "$map_dir/"
+      fi
+    done
   fi
 }
 
@@ -474,9 +495,66 @@ with med_path.open("w", newline="") as fh:
             out[f"{field}_median"] = median([r.get(field) for r in group])
         writer.writerow(out)
 
+# JIT kernels named by the perf maps (SVMP_JIT_PERF_MAP) of each perf record run.
+# "OVERHEAD% SAMPLES DSO [x] SYMBOL"; columns some perf versions print after the symbol (IPC) follow a run of spaces.
+symbol_line = re.compile(r"^\s*([0-9.]+)%\s+([0-9]+)\s+(.+?)\s+\[(.)\]\s+(\S.*?)(?:\s{2,}.*)?$")
+event_line = re.compile(r"^# Samples: .* of event '([^']+)'")
+jit_dso = re.compile(r"^(perf-[0-9]+\.map|\[JIT\].*|//anon.*)$")
+jit_rows = []
+jit_summary = []
+for report in sorted((root / "record").glob("*.perf-report-symbols.txt")):
+    stem = report.name.removesuffix(".perf-report-symbols.txt")
+    m = re.match(r"(.+?)_(.+)_rep([0-9]+)$", stem)
+    if not m:
+        continue
+    names = set()
+    map_dir = root / "record" / f"{stem}.perf-maps"
+    for perf_map in sorted(map_dir.glob("perf-*.map")):
+        with perf_map.open(errors="ignore") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split(" ", 2)
+                if len(parts) == 3:
+                    names.add(parts[2])
+    event = None
+    kernels = {}
+    unnamed_pct = 0.0
+    with report.open(errors="ignore") as fh:
+        for line in fh:
+            e = event_line.match(line)
+            if e:
+                if event is not None:
+                    break  # the first event's section only
+                event = e.group(1)
+                continue
+            s = symbol_line.match(line)
+            if not s or event is None:
+                continue
+            pct, samples, dso, symbol = float(s.group(1)), int(s.group(2)), s.group(3), s.group(5)
+            if symbol in names:
+                k = kernels.setdefault(symbol, [0, 0.0])
+                k[0] += samples
+                k[1] += pct
+            elif jit_dso.match(dso):
+                unnamed_pct += pct
+    ranked = sorted(kernels.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    for kernel, (samples, pct) in ranked:
+        jit_rows.append({"mode": m.group(1), "case": m.group(2), "rep": int(m.group(3)), "event": event or "",
+                         "kernel": kernel, "samples": samples, "pct": f"{pct:.2f}"})
+    jit_summary.append((m.group(1), m.group(2), int(m.group(3)), event or "", len(names),
+                        sum(v[1] for _, v in ranked), unnamed_pct,
+                        ranked[0][0] if ranked else "", ranked[0][1][1] if ranked else 0.0))
+
+jit_path = root / "jit_kernels.csv"
+with jit_path.open("w", newline="") as fh:
+    writer = csv.DictWriter(fh, fieldnames=["mode", "case", "rep", "event", "kernel", "samples", "pct"])
+    writer.writeheader()
+    for row in jit_rows:
+        writer.writerow(row)
+
 print("")
 print(f"summary_csv={summary}")
 print(f"summary_medians_csv={med_path}")
+print(f"jit_kernels_csv={jit_path}")
 print("")
 print("Median assembly summary:")
 print("mode,case,runs,wall_s,task_s,assembly_s,assembly_pct,cell_pct,cache_miss_pct,l1d_miss_pct,cache_mpki,nonlinear_ok,linear_ok,newton_iters,linear_iters")
@@ -503,6 +581,13 @@ for (mode, case_name), group in sorted(groups.items()):
     print(f"{mode},{case_name},{len(group)},{fmt(wall_s, 3)},{fmt(task_s, 3)},{fmt(asm_s, 3)},{fmt(asm_pct, 1)},"
           f"{fmt(cell_pct, 1)},{fmt(cache_pct, 2)},{fmt(l1_pct, 2)},{fmt(cache_mpki, 2)},{nonlinear_ok},{linear_ok},"
           f"{newton_iters},{linear_iters}")
+
+if jit_summary:
+    print("")
+    print("JIT kernels named by the perf maps (perf record runs):")
+    print("mode,case,rep,event,map_functions,jit_named_pct,jit_unnamed_pct,top_kernel,top_kernel_pct")
+    for mode, case_name, rep, event, functions, named, unnamed, top, top_pct in jit_summary:
+        print(f"{mode},{case_name},{rep},{event},{functions},{named:.2f},{unnamed:.2f},{top},{top_pct:.2f}")
 PY
 
 echo "complete: $RESULTS_DIR"
