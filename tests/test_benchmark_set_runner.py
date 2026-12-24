@@ -23,6 +23,7 @@ from pathlib import Path
 REPOSITORY = Path(__file__).resolve().parents[1]
 RUNNER = REPOSITORY / "tests/cases/fluid/open_vessel_free_surface/unfitted_level_set/run_validation_matrix.py"
 SET_FILE = REPOSITORY / "tests/cases/fluid/free_surface_benchmarks/benchmark_sets.json"
+TRAINING_FILE = REPOSITORY / "tools/ltopgo_training_set.json"
 
 _spec = importlib.util.spec_from_file_location("run_validation_matrix_under_test", RUNNER)
 rvm = importlib.util.module_from_spec(_spec)
@@ -359,6 +360,29 @@ class RepositorySetFileTests(unittest.TestCase):
                     for case_id in study["cases"]]
             self.assertEqual(len(keys), len(set(keys)), study_id)
             self.assertFalse(any(data["cases"][case_id].get("extra_args") for case_id in study["cases"]), study_id)
+
+    def test_the_pgo_training_set_resolves_in_the_repository(self) -> None:
+        # tools/build_ltopgo.sh runs every case of the set "training" with the
+        # instrumented binaries; each generator, frozen runner and copied case
+        # it names must exist in this checkout.
+        data = rvm.load_benchmark_sets(TRAINING_FILE)
+        cases = rvm.selected_set_cases(data, rvm.selected_set_studies(data, "training", None))
+        self.assertEqual(sorted(cases), sorted(data["cases"]))
+        fluid = REPOSITORY / "tests/cases/fluid"
+        for case_id in cases:
+            case = data["cases"][case_id]
+            if "generator" in case:
+                path = fluid / "free_surface_benchmarks" / case["generator"] / "generate_case.py"
+            elif "wp10" in case:
+                path = fluid / case["wp10"][0]
+            elif "runner" in case:
+                path = fluid / case["runner"]
+            elif "copy" in case:
+                path = fluid / case["copy"] / "solver.xml"
+            else:
+                self.assertEqual(case["kind"], "gtest", case_id)
+                continue
+            self.assertTrue(path.is_file(), f"{case_id}: {path}")
 
 
 if __name__ == "__main__":

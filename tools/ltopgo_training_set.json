@@ -1,0 +1,35 @@
+{
+ "format": "benchmark-sets/1",
+ "description": "Training set of the profile-guided (PGO) solver build that tools/build_ltopgo.sh records with the instrumented binaries: free-surface and two-fluid decks written by the generators and frozen runners of the commit being built, each capped to a short run, plus the frozen WP-10 two-fluid runners over their matrices (serial and two-rank cases) and the carried-interface (planar) runs of test_application. The cases are read by the benchmark-set mode of tests/cases/fluid/open_vessel_free_surface/unfitted_level_set/run_validation_matrix.py. Every case must end by itself with exit code 0: a process that aborts or is killed writes no profile counts. The set covers both time integrators, one to four ranks (FSILS on several ranks; sloshing and the 3D tank use the serial direct solver), 2D and 3D cut-volume integration, contact lines (prescribed angle and Ren-E), surface tension, level-set transport and maintenance, kinematic reconciliation, two-fluid jumps and the carried material interface. Cases outside it (finer levels, the phase-transport release points) still run with the profile: code the training did not run is optimized as without a profile.",
+ "edits": {
+  "backward_euler": [["<Spectral_radius_of_infinite_time_step>0\\.50</Spectral_radius_of_infinite_time_step>", "<Transient_time_integration_scheme>BackwardEuler</Transient_time_integration_scheme>"]]
+ },
+ "cases": {
+  "sessile60_r16": {"kind": "solver", "generator": "sessile_drop_2d", "args": ["--level", "16", "--contact-angle", "60"], "steps": 300, "ranks": 1, "est": 600},
+  "sessile60_r16_be": {"kind": "solver", "generator": "sessile_drop_2d", "args": ["--level", "16", "--contact-angle", "60", "--time-integration", "backward_euler"], "steps": 300, "ranks": 1, "est": 700},
+  "sessile120_r16": {"kind": "solver", "generator": "sessile_drop_2d", "args": ["--level", "16", "--contact-angle", "120"], "steps": 300, "ranks": 1, "est": 700},
+  "sessile60_r16_np4": {"kind": "solver", "generator": "sessile_drop_2d", "args": ["--level", "16", "--contact-angle", "60"], "steps": 300, "ranks": 4, "est": 400},
+  "sessile3d_r8": {"kind": "solver", "generator": "sessile_drop_3d", "args": ["--level", "8"], "steps": 5, "ranks": 1, "est": 300},
+  "rene_advancing_r8": {"kind": "solver", "generator": "ren_e_2d", "args": ["--level", "8", "--case", "advancing"], "ranks": 1, "est": 150},
+  "rene_receding_r8_be": {"kind": "solver", "generator": "ren_e_2d", "args": ["--level", "8", "--case", "receding"], "edits": ["backward_euler"], "ranks": 1, "est": 150},
+  "rene_advancing_r8_np2": {"kind": "solver", "generator": "ren_e_2d", "args": ["--level", "8", "--case", "advancing"], "ranks": 2, "est": 120},
+  "static_drop_r8": {"kind": "solver", "generator": "static_drop_2d", "args": ["--level", "8", "--laplace-number", "12"], "steps": 200, "ranks": 1, "est": 300},
+  "static_drop_r16_np4": {"kind": "solver", "generator": "static_drop_2d", "args": ["--level", "16", "--laplace-number", "12"], "steps": 100, "ranks": 4, "est": 500},
+  "sloshing_L32": {"kind": "solver", "generator": "linear_sloshing_2d", "args": ["--level", "32"], "steps": 128, "ranks": 1, "est": 300},
+  "capillary_wave_L32": {"kind": "solver", "generator": "capillary_wave_2d", "args": ["--level", "32"], "steps": 100, "ranks": 1, "est": 300},
+  "capillary_wave_L32_np4": {"kind": "solver", "generator": "capillary_wave_2d", "args": ["--level", "32"], "steps": 100, "ranks": 4, "est": 200},
+  "tank3d_L8": {"kind": "solver", "generator": "tank_at_rest", "args": ["--dim", "3", "--level", "8"], "steps": 40, "ranks": 1, "est": 200},
+  "two_fluid_constant_state": {"kind": "wp10", "runner": "run_free_surface_wp10_constant_state_qualification.py", "ranks": 2, "est": 120},
+  "two_fluid_hydrostatic": {"kind": "wp10", "runner": "run_free_surface_wp10_two_fluid_hydrostatic_qualification.py", "ranks": 2, "est": 120},
+  "two_fluid_pressure_jump": {"kind": "wp10", "runner": "run_free_surface_wp10_pressure_jump_qualification.py", "ranks": 2, "est": 120},
+  "two_fluid_viscous_jump": {"kind": "wp10", "runner": "run_free_surface_wp10_viscous_jump_qualification.py", "ranks": 2, "est": 120},
+  "two_fluid_builder": {"kind": "solver", "copy": "open_vessel_free_surface/unfitted_level_set/two_fluid_builder", "ranks": 1, "est": 30},
+  "carried_interface": {"kind": "gtest", "binary": "test_application", "filter": "OpenVesselExamples.Carried*:OpenVesselExamples.QuiescentCarried*", "ranks": 1, "est": 400}
+ },
+ "studies": {
+  "training_runs": {"kind": "returncode", "cases": ["sessile60_r16", "sessile60_r16_be", "sessile120_r16", "sessile60_r16_np4", "sessile3d_r8", "rene_advancing_r8", "rene_receding_r8_be", "rene_advancing_r8_np2", "static_drop_r8", "static_drop_r16_np4", "sloshing_L32", "capillary_wave_L32", "capillary_wave_L32_np4", "tank3d_L8", "two_fluid_constant_state", "two_fluid_hydrostatic", "two_fluid_pressure_jump", "two_fluid_viscous_jump", "two_fluid_builder", "carried_interface"], "gated": false}
+ },
+ "sets": {
+  "training": ["training_runs"]
+ }
+}

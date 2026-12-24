@@ -82,66 +82,80 @@ also linked with LTO, which makes test builds slower.
 ## Production LTO + PGO Binaries
 
 Benchmark and production binaries use `SV_ENABLE_LTO=ON` and `SV_PGO=USE` with
-a profile trained on the same commit (decision D16), first at `39c88f74`.  On
-Sherlock one job runs the whole recipe:
+a profile trained on the same commit (decision D16), first at `39c88f74`.  One
+job runs the whole recipe, on any host (from the source root):
 
 ```bash
-sbatch --export=NONE /scratch/users/zsexton/svmp-integration-67b4395a/jobs/build_ltopgo.sbatch <commit> \
-       [stages=generate,train,use] [src=<clean worktree>] [work=<dir>] [profile=<commit>|<dir>]
+tools/build_ltopgo.sh [STAGES=generate,train,use] [WORK=<dir>] [TARGETS="<targets>"] \
+    [PROFILE_ROOT=<dir>] [PROFILE=<commit>|<dir>] [INSTALL=<dir>] [ENV=<toolchain file>] \
+    -- <configure arguments of the default build>
 ```
 
-It builds the instrumented solver (`SV_PGO=GENERATE`, solver target only),
-runs the training set, stores the profile, builds every target with LTO and
-the profile (so CTest can run), and installs `svmultiphysics-<commit>-ltopgo`.
-For `39c88f74` it took 1 h 42 min with 16 CPUs on a Skylake node: 7 min
-instrumented build, 69 min training, 25 min optimized build with tests.
+It builds the instrumented solver and `test_application` (`SV_PGO=GENERATE`),
+runs the training set with them, stores the profile, builds the requested
+targets with LTO and the profile (one target at a time, so only one LTO link
+runs at once) and copies them with `SHA256SUMS` and `BUILD.txt` to `INSTALL`.
+The keys, which can also be set in the environment, are listed at the top of
+the script; under `sbatch --export=NONE`, `ENV` names the file that sets up the
+toolchain.  The source tree must be clean: the binaries are those of its
+`HEAD`.  For `39c88f74` the recipe took 1 h 42 min with 16 CPUs on a Skylake
+node: 7 min instrumented build, 69 min training, 25 min optimized build with
+tests.
 
-Training set: decks written by the generators of the same commit, truncated
-with `--max-steps`; 11 runs, default JIT settings.  Before decision D48
-(2026-10-22) retired `KinematicAreaGradientTraction`, the set had 12 runs on
-13 CPUs at the same time: the KAG static drops `drop_kagl_L8` and
-`drop_kagc_L8` stood where the `SurfaceStress` drop at R/h = 8 stands now,
-and the 3D sphere proxy of the reference set (`sphere_proxy_L8_kagl`, also
-retired by D48) where the 3D sessile drop stands.  The arm64 build already
-ran the 3D sessile drop, because the reference deck is not on that machine.
+Training set: `tools/ltopgo_training_set.json`, a set file of the benchmark-set
+mode of `run_validation_matrix.py` (the runner of the validation sets).  The
+decks are written by the generators and frozen runners of the commit being
+built and capped to short runs; default JIT settings, the runs share the
+job's CPUs.
 
-| Case | Generator arguments | Steps | Ranks |
-|------|---------------------|-------|-------|
-| static drop, `SurfaceStress`, R/h = 16 | `static_drop_2d --level 16 --capillary-form surface_stress --laplace-number 12` | 200 | 1 and 4 |
-| static drop, `SurfaceStress`, R/h = 8 | `static_drop_2d --level 8 --capillary-form surface_stress --laplace-number 12` | 50 | 1 |
-| capillary wave, λ/h = 32 | `capillary_wave_2d --level 32` | 100 | 1 and 4 |
-| sessile drop, R/h = 16, 60° | `sessile_drop_2d --level 16 --contact-angle 60` | 300 | 1 and 4 |
+| Case | Source | Steps | Ranks |
+|------|--------|-------|-------|
+| sessile drop, R/h = 16, 60°, generalized-α | `sessile_drop_2d --level 16 --contact-angle 60` | 300 | 1 and 4 |
+| sessile drop, R/h = 16, 60°, backward Euler | the same with `--time-integration backward_euler` | 300 | 1 |
 | sessile drop, R/h = 16, 120° | `sessile_drop_2d --level 16 --contact-angle 120` | 300 | 1 |
+| 3D sessile drop, R/h = 8 | `sessile_drop_3d --level 8` | 5 | 1 |
+| Ren-E, R/h = 8, advancing | `ren_e_2d --level 8 --case advancing` | 200 | 1 and 2 |
+| Ren-E, R/h = 8, receding, backward Euler | `ren_e_2d --level 8 --case receding`, backward Euler | 200 | 1 |
+| static drop, R/h = 8 | `static_drop_2d --level 8 --laplace-number 12` | 200 | 1 |
+| static drop, R/h = 16 | `static_drop_2d --level 16 --laplace-number 12` | 100 | 4 |
 | linear sloshing, L/h = 32 | `linear_sloshing_2d --level 32` | 128 | 1 |
+| capillary wave, λ/h = 32 | `capillary_wave_2d --level 32` | 100 | 1 and 4 |
 | 3D tank at rest, 1/h = 8 | `tank_at_rest --dim 3 --level 8` | 40 | 1 |
-| 3D sessile drop, R/h = 8 | `sessile_drop_3d --level 8` | 3 | 1 |
+| two-fluid constant state, hydrostatic, pressure jump and viscous jump | the four WP-10 runners, each over its matrix | 1 | 1 and 2 |
+| two-fluid builder deck | `open_vessel_free_surface/unfitted_level_set/two_fluid_builder` | 1 | 1 |
+| carried material interface | `test_application`, `OpenVesselExamples.Carried*:OpenVesselExamples.QuiescentCarried*` | | 1 |
 
-The protocol decks cover PDE transport, kinematic reconciliation, the
-sign-definite patch bounds of the sessile drop and FSILS; the FSILS decks also
-run on 4 ranks for the distributed paths.  Sloshing and the tank use the Eigen
-direct solver and run serially.
+The decks cover both time integrators, PDE transport and maintenance,
+kinematic reconciliation, contact lines, surface tension, two-fluid jumps and
+the carried interface; the FSILS decks also run on several ranks for the
+distributed paths, and sloshing and the 3D tank use the serial direct solver.
+Every run must end by itself with exit code 0: a process that aborts or is
+killed writes no counts, so otherwise the script stores no profile and keeps
+the counts and the runs for inspection.  The `39c88f74` measurements below used
+an earlier set of 11 runs of the protocol decks alone (no backward-Euler, Ren-E,
+two-fluid or carried-interface runs).
 
 Profile policy:
 
-- Profiles are kept in group storage, `/home/groups/amarsden/zsexton/svmp-pgo/<commit>/`:
-  the `.gcda` files (559 files, 14 MB for `39c88f74`) and a `README.md` with the
-  commit, toolchain, training runs and date.  Not on scratch, which is purged,
-  and never in the repository.
-- One profile per trained commit.  Delete a profile once binaries no longer
-  need it; group storage is nearly full.  The script never overwrites an
-  existing profile.
+- Profiles are kept in group storage on Sherlock,
+  `PROFILE_ROOT=/home/groups/amarsden/zsexton/svmp-pgo` (one directory per
+  commit): the `.gcda` files (559 files, 14 MB for `39c88f74`) and a
+  `README.md` with the commit, toolchain, training runs and date.  Not on
+  scratch, which is purged, and never in the repository.
+- One profile per trained commit and host type (arm64 and x86 profiles differ).
+  Delete a profile once binaries no longer need it; group storage is nearly
+  full.  The script never overwrites an existing profile.
 - Retrain after changes to the hot paths (assembly, cut-volume integration,
   geometry and cut-context rebuilds, curvature, level-set maintenance, the
   linear solve) and after toolchain changes.  For a commit that does not touch
-  them, `stages=use profile=<trained commit>` reuses the older profile.  A stale
-  profile never changes results; the build log counts the functions that lost
-  their profile (`coverage_mismatch_warnings` in `logs/ltopgo-summary.txt`).
-- Before production use: the nine serial reference cases bitwise against the
-  shared baseline, CTest, and 2- and 4-rank runs bitwise against the default
-  binary of the same commit, all with default JIT settings.  Some Application
-  tests look for `tests/cases/...` above the build directory, so a build
-  directory outside the integration layout needs a `tests` link next to it
-  (the script creates it).
+  them, `STAGES=use PROFILE=<trained commit>` reuses the older profile.  A stale
+  profile never changes results; `BUILD.txt` counts the functions that lost
+  their profile (`coverage_mismatch_warnings`).
+- Before production use: outputs bitwise identical to the default binary of the
+  same commit on the benchmark decks, serial and on 2 and 4 ranks, with default
+  JIT settings.  Some Application tests look for `tests/cases/...` above the
+  build directory, so CTest in a build directory outside the source tree needs
+  a `tests` link next to it.
 
 Checks for `39c88f74`: the nine reference cases are bitwise identical to the
 baseline job `46134332`; sessile drop R/h = 16 (60 steps) and capillary wave
