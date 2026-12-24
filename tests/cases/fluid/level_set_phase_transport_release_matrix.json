@@ -48,7 +48,10 @@
       "resource_envelopes": {
         "32": {"wall_time_seconds": 1800, "memory_mib": 4096, "output_mib": 4096},
         "64": {"wall_time_seconds": 14400, "memory_mib": 16384, "output_mib": 32768},
-        "128": {"wall_time_seconds": 86400, "memory_mib": 65536, "output_mib": 262144}
+        "128": {"wall_time_seconds": 259200, "memory_mib": 65536, "output_mib": 262144}
+      },
+      "resource_envelope_notes": {
+        "128": "Wall time re-frozen on 2026-12-23 from 86400 s to 259200 s (owner decision FV8 (b)): the envelope caps hardware time, not accuracy; on Sherlock amarsden Xeon Gold 5118 nodes the CFL 0.5 and 0.25 points took 31189 s and 63312 s, so CFL 0.125 needs about 126600 s and the cap is about twice that."
       }
     }
   },
