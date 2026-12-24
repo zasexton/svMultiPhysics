@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -189,6 +190,152 @@ private:
     std::vector<std::array<FE::GlobalIndex, 3>> cells_;
 };
 
+// Structured Kuhn tetrahedra of the unit cube (six per cube cell, positively
+// oriented), the cells partitioned over the ranks in slabs of constant y.
+// Every rank sees the whole mesh.  With `floor` the faces on z = 0 are
+// boundary faces (local face 0 of their cells).  With `reversed_vertex_ids`
+// the vertex global IDs, and so the DOF numbering, run in reverse order.
+class StructuredTetraPartition final : public FE::assembly::IMeshAccess {
+public:
+    StructuredTetraPartition(int n, int rank, int size, bool floor, bool reversed_vertex_ids)
+        : rank_(rank), size_(size), n_(n), reversed_vertex_ids_(reversed_vertex_ids)
+    {
+        for (int k = 0; k <= n; ++k) {
+            for (int j = 0; j <= n; ++j) {
+                for (int i = 0; i <= n; ++i) {
+                    coordinates_.push_back({{static_cast<FE::Real>(i) / n, static_cast<FE::Real>(j) / n,
+                                             static_cast<FE::Real>(k) / n}});
+                }
+            }
+        }
+        const auto vertex = [&](const std::array<int, 3>& c) {
+            return static_cast<FE::GlobalIndex>((c[2] * (n + 1) + c[1]) * (n + 1) + c[0]);
+        };
+        // Paths from corner 0 to corner 7 of a cube cell; the last step of the
+        // first two is in z, so their first three vertices lie on its bottom.
+        constexpr std::array<std::array<int, 3>, 6> paths{{
+            {{0, 1, 2}}, {{1, 0, 2}}, {{0, 2, 1}}, {{1, 2, 0}}, {{2, 0, 1}}, {{2, 1, 0}},
+        }};
+        for (int k = 0; k < n; ++k) {
+            for (int j = 0; j < n; ++j) {
+                for (int i = 0; i < n; ++i) {
+                    for (std::size_t p = 0; p < paths.size(); ++p) {
+                        std::array<std::array<int, 3>, 4> tet{};
+                        tet[0] = {{i, j, k}};
+                        for (std::size_t step = 0; step < 3u; ++step) {
+                            tet[step + 1u] = tet[step];
+                            ++tet[step + 1u][static_cast<std::size_t>(paths[p][step])];
+                        }
+                        std::array<std::array<int, 3>, 3> e{};
+                        for (std::size_t q = 0; q < 3u; ++q) {
+                            for (std::size_t c = 0; c < 3u; ++c) e[q][c] = tet[q + 1u][c] - tet[0][c];
+                        }
+                        const int det = e[0][0] * (e[1][1] * e[2][2] - e[1][2] * e[2][1]) -
+                                        e[0][1] * (e[1][0] * e[2][2] - e[1][2] * e[2][0]) +
+                                        e[0][2] * (e[1][0] * e[2][1] - e[1][1] * e[2][0]);
+                        if (det < 0) std::swap(tet[1], tet[2]);
+                        if (floor && k == 0 && p < 2u) floor_cells_.push_back(static_cast<FE::GlobalIndex>(cells_.size()));
+                        cells_.push_back({{vertex(tet[0]), vertex(tet[1]), vertex(tet[2]), vertex(tet[3])}});
+                    }
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] int owner(FE::GlobalIndex cell) const
+    {
+        const auto slab = (cell / 6) / n_ % n_;
+        return static_cast<int>((slab * size_) / n_);
+    }
+
+    [[nodiscard]] FE::dofs::MeshTopologyInfo topology() const
+    {
+        FE::dofs::MeshTopologyInfo info;
+        info.n_cells = static_cast<FE::GlobalIndex>(cells_.size());
+        info.n_vertices = static_cast<FE::GlobalIndex>(coordinates_.size());
+        info.dim = 3;
+        info.cell2vertex_offsets.push_back(0);
+        for (std::size_t c = 0; c < cells_.size(); ++c) {
+            for (const auto v : cells_[c]) {
+                info.cell2vertex_data.push_back(static_cast<FE::MeshIndex>(v));
+            }
+            info.cell2vertex_offsets.push_back(static_cast<FE::MeshOffset>(info.cell2vertex_data.size()));
+            info.cell_gids.push_back(static_cast<FE::GlobalIndex>(c));
+            info.cell_owner_ranks.push_back(owner(static_cast<FE::GlobalIndex>(c)));
+        }
+        const auto vertices = coordinates_.size();
+        for (std::size_t v = 0; v < vertices; ++v) {
+            info.vertex_gids.push_back(static_cast<FE::MeshGlobalId>(reversed_vertex_ids_ ? vertices - 1u - v : v));
+        }
+        return info;
+    }
+
+    [[nodiscard]] FE::GlobalIndex numCells() const override { return static_cast<FE::GlobalIndex>(cells_.size()); }
+    [[nodiscard]] FE::GlobalIndex numOwnedCells() const override
+    {
+        FE::GlobalIndex count = 0;
+        for (FE::GlobalIndex c = 0; c < numCells(); ++c) count += owner(c) == rank_ ? 1 : 0;
+        return count;
+    }
+    [[nodiscard]] FE::GlobalIndex numVertices() const override
+    {
+        return static_cast<FE::GlobalIndex>(coordinates_.size());
+    }
+    [[nodiscard]] FE::GlobalIndex numBoundaryFaces() const override
+    {
+        return static_cast<FE::GlobalIndex>(floor_cells_.size());
+    }
+    [[nodiscard]] FE::GlobalIndex numInteriorFaces() const override { return 0; }
+    [[nodiscard]] int dimension() const override { return 3; }
+    [[nodiscard]] bool cellIdsAreDense() const override { return true; }
+    [[nodiscard]] bool isOwnedCell(FE::GlobalIndex cell) const override { return owner(cell) == rank_; }
+    [[nodiscard]] FE::ElementType getCellType(FE::GlobalIndex) const override { return FE::ElementType::Tetra4; }
+    void getCellNodes(FE::GlobalIndex cell, std::vector<FE::GlobalIndex>& nodes) const override
+    {
+        const auto& c = cells_.at(static_cast<std::size_t>(cell));
+        nodes.assign(c.begin(), c.end());
+    }
+    [[nodiscard]] std::array<FE::Real, 3> getNodeCoordinates(FE::GlobalIndex node) const override
+    {
+        return coordinates_.at(static_cast<std::size_t>(node));
+    }
+    void getCellCoordinates(FE::GlobalIndex cell, std::vector<std::array<FE::Real, 3>>& coordinates) const override
+    {
+        coordinates.clear();
+        for (const auto v : cells_.at(static_cast<std::size_t>(cell))) coordinates.push_back(getNodeCoordinates(v));
+    }
+    [[nodiscard]] FE::LocalIndex getLocalFaceIndex(FE::GlobalIndex, FE::GlobalIndex) const override { return 0; }
+    [[nodiscard]] int getBoundaryFaceMarker(FE::GlobalIndex) const override { return 0; }
+    [[nodiscard]] std::pair<FE::GlobalIndex, FE::GlobalIndex> getInteriorFaceCells(FE::GlobalIndex) const override
+    {
+        return {0, 0};
+    }
+    void forEachCell(std::function<void(FE::GlobalIndex)> callback) const override
+    {
+        for (FE::GlobalIndex c = 0; c < numCells(); ++c) callback(c);
+    }
+    void forEachOwnedCell(std::function<void(FE::GlobalIndex)> callback) const override
+    {
+        for (FE::GlobalIndex c = 0; c < numCells(); ++c) {
+            if (owner(c) == rank_) callback(c);
+        }
+    }
+    void forEachBoundaryFace(int, std::function<void(FE::GlobalIndex, FE::GlobalIndex)> callback) const override
+    {
+        for (std::size_t f = 0; f < floor_cells_.size(); ++f) callback(static_cast<FE::GlobalIndex>(f), floor_cells_[f]);
+    }
+    void forEachInteriorFace(std::function<void(FE::GlobalIndex, FE::GlobalIndex, FE::GlobalIndex)>) const override {}
+
+private:
+    int rank_{0};
+    int size_{1};
+    FE::GlobalIndex n_{0};
+    bool reversed_vertex_ids_{false};
+    std::vector<std::array<FE::Real, 3>> coordinates_;
+    std::vector<std::array<FE::GlobalIndex, 4>> cells_;
+    std::vector<FE::GlobalIndex> floor_cells_;
+};
+
 [[nodiscard]] FE::dofs::DofDistributionOptions dofOptions(MPI_Comm communicator, int rank, int size)
 {
     FE::dofs::DofDistributionOptions options;
@@ -200,20 +347,23 @@ private:
     return options;
 }
 
-struct Layout {
-    StructuredTrianglePartition mesh;
+// A partition mesh with its level-set and Dim-component velocity layouts.
+template <class Mesh, std::size_t Dim>
+struct PartitionLayout {
+    Mesh mesh;
     FE::dofs::DofHandler phi;
     FE::dofs::DofHandler velocity;
 
-    Layout(int n, MPI_Comm communicator, int rank, int size, bool floor = false, bool columns = false,
-           std::vector<FE::GlobalIndex> cell_global_ids = {})
-        : mesh(n, rank, size, floor, columns, std::move(cell_global_ids))
+    template <class... MeshArguments>
+    PartitionLayout(MPI_Comm communicator, int rank, int size, int n, MeshArguments&&... arguments)
+        : mesh(n, rank, size, std::forward<MeshArguments>(arguments)...)
     {
-        FE::spaces::H1Space scalar(FE::ElementType::Triangle3, /*order=*/1);
+        const auto type = mesh.getCellType(0);
+        FE::spaces::H1Space scalar(type, /*order=*/1);
         phi.distributeDofs(mesh.topology(), scalar, dofOptions(communicator, rank, size));
         phi.finalize();
         const auto vector_space = FE::spaces::VectorSpace(
-            FE::spaces::SpaceType::H1, FE::ElementType::Triangle3, /*order=*/1, /*components=*/2);
+            FE::spaces::SpaceType::H1, type, /*order=*/1, /*components=*/static_cast<int>(Dim));
         velocity.distributeDofs(mesh.topology(), *vector_space,
                                 dofOptions(communicator, rank, size));
         velocity.finalize();
@@ -232,15 +382,16 @@ struct Layout {
     }
 
     [[nodiscard]] std::vector<FE::Real> vector(
-        const std::function<std::array<FE::Real, 2>(const std::array<FE::Real, 3>&)>& f) const
+        const std::function<std::array<FE::Real, Dim>(const std::array<FE::Real, 3>&)>& f) const
     {
         std::vector<FE::Real> out(static_cast<std::size_t>(velocity.getNumDofs()), 0.0);
         const auto* map = velocity.getEntityDofMap();
         for (FE::GlobalIndex v = 0; v < mesh.numVertices(); ++v) {
             const auto value = f(mesh.getNodeCoordinates(v));
             const auto dofs = map->getVertexDofs(v);
-            out[static_cast<std::size_t>(dofs[0])] = value[0];
-            out[static_cast<std::size_t>(dofs[1])] = value[1];
+            for (std::size_t d = 0; d < Dim; ++d) {
+                out[static_cast<std::size_t>(dofs[d])] = value[d];
+            }
         }
         return out;
     }
@@ -255,6 +406,14 @@ struct Layout {
                 values[static_cast<std::size_t>(map->getVertexDofs(v).front())];
         }
         return out;
+    }
+};
+
+struct Layout : PartitionLayout<StructuredTrianglePartition, 2> {
+    Layout(int n, MPI_Comm communicator, int rank, int size, bool floor = false, bool columns = false,
+           std::vector<FE::GlobalIndex> cell_global_ids = {})
+        : PartitionLayout(communicator, rank, size, n, floor, columns, std::move(cell_global_ids))
+    {
     }
 };
 
@@ -309,7 +468,10 @@ TEST(LevelSetKinematicReconciliationMPI, PartitionedResultMatchesSerialReference
     EXPECT_NEAR(p.previous_negative_volume, s.previous_negative_volume, 1.0e-14);
     EXPECT_NEAR(p.transported_negative_volume, s.transported_negative_volume, 1.0e-14);
     EXPECT_NEAR(p.reconciled_negative_volume, s.reconciled_negative_volume, 1.0e-14);
-    EXPECT_NEAR(p.kinematic_volume_change, s.kinematic_volume_change, 1.0e-15);
+    EXPECT_EQ(p.kinematic_volume_change, s.kinematic_volume_change);
+    EXPECT_EQ(p.previous_interface_flux, s.previous_interface_flux);
+    EXPECT_EQ(p.current_interface_flux, s.current_interface_flux);
+    EXPECT_EQ(p.max_abs_correction, s.max_abs_correction);
     EXPECT_NEAR(p.reconciled_volume_error, s.reconciled_volume_error, 1.0e-14);
     EXPECT_LT(std::abs(s.reconciled_volume_error),
               1.0e-3 * std::abs(s.transported_volume_error));
@@ -318,7 +480,7 @@ TEST(LevelSetKinematicReconciliationMPI, PartitionedResultMatchesSerialReference
     const auto sv = serial.byVertex(serial_values);
     ASSERT_EQ(pv.size(), sv.size());
     for (std::size_t v = 0; v < pv.size(); ++v) {
-        EXPECT_NEAR(pv[v], sv[v], 1.0e-14) << "vertex " << v;
+        EXPECT_EQ(pv[v], sv[v]) << "vertex " << v;
     }
     // Every rank must hold the same replicated result.
     std::vector<FE::Real> maximum(pv);
@@ -367,7 +529,7 @@ TEST(LevelSetKinematicReconciliationMPI, BalancesTwoRegionsSharingAPartitionEdge
         const auto values = parallel.byVertex(parallel_coefficients);
         const auto reference = serial.byVertex(serial_coefficients);
         for (std::size_t v = 0; v < values.size(); ++v) {
-            EXPECT_NEAR(values[v], reference[v], 1.e-12) << "vertex " << v;
+            EXPECT_EQ(values[v], reference[v]) << "vertex " << v;
         }
         for (int tip : {1, 2}) {
             const auto root = [&](int other) { return values[tip] / (values[tip] - values[other]); };
@@ -410,7 +572,7 @@ TEST(LevelSetKinematicReconciliationMPI, RedistributesWithinARingSplitAcrossRank
     ASSERT_TRUE(s.success) << s.diagnostic;
     const auto values = parallel.byVertex(partitioned);
     const auto serial_values = serial.byVertex(reference);
-    for (std::size_t i = 0; i < values.size(); ++i) EXPECT_NEAR(values[i], serial_values[i], 1.e-12);
+    for (std::size_t i = 0; i < values.size(); ++i) EXPECT_EQ(values[i], serial_values[i]);
     const auto area = [](const auto& phi) {
         constexpr std::array<int, 8> ring{0, 1, 2, 5, 8, 7, 6, 3};
         const auto root = [&](int v) { return phi[4] / (phi[4] - phi[v]); };
@@ -515,7 +677,7 @@ TEST(LevelSetKinematicReconciliationMPI, FrozenShareRedistributionMatchesSerialR
     const auto pv = parallel.byVertex(parallel_values);
     const auto sv = serial.byVertex(serial_values);
     for (std::size_t v = 0; v < pv.size(); ++v) {
-        EXPECT_NEAR(pv[v], sv[v], 1.0e-14) << "vertex " << v;
+        EXPECT_EQ(pv[v], sv[v]) << "vertex " << v;
     }
 }
 
@@ -567,7 +729,7 @@ TEST(LevelSetKinematicReconciliationMPI, ComponentHandoffMatchesSerialReferenceA
         const auto sv = serial.byVertex(serial_values);
         ASSERT_EQ(pv.size(), sv.size());
         for (std::size_t v = 0; v < pv.size(); ++v) {
-            EXPECT_NEAR(pv[v], sv[v], 1.0e-14) << "vertex " << v;
+            EXPECT_EQ(pv[v], sv[v]) << "vertex " << v;
         }
         std::vector<FE::Real> maximum(pv);
         std::vector<FE::Real> minimum(pv);
@@ -644,7 +806,7 @@ TEST(LevelSetKinematicReconciliationMPI, CompactHandoffKeepsExactCellIdsAndBreak
     FE::Real upper_change = 0.0;
     for (FE::GlobalIndex v = 0; v < parallel.mesh.numVertices(); ++v) {
         const auto x = parallel.mesh.getNodeCoordinates(v);
-        EXPECT_NEAR(observed[v], expected[v], 1.0e-14) << "vertex " << v;
+        EXPECT_EQ(observed[static_cast<std::size_t>(v)], expected[static_cast<std::size_t>(v)]) << "vertex " << v;
         if (x[1] > 0.5) {
             upper_change = std::max(upper_change, std::abs(expected[v] - transported(x)));
         } else {
@@ -702,7 +864,7 @@ TEST(LevelSetKinematicReconciliationMPI, CutWallCellGradientMatchesSerialReferen
         const auto sv = serial.byVertex(serial_values);
         ASSERT_EQ(pv.size(), sv.size());
         for (std::size_t v = 0; v < pv.size(); ++v) {
-            EXPECT_NEAR(pv[v], sv[v], 1.0e-14) << "vertex " << v;
+            EXPECT_EQ(pv[v], sv[v]) << "vertex " << v;
         }
         // Vertices (4,0), (5,0), (5,1) of the cut wall cell and the floor root.
         const auto vertex = [&](int i, int j) { return static_cast<std::size_t>(j * (n + 1) + i); };
@@ -721,5 +883,112 @@ TEST(LevelSetKinematicReconciliationMPI, CutWallCellGradientMatchesSerialReferen
         for (std::size_t v = 0; v < pv.size(); ++v) {
             EXPECT_EQ(maximum[v], minimum[v]) << "vertex " << v;
         }
+    }
+}
+
+TEST(LevelSetKinematicReconciliationMPI, TetrahedralPartitionReproducesTheSerialEndpointBitForBit)
+{
+    // The partitioned run numbers its DOFs in reverse as well, so neither the
+    // owned cells nor the DOF order of a rank match the serial reference.
+    // Every interface sum, the component and node orders and the gathered
+    // boundary facets must still give the serial endpoint bit for bit: for an
+    // interior interface with a local inconsistency, for a plane interface
+    // whose root on an impermeable floor the boundary-trace projection keeps,
+    // and for such a plane whose floor roots lie off the grid.
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    using TetraLayout = PartitionLayout<StructuredTetraPartition, 3>;
+    using Point = std::array<FE::Real, 3>;
+    constexpr int n = 8;
+    constexpr FE::Real h = 1.0 / n;
+    const FE::Real dt = 2.0e-3;
+    const auto compare = [&](bool floor, const std::function<FE::Real(const Point&)>& previous,
+                             const std::function<FE::Real(const Point&)>& transported,
+                             const std::function<Point(const Point&)>& advection) {
+        const TetraLayout parallel(MPI_COMM_WORLD, rank, size, n, floor, /*reversed_vertex_ids=*/true);
+        const TetraLayout serial(MPI_COMM_SELF, 0, 1, n, floor, /*reversed_vertex_ids=*/false);
+        const auto run = [&](const TetraLayout& layout, std::vector<FE::Real>& reconciled) {
+            return level_set::reconcileLevelSetWithKinematicFlux(
+                layout.mesh, layout.phi, layout.velocity, 0.0, 1.0e-12, dt, layout.scalar(previous),
+                layout.scalar(transported), layout.vector(advection), layout.vector(advection), reconciled);
+        };
+        std::vector<FE::Real> parallel_values;
+        std::vector<FE::Real> serial_values;
+        const auto p = run(parallel, parallel_values);
+        const auto s = run(serial, serial_values);
+        EXPECT_TRUE(s.success) << s.diagnostic;
+        EXPECT_EQ(p.success, s.success) << p.diagnostic;
+        EXPECT_TRUE(s.applied);
+        EXPECT_EQ(floor, s.wall_trace_dofs > 0u);
+        EXPECT_EQ(p.wall_trace_dofs, s.wall_trace_dofs);
+        EXPECT_EQ(p.iterations, s.iterations);
+        EXPECT_EQ(p.previous_interface_cells, s.previous_interface_cells);
+        EXPECT_EQ(p.current_interface_cells, s.current_interface_cells);
+        EXPECT_EQ(p.corrected_dofs, s.corrected_dofs);
+        EXPECT_EQ(p.sign_preserving_redistributed_dofs, s.sign_preserving_redistributed_dofs);
+        EXPECT_EQ(p.previous_interface_flux, s.previous_interface_flux);
+        EXPECT_EQ(p.current_interface_flux, s.current_interface_flux);
+        EXPECT_EQ(p.kinematic_volume_change, s.kinematic_volume_change);
+        EXPECT_EQ(p.max_abs_correction, s.max_abs_correction);
+        // The sharp volumes come from the volume service, summed cell by cell
+        // in the partition's order: two orders of the cells' volumes differ by
+        // at most their count times the unit round-off times the volume.
+        const FE::Real volume_tolerance = static_cast<FE::Real>(serial.mesh.numCells()) *
+                                          std::numeric_limits<FE::Real>::epsilon() *
+                                          std::abs(s.reconciled_negative_volume);
+        EXPECT_NEAR(p.reconciled_negative_volume, s.reconciled_negative_volume, volume_tolerance);
+        EXPECT_NEAR(p.reconciled_volume_error, s.reconciled_volume_error, volume_tolerance);
+        const auto pv = parallel.byVertex(parallel_values);
+        const auto sv = serial.byVertex(serial_values);
+        ASSERT_EQ(pv.size(), sv.size());
+        for (std::size_t v = 0; v < pv.size(); ++v) {
+            EXPECT_EQ(pv[v], sv[v]) << "vertex " << v;
+        }
+        std::vector<FE::Real> maximum(pv);
+        std::vector<FE::Real> minimum(pv);
+        MPI_Allreduce(MPI_IN_PLACE, maximum.data(), static_cast<int>(maximum.size()), MPI_DOUBLE, MPI_MAX,
+                      MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, minimum.data(), static_cast<int>(minimum.size()), MPI_DOUBLE, MPI_MIN,
+                      MPI_COMM_WORLD);
+        for (std::size_t v = 0; v < pv.size(); ++v) {
+            EXPECT_EQ(maximum[v], minimum[v]) << "vertex " << v;
+        }
+    };
+    {
+        SCOPED_TRACE("interior interface");
+        const auto ellipsoid = [](const Point& x) {
+            const FE::Real dx = (x[0] - 0.513) / 0.31;
+            const FE::Real dy = (x[1] - 0.472) / 0.27;
+            const FE::Real dz = (x[2] - 0.488) / 0.24;
+            return 0.25 * (std::sqrt(dx * dx + dy * dy + dz * dz) - 1.0);
+        };
+        compare(
+            false, ellipsoid,
+            [&](const Point& x) { return ellipsoid(x) + (x[0] > 0.6 ? 0.002 : 0.0) - 0.001 * x[1]; },
+            [](const Point& x) { return Point{-1.3 * (x[1] - 0.5), 1.3 * (x[0] - 0.5), 0.0}; });
+    }
+    {
+        SCOPED_TRACE("root on an impermeable floor");
+        const FE::Real root = 4 * h + 0.25 * h;
+        compare(
+            true, [&](const Point& x) { return x[0] - root - dt - 0.25 * x[2]; },
+            [&](const Point& x) { return x[0] - root - 0.25 * x[2] + 0.01 * x[2] * (1.0 - x[2]) * (1.0 + x[1]); },
+            [](const Point&) { return Point{-1.0, 0.0, 0.0}; });
+    }
+    {
+        // The floor roots lie off the grid and vary along it, so the zero of a
+        // crossed floor edge is inexact: it must not depend on which end of the
+        // edge the DOF numbering puts first.
+        SCOPED_TRACE("roots off the grid on an impermeable floor");
+        const auto root = [&](const Point& x) { return 4.3 * h + 0.37 * h * x[1]; };
+        compare(
+            true, [&](const Point& x) { return x[0] - root(x) - dt - 0.25 * x[2]; },
+            [&](const Point& x) {
+                return x[0] - root(x) - 0.25 * x[2] + 0.01 * x[2] * (1.0 - x[2]) * (1.0 + x[1]);
+            },
+            [](const Point&) { return Point{-1.0, 0.0, 0.0}; });
     }
 }
