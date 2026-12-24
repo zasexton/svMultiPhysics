@@ -633,7 +633,7 @@ struct ReadScope {
 
 const RecordValue& lookup(const std::string& pattern, const ReadScope& scope, std::string& name)
 {
-    name = scope.instance.has_value() ? RecordValues::instanceText(pattern, *scope.instance) : pattern;
+    name = catalogueEntryName(pattern, {}, scope.instance);
     const RecordValue* value = scope.values->find(name);
     if (value == nullptr) {
         valueDefect(name, "is not in the table");
@@ -1056,8 +1056,7 @@ void deriveChannels(std::span<const ChannelDeclaration> channels,
     }
     const auto derive = [&](const ChannelDeclaration& channel, std::optional<std::string_view> instance) {
         const ReadScope scope{.values = &values, .instance = instance};
-        const std::string name = instance.has_value() ? RecordValues::instanceText(channel.name, *instance)
-                                                      : channel.name;
+        const std::string name = catalogueEntryName(channel.name, {}, instance);
         if ((values.find(name) != nullptr) != channel.identity.replaces) {
             declarationDefect(name, channel.identity.replaces ? "replaces a value the table does not hold"
                                                               : "is derived, and the table already holds it");
@@ -1517,15 +1516,6 @@ std::vector<const ChannelDeclaration*> rowChannels(const RecordCatalogue& catalo
     return selected;
 }
 
-/// "<prefix><name>", "{}" in the name taking @p instance when there is one.
-std::string rowEntryName(const ChannelDeclaration& channel, std::string_view prefix,
-                         std::optional<std::string_view> instance)
-{
-    std::string name(prefix);
-    name += instance.has_value() ? RecordValues::instanceText(channel.name, *instance) : channel.name;
-    return name;
-}
-
 } // namespace
 
 std::optional<std::size_t> coefficientSpecIndex(std::span<const params::Spec> specs, std::string_view key) noexcept
@@ -1613,6 +1603,19 @@ std::optional<std::size_t> catalogueChannelPosition(const RecordCatalogue& catal
     return static_cast<std::size_t>(named - catalogue.channels.data());
 }
 
+std::string catalogueEntryName(std::string_view name,
+                               std::string_view prefix,
+                               std::optional<std::string_view> instance,
+                               std::optional<std::size_t> component)
+{
+    std::string entry(prefix);
+    entry += instance.has_value() ? RecordValues::instanceText(name, *instance) : std::string(name);
+    if (component.has_value()) {
+        entry += "." + std::to_string(*component);
+    }
+    return entry;
+}
+
 namespace {
 
 /// The one body of both setRowValues entries: RecordValues::set enters a
@@ -1630,7 +1633,7 @@ void setRowValuesOf(RecordValues& values,
         rowSizeDefect(catalogue.subject, row.size(), channels.size());
     }
     for (std::size_t j = 0; j < channels.size(); ++j) {
-        values.set(rowEntryName(*channels[j], prefix, instance), row[j]);
+        values.set(catalogueEntryName(channels[j]->name, prefix, instance), row[j]);
     }
 }
 
@@ -1664,7 +1667,7 @@ std::vector<Entry> rowFromValues(const RecordCatalogue& catalogue,
     std::vector<Entry> row;
     row.reserve(channels.size());
     for (const auto* channel : channels) {
-        const auto name = rowEntryName(*channel, prefix, instance);
+        const auto name = catalogueEntryName(channel->name, prefix, instance);
         const RecordValue* value = values.find(name);
         if (value == nullptr) {
             valueDefect(name, "is not in the table");

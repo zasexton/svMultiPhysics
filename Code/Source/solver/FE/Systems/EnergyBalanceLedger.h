@@ -588,6 +588,16 @@ struct RecordCatalogue {
 [[nodiscard]] std::optional<std::size_t> catalogueChannelPosition(const RecordCatalogue& catalogue,
                                                                  std::string_view name) noexcept;
 
+/// "<prefix><name>", "{}" in the name taking @p instance when there is one
+/// (RecordValues::instanceText), and ".<k>" appended for component k: the
+/// name of a row entry (setRowValues, rowFromValues), of a value a channel
+/// rule reads or derives, and of the declared functional of one component of
+/// a channel.
+[[nodiscard]] std::string catalogueEntryName(std::string_view name,
+                                             std::string_view prefix = {},
+                                             std::optional<std::string_view> instance = std::nullopt,
+                                             std::optional<std::size_t> component = std::nullopt);
+
 /**
  * @brief Enters each entry of the positional row @p row of @p catalogue into
  *        @p values under its name, the absent entry as the absent value.
@@ -595,8 +605,8 @@ struct RecordCatalogue {
  * Without @p instance the row is a table row; with it an instance row, "{}"
  * in each name taking the instance (RecordValues::instanceText; the empty
  * instance removes it).  Entry j is named "<prefix><name of the row's
- * channel j>".  Throws std::logic_error when @p row does not hold
- * catalogueRowSize entries.
+ * channel j>" (catalogueEntryName).  Throws std::logic_error when @p row does
+ * not hold catalogueRowSize entries.
  */
 void setRowValues(RecordValues& values,
                   const RecordCatalogue& catalogue,

@@ -3196,6 +3196,49 @@ TEST(RecordCatalogueRows, ATableRowAndAnInstanceRowRoundTripByName)
     EXPECT_EQ(std::get<std::uint64_t>(*direct.find("v")), 7u);
 }
 
+// catalogueEntryName: the prefix, then the name with its first "{}" taking the instance (a name without one is kept,
+// the empty instance removes it), then ".<k>" for component k; setRowValues enters entry j of a row under the name of
+// the row's channel j composed so, with and without a prefix and an instance.
+TEST(RecordCatalogueRows, OneCompositionNamesEveryRowEntryAndComponent)
+{
+    EXPECT_EQ(systems::catalogueEntryName("measure"), "measure");
+    EXPECT_EQ(systems::catalogueEntryName("measure", "g.7."), "g.7.measure");
+    EXPECT_EQ(systems::catalogueEntryName("{}.volume", {}, "negative"), "negative.volume");
+    EXPECT_EQ(systems::catalogueEntryName("{}.volume", "g.7.", "negative"), "g.7.negative.volume");
+    EXPECT_EQ(systems::catalogueEntryName("{}.volume", "g.7.", ""), "g.7..volume");
+    EXPECT_EQ(systems::catalogueEntryName("a{}b{}", {}, "x"), "axb{}");
+    EXPECT_EQ(systems::catalogueEntryName("measure", {}, "x"), "measure");
+    EXPECT_EQ(systems::catalogueEntryName("{}.velocity", {}, "positive", 2u), "positive.velocity.2");
+    EXPECT_EQ(systems::catalogueEntryName("normal", "g.7.", std::nullopt, 0u), "g.7.normal.0");
+    EXPECT_EQ(systems::catalogueEntryName("", "g.", std::nullopt, 11u), "g..11");
+
+    const auto catalogue = rowCatalogue();
+    const std::vector<RecordValue> table{RecordValue(0.25), RecordValue(std::uint64_t{3}), RecordValue(std::uint64_t{4})};
+    const std::vector<RecordValue> instance{RecordValue(1.0), RecordValue(std::vector<Real>{1.0, 2.0, 3.0})};
+    for (const std::string_view prefix : {std::string_view{}, std::string_view{"copy."}}) {
+        for (const std::optional<std::string_view> name : {std::optional<std::string_view>{},
+                                                          std::optional<std::string_view>{"row.0."},
+                                                          std::optional<std::string_view>{""}}) {
+            SCOPED_TRACE(std::string(prefix) + "|" + (name ? std::string(*name) : std::string("table")));
+            RecordValues values;
+            if (name.has_value()) {
+                systems::setRowValues(values, catalogue, instance, prefix, name);
+            } else {
+                systems::setRowValues(values, catalogue, table, prefix);
+            }
+            const auto& row = name.has_value() ? instance : table;
+            const auto positions = systems::catalogueRowChannels(catalogue, name.has_value());
+            ASSERT_EQ(positions.size(), row.size());
+            for (std::size_t j = 0; j < positions.size(); ++j) {
+                const auto entry = systems::catalogueEntryName(catalogue.channels[positions[j]].name, prefix, name);
+                const RecordValue* value = values.find(entry);
+                ASSERT_NE(value, nullptr) << entry;
+                EXPECT_EQ(*value, row[j]) << entry;
+            }
+        }
+    }
+}
+
 // catalogueRowChannels: each row form lists its channels' catalogue positions in declared order, as many as
 // catalogueRowSize counts, and the two forms partition the channels.
 TEST(RecordCatalogueRows, EachRowFormListsItsChannelsInDeclaredOrder)

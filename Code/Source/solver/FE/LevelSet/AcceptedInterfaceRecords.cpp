@@ -4001,8 +4001,7 @@ void enterStepMeans(RecordValues& values, const RecordCatalogue& catalogue, std:
         if (!channel.step_mean) {
             continue;
         }
-        const std::string name = instance.has_value() ? RecordValues::instanceText(channel.name, *instance)
-                                                      : channel.name;
+        const std::string name = systems::catalogueEntryName(channel.name, {}, instance);
         const std::optional<Real> value = values.real(name);
         if (!value) {
             continue;
