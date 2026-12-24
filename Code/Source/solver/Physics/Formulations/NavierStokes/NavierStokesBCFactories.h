@@ -1841,6 +1841,188 @@ struct StablePositivePair {
       parameters);
 }
 
+/**
+ * @brief The measured 0-forms of the two-fluid group of one interface
+ *        (FE::level_set::TwoSidedStageDeclaration).
+ *
+ * One functional for each component of each sum of the group's evaluation
+ * catalogue (post::twoFluidStageEvaluationCatalogue(): its supplied channels,
+ * the snapshot revision and the time word of post::twoFluidStageEvaluation()
+ * aside), in the catalogue's order, the sums of a phase's volume once for
+ * each phase (kTwoFluidPhaseNames, negative first), each named by its
+ * catalogue entry without the group's prefix (FE::systems::catalogueEntryName,
+ * with the component for a channel of several).  A sum whose target is not
+ * declared has none; the owner is left to the declaration.
+ *
+ * The state members of @p negative and @p positive are read, frozen; their
+ * test members are not.  The interface forms are built once with the frozen
+ * state in their test slots: their surface-energy channel is the surface
+ * work, and their tractions, weights and penalty scale give the three
+ * Nitsche works, each one integral of a product with the velocity jump
+ * formed at the point.  With [u] = u- - u+, n the normal, tn = (2 mu eps(u)) n,
+ * pn = (-p I) n, t = tn + pn, w the traction weights and s the penalty scale:
+ *   interface (dI): 1, 1 (point count, measure); n; |[u]|^2; ([u].n)^2;
+ *     max(0, |[u]|^2 - ([u].n)^2); u-.n; u+.n; t-; t+; t- - t+; (t- - t+).n;
+ *     |t- - t+|^2; tn-; tn+; tn- - tn+; |tn- - tn+|^2; p- - p+; (p- - p+)^2;
+ *     the surface work (0 without surface tension); -(w- t- + w+ t+).[u];
+ *     -(w- (tn- - pn-) + w+ (tn+ - pn+)).[u]; s |[u]|^2; then, for the
+ *     prescribed jumps dp and tau when declared, (p- - p+ - dp)^2,
+ *     |tn- - tn+ - tau|^2 and |t- - t+ - tau + dp n|^2 (an absent target's
+ *     term omitted);
+ *   each phase (dCutVolume of its side): 1, 1 (point count, volume); u;
+ *     |u|^2 (integral and largest value); p; p^2; grad p; grad p - rho b;
+ *     |grad p - rho b|^2, rho its density and b = @p body_force.
+ * A vector's components at and beyond the dimension are zero forms.
+ */
+[[nodiscard]] inline std::vector<FE::systems::FunctionalFormDeclaration> incompressibleTwoFluidStageFunctionals(
+    const IncompressiblePhaseSymbols& negative,
+    const IncompressiblePhaseSymbols& positive,
+    const IncompressibleTwoFluidInterfaceParameters& parameters,
+    const std::array<FE::Real, 3>& body_force)
+{
+  using namespace FE::forms;
+  using Kind = FE::systems::FunctionalKind;
+  /// The functionals of one sum: one form per component, none when the sum is absent.
+  struct Sum {
+    Kind kind{Kind::Integral};
+    std::vector<FormExpr> forms{};
+  };
+  const int m = parameters.interface_marker;
+  const int dimension = parameters.dimension;
+  const auto u_negative = frozen(negative.velocity);
+  const auto p_negative = frozen(negative.pressure);
+  const auto u_positive = frozen(positive.velocity);
+  const auto p_positive = frozen(positive.pressure);
+  const auto state = buildIncompressibleTwoFluidInterfaceForms({u_negative, p_negative, u_negative, p_negative},
+                                                               {u_positive, p_positive, u_positive, p_positive},
+                                                               parameters);
+  const auto one = FormExpr::constant(FE::Real{1.0});
+  const auto zero = FormExpr::constant(FE::Real{0.0});
+  const auto n = FormExpr::normal();
+  const auto components = [&](const FormExpr& value, const auto& measure) {
+    Sum sum;
+    for (int k = 0; k < 3; ++k) {
+      sum.forms.push_back(measure(k < dimension ? value.component(k) : zero));
+    }
+    return sum;
+  };
+
+  const auto on_interface = [m](const FormExpr& integrand) { return integrand.dI(m); };
+  const auto interface_sum = [&](const FormExpr& integrand, Kind kind = Kind::Integral) {
+    return Sum{kind, {on_interface(integrand)}};
+  };
+  const auto jump = u_negative - u_positive;
+  const auto normal_jump = inner(jump, n);
+  const auto jump_squared = inner(jump, jump);
+  const auto& tn_negative = state.negative_viscous_traction;
+  const auto& tn_positive = state.positive_viscous_traction;
+  const auto t_negative = tn_negative + state.negative_pressure_traction;
+  const auto t_positive = tn_positive + state.positive_pressure_traction;
+  const auto traction_jump = t_negative - t_positive;
+  const auto viscous_jump = tn_negative - tn_positive;
+  const auto pressure_jump = p_negative - p_positive;
+  const auto w_negative = FormExpr::constant(state.weights.negative_traction);
+  const auto w_positive = FormExpr::constant(state.weights.positive_traction);
+  const auto& dp = parameters.prescribed_pressure_jump;
+  const auto& tau = parameters.prescribed_viscous_traction_jump;
+  Sum pressure_error;
+  Sum viscous_error;
+  Sum stress_residual;
+  if (dp.has_value()) {
+    const auto error = pressure_jump - FormExpr::constant(*dp);
+    pressure_error = interface_sum(error * error);
+  }
+  if (tau.has_value()) {
+    const auto error = viscous_jump - constantVector(*tau, dimension);
+    viscous_error = interface_sum(inner(error, error));
+  }
+  if (dp.has_value() || tau.has_value()) {
+    auto residual = traction_jump;
+    if (tau.has_value()) {
+      residual = residual - constantVector(*tau, dimension);
+    }
+    if (dp.has_value()) {
+      residual = residual + FormExpr::constant(*dp) * n;
+    }
+    stress_residual = interface_sum(inner(residual, residual));
+  }
+  const std::vector<Sum> interface_sums{
+      interface_sum(one, Kind::Measure),
+      interface_sum(one, Kind::Measure),
+      components(n, on_interface),
+      interface_sum(jump_squared),
+      interface_sum(normal_jump * normal_jump),
+      interface_sum(max(FE::Real{0.0}, jump_squared - normal_jump * normal_jump)),
+      interface_sum(inner(u_negative, n)),
+      interface_sum(inner(u_positive, n)),
+      components(t_negative, on_interface),
+      components(t_positive, on_interface),
+      components(traction_jump, on_interface),
+      interface_sum(inner(traction_jump, n)),
+      interface_sum(inner(traction_jump, traction_jump)),
+      components(tn_negative, on_interface),
+      components(tn_positive, on_interface),
+      components(viscous_jump, on_interface),
+      interface_sum(inner(viscous_jump, viscous_jump)),
+      interface_sum(pressure_jump),
+      interface_sum(pressure_jump * pressure_jump),
+      Sum{Kind::Integral, {state.surface_energy.isValid() ? state.surface_energy : on_interface(zero)}},
+      interface_sum(-inner(w_negative * t_negative + w_positive * t_positive, jump)),
+      interface_sum(-inner(w_negative * (tn_negative - state.negative_pressure_traction) +
+                               w_positive * (tn_positive - state.positive_pressure_traction),
+                           jump)),
+      interface_sum(state.penalty_scale * jump_squared),
+      pressure_error,
+      viscous_error,
+      stress_residual,
+  };
+  const auto phase_sums = [&](const FormExpr& u, const FormExpr& p, FE::Real density, CutVolumeSide side) {
+    const auto on_side = [m, side](const FormExpr& integrand) { return integrand.dCutVolume(m, side); };
+    const auto side_sum = [&](const FormExpr& integrand, Kind kind = Kind::Integral) {
+      return Sum{kind, {on_side(integrand)}};
+    };
+    const auto residual = grad(p) - FormExpr::constant(density) * constantVector(body_force, dimension);
+    return std::vector<Sum>{
+        side_sum(one, Kind::Measure),       side_sum(one, Kind::Measure), components(u, on_side),
+        side_sum(inner(u, u)),              side_sum(inner(u, u)),        side_sum(p),
+        side_sum(p * p),                    components(grad(p), on_side), components(residual, on_side),
+        side_sum(inner(residual, residual)),
+    };
+  };
+
+  const auto& catalogue = *post::twoFluidStageEvaluationCatalogue();
+  const auto& evaluation = *post::twoFluidStageEvaluation();
+  std::vector<const FE::systems::ChannelDeclaration*> interface_channels;
+  std::vector<const FE::systems::ChannelDeclaration*> phase_channels;
+  for (const auto& channel : catalogue.channels) {
+    if (channel.identity.rule == FE::systems::ChannelIdentity::Rule::Supplied &&
+        channel.name != evaluation.snapshot_revision && channel.name != evaluation.time_word) {
+      (FE::systems::isInstanceChannel(channel) ? phase_channels : interface_channels).push_back(&channel);
+    }
+  }
+  std::vector<FE::systems::FunctionalFormDeclaration> functionals;
+  const auto declare = [&](const std::vector<const FE::systems::ChannelDeclaration*>& channels,
+                           const std::vector<Sum>& sums, std::optional<std::string_view> instance) {
+    for (std::size_t i = 0; i < sums.size(); ++i) {
+      const auto& channel = *channels.at(i);
+      for (std::size_t k = 0; k < sums[i].forms.size(); ++k) {
+        functionals.push_back(FE::systems::FunctionalFormDeclaration{
+            .name = FE::systems::catalogueEntryName(
+                channel.name, {}, instance,
+                channel.components > 1u ? std::optional<std::size_t>(k) : std::nullopt),
+            .kind = sums[i].kind,
+            .form = sums[i].forms[k]});
+      }
+    }
+  };
+  declare(interface_channels, interface_sums, std::nullopt);
+  declare(phase_channels, phase_sums(u_negative, p_negative, parameters.negative_density, CutVolumeSide::Negative),
+          kTwoFluidPhaseNames[0]);
+  declare(phase_channels, phase_sums(u_positive, p_positive, parameters.positive_density, CutVolumeSide::Positive),
+          kTwoFluidPhaseNames[1]);
+  return functionals;
+}
+
 } // namespace Factories
 } // namespace navier_stokes
 } // namespace formulations

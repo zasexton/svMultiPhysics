@@ -146,9 +146,11 @@ inline SnapshotSystem quadSystem(const SnapshotSystemPreparation& prepare = {})
     return s;
 }
 
-/// The cut y = 1/2 of the reference triangle, meeting its boundary 17 (the
-/// faces y = 0 and x = 0) at (0, 1/2).
-inline SnapshotSystem triangleSystem(const SnapshotSystemPreparation& prepare = {})
+/// The cut of the reference triangle by the linear level set with the corner
+/// values @p values at (0,0), (1,0), (0,1) (triangleCutSnapshot), its boundary
+/// 17 being the faces y = 0 and x = 0.
+inline SnapshotSystem triangleSystemCutBy(const std::array<FE::Real, 3>& values,
+                                          const SnapshotSystemPreparation& prepare = {})
 {
     SnapshotSystem s;
     s.interface_marker = 151;
@@ -158,9 +160,16 @@ inline SnapshotSystem triangleSystem(const SnapshotSystemPreparation& prepare = 
         std::vector<std::array<FE::Real, 3>>{{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}},
         /*expose_opposite_face=*/true);
     s.mesh->enableRevisionTracking();
-    s.snapshot = triangleCutSnapshot(*s.mesh, s.interface_marker, s.boundary_marker, {{-0.5, -0.5, 0.5}});
+    s.snapshot = triangleCutSnapshot(*s.mesh, s.interface_marker, s.boundary_marker, values);
     install(s, prepare);
     return s;
+}
+
+/// The cut y = 1/2 of the reference triangle, meeting its boundary 17 (the
+/// faces y = 0 and x = 0) at (0, 1/2).
+inline SnapshotSystem triangleSystem(const SnapshotSystemPreparation& prepare = {})
+{
+    return triangleSystemCutBy({{-0.5, -0.5, 0.5}}, prepare);
 }
 
 } // namespace svmp::FE::testing::quad_cut

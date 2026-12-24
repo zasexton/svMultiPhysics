@@ -35,26 +35,33 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/Systems/EnergyBalanceLedger.h"
 #include "Physics/Tests/Support/TwoFluidStageRecordBuilder.h"
+#include "FE/Systems/FormsInstaller.h"
+#include "FE/Systems/FunctionalFormEvaluator.h"
 #include "FE/Systems/MeshBoundaryRecordSupport.h"
+#include "FE/Systems/SnapshotFieldAccess.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/TransientSystem.h"
 #include "FE/Tests/Support/CapturedLogLines.h"
+#include "FE/Tests/Support/SnapshotSystemFixture.h"
 #include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "FE/TimeStepping/StepContext.h"
 
@@ -1159,6 +1166,889 @@ TEST(IncompressibleTwoFluidInterface, RejectsMissingExpression) {
                    expressions.v_positive, expressions.q_positive,
                    makeParameters()),
                std::invalid_argument);
+}
+
+// ---------------------------------------------------------------------------
+// The measured 0-forms of the group (Factories::incompressibleTwoFluidStageFunctionals)
+// ---------------------------------------------------------------------------
+
+namespace stage_functionals {
+
+namespace quad_cut = FE::testing::quad_cut;
+using FE::forms::FormExpr;
+using Functionals = std::vector<FE::systems::FunctionalFormDeclaration>;
+using Values = std::map<std::string, FE::systems::FunctionalFormValue, std::less<>>;
+using Masses = std::map<std::string, FE::Real, std::less<>>;
+using Phase = ns::Factories::IncompressiblePhaseSymbols;
+using PlaneVector = std::array<FE::Real, 2>;
+constexpr FE::Real kEpsilon = std::numeric_limits<FE::Real>::epsilon();
+
+/// The parameters of the tests: unequal phases, surface tension, the
+/// transient penalty and both prescribed jumps.
+ns::Factories::IncompressibleTwoFluidInterfaceParameters stageParameters(int dimension = 2) {
+  return ns::Factories::IncompressibleTwoFluidInterfaceParameters{
+      .dimension = dimension,
+      .interface_marker = 71,
+      .negative_density = FE::Real{4.0},
+      .positive_density = FE::Real{2.0},
+      .negative_viscosity = FE::Real{2.0},
+      .positive_viscosity = FE::Real{0.5},
+      .nitsche_gamma = FE::Real{6.0},
+      .surface_tension = FE::Real{0.5},
+      .include_transient_penalty = true,
+      .prescribed_pressure_jump = FE::Real{3.0},
+      .prescribed_viscous_traction_jump = std::array<FE::Real, 3>{{6.0, 7.0, 0.0}},
+  };
+}
+
+/// The names the functionals must have, in order: the evaluation
+/// catalogue's sums of the interface, then those of each phase (negative
+/// first), a vector sum per component; the prescribed jumps' sums as
+/// @p pressure_target and @p viscous_target hold.
+std::vector<std::string> expectedNames(bool pressure_target, bool viscous_target) {
+  std::vector<std::string> names;
+  const auto add = [&](const std::string& name, int components) {
+    if (components == 1) {
+      names.push_back(name);
+      return;
+    }
+    for (int k = 0; k < components; ++k) {
+      names.push_back(name + "." + std::to_string(k));
+    }
+  };
+  for (const auto& [name, components] : std::vector<std::pair<std::string, int>>{
+           {"interface_quadrature_points", 1}, {"interface_measure", 1}, {"interface_normal_integral", 3},
+           {"velocity_jump_sq", 1}, {"velocity_jump_normal_sq", 1}, {"velocity_jump_tangential_sq", 1},
+           {"negative_normal_flux", 1}, {"positive_normal_flux", 1}, {"negative_traction_integral", 3},
+           {"positive_traction_integral", 3}, {"traction_jump_integral", 3}, {"traction_jump_normal_integral", 1},
+           {"traction_jump_sq", 1}, {"negative_viscous_traction_integral", 3},
+           {"positive_viscous_traction_integral", 3}, {"viscous_traction_jump_integral", 3},
+           {"viscous_traction_jump_sq", 1}, {"pressure_jump_integral", 1}, {"pressure_jump_sq", 1},
+           {"surface_energy_work", 1}, {"nitsche_consistency_work", 1}, {"nitsche_adjoint_work", 1},
+           {"nitsche_penalty_work", 1}}) {
+    add(name, components);
+  }
+  if (pressure_target) {
+    add("prescribed_pressure_jump_error_sq", 1);
+  }
+  if (viscous_target) {
+    add("prescribed_viscous_traction_jump_error_sq", 1);
+  }
+  if (pressure_target || viscous_target) {
+    add("prescribed_stress_jump_residual_sq", 1);
+  }
+  for (const char* phase : {"negative", "positive"}) {
+    for (const auto& [quantity, components] : std::vector<std::pair<std::string, int>>{
+             {"quadrature_point_count", 1}, {"volume", 1}, {"velocity_integral", 3},
+             {"velocity_squared_integral", 1}, {"maximum_velocity_squared", 1}, {"pressure_integral", 1},
+             {"pressure_squared_integral", 1}, {"pressure_gradient_integral", 3},
+             {"hydrostatic_residual_integral", 3}, {"hydrostatic_residual_squared", 1}}) {
+      add(std::string(phase) + "." + quantity, components);
+    }
+  }
+  return names;
+}
+
+/// Whether the functional @p name is read as its point count (the group's
+/// counts) or as its largest value (a phase's largest squared speed).
+bool countRead(std::string_view name) {
+  return name == "interface_quadrature_points" || name.ends_with(".quadrature_point_count");
+}
+bool maximumRead(std::string_view name) { return name.ends_with(".maximum_velocity_squared"); }
+
+/// The frozen state of two phases and the interface forms built with it in
+/// their test slots.
+struct FrozenState {
+  FormExpr u_negative{};
+  FormExpr p_negative{};
+  FormExpr u_positive{};
+  FormExpr p_positive{};
+  ns::Factories::IncompressibleTwoFluidInterfaceForms forms{};
+};
+
+FrozenState frozenState(const Phase& negative, const Phase& positive,
+                        const ns::Factories::IncompressibleTwoFluidInterfaceParameters& parameters) {
+  using FE::forms::frozen;
+  FrozenState s{frozen(negative.velocity), frozen(negative.pressure), frozen(positive.velocity),
+                frozen(positive.pressure), {}};
+  s.forms = ns::Factories::buildIncompressibleTwoFluidInterfaceForms(
+      {s.u_negative, s.p_negative, s.u_negative, s.p_negative}, {s.u_positive, s.p_positive, s.u_positive, s.p_positive},
+      parameters);
+  return s;
+}
+
+/// The two phases on a snapshot system (SnapshotSystemFixture.h): u- (field
+/// 0), p- (1), u+ (2), p+ (3) on one P1 space of the cell, two velocity
+/// components, and the level set phi (4, the snapshot's source), with the
+/// phases' state and test symbols.
+struct StageSystem {
+  quad_cut::SnapshotSystem s{};
+  Phase negative{};
+  Phase positive{};
+  ns::Factories::IncompressibleTwoFluidInterfaceParameters parameters{};
+  std::array<FE::Real, 3> body_force{{0.5, -2.0, 0.0}};
+  std::vector<FE::Real> state{};
+
+  [[nodiscard]] FE::systems::FESystem& system() const { return *s.system; }
+  [[nodiscard]] Functionals functionals() const {
+    return ns::Factories::incompressibleTwoFluidStageFunctionals(negative, positive, parameters, body_force);
+  }
+  [[nodiscard]] FrozenState frozen() const { return frozenState(negative, positive, parameters); }
+};
+
+/// The stage system on the quadrilateral cut at x = 1/2 (@p quad) or on the
+/// triangle cut by the level set of corner values @p triangle_cut, with
+/// @p parameters at the cut's interface marker.  With @p channels each
+/// channel of the interface forms at the system's symbols is installed as an
+/// operator of its own on the fields it tests: "consistency", "adjoint",
+/// "penalty", "surface".
+StageSystem stageSystem(bool quad, ns::Factories::IncompressibleTwoFluidInterfaceParameters parameters,
+                        bool channels = false,
+                        const std::array<FE::Real, 3>& triangle_cut = {{-0.5, -0.5, 0.5}}) {
+  StageSystem e;
+  const auto type = quad ? FE::ElementType::Quad4 : FE::ElementType::Triangle3;
+  parameters.interface_marker = quad ? 107 : 151;
+  e.parameters = parameters;
+  const auto prepare = [&](FE::systems::FESystem& system) {
+    using namespace FE::forms;
+    const auto scalar = std::make_shared<FE::spaces::H1Space>(type, 1);
+    const auto vector = std::make_shared<FE::spaces::ProductSpace>(scalar, 2);
+    const auto u_minus = system.addField(FE::systems::FieldSpec{.name = "u_minus", .space = vector, .components = 2});
+    const auto p_minus = system.addField(FE::systems::FieldSpec{.name = "p_minus", .space = scalar, .components = 1});
+    const auto u_plus = system.addField(FE::systems::FieldSpec{.name = "u_plus", .space = vector, .components = 2});
+    const auto p_plus = system.addField(FE::systems::FieldSpec{.name = "p_plus", .space = scalar, .components = 1});
+    (void)system.addField(FE::systems::FieldSpec{.name = "phi", .space = scalar, .components = 1});
+    e.negative = {StateField(u_minus, *vector, "u_minus"), StateField(p_minus, *scalar, "p_minus"),
+                  TestField(u_minus, *vector, "v_minus"), TestField(p_minus, *scalar, "q_minus")};
+    e.positive = {StateField(u_plus, *vector, "u_plus"), StateField(p_plus, *scalar, "p_plus"),
+                  TestField(u_plus, *vector, "v_plus"), TestField(p_plus, *scalar, "q_plus")};
+    if (channels) {
+      // Each channel on the fields it tests (the velocities, and for the adjoint the pressures too), every field
+      // its unknown.
+      const auto forms = ns::Factories::buildIncompressibleTwoFluidInterfaceForms(e.negative, e.positive, e.parameters);
+      const std::vector<FE::FieldId> velocities{u_minus, u_plus};
+      const std::vector<FE::FieldId> all{u_minus, p_minus, u_plus, p_plus};
+      const std::array<std::tuple<const char*, FormExpr, const std::vector<FE::FieldId>*>, 4> installed{{
+          {"consistency", forms.consistency, &velocities},
+          {"adjoint", forms.adjoint, &all},
+          {"penalty", forms.penalty, &velocities},
+          {"surface", forms.surface_energy, &velocities}}};
+      for (const auto& [op, channel, fields] : installed) {
+        FE::systems::FormInstallOptions options;
+        options.extra_trial_fields = all;
+        (void)FE::systems::installFormulation(system, op, std::span<const FE::FieldId>(*fields), channel, options);
+      }
+    }
+    FE::systems::SetupOptions setup;
+    setup.use_constraints_in_assembly = false;
+    system.setup(setup);
+  };
+  e.s = quad ? quad_cut::quadSystem(prepare) : quad_cut::triangleSystemCutBy(triangle_cut, prepare);
+  e.state.assign(static_cast<std::size_t>(e.system().dofHandler().getNumDofs()), FE::Real{0.0});
+  return e;
+}
+
+/// Sets the nodal values of field @p name of @p e to @p f at the cell's
+/// vertices (component c to f(x, y)[c]; a scalar field to f(x, y)[0]).
+void setField(StageSystem& e, const char* name, const std::function<PlaneVector(FE::Real, FE::Real)>& f) {
+  auto& system = e.system();
+  const auto field = system.findFieldByName(name);
+  ASSERT_NE(field, FE::INVALID_FIELD_ID);
+  const auto offset = system.fieldDofOffset(field);
+  std::vector<FE::GlobalIndex> nodes;
+  e.s.mesh->getCellNodes(0, nodes);
+  for (const auto node : nodes) {
+    const auto x = e.s.mesh->getNodeCoordinates(node);
+    const auto value = f(x[0], x[1]);
+    const auto dofs = system.fieldDofHandler(field).getEntityDofMap()->getVertexDofs(node);
+    ASSERT_LE(dofs.size(), 2u);
+    for (std::size_t c = 0; c < dofs.size(); ++c) {
+      e.state.at(static_cast<std::size_t>(offset + dofs[c])) = value[c];
+    }
+  }
+}
+
+/// The affine phases of the tests: a pressure and a normal velocity jump on
+/// either cut, each component of one sign at every vertex.
+PlaneVector negativeVelocity(FE::Real x, FE::Real y) { return {1.0 + 2.0 * x + 0.5 * y, -1.0 - x + 0.5 * y}; }
+PlaneVector positiveVelocity(FE::Real x, FE::Real y) { return {-0.5 - x - y, 2.0 + 0.25 * x + y}; }
+PlaneVector negativePressure(FE::Real x, FE::Real y) { return {3.0 + x + 2.0 * y, 0.0}; }
+PlaneVector positivePressure(FE::Real x, FE::Real y) { return {1.0 + 0.5 * x + 0.25 * y, 0.0}; }
+
+void setAffinePhases(StageSystem& e) {
+  setField(e, "u_minus", negativeVelocity);
+  setField(e, "u_plus", positiveVelocity);
+  setField(e, "p_minus", negativePressure);
+  setField(e, "p_plus", positivePressure);
+}
+
+/// The values of @p forms on @p e at its state, at time 0 and step @p dt.
+std::vector<FE::systems::FunctionalFormValue> evaluateForms(const StageSystem& e, const std::vector<FormExpr>& forms,
+                                                            FE::Real dt) {
+  FE::systems::SystemStateView view;
+  view.time = 0.0;
+  view.dt = dt;
+  view.u = std::span<const FE::Real>(e.state);
+  return FE::systems::evaluateFunctionalForms(e.system(), forms, view,
+                                              FE::systems::activeCollectiveCommunicator(e.system()));
+}
+
+/// The values of @p functionals on @p e at its state and step @p dt, by name.
+Values evaluate(const StageSystem& e, const Functionals& functionals, FE::Real dt) {
+  std::vector<FormExpr> forms;
+  for (const auto& functional : functionals) {
+    forms.push_back(functional.form);
+  }
+  const auto values = evaluateForms(e, forms, dt);
+  Values named;
+  for (std::size_t i = 0; i < functionals.size(); ++i) {
+    named.emplace(functionals[i].name, values[i]);
+  }
+  return named;
+}
+
+/// The scale form of each functional of @p e whose integrand holds a
+/// difference of the phases' values: the integrand with each difference
+/// a- - a+ replaced by |a-| + |a+| and each squared difference |a- - a+|^2 by
+/// 2 |a- - a+| (|a-| + |a+|), a target counted as a third value.
+std::map<std::string, FormExpr, std::less<>> scaleForms(const StageSystem& e) {
+  using namespace FE::forms;
+  const auto s = e.frozen();
+  const auto& p = e.parameters;
+  const int m = p.interface_marker;
+  const auto on_interface = [m](const FormExpr& integrand) { return integrand.dI(m); };
+  const auto n = FormExpr::normal();
+  const auto two = FormExpr::constant(FE::Real{2.0});
+  const auto& tn_negative = s.forms.negative_viscous_traction;
+  const auto& tn_positive = s.forms.positive_viscous_traction;
+  const auto& pn_negative = s.forms.negative_pressure_traction;
+  const auto& pn_positive = s.forms.positive_pressure_traction;
+  const auto t_negative = tn_negative + pn_negative;
+  const auto t_positive = tn_positive + pn_positive;
+  const auto jump = s.u_negative - s.u_positive;
+  const auto velocity_scale = norm(s.u_negative) + norm(s.u_positive);
+  const auto flux_negative = inner(s.u_negative, n);
+  const auto flux_positive = inner(s.u_positive, n);
+  const auto flux_scale = abs(flux_negative) + abs(flux_positive);
+  const auto pressure_scale = abs(s.p_negative) + abs(s.p_positive);
+  const auto w_negative = FormExpr::constant(s.forms.weights.negative_traction);
+  const auto w_positive = FormExpr::constant(s.forms.weights.positive_traction);
+  std::map<std::string, FormExpr, std::less<>> scale;
+  scale["velocity_jump_sq"] = on_interface(two * norm(jump) * velocity_scale);
+  scale["velocity_jump_normal_sq"] = on_interface(two * abs(flux_negative - flux_positive) * flux_scale);
+  scale["velocity_jump_tangential_sq"] = on_interface(two * norm(jump) * velocity_scale +
+                                                      two * abs(flux_negative - flux_positive) * flux_scale);
+  for (int k = 0; k < p.dimension; ++k) {
+    const auto component = "." + std::to_string(k);
+    scale["traction_jump_integral" + component] =
+        on_interface(abs(t_negative.component(k)) + abs(t_positive.component(k)));
+    scale["viscous_traction_jump_integral" + component] =
+        on_interface(abs(tn_negative.component(k)) + abs(tn_positive.component(k)));
+  }
+  scale["traction_jump_normal_integral"] = on_interface(abs(inner(t_negative, n)) + abs(inner(t_positive, n)));
+  scale["traction_jump_sq"] = on_interface(two * norm(t_negative - t_positive) * (norm(t_negative) + norm(t_positive)));
+  scale["viscous_traction_jump_sq"] =
+      on_interface(two * norm(tn_negative - tn_positive) * (norm(tn_negative) + norm(tn_positive)));
+  scale["pressure_jump_integral"] = on_interface(pressure_scale);
+  scale["pressure_jump_sq"] = on_interface(two * abs(s.p_negative - s.p_positive) * pressure_scale);
+  scale["nitsche_consistency_work"] =
+      on_interface((w_negative * norm(t_negative) + w_positive * norm(t_positive)) * velocity_scale);
+  scale["nitsche_adjoint_work"] = on_interface(
+      (w_negative * norm(tn_negative - pn_negative) + w_positive * norm(tn_positive - pn_positive)) * velocity_scale);
+  scale["nitsche_penalty_work"] = on_interface(s.forms.penalty_scale * two * norm(jump) * velocity_scale);
+  const auto target_scale = [](const std::array<FE::Real, 3>& target) {
+    return FormExpr::constant(std::sqrt(target[0] * target[0] + target[1] * target[1] + target[2] * target[2]));
+  };
+  if (p.prescribed_pressure_jump.has_value()) {
+    const auto error = s.p_negative - s.p_positive - FormExpr::constant(*p.prescribed_pressure_jump);
+    scale["prescribed_pressure_jump_error_sq"] = on_interface(
+        two * abs(error) * (pressure_scale + FormExpr::constant(std::abs(*p.prescribed_pressure_jump))));
+  }
+  if (p.prescribed_viscous_traction_jump.has_value()) {
+    const auto error = tn_negative - tn_positive - constantVector(*p.prescribed_viscous_traction_jump, p.dimension);
+    scale["prescribed_viscous_traction_jump_error_sq"] =
+        on_interface(two * norm(error) *
+                     (norm(tn_negative) + norm(tn_positive) + target_scale(*p.prescribed_viscous_traction_jump)));
+  }
+  if (p.prescribed_pressure_jump.has_value() || p.prescribed_viscous_traction_jump.has_value()) {
+    auto residual = t_negative - t_positive;
+    auto residual_scale = norm(t_negative) + norm(t_positive);
+    if (p.prescribed_viscous_traction_jump.has_value()) {
+      residual = residual - constantVector(*p.prescribed_viscous_traction_jump, p.dimension);
+      residual_scale = residual_scale + target_scale(*p.prescribed_viscous_traction_jump);
+    }
+    if (p.prescribed_pressure_jump.has_value()) {
+      residual = residual + FormExpr::constant(*p.prescribed_pressure_jump) * n;
+      residual_scale = residual_scale + FormExpr::constant(std::abs(*p.prescribed_pressure_jump));
+    }
+    scale["prescribed_stress_jump_residual_sq"] = on_interface(two * norm(residual) * residual_scale);
+  }
+  return scale;
+}
+
+/// The absolute masses of the scale forms of @p e at its state and step @p dt.
+Masses scaleMasses(const StageSystem& e, FE::Real dt) {
+  const auto forms = scaleForms(e);
+  std::vector<FormExpr> list;
+  for (const auto& [name, form] : forms) {
+    list.push_back(form);
+  }
+  const auto values = evaluateForms(e, list, dt);
+  Masses masses;
+  std::size_t i = 0;
+  for (const auto& [name, form] : forms) {
+    masses.emplace(name, values[i++].absolute_mass);
+  }
+  return masses;
+}
+
+/// (N + 32) eps M: how far two evaluations of the sum @p value may differ, N
+/// its points and M the absolute mass of its scale form when @p masses holds
+/// one for @p name, else its own.
+FE::Real allowed(const FE::systems::FunctionalFormValue& value, const Masses& masses, std::string_view name) {
+  const auto scale = masses.find(name);
+  const FE::Real mass = scale == masses.end() ? value.absolute_mass : scale->second;
+  return (static_cast<FE::Real>(value.point_count) + FE::Real{32.0}) * kEpsilon * mass;
+}
+
+/// The sums of the group's point law on the snapshot of @p e at its state
+/// (FE::level_set::sampleTwoSidedStage with the evaluators of its fields,
+/// FE::level_set::twoSidedStageSums) with the time word @p dt.
+FE::RecordValues lawSums(const StageSystem& e, FE::Real dt) {
+  const auto& p = e.parameters;
+  const auto d = two_fluid_group::declaration(
+      two_fluid_group::Coefficients{.dimension = p.dimension,
+                                    .negative_density = p.negative_density,
+                                    .positive_density = p.positive_density,
+                                    .negative_viscosity = p.negative_viscosity,
+                                    .positive_viscosity = p.positive_viscosity,
+                                    .nitsche_gamma = p.nitsche_gamma,
+                                    .surface_tension = p.surface_tension,
+                                    .include_transient_penalty = p.include_transient_penalty,
+                                    .prescribed_pressure_jump = p.prescribed_pressure_jump,
+                                    .prescribed_viscous_traction_jump = p.prescribed_viscous_traction_jump,
+                                    .body_force = e.body_force},
+      p.interface_marker);
+  const auto access = [&](const char* name) {
+    return FE::systems::snapshotFieldAccess(e.system(), e.system().findFieldByName(name));
+  };
+  const auto u_minus = FE::interfaces::makeSnapshotVectorFieldEvaluator(access("u_minus"), e.state, "u-");
+  const auto p_minus = FE::interfaces::makeSnapshotScalarFieldEvaluator(access("p_minus"), e.state, "p-");
+  const auto u_plus = FE::interfaces::makeSnapshotVectorFieldEvaluator(access("u_plus"), e.state, "u+");
+  const auto p_plus = FE::interfaces::makeSnapshotScalarFieldEvaluator(access("p_plus"), e.state, "p+");
+  constexpr auto negative = FE::geometry::CutIntegrationSide::Negative;
+  constexpr auto positive = FE::geometry::CutIntegrationSide::Positive;
+  const std::array<FE::interfaces::SnapshotSlotSample, 4> slots{{{.vector = &u_minus, .side = negative},
+                                                                 {.scalar = &p_minus, .side = negative},
+                                                                 {.vector = &u_plus, .side = positive},
+                                                                 {.scalar = &p_plus, .side = positive}}};
+  const FE::Real parent_measure =
+      e.s.mesh->getCellType(0) == FE::ElementType::Quad4 ? FE::Real{1.0} : FE::Real{0.5};
+  const auto samples = FE::level_set::sampleTwoSidedStage(
+      *e.s.snapshot, d, slots, [parent_measure](FE::GlobalIndex) { return parent_measure; },
+      two_fluid_group::stepFlags(*d.evaluation_catalogue), dt, ns::twoFluidStageTexts().evaluation);
+  return FE::level_set::twoSidedStageSums(d, *samples.group);
+}
+
+/// The point law's value of the functional @p name in @p sums: its
+/// channel's sum, component k of an array sum for "<channel>.<k>".
+FE::Real lawValue(const FE::RecordValues& sums, const std::string& name) {
+  const auto dot = name.rfind('.');
+  if (dot != std::string::npos && dot + 2u == name.size() &&
+      std::isdigit(static_cast<unsigned char>(name.back())) != 0) {
+    const auto* array = sums.find(name.substr(0, dot));
+    if (array != nullptr && std::holds_alternative<std::vector<FE::Real>>(*array)) {
+      return std::get<std::vector<FE::Real>>(*array).at(static_cast<std::size_t>(name.back() - '0'));
+    }
+  }
+  const auto* value = sums.find(name);
+  if (value == nullptr) {
+    throw std::logic_error("the point law has no sum " + name);
+  }
+  if (std::holds_alternative<std::uint64_t>(*value)) {
+    return static_cast<FE::Real>(std::get<std::uint64_t>(*value));
+  }
+  return std::get<FE::Real>(*value);
+}
+
+/// The residual of the operator @p op of @p e assembled alone at its state
+/// and step @p dt, contracted with the state.
+FE::Real assembledWork(const StageSystem& e, const char* op, FE::Real dt) {
+  auto& system = e.system();
+  const auto dofs = system.dofHandler().getNumDofs();
+  FE::systems::SystemStateView view;
+  view.dt = dt;
+  view.effective_dt = dt;
+  view.u = std::span<const FE::Real>(e.state);
+  view.u_prev = std::span<const FE::Real>(e.state);
+  FE::assembly::DenseVectorView residual(dofs);
+  residual.zero();
+  FE::systems::AssemblyRequest request;
+  request.op = op;
+  request.want_vector = true;
+  const auto result = system.assemble(request, view, nullptr, &residual);
+  EXPECT_TRUE(result.success) << result.error_message;
+  FE::Real work{0.0};
+  for (FE::GlobalIndex i = 0; i < dofs; ++i) {
+    work += residual.getVectorEntry(i) * e.state[static_cast<std::size_t>(i)];
+  }
+  return work;
+}
+
+/// The phases' state symbols on the spaces of @p e (fields 0 to 3) with its
+/// test functions.
+std::pair<Phase, Phase> phaseSymbols(const InterfaceExpressions& e) {
+  using namespace FE::forms;
+  return {Phase{StateField(0, *e.vector_space, "u_negative"), StateField(1, *e.scalar_space, "p_negative"),
+                e.v_negative, e.q_negative},
+          Phase{StateField(2, *e.vector_space, "u_positive"), StateField(3, *e.scalar_space, "p_positive"),
+                e.v_positive, e.q_positive}};
+}
+
+} // namespace stage_functionals
+
+// The functionals of the group are the sums of its evaluation catalogue in
+// the catalogue's order, named by their catalogue entries (a vector sum per
+// component, a phase's sums once for each phase), the prescribed jumps' sums
+// only when their targets are declared; the counts and measures are
+// measures, the rest integrals; every form is a measured 0-form of the
+// frozen state, one integral each but the surface work, which is the
+// interface forms' surface channel with the frozen state in its test slots
+// (the zero form without surface tension); the three Nitsche works are one
+// integral each of a product with the jump formed at the point; no owner is
+// set; in 2D and 3D.  A symbol that is not a state field is refused.
+TEST(IncompressibleTwoFluidInterface, StageFunctionalsAreTheEvaluationSumsInCatalogueOrder) {
+  using namespace FE::forms;
+  using Kind = FE::systems::FunctionalKind;
+  for (const int dimension : {2, 3}) {
+    const auto e = makeExpressions(dimension);
+    const auto [negative, positive] = stage_functionals::phaseSymbols(e);
+    const std::array<FE::Real, 3> body_force{{0.5, -2.0, dimension == 3 ? 1.0 : 0.0}};
+    for (const bool pressure_target : {false, true}) {
+      for (const bool viscous_target : {false, true}) {
+        for (const bool surface : {false, true}) {
+          SCOPED_TRACE(::testing::Message() << dimension << ' ' << pressure_target << ' ' << viscous_target << ' '
+                                            << surface);
+          auto parameters = stage_functionals::stageParameters(dimension);
+          if (!pressure_target) {
+            parameters.prescribed_pressure_jump.reset();
+          }
+          if (!viscous_target) {
+            parameters.prescribed_viscous_traction_jump.reset();
+          }
+          parameters.surface_tension = surface ? FE::Real{0.5} : FE::Real{0.0};
+          const auto functionals =
+              ns::Factories::incompressibleTwoFluidStageFunctionals(negative, positive, parameters, body_force);
+          std::vector<std::string> names;
+          for (const auto& functional : functionals) {
+            names.push_back(functional.name);
+          }
+          EXPECT_EQ(names, stage_functionals::expectedNames(pressure_target, viscous_target));
+          EXPECT_EQ(functionals.size(), 69u + (pressure_target ? 1u : 0u) + (viscous_target ? 1u : 0u) +
+                                            (pressure_target || viscous_target ? 1u : 0u));
+          for (const auto& functional : functionals) {
+            SCOPED_TRACE(functional.name);
+            const bool measure = functional.name == "interface_quadrature_points" ||
+                                 functional.name == "interface_measure" ||
+                                 functional.name.ends_with(".quadrature_point_count") ||
+                                 functional.name.ends_with(".volume");
+            EXPECT_EQ(functional.kind, measure ? Kind::Measure : Kind::Integral);
+            EXPECT_TRUE(functional.owner.empty());
+            EXPECT_TRUE(FE::systems::isSumOfIntegrals(functional.form));
+            EXPECT_EQ(FE::systems::isSingleIntegral(functional.form),
+                      !(surface && functional.name == "surface_energy_work"));
+            for (const auto type :
+                 {FormExprType::StateField, FormExprType::TestFunction, FormExprType::TrialFunction}) {
+              EXPECT_FALSE(expressionContains(functional.form, type));
+            }
+          }
+          const auto form = [&](std::string_view name) {
+            for (const auto& functional : functionals) {
+              if (functional.name == name) {
+                return functional.form;
+              }
+            }
+            ADD_FAILURE() << "no functional " << name;
+            return FormExpr{};
+          };
+          const auto s = stage_functionals::frozenState(negative, positive, parameters);
+          const int m = parameters.interface_marker;
+          if (surface) {
+            EXPECT_EQ(FE::systems::formExprTreeHash(form("surface_energy_work")),
+                      FE::systems::formExprTreeHash(s.forms.surface_energy));
+          } else {
+            EXPECT_EQ(form("surface_energy_work").toString(), FormExpr::constant(0.0).dI(m).toString());
+          }
+          const auto jump = s.u_negative - s.u_positive;
+          const auto w_negative = FormExpr::constant(s.forms.weights.negative_traction);
+          const auto w_positive = FormExpr::constant(s.forms.weights.positive_traction);
+          const auto t_negative = s.forms.negative_viscous_traction + s.forms.negative_pressure_traction;
+          const auto t_positive = s.forms.positive_viscous_traction + s.forms.positive_pressure_traction;
+          const std::array<std::pair<const char*, FormExpr>, 3> works{{
+              {"nitsche_consistency_work", (-inner(w_negative * t_negative + w_positive * t_positive, jump)).dI(m)},
+              {"nitsche_adjoint_work",
+               (-inner(w_negative * (s.forms.negative_viscous_traction - s.forms.negative_pressure_traction) +
+                           w_positive * (s.forms.positive_viscous_traction - s.forms.positive_pressure_traction),
+                       jump))
+                   .dI(m)},
+              {"nitsche_penalty_work", (s.forms.penalty_scale * inner(jump, jump)).dI(m)},
+          }};
+          for (const auto& [name, expected] : works) {
+            SCOPED_TRACE(name);
+            EXPECT_EQ(FE::systems::formExprTreeHash(form(name)), FE::systems::formExprTreeHash(expected));
+            EXPECT_EQ(form(name).toString(), expected.toString());
+          }
+        }
+      }
+    }
+  }
+  const auto e = makeExpressions(2);
+  auto [negative, positive] = stage_functionals::phaseSymbols(e);
+  negative.velocity = e.u_negative;
+  EXPECT_THROW((void)ns::Factories::incompressibleTwoFluidStageFunctionals(negative, positive,
+                                                                           stage_functionals::stageParameters(),
+                                                                           {{0.0, 0.0, 0.0}}),
+               std::invalid_argument);
+}
+
+// On the quadrilateral cut at x = 1/2 and on the triangle cut at y = 1/2,
+// with affine phases, both prescribed jumps, surface tension and the
+// transient penalty, every functional agrees with the sum of the group's
+// point law on the same snapshot and state (FE::level_set::sampleTwoSidedStage):
+// a count equals it; a largest value and a sum agree within (N + 32) eps of
+// the absolute mass of its scale form (or of its own), N its points.  The
+// counts, measures, normal integral, normal fluxes, pressure-jump integral
+// and the phases' volumes and first moments have their hand values; the
+// normal points from the negative into the positive phase.
+TEST(IncompressibleTwoFluidInterface, StageFunctionalsAgreeWithThePointLawOnTheQuadrilateralAndTheTriangle) {
+  for (const bool quad : {true, false}) {
+    SCOPED_TRACE(quad ? "Quad4" : "Triangle3");
+    auto e = stage_functionals::stageSystem(quad, stage_functionals::stageParameters());
+    stage_functionals::setAffinePhases(e);
+    constexpr FE::Real dt = 0.25;
+    const auto functionals = e.functionals();
+    ASSERT_EQ(functionals.size(), 72u);
+    const auto values = stage_functionals::evaluate(e, functionals, dt);
+    const auto sums = stage_functionals::lawSums(e, dt);
+    const auto masses = stage_functionals::scaleMasses(e, dt);
+    FE::Real largest_ratio{0.0};
+    for (const auto& functional : functionals) {
+      SCOPED_TRACE(functional.name);
+      const auto& value = values.at(functional.name);
+      const auto law = stage_functionals::lawValue(sums, functional.name);
+      if (stage_functionals::countRead(functional.name)) {
+        EXPECT_EQ(static_cast<FE::Real>(value.point_count), law);
+      } else if (stage_functionals::maximumRead(functional.name)) {
+        ASSERT_TRUE(value.maximum.has_value());
+        EXPECT_LE(std::abs(*value.maximum - law), FE::Real{32.0} * stage_functionals::kEpsilon * std::abs(law))
+            << *value.maximum << " against " << law;
+      } else {
+        const FE::Real allowed = stage_functionals::allowed(value, masses, functional.name);
+        EXPECT_LE(std::abs(value.value - law), allowed) << value.value << " against " << law;
+        if (allowed > 0.0) {
+          largest_ratio = std::max(largest_ratio, std::abs(value.value - law) / allowed);
+        }
+      }
+    }
+    RecordProperty(quad ? "largest_ratio_to_bound_quad4" : "largest_ratio_to_bound_triangle3",
+                   ::testing::PrintToString(largest_ratio));
+
+    // The hand values: the quadrilateral's interface x = 1/2 of length 1 with normal +x, its phases the halves
+    // x < 1/2 and x > 1/2 with one point each at their centroids; the triangle's interface y = 1/2 for x in
+    // [0, 1/2] with normal +y, its phases the trapezoid below (3/8) and the triangle above (1/8).
+    const FE::Real length = quad ? 1.0 : 0.5;
+    const std::size_t normal = quad ? 0u : 1u;
+    const auto on_interface = [&](const std::function<stage_functionals::PlaneVector(FE::Real, FE::Real)>& f,
+                                   std::size_t k) {
+      // An affine f integrated over the interface: its value at the midpoint times the length.
+      return length * (quad ? f(0.5, 0.5) : f(0.25, 0.5))[k];
+    };
+    const auto near = [](FE::Real value, FE::Real expected) {
+      EXPECT_NEAR(value, expected, FE::Real{16.0} * stage_functionals::kEpsilon * std::max(FE::Real{1.0},
+                                                                                          std::abs(expected)));
+    };
+    if (quad) {
+      EXPECT_EQ(values.at("interface_quadrature_points").point_count, 2u);
+      EXPECT_EQ(values.at("negative.quadrature_point_count").point_count, 1u);
+      EXPECT_EQ(values.at("positive.quadrature_point_count").point_count, 1u);
+    }
+    near(values.at("interface_measure").value, length);
+    for (std::size_t k = 0; k < 3u; ++k) {
+      near(values.at("interface_normal_integral." + std::to_string(k)).value, k == normal ? length : 0.0);
+    }
+    near(values.at("negative_normal_flux").value, on_interface(stage_functionals::negativeVelocity, normal));
+    near(values.at("positive_normal_flux").value, on_interface(stage_functionals::positiveVelocity, normal));
+    near(values.at("pressure_jump_integral").value,
+         on_interface(stage_functionals::negativePressure, 0u) - on_interface(stage_functionals::positivePressure, 0u));
+    near(values.at("negative.volume").value, quad ? 0.5 : 0.375);
+    near(values.at("positive.volume").value, quad ? 0.5 : 0.125);
+    if (quad) {
+      near(values.at("negative.velocity_integral.0").value, 0.5 * stage_functionals::negativeVelocity(0.25, 0.5)[0]);
+      near(values.at("negative.velocity_integral.1").value, 0.5 * stage_functionals::negativeVelocity(0.25, 0.5)[1]);
+      near(values.at("positive.pressure_integral").value, 0.5 * stage_functionals::positivePressure(0.75, 0.5)[0]);
+    }
+    // The orientation: the normal integral and both fluxes have the law's signs, and are not zero.
+    for (const char* name : {"negative_normal_flux", "positive_normal_flux"}) {
+      SCOPED_TRACE(name);
+      EXPECT_NE(values.at(name).value, 0.0);
+      EXPECT_EQ(std::signbit(values.at(name).value), std::signbit(stage_functionals::lawValue(sums, name)));
+    }
+    const auto normal_name = "interface_normal_integral." + std::to_string(normal);
+    EXPECT_GT(values.at(normal_name).value, 0.0);
+    EXPECT_GT(stage_functionals::lawValue(sums, normal_name), 0.0);
+  }
+}
+
+// The four works against the operator's channels: the interface forms with
+// the state in their test slots, evaluated, and each channel's residual
+// assembled alone at the state and contracted with it.  On both cells, with
+// a pressure and a normal velocity jump (so the adjoint's pressure term
+// counts), each work agrees with both within (N + 32) eps of the channel's
+// absolute mass, N its points; the surface work is the channel, bit for bit.
+TEST(IncompressibleTwoFluidInterface, StageWorksEqualTheOperatorChannelsAtTheState) {
+  for (const bool quad : {true, false}) {
+    SCOPED_TRACE(quad ? "Quad4" : "Triangle3");
+    auto e = stage_functionals::stageSystem(quad, stage_functionals::stageParameters(), /*channels=*/true);
+    stage_functionals::setAffinePhases(e);
+    constexpr FE::Real dt = 0.25;
+    const auto values = stage_functionals::evaluate(e, e.functionals(), dt);
+    const auto s = e.frozen();
+    const std::array<std::tuple<const char*, const char*, FE::forms::FormExpr>, 4> works{{
+        {"surface_energy_work", "surface", s.forms.surface_energy},
+        {"nitsche_consistency_work", "consistency", s.forms.consistency},
+        {"nitsche_adjoint_work", "adjoint", s.forms.adjoint},
+        {"nitsche_penalty_work", "penalty", s.forms.penalty},
+    }};
+    std::vector<FE::forms::FormExpr> channel_forms;
+    for (const auto& [name, op, channel] : works) {
+      channel_forms.push_back(channel);
+    }
+    const auto channels = stage_functionals::evaluateForms(e, channel_forms, dt);
+    for (std::size_t i = 0; i < works.size(); ++i) {
+      const auto& [name, op, channel] = works[i];
+      SCOPED_TRACE(name);
+      const auto& work = values.at(name);
+      const auto& value = channels[i];
+      const FE::Real assembled = stage_functionals::assembledWork(e, op, dt);
+      const FE::Real allowed = (static_cast<FE::Real>(value.point_count) + FE::Real{32.0}) *
+                               stage_functionals::kEpsilon * value.absolute_mass;
+      EXPECT_GT(std::abs(work.value), FE::Real{1.0e-3} * value.absolute_mass);
+      EXPECT_LE(std::abs(work.value - value.value), allowed) << work.value << " against " << value.value;
+      EXPECT_LE(std::abs(work.value - assembled), allowed) << work.value << " against " << assembled;
+      RecordProperty(std::string(quad ? "quad4." : "triangle3.") + name,
+                     ::testing::PrintToString(std::array<FE::Real, 3>{
+                         {work.value, std::abs(work.value - value.value) / allowed,
+                          std::abs(work.value - assembled) / allowed}}));
+    }
+    EXPECT_EQ(FE::timestepping::test::bits(values.at("surface_energy_work").value),
+              FE::timestepping::test::bits(channels[0].value));
+    EXPECT_GT(std::abs(values.at("nitsche_adjoint_work").value - values.at("nitsche_consistency_work").value),
+              FE::Real{1.0e-3} * channels[2].absolute_mass);
+  }
+}
+
+// Nearly equal phases (one space for both, equal viscosities, one pressure,
+// zero prescribed jumps): with identical phases every jump sum and the three
+// Nitsche works are exactly +0; with the velocity jump at 1e-8 and 1e-12 of
+// the velocity, each jump sum and work is within (N + 32) eps of its scale
+// form's mass of its hand value, the velocity jump sums and the penalty work
+// are positive and the projection identity |[u]|^2 = ([u].n)^2 + tangential
+// holds within 512 eps; at 1e-12 the interface forms' four-term penalty
+// channel at the state agrees with the penalty work within (N + 32) eps of
+// its own mass, whatever its sign.
+TEST(IncompressibleTwoFluidInterface, StageJumpSumsOfNearlyEqualPhasesStayWithinTheScaleOfTheirTraces) {
+  using stage_functionals::kEpsilon;
+  constexpr FE::Real dt = 0.25;
+  const std::array<FE::Real, 2> direction{{0.6, 0.8}};
+  constexpr FE::Real speed = 4.0;
+  for (const bool quad : {true, false}) {
+    SCOPED_TRACE(quad ? "Quad4" : "Triangle3");
+    auto parameters = stage_functionals::stageParameters();
+    parameters.positive_viscosity = parameters.negative_viscosity;
+    parameters.prescribed_pressure_jump = FE::Real{0.0};
+    parameters.prescribed_viscous_traction_jump = std::array<FE::Real, 3>{{0.0, 0.0, 0.0}};
+    for (const FE::Real relative : {0.0, 1.0e-8, 1.0e-12}) {
+      SCOPED_TRACE(relative);
+      auto e = stage_functionals::stageSystem(quad, parameters);
+      const FE::Real delta = relative * speed;
+      stage_functionals::setField(e, "u_plus", stage_functionals::negativeVelocity);
+      stage_functionals::setField(e, "u_minus", [&](FE::Real x, FE::Real y) {
+        auto value = stage_functionals::negativeVelocity(x, y);
+        value[0] += delta * direction[0];
+        value[1] += delta * direction[1];
+        return value;
+      });
+      stage_functionals::setField(e, "p_minus", stage_functionals::negativePressure);
+      stage_functionals::setField(e, "p_plus", stage_functionals::negativePressure);
+      const auto values = stage_functionals::evaluate(e, e.functionals(), dt);
+      const auto masses = stage_functionals::scaleMasses(e, dt);
+
+      // The hand values: [u] = delta e with |e| = 1; the tractions of both phases equal; the works from the one
+      // traction t = mu (G + G^T) n - p n, G the velocity gradient, p affine along the interface.
+      const FE::Real length = quad ? 1.0 : 0.5;
+      const std::array<FE::Real, 2> n = quad ? std::array<FE::Real, 2>{{1.0, 0.0}} : std::array<FE::Real, 2>{{0.0, 1.0}};
+      const FE::Real pressure = stage_functionals::negativePressure(quad ? 0.5 : 0.25, 0.5)[0];
+      const std::array<std::array<FE::Real, 2>, 2> gradient{{{{2.0, 0.5}}, {{-1.0, 0.5}}}};
+      const FE::Real mu = parameters.negative_viscosity;
+      FE::Real viscous_along_jump{0.0};
+      for (std::size_t r = 0; r < 2u; ++r) {
+        for (std::size_t c = 0; c < 2u; ++c) {
+          viscous_along_jump += direction[r] * mu * (gradient[r][c] + gradient[c][r]) * n[c];
+        }
+      }
+      const FE::Real normal_part = direction[0] * n[0] + direction[1] * n[1];
+      const auto weights = ns::Factories::incompressibleTwoFluidInterfaceWeights(e.parameters);
+      const FE::Real normal_length = FE::Real{2.0} * (quad ? 1.0 : 0.5) / length;
+      const FE::Real penalty_scale =
+          parameters.nitsche_gamma * (weights.harmonic_viscosity / normal_length +
+                                      weights.harmonic_density * normal_length / dt);
+      std::map<std::string, FE::Real, std::less<>> hand{
+          {"velocity_jump_sq", delta * delta * length},
+          {"velocity_jump_normal_sq", delta * delta * normal_part * normal_part * length},
+          {"velocity_jump_tangential_sq", delta * delta * (FE::Real{1.0} - normal_part * normal_part) * length},
+          {"traction_jump_normal_integral", 0.0},
+          {"traction_jump_sq", 0.0},
+          {"viscous_traction_jump_sq", 0.0},
+          {"pressure_jump_integral", 0.0},
+          {"pressure_jump_sq", 0.0},
+          {"prescribed_pressure_jump_error_sq", 0.0},
+          {"prescribed_viscous_traction_jump_error_sq", 0.0},
+          {"prescribed_stress_jump_residual_sq", 0.0},
+          {"nitsche_consistency_work", -delta * (viscous_along_jump * length - normal_part * pressure * length)},
+          {"nitsche_adjoint_work", -delta * (viscous_along_jump * length + normal_part * pressure * length)},
+          {"nitsche_penalty_work", penalty_scale * delta * delta * length},
+      };
+      for (std::size_t k = 0; k < 3u; ++k) {
+        hand["traction_jump_integral." + std::to_string(k)] = 0.0;
+        hand["viscous_traction_jump_integral." + std::to_string(k)] = 0.0;
+      }
+      for (const auto& [name, expected] : hand) {
+        SCOPED_TRACE(name);
+        const auto& value = values.at(name);
+        if (relative == 0.0) {
+          EXPECT_EQ(value.value, 0.0);
+          EXPECT_FALSE(std::signbit(value.value));
+        } else {
+          EXPECT_LE(std::abs(value.value - expected), stage_functionals::allowed(value, masses, name))
+              << value.value << " against " << expected;
+        }
+      }
+      if (relative == 0.0) {
+        continue;
+      }
+      const FE::Real v = values.at("velocity_jump_sq").value;
+      const FE::Real normal_sq = values.at("velocity_jump_normal_sq").value;
+      const FE::Real tangential = values.at("velocity_jump_tangential_sq").value;
+      EXPECT_GT(v, 0.0);
+      EXPECT_GT(normal_sq, 0.0);
+      EXPECT_GT(tangential, 0.0);
+      EXPECT_GT(values.at("nitsche_penalty_work").value, 0.0);
+      EXPECT_LE(std::abs(v - normal_sq - tangential),
+                FE::Real{512.0} * kEpsilon *
+                    std::max({FE::Real{1.0}, std::abs(v), std::abs(normal_sq), std::abs(tangential)}));
+      if (relative == 1.0e-12) {
+        const auto channel = stage_functionals::evaluateForms(e, {e.frozen().forms.penalty}, dt).front();
+        EXPECT_LE(std::abs(values.at("nitsche_penalty_work").value - channel.value),
+                  (static_cast<FE::Real>(channel.point_count) + FE::Real{32.0}) * kEpsilon * channel.absolute_mass)
+            << values.at("nitsche_penalty_work").value << " against " << channel.value;
+      }
+    }
+  }
+}
+
+// Side reversal: the triangle cut by the negated level set holds the other
+// phase on each side, with the opposite normal; with the phases' fields and
+// coefficients exchanged every sum maps to its mirror: the phases' sums
+// exchange, the normal integral, the fluxes, the tractions (exchanged), the
+// normal traction jump and the pressure jump change sign, every other sum
+// keeps it; each within (N + 32) eps of the larger absolute mass, the counts
+// exactly.
+TEST(IncompressibleTwoFluidInterface, StageFunctionalsMapToTheirMirrorsUnderSideReversal) {
+  auto parameters = stage_functionals::stageParameters();
+  parameters.prescribed_pressure_jump.reset();
+  parameters.prescribed_viscous_traction_jump.reset();
+  auto reversed_parameters = parameters;
+  std::swap(reversed_parameters.negative_density, reversed_parameters.positive_density);
+  std::swap(reversed_parameters.negative_viscosity, reversed_parameters.positive_viscosity);
+  auto a = stage_functionals::stageSystem(false, parameters);
+  auto b = stage_functionals::stageSystem(false, reversed_parameters, false, {{0.5, 0.5, -0.5}});
+  stage_functionals::setAffinePhases(a);
+  stage_functionals::setField(b, "u_minus", stage_functionals::positiveVelocity);
+  stage_functionals::setField(b, "u_plus", stage_functionals::negativeVelocity);
+  stage_functionals::setField(b, "p_minus", stage_functionals::positivePressure);
+  stage_functionals::setField(b, "p_plus", stage_functionals::negativePressure);
+  constexpr FE::Real dt = 0.25;
+  const auto functionals = a.functionals();
+  const auto values_a = stage_functionals::evaluate(a, functionals, dt);
+  const auto values_b = stage_functionals::evaluate(b, b.functionals(), dt);
+  const auto swapped = [](std::string name, std::string_view from, std::string_view to) {
+    if (name.starts_with(from)) {
+      name.replace(0, from.size(), to);
+    }
+    return name;
+  };
+  std::size_t exact = 0;
+  for (const auto& functional : functionals) {
+    const auto& name = functional.name;
+    std::string mirror = name;
+    FE::Real sign = 1.0;
+    if (name.starts_with("negative.") || name.starts_with("positive.")) {
+      mirror = name.starts_with("negative.") ? swapped(name, "negative.", "positive.")
+                                             : swapped(name, "positive.", "negative.");
+    } else if (name.starts_with("negative_") || name.starts_with("positive_")) {
+      mirror = name.starts_with("negative_") ? swapped(name, "negative_", "positive_")
+                                             : swapped(name, "positive_", "negative_");
+      sign = -1.0;
+    } else if (name.starts_with("interface_normal_integral") || name == "traction_jump_normal_integral" ||
+               name == "pressure_jump_integral") {
+      sign = -1.0;
+    }
+    SCOPED_TRACE(name + " -> " + mirror);
+    const auto& value = values_a.at(name);
+    const auto& reversed = values_b.at(mirror);
+    EXPECT_EQ(value.point_count, reversed.point_count);
+    if (stage_functionals::maximumRead(name)) {
+      ASSERT_TRUE(value.maximum.has_value() && reversed.maximum.has_value());
+      EXPECT_LE(std::abs(*value.maximum - *reversed.maximum),
+                FE::Real{32.0} * stage_functionals::kEpsilon * std::abs(*value.maximum));
+      continue;
+    }
+    EXPECT_LE(std::abs(sign * value.value - reversed.value),
+              (static_cast<FE::Real>(value.point_count) + FE::Real{32.0}) * stage_functionals::kEpsilon *
+                  std::max(value.absolute_mass, reversed.absolute_mass))
+        << value.value << " against " << reversed.value;
+    exact += sign * value.value == reversed.value ? 1u : 0u;
+  }
+  RecordProperty("exact_mirrors", static_cast<int>(exact));
+}
+
+// The penalty work follows the step it is evaluated at: on the quadrilateral,
+// with a velocity jump and the transient penalty, at steps a few units in the
+// last place apart and at twice the step it is positive and changes by at
+// most its transient part's relative change of the step, W |dt' - dt| / dt,
+// beyond (N + 32) eps of its scale form's mass.
+TEST(IncompressibleTwoFluidInterface, StagePenaltyWorkFollowsItsStepWithinTheStepTerm) {
+  auto e = stage_functionals::stageSystem(true, stage_functionals::stageParameters());
+  stage_functionals::setAffinePhases(e);
+  const auto functionals = e.functionals();
+  const auto work_at = [&](FE::Real dt) { return stage_functionals::evaluate(e, functionals, dt).at("nitsche_penalty_work"); };
+  constexpr FE::Real dt = 0.1;
+  const auto masses = stage_functionals::scaleMasses(e, dt);
+  const auto old_work = work_at(dt);
+  EXPECT_GT(old_work.value, 0.0);
+  FE::Real nearby = dt;
+  for (int i = 0; i < 6; ++i) {
+    nearby = std::nextafter(nearby, FE::Real{1.0});
+  }
+  for (const FE::Real step : {nearby, FE::Real{2.0} * dt}) {
+    SCOPED_TRACE(step);
+    const auto new_work = work_at(step);
+    EXPECT_GT(new_work.value, 0.0);
+    EXPECT_LE(new_work.value, old_work.value);
+    EXPECT_LE(std::abs(new_work.value - old_work.value),
+              new_work.value * std::abs(step - dt) / dt +
+                  stage_functionals::allowed(new_work, masses, "nitsche_penalty_work"));
+  }
 }
 
 // The group of the module sampled on one snapshot with point evaluators of
