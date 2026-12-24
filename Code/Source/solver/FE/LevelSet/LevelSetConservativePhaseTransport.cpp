@@ -1,5 +1,7 @@
 #include "LevelSet/LevelSetConservativePhaseTransport.h"
 
+#include "Systems/ExactAccumulator.h"
+
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -29,25 +31,26 @@ namespace {
     return values.empty() ? Real{0.0} : values[node];
 }
 
-[[nodiscard]] Real longDoubleSum(std::span<const Real> values)
+// The ledger totals are exact sums rounded once, so a total does not depend
+// on the order of its terms and a verifier that sums the same terms in any
+// order reproduces it bit for bit.
+[[nodiscard]] Real exactSum(std::span<const Real> values)
 {
-    long double sum = 0.0L;
-    for (const Real value : values) {
-        sum += static_cast<long double>(value);
-    }
-    return static_cast<Real>(sum);
+    systems::ExactAccumulator sum;
+    sum.add(values);
+    return sum.value();
 }
 
 template <typename Projection>
-[[nodiscard]] Real longDoubleNodeSum(
+[[nodiscard]] Real exactNodeSum(
     const std::vector<LevelSetPhaseFluxNodeLedger>& nodes,
     Projection projection)
 {
-    long double sum = 0.0L;
+    systems::ExactAccumulator sum;
     for (const auto& node : nodes) {
-        sum += static_cast<long double>(projection(node));
+        sum.add(projection(node));
     }
-    return static_cast<Real>(sum);
+    return sum.value();
 }
 
 [[nodiscard]] bool insideBounds(Real value,
@@ -224,27 +227,24 @@ void buildComponentLedger(LevelSetPhaseFluxCorrectionResult& result,
     }
 
     const auto component_sum = [&result](auto projection) {
-        long double sum = 0.0L;
+        systems::ExactAccumulator sum;
         for (const auto& component : result.components) {
-            sum += static_cast<long double>(projection(component));
+            sum.add(projection(component));
         }
         if (result.subthreshold_component_present) {
-            sum += static_cast<long double>(
-                projection(result.subthreshold_component));
+            sum.add(projection(result.subthreshold_component));
         }
-        return static_cast<Real>(sum);
+        return sum.value();
     };
     const auto component_absolute_sum = [&result](auto projection) {
-        long double sum = 0.0L;
+        systems::ExactAccumulator sum;
         for (const auto& component : result.components) {
-            sum += std::abs(static_cast<long double>(
-                projection(component)));
+            sum.add(std::abs(projection(component)));
         }
         if (result.subthreshold_component_present) {
-            sum += std::abs(static_cast<long double>(
-                projection(result.subthreshold_component)));
+            sum.add(std::abs(projection(result.subthreshold_component)));
         }
-        return static_cast<Real>(sum);
+        return sum.value();
     };
     result.previous_component_measure_closure_residual =
         component_sum([](const auto& component) {
@@ -712,11 +712,11 @@ applyLevelSetConservativePhaseFluxCorrection(
         }
 
         result.low_order_nodal_cancellation_residual =
-            longDoubleSum(low_order_internal);
+            exactSum(low_order_internal);
         result.raw_nodal_cancellation_residual =
-            longDoubleSum(raw_internal);
+            exactSum(raw_internal);
         result.limited_nodal_cancellation_residual =
-            longDoubleSum(limited_internal);
+            exactSum(limited_internal);
         Real interior_scale = Real{1.0};
         for (const auto& edge : result.edges) {
             interior_scale += std::abs(edge.low_order_mass_transfer) +
@@ -740,31 +740,31 @@ applyLevelSetConservativePhaseFluxCorrection(
             std::abs(result.limited_nodal_cancellation_residual) <=
                 interior_tolerance;
 
-        result.total_previous_active_measure = longDoubleNodeSum(
+        result.total_previous_active_measure = exactNodeSum(
             result.nodes, [](const auto& node) {
                 return node.lumped_control_volume *
                        node.previous_phase_indicator;
             });
-        result.total_low_order_active_measure = longDoubleNodeSum(
+        result.total_low_order_active_measure = exactNodeSum(
             result.nodes, [](const auto& node) {
                 return node.lumped_control_volume *
                        node.low_order_phase_indicator;
             });
-        result.total_raw_target_active_measure = longDoubleNodeSum(
+        result.total_raw_target_active_measure = exactNodeSum(
             result.nodes, [](const auto& node) {
                 return node.lumped_control_volume *
                        node.raw_target_phase_indicator;
             });
-        result.total_limited_active_measure = longDoubleNodeSum(
+        result.total_limited_active_measure = exactNodeSum(
             result.nodes, [](const auto& node) {
                 return node.lumped_control_volume *
                        node.limited_phase_indicator;
             });
-        result.total_physical_boundary_mass_transfer = longDoubleNodeSum(
+        result.total_physical_boundary_mass_transfer = exactNodeSum(
             result.nodes, [](const auto& node) {
                 return node.physical_boundary_mass_transfer;
             });
-        result.total_discrete_divergence_mass_source = longDoubleNodeSum(
+        result.total_discrete_divergence_mass_source = exactNodeSum(
             result.nodes, [](const auto& node) {
                 return node.discrete_divergence_mass_source;
             });

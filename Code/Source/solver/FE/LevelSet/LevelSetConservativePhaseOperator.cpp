@@ -5,6 +5,7 @@
 #include "Geometry/MappingFactory.h"
 #include "Quadrature/QuadratureFactory.h"
 #include "Spaces/FunctionSpace.h"
+#include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
 
@@ -1780,15 +1781,16 @@ struct PhaseStageVerificationNode {
     Real maximum_low_order_local_mass_balance_residual{0.0};
     Real maximum_raw_target_local_mass_balance_residual{0.0};
     Real maximum_local_mass_balance_residual{0.0};
-    long double total_previous{0.0L};
-    long double total_low_order{0.0L};
-    long double total_raw_target{0.0L};
-    long double total_limited{0.0L};
-    long double total_boundary{0.0L};
-    long double total_divergence{0.0L};
-    long double low_order_cancellation{0.0L};
-    long double raw_cancellation{0.0L};
-    long double limited_cancellation{0.0L};
+    // Exact sums: the stage's totals are exact sums of the same terms.
+    systems::ExactAccumulator total_previous;
+    systems::ExactAccumulator total_low_order;
+    systems::ExactAccumulator total_raw_target;
+    systems::ExactAccumulator total_limited;
+    systems::ExactAccumulator total_boundary;
+    systems::ExactAccumulator total_divergence;
+    systems::ExactAccumulator low_order_cancellation;
+    systems::ExactAccumulator raw_cancellation;
+    systems::ExactAccumulator limited_cancellation;
     for (std::size_t node = 0u; node < node_count; ++node) {
         const auto& values = scratch[node];
         const auto& ledger = correction.nodes[node];
@@ -1870,41 +1872,35 @@ struct PhaseStageVerificationNode {
         maximum_limited_phase_indicator = std::max(
             maximum_limited_phase_indicator, limited_indicator);
 
-        total_previous += static_cast<long double>(
+        total_previous.add(
             ledger.lumped_control_volume *
             ledger.previous_phase_indicator);
-        total_low_order += static_cast<long double>(
+        total_low_order.add(
             ledger.lumped_control_volume *
             ledger.low_order_phase_indicator);
-        total_raw_target += static_cast<long double>(
+        total_raw_target.add(
             ledger.lumped_control_volume *
             ledger.raw_target_phase_indicator);
-        total_limited += static_cast<long double>(
+        total_limited.add(
             ledger.lumped_control_volume * limited_indicator);
-        total_boundary += static_cast<long double>(
-            ledger.physical_boundary_mass_transfer);
-        total_divergence += static_cast<long double>(
-            ledger.discrete_divergence_mass_source);
-        low_order_cancellation +=
-            static_cast<long double>(values.low_order_internal);
-        raw_cancellation +=
-            static_cast<long double>(values.raw_internal);
-        limited_cancellation +=
-            static_cast<long double>(values.limited_internal);
+        total_boundary.add(ledger.physical_boundary_mass_transfer);
+        total_divergence.add(ledger.discrete_divergence_mass_source);
+        low_order_cancellation.add(values.low_order_internal);
+        raw_cancellation.add(values.raw_internal);
+        limited_cancellation.add(values.limited_internal);
     }
 
-    const Real total_previous_value = static_cast<Real>(total_previous);
-    const Real total_low_order_value = static_cast<Real>(total_low_order);
-    const Real total_raw_target_value = static_cast<Real>(total_raw_target);
-    const Real total_limited_value = static_cast<Real>(total_limited);
-    const Real total_boundary_value = static_cast<Real>(total_boundary);
-    const Real total_divergence_value = static_cast<Real>(total_divergence);
+    const Real total_previous_value = total_previous.value();
+    const Real total_low_order_value = total_low_order.value();
+    const Real total_raw_target_value = total_raw_target.value();
+    const Real total_limited_value = total_limited.value();
+    const Real total_boundary_value = total_boundary.value();
+    const Real total_divergence_value = total_divergence.value();
     const Real low_order_cancellation_value =
-        static_cast<Real>(low_order_cancellation);
-    const Real raw_cancellation_value =
-        static_cast<Real>(raw_cancellation);
+        low_order_cancellation.value();
+    const Real raw_cancellation_value = raw_cancellation.value();
     const Real limited_cancellation_value =
-        static_cast<Real>(limited_cancellation);
+        limited_cancellation.value();
     Real interior_scale{1.0};
     for (const auto& edge : correction.edges) {
         interior_scale += std::abs(edge.low_order_mass_transfer) +
@@ -2190,8 +2186,8 @@ struct PhaseStageVerificationNode {
 
     bool component_balance_satisfied = true;
     Real maximum_component_balance_residual{0.0};
-    std::array<long double, 9> component_sums{};
-    std::array<long double, 5> component_absolute_sums{};
+    std::array<systems::ExactAccumulator, 9> component_sums{};
+    std::array<systems::ExactAccumulator, 5> component_absolute_sums{};
     const auto finalize_component = [&](auto& component) {
         component.low_order_balance_residual =
             component.low_order_active_measure -
@@ -2245,12 +2241,11 @@ struct PhaseStageVerificationNode {
             component.limited_antidiffusive_mass_transfer,
         }};
         for (std::size_t index = 0u; index < values.size(); ++index) {
-            component_sums[index] +=
-                static_cast<long double>(values[index]);
+            component_sums[index].add(values[index]);
         }
         for (std::size_t index = 0u; index < 5u; ++index) {
-            component_absolute_sums[index] += std::abs(
-                static_cast<long double>(values[index + 4u]));
+            component_absolute_sums[index].add(
+                std::abs(values[index + 4u]));
         }
     };
 
@@ -2298,33 +2293,33 @@ struct PhaseStageVerificationNode {
     }
 
     const Real previous_component_closure =
-        static_cast<Real>(component_sums[0]) - total_previous_value;
+        component_sums[0].value() - total_previous_value;
     const Real low_order_component_closure =
-        static_cast<Real>(component_sums[1]) - total_low_order_value;
+        component_sums[1].value() - total_low_order_value;
     const Real raw_target_component_closure =
-        static_cast<Real>(component_sums[2]) - total_raw_target_value;
+        component_sums[2].value() - total_raw_target_value;
     const Real limited_component_closure =
-        static_cast<Real>(component_sums[3]) - total_limited_value;
+        component_sums[3].value() - total_limited_value;
     const Real boundary_component_closure =
-        static_cast<Real>(component_sums[4]) - total_boundary_value;
+        component_sums[4].value() - total_boundary_value;
     const Real divergence_component_closure =
-        static_cast<Real>(component_sums[5]) - total_divergence_value;
+        component_sums[5].value() - total_divergence_value;
     const Real low_order_transfer_closure =
-        static_cast<Real>(component_sums[6]);
+        component_sums[6].value();
     const Real raw_transfer_closure =
-        static_cast<Real>(component_sums[7]);
+        component_sums[7].value();
     const Real limited_transfer_closure =
-        static_cast<Real>(component_sums[8]);
+        component_sums[8].value();
     const Real component_closure_tolerance = scaledTolerance(
         options.invariant_tolerance,
         {total_previous_value, total_low_order_value,
          total_raw_target_value, total_limited_value,
          total_boundary_value, total_divergence_value,
-         static_cast<Real>(component_absolute_sums[0]),
-         static_cast<Real>(component_absolute_sums[1]),
-         static_cast<Real>(component_absolute_sums[2]),
-         static_cast<Real>(component_absolute_sums[3]),
-         static_cast<Real>(component_absolute_sums[4])});
+         component_absolute_sums[0].value(),
+         component_absolute_sums[1].value(),
+         component_absolute_sums[2].value(),
+         component_absolute_sums[3].value(),
+         component_absolute_sums[4].value()});
     const bool component_measure_closure_satisfied =
         std::abs(previous_component_closure) <=
             component_closure_tolerance &&
@@ -2968,7 +2963,7 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
         std::map<std::pair<GlobalIndex, GlobalIndex>, MutableGradientEdge>
             assembled_edges;
         std::vector<Vector3> assembled_row_sum;
-        long double local_physical_measure_accumulator = 0.0L;
+        systems::ExactAccumulator local_physical_measure_accumulator;
         Real maximum_gradient_coefficient{0.0};
         Real maximum_physical_basis_gradient{0.0};
         bool underintegrated_gradients = false;
@@ -3064,8 +3059,7 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
                     result.minimum_jacobian_determinant = std::min(
                         result.minimum_jacobian_determinant, determinant);
                     const Real weight = determinant * quadrature_weight;
-                    local_physical_measure_accumulator +=
-                        static_cast<long double>(weight);
+                    local_physical_measure_accumulator.add(weight);
 
                     basis.evaluate_values(xi, values);
                     basis.evaluate_gradients(xi, reference_gradients);
@@ -3207,8 +3201,7 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
             return result;
         }
         result.local_owned_cells = result.cells;
-        result.physical_measure = static_cast<Real>(
-            local_physical_measure_accumulator);
+        result.physical_measure = local_physical_measure_accumulator.value();
 
         const std::uint64_t global_cell_count =
             systems::collectiveSumSize(result.cells, collective);
@@ -3220,8 +3213,8 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
             return result;
         }
         result.cells = static_cast<std::size_t>(global_cell_count);
-        result.physical_measure = systems::collectiveSumDouble(
-            result.physical_measure, collective);
+        result.physical_measure = systems::collectiveExactSum(
+            local_physical_measure_accumulator, collective);
         result.minimum_jacobian_determinant = systems::collectiveMinDouble(
             result.minimum_jacobian_determinant, collective);
         result.maximum_partition_of_unity_residual = systems::collectiveMaxDouble(
@@ -3283,7 +3276,7 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
 
         result.minimum_lumped_control_volume =
             std::numeric_limits<Real>::infinity();
-        long double volume_sum = 0.0L;
+        systems::ExactAccumulator volume_sum;
         result.positive_control_volumes_satisfied = true;
         for (std::size_t node = 0; node < result.nodes; ++node) {
             const Real volume = result.lumped_control_volume[node];
@@ -3292,7 +3285,7 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
                 std::isfinite(volume) && volume > Real{0.0};
             result.minimum_lumped_control_volume = std::min(
                 result.minimum_lumped_control_volume, volume);
-            volume_sum += static_cast<long double>(volume);
+            volume_sum.add(volume);
             result.maximum_gradient_row_sum_residual = std::max(
                 result.maximum_gradient_row_sum_residual,
                 norm(assembled_row_sum[node], result.dimension));
@@ -3302,7 +3295,7 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
                 "P1 conservative phase graph left a node without positive owned-cell measure";
             return result;
         }
-        result.total_lumped_control_volume = static_cast<Real>(volume_sum);
+        result.total_lumped_control_volume = volume_sum.value();
         result.measure_closure_residual =
             result.total_lumped_control_volume - result.physical_measure;
 

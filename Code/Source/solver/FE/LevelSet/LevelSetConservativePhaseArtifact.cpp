@@ -1,5 +1,7 @@
 #include "LevelSet/LevelSetConservativePhaseArtifact.h"
 
+#include "Systems/ExactAccumulator.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -217,15 +219,15 @@ template <typename... Values>
         return false;
     }
     Real maximum_nodal_transfer{0.0};
-    long double total_nodal_transfer_accumulator{0.0L};
+    // The stage's total is the exact sum of the same terms, rounded once.
+    systems::ExactAccumulator total_nodal_transfer_accumulator;
     for (const Real transfer : stage.physical_boundary_mass_transfer) {
         maximum_nodal_transfer =
             std::max(maximum_nodal_transfer, std::abs(transfer));
-        total_nodal_transfer_accumulator +=
-            static_cast<long double>(transfer);
+        total_nodal_transfer_accumulator.add(transfer);
     }
     const Real total_nodal_transfer =
-        static_cast<Real>(total_nodal_transfer_accumulator);
+        total_nodal_transfer_accumulator.value();
     return sameArtifactRealBits(
                context.maximum_nodal_boundary_mass_transfer,
                maximum_nodal_transfer) &&
