@@ -105,6 +105,15 @@ void ExactAccumulator::add(std::span<const double> terms) noexcept
   }
 }
 
+void ExactAccumulator::addProduct(double left, double right) noexcept
+{
+  const double product = left * right;
+  add(product);
+  if (std::isfinite(product)) {
+    add(std::fma(left, right, -product));
+  }
+}
+
 ExactAccumulator& ExactAccumulator::operator+=(const ExactAccumulator& other) noexcept
 {
   normalize();

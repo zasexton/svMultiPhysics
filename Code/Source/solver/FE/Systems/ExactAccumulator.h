@@ -57,6 +57,19 @@ public:
     /// Adds every term exactly.
     void add(std::span<const double> terms) noexcept;
 
+    /**
+     * @brief Adds the product @p left * @p right exactly.
+     *
+     * The product is added as its rounded value and its rounding error, which
+     * one fused multiply-add gives exactly, so a sum of products (a dot
+     * product, a squared norm) is as exact as a sum of terms.  The error term
+     * itself rounds only for a product below 2^-969 in magnitude, by at most
+     * 2^-1075.  A product beyond the double range counts as an infinity of
+     * its sign, and a NaN product (a NaN factor, or zero times infinity) as
+     * a NaN term.
+     */
+    void addProduct(double left, double right) noexcept;
+
     /// Adds the exact sum of @p other.
     ExactAccumulator& operator+=(const ExactAccumulator& other) noexcept;
 

@@ -206,3 +206,97 @@ TEST(ExactAccumulator, MatchesAQuadruplePrecisionReference)
         }
     }
 }
+
+TEST(ExactAccumulator, ProductsAreAddedExactly)
+{
+    // (1 + 2^-30)^2 = 1 + 2^-29 + 2^-60: the rounded product drops 2^-60.
+    const double x = 1.0 + std::ldexp(1.0, -30);
+    ExactAccumulator square;
+    square.addProduct(x, x);
+    square.add(-1.0);
+    square.add(-std::ldexp(1.0, -29));
+    EXPECT_EQ(bitsOf(square.value()), bitsOf(std::ldexp(1.0, -60)));
+
+    // A dot product of integers k * 2^-40 and m * 2^-30 (|k|, |m| < 2^53): the
+    // products are exact in 128-bit integers, and their sum, converted once,
+    // is the correctly rounded dot product.
+    __extension__ typedef __int128 WideInteger;
+    std::mt19937_64 random(13u);
+    std::uniform_int_distribution<std::int64_t> integer(
+        -((std::int64_t{1} << 53) - 1), (std::int64_t{1} << 53) - 1);
+    for (int trial = 0; trial < 10; ++trial) {
+        WideInteger exact = 0;
+        ExactAccumulator dot;
+        for (int i = 0; i < 1000; ++i) {
+            const std::int64_t k = integer(random);
+            const std::int64_t m = integer(random);
+            exact += static_cast<WideInteger>(k) * m;
+            dot.addProduct(std::ldexp(static_cast<double>(k), -40),
+                           std::ldexp(static_cast<double>(m), -30));
+        }
+        EXPECT_EQ(bitsOf(dot.value()), bitsOf(std::ldexp(static_cast<double>(exact), -70)))
+            << "trial " << trial;
+    }
+}
+
+TEST(ExactAccumulator, ProductRangeLimitsAndNonFiniteFactors)
+{
+    const double largest = std::numeric_limits<double>::max();
+    const double inf = std::numeric_limits<double>::infinity();
+    ExactAccumulator overflow;
+    overflow.addProduct(largest, -2.0);
+    EXPECT_EQ(overflow.value(), -inf);
+    ExactAccumulator undefined;
+    undefined.addProduct(0.0, inf);
+    EXPECT_TRUE(std::isnan(undefined.value()));
+    ExactAccumulator nan;
+    nan.addProduct(std::numeric_limits<double>::quiet_NaN(), 1.0);
+    nan.add(1.0);
+    EXPECT_TRUE(std::isnan(nan.value()));
+
+    // A product at the edge of the double range keeps its rounding error.
+    const double big = std::nextafter(std::ldexp(1.0, 512), 0.0);
+    ExactAccumulator edge;
+    edge.addProduct(big, big);
+    edge.add(-big * big);
+    EXPECT_EQ(bitsOf(edge.value()), bitsOf(std::fma(big, big, -big * big)));
+    // Products far below the subnormal range sum to zero.
+    ExactAccumulator tiny;
+    tiny.addProduct(std::ldexp(1.0, -600), std::ldexp(1.0, -500));
+    EXPECT_EQ(bitsOf(tiny.value()), bitsOf(0.0));
+}
+
+TEST(ExactAccumulator, ProductSumsDoNotDependOnOrderOrPartition)
+{
+    // Factors over half the exponent range, so products span most of it.
+    auto left = wideTerms(3000, 17u);
+    auto right = wideTerms(3000, 19u);
+    for (auto* factors : {&left, &right}) {
+        for (auto& value : *factors) {
+            value = std::ldexp(value, -std::ilogb(value) / 2);
+        }
+    }
+    ExactAccumulator whole;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        whole.addProduct(left[i], right[i]);
+    }
+    const double reference = whole.value();
+    ASSERT_TRUE(std::isfinite(reference));
+    std::vector<std::size_t> order(left.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        order[i] = i;
+    }
+    std::mt19937_64 random(23u);
+    for (int trial = 0; trial < 10; ++trial) {
+        std::shuffle(order.begin(), order.end(), random);
+        std::array<ExactAccumulator, 4> parts;
+        for (const std::size_t i : order) {
+            parts[random() % parts.size()].addProduct(right[i], left[i]);
+        }
+        ExactAccumulator merged;
+        for (const auto& part : parts) {
+            merged += part;
+        }
+        EXPECT_EQ(bitsOf(merged.value()), bitsOf(reference)) << "trial " << trial;
+    }
+}
