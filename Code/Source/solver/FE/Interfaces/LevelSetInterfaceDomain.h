@@ -601,8 +601,8 @@ struct CutInterfaceVolumeRegion {
 
     [[nodiscard]] geometry::CutQuadratureRule toCutQuadratureRule(
         const CutInterfaceDomainRequest& request) const {
-        auto rule = toCutQuadratureRuleWithoutPoints(request);
-        rule.points = cutQuadratureRulePoints(request);
+        geometry::CutQuadratureRule rule;
+        assignCutQuadratureRule(request, rule);
         return rule;
     }
 
@@ -613,6 +613,28 @@ struct CutInterfaceVolumeRegion {
      */
     [[nodiscard]] geometry::CutQuadratureRule toCutQuadratureRuleWithoutPoints(
         const CutInterfaceDomainRequest& request) const {
+        geometry::CutQuadratureRule rule;
+        assignCutQuadratureRuleWithoutPoints(request, rule);
+        return rule;
+    }
+
+    /**
+     * Gives `rule` the value of toCutQuadratureRule(request) (or, without
+     * points, of toCutQuadratureRuleWithoutPoints(request)).  Every field is
+     * assigned, so the result does not depend on the previous value of
+     * `rule`; its strings and point list keep their storage, so assigning
+     * into a rule of an earlier build allocates only where the new value is
+     * larger.
+     */
+    void assignCutQuadratureRule(const CutInterfaceDomainRequest& request,
+                                 geometry::CutQuadratureRule& rule) const {
+        assignCutQuadratureRuleWithoutPoints(request, rule);
+        assignCutQuadratureRulePoints(request, rule.points);
+    }
+
+    void assignCutQuadratureRuleWithoutPoints(
+        const CutInterfaceDomainRequest& request,
+        geometry::CutQuadratureRule& rule) const {
         if (side == geometry::CutIntegrationSide::Interface) {
             throw std::invalid_argument("level-set volume region requires Negative or Positive side");
         }
@@ -632,7 +654,10 @@ struct CutInterfaceVolumeRegion {
             exact_order = std::min(exact_order, 1);
         }
 
-        geometry::CutQuadratureRule rule;
+        // Copy-assigning the default values keeps the storage of the strings
+        // and of the point list.
+        static const geometry::CutQuadratureRule default_rule{};
+        rule = default_rule;
         rule.kind = geometry::CutQuadratureKind::Volume;
         rule.side = side;
         rule.measure = measure;
@@ -698,13 +723,22 @@ struct CutInterfaceVolumeRegion {
         rule.provenance_id = request.source.identifier();
         rule.frame = request.frame;
         rule.full_cell_equivalent = full_cell_equivalent;
-        return rule;
     }
 
     /** The points of toCutQuadratureRule(request), and nothing else. */
     [[nodiscard]] std::vector<geometry::CutQuadraturePoint>
     cutQuadratureRulePoints(const CutInterfaceDomainRequest& request) const {
         std::vector<geometry::CutQuadraturePoint> points;
+        assignCutQuadratureRulePoints(request, points);
+        return points;
+    }
+
+    /// Gives `points` the value of cutQuadratureRulePoints(request), keeping
+    /// its storage.
+    void assignCutQuadratureRulePoints(
+        const CutInterfaceDomainRequest& request,
+        std::vector<geometry::CutQuadraturePoint>& points) const {
+        points.clear();
         if (quadrature_points.empty()) {
             geometry::CutQuadraturePoint qp;
             qp.point = centroid;
@@ -726,7 +760,6 @@ struct CutInterfaceVolumeRegion {
                 points.push_back(point);
             }
         }
-        return points;
     }
 };
 
@@ -1573,27 +1606,48 @@ public:
     template <typename SkipPoints>
     [[nodiscard]] std::vector<geometry::CutQuadratureRule> volumeQuadratureRules(
         SkipPoints&& skip_points) const {
-        const auto& regions = volume_regions_.values();
-        const auto materialize = [&](const CutInterfaceVolumeRegion& region) {
-            return skip_points(region)
-                       ? region.toCutQuadratureRuleWithoutPoints(request_)
-                       : region.toCutQuadratureRule(request_);
-        };
         std::vector<geometry::CutQuadratureRule> rules;
-        if (const auto order = volumeRuleRegionOrder()) {
-            rules.reserve(order->size());
-            for (const auto index : *order) {
-                rules.push_back(materialize(regions[index]));
+        assignVolumeQuadratureRules(std::forward<SkipPoints>(skip_points), rules);
+        return rules;
+    }
+
+    /**
+     * Gives `rules` the value of volumeQuadratureRules(skip_points): its first
+     * elements are assigned in place (CutInterfaceVolumeRegion::
+     * assignCutQuadratureRule()), so rules of an earlier build lend their
+     * storage, and it is resized to the number of rules.
+     */
+    template <typename SkipPoints>
+    void assignVolumeQuadratureRules(
+        SkipPoints&& skip_points,
+        std::vector<geometry::CutQuadratureRule>& rules) const {
+        const auto& regions = volume_regions_.values();
+        const auto assign = [&](const CutInterfaceVolumeRegion& region,
+                                geometry::CutQuadratureRule& rule) {
+            if (skip_points(region)) {
+                region.assignCutQuadratureRuleWithoutPoints(request_, rule);
+            } else {
+                region.assignCutQuadratureRule(request_, rule);
             }
-            return rules;
+        };
+        if (const auto order = volumeRuleRegionOrder()) {
+            rules.resize(order->size());
+            for (std::size_t i = 0; i < order->size(); ++i) {
+                assign(regions[(*order)[i]], rules[i]);
+            }
+            return;
         }
+        const auto active = static_cast<std::size_t>(std::count_if(
+            regions.begin(), regions.end(),
+            [](const CutInterfaceVolumeRegion& region) { return region.active(); }));
+        rules.resize(active);
+        std::size_t next = 0;
         for (const auto& region : regions) {
             if (region.active()) {
-                rules.push_back(materialize(region));
+                assign(region, rules[next++]);
             }
         }
         std::sort(rules.begin(), rules.end(), cutQuadratureRuleDeterministicLess);
-        return rules;
     }
 
     /**

@@ -340,9 +340,13 @@ struct SnapshotVectorEvaluator {
  * into a new build receives (VolumeRegionBits::ExceptCarriedStamps), under
  * the same domain request but for the source value revision, has that
  * record's rule except for the revision stamps; its record is copied and
- * re-stamped without materializing or comparing its rule.  Every
- * other record is built as before, so the snapshot is bitwise identical to
- * one built without the cache (compareLevelSetGeometrySnapshots()).
+ * re-stamped without materializing or comparing its rule.  A copy is
+ * assigned into the storage of the records of the cache's latest released
+ * snapshot, which return to the cache when the snapshot is released, and
+ * fitted to the capacities of a copy, so residentBytes() does not depend on
+ * the storage reused.  Every other record is built as before, so the
+ * snapshot is bitwise identical to one built without the cache
+ * (compareLevelSetGeometrySnapshots()).
  */
 class LevelSetGeometrySnapshotReuseCache {
 public:

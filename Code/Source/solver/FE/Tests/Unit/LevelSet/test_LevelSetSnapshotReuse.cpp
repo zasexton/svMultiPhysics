@@ -591,6 +591,279 @@ TEST(LevelSetSnapshotReuse, ClassificationOnlyContextRuleMeasuresMatchMaterializ
     }
 }
 
+// Every field of two cut-volume rules, Real values by their bits.
+void expectSameVolumeRules(const geometry::CutQuadratureRule& a,
+                           const geometry::CutQuadratureRule& b,
+                           const std::string& label)
+{
+    const auto bits = [](FE::Real x, FE::Real y) {
+        return std::memcmp(&x, &y, sizeof(FE::Real)) == 0;
+    };
+    EXPECT_EQ(a.kind, b.kind) << label;
+    EXPECT_EQ(a.side, b.side) << label;
+    EXPECT_EQ(a.geometric_dimension, b.geometric_dimension) << label;
+    EXPECT_TRUE(bits(a.measure, b.measure)) << label;
+    EXPECT_TRUE(bits(a.parent_measure, b.parent_measure)) << label;
+    EXPECT_TRUE(bits(a.volume_fraction, b.volume_fraction)) << label;
+    EXPECT_EQ(a.exact_for_constants, b.exact_for_constants) << label;
+    EXPECT_EQ(a.exact_polynomial_order, b.exact_polynomial_order) << label;
+    EXPECT_EQ(a.policy.kind, b.policy.kind) << label;
+    EXPECT_EQ(a.policy.polynomial_order, b.policy.polynomial_order) << label;
+    EXPECT_EQ(a.policy.moment_fitted, b.policy.moment_fitted) << label;
+    EXPECT_TRUE(bits(a.policy.tolerance, b.policy.tolerance)) << label;
+    EXPECT_EQ(a.policy.name, b.policy.name) << label;
+    const auto& p = a.provenance;
+    const auto& q = b.provenance;
+    EXPECT_EQ(p.embedded_geometry_id, q.embedded_geometry_id) << label;
+    EXPECT_EQ(p.cut_topology_id, q.cut_topology_id) << label;
+    EXPECT_EQ(p.parent_entity, q.parent_entity) << label;
+    EXPECT_EQ(p.parent_boundary_entity, q.parent_boundary_entity) << label;
+    EXPECT_EQ(p.parent_entity_global_id, q.parent_entity_global_id) << label;
+    EXPECT_EQ(p.parent_boundary_entity_global_id,
+              q.parent_boundary_entity_global_id)
+        << label;
+    EXPECT_EQ(p.owner_rank, q.owner_rank) << label;
+    EXPECT_EQ(p.marker, q.marker) << label;
+    EXPECT_EQ(p.cut_topology_revision, q.cut_topology_revision) << label;
+    EXPECT_EQ(p.predicate_policy_key, q.predicate_policy_key) << label;
+    EXPECT_EQ(p.coefficient_classification_policy,
+              q.coefficient_classification_policy)
+        << label;
+    EXPECT_TRUE(bits(p.coefficient_classification_band,
+                     q.coefficient_classification_band))
+        << label;
+    EXPECT_EQ(p.source_value_revision, q.source_value_revision) << label;
+    EXPECT_EQ(p.source_stable_id, q.source_stable_id) << label;
+    EXPECT_EQ(p.construction, q.construction) << label;
+    EXPECT_EQ(p.frame, q.frame) << label;
+    EXPECT_EQ(p.implicit_geometry_mode, q.implicit_geometry_mode) << label;
+    EXPECT_EQ(p.implicit_quadrature_backend, q.implicit_quadrature_backend)
+        << label;
+    EXPECT_EQ(p.selected_implicit_quadrature_backend,
+              q.selected_implicit_quadrature_backend)
+        << label;
+    EXPECT_EQ(p.implicit_fallback_policy, q.implicit_fallback_policy) << label;
+    EXPECT_EQ(p.implicit_fallback_status, q.implicit_fallback_status) << label;
+    EXPECT_EQ(p.geometry_tangent_policy, q.geometry_tangent_policy) << label;
+    EXPECT_TRUE(bits(p.implicit_cut_root_tolerance, q.implicit_cut_root_tolerance))
+        << label;
+    EXPECT_TRUE(bits(p.implicit_cut_root_coordinate_tolerance,
+                     q.implicit_cut_root_coordinate_tolerance))
+        << label;
+    EXPECT_EQ(p.implicit_cut_root_max_iterations,
+              q.implicit_cut_root_max_iterations)
+        << label;
+    EXPECT_EQ(p.requested_quadrature_order, q.requested_quadrature_order)
+        << label;
+    EXPECT_EQ(p.achieved_quadrature_order, q.achieved_quadrature_order) << label;
+    EXPECT_EQ(p.level_set_snapshot_revision_key,
+              q.level_set_snapshot_revision_key)
+        << label;
+    EXPECT_EQ(a.provenance_id, b.provenance_id) << label;
+    EXPECT_EQ(a.frame, b.frame) << label;
+    EXPECT_EQ(a.curved_geometry, b.curved_geometry) << label;
+    EXPECT_EQ(a.full_cell_equivalent, b.full_cell_equivalent) << label;
+    EXPECT_EQ(a.released_point_count, b.released_point_count) << label;
+    EXPECT_EQ(a.linear_corner_surface, b.linear_corner_surface) << label;
+    ASSERT_EQ(a.points.size(), b.points.size()) << label;
+    if (!a.points.empty()) {
+        EXPECT_EQ(std::memcmp(a.points.data(), b.points.data(),
+                              a.points.size() * sizeof(a.points.front())),
+                  0)
+            << label;
+    }
+}
+
+// A build assigns the records it reuses into the storage of the records of the
+// snapshot its cache released last, and fits them to the capacities of copies.
+// One motion is built twice: once releasing each snapshot when the next but
+// one is built (so the cache keeps its records' storage) and once keeping
+// every snapshot alive (so nothing is released).  Every snapshot of the first
+// sequence equals the one of the second, resident bytes included, and takes
+// storage of a released snapshot.
+TEST(LevelSetSnapshotReuse, ReleasedRecordStorageHoldsTheCapacitiesOfCopies)
+{
+    for (const int dimension : {2, 3}) {
+        ReuseFixture releasing(dimension);
+        ReuseFixture keeping(dimension);
+        interfaces::LevelSetGeometrySnapshotReuseCache releasing_cache;
+        interfaces::LevelSetGeometrySnapshotReuseCache keeping_cache;
+        interfaces::LevelSetGeometrySnapshotPolicy policy;
+        policy.require_complete_exterior_boundary_partition = false;
+        policy.classification_only_full_cell_side =
+            geometry::CutIntegrationSide::Positive;
+        // Small moves, a jump, a shrink: cells change classification, so the
+        // records of one index differ from build to build.
+        const std::vector<std::pair<Point, FE::Real>> motion{
+            {{{0.531, 0.487, 0.462}}, FE::Real{0.29}},
+            {{{0.5312, 0.4871, 0.4619}}, FE::Real{0.29}},
+            {{{0.5333, 0.4850, 0.4640}}, FE::Real{0.2903}},
+            {{{0.5600, 0.4500, 0.5000}}, FE::Real{0.31}},
+            {{{0.5601, 0.4500, 0.5001}}, FE::Real{0.31}},
+            {{{0.5100, 0.4900, 0.4800}}, FE::Real{0.26}},
+            {{{0.5102, 0.4899, 0.4801}}, FE::Real{0.26}},
+        };
+        std::vector<ReuseFixture::Pair> kept;
+        ReuseFixture::Pair previous;
+        std::vector<const void*> released_storage;
+        std::size_t storage_taken = 0u;
+        const auto heap_storage = [](const interfaces::LevelSetGeometrySnapshot& snapshot) {
+            std::vector<const void*> storage;
+            for (const auto& record : snapshot.rules()) {
+                if (record.reference_rule.points.capacity() > 0u) {
+                    storage.push_back(record.reference_rule.points.data());
+                }
+                if (record.topology_id.capacity() > 15u) {
+                    storage.push_back(record.topology_id.data());
+                }
+            }
+            std::sort(storage.begin(), storage.end());
+            return storage;
+        };
+        for (std::size_t step = 0; step < motion.size(); ++step) {
+            const auto label = "dimension " + std::to_string(dimension) +
+                               " step " + std::to_string(step);
+            releasing.setLevelSet(motion[step].first, motion[step].second);
+            keeping.setLevelSet(motion[step].first, motion[step].second);
+            auto pair = releasing.build(releasing_cache, policy);
+            kept.push_back(keeping.build(keeping_cache, policy));
+            const auto& reference = *kept.back().reused;
+            EXPECT_EQ(interfaces::compareLevelSetGeometrySnapshots(*pair.reused,
+                                                                      reference),
+                      "")
+                << label;
+            EXPECT_EQ(pair.reused->residentBytes(), reference.residentBytes())
+                << label;
+            for (const auto* data : heap_storage(*pair.reused)) {
+                storage_taken += std::binary_search(released_storage.begin(),
+                                                    released_storage.end(), data)
+                                     ? 1u
+                                     : 0u;
+            }
+            // Release the snapshot before `previous`: its records go to the
+            // cache for the next build.
+            released_storage = previous.reused ? heap_storage(*previous.reused)
+                                               : std::vector<const void*>{};
+            previous = std::move(pair);
+        }
+        EXPECT_GT(storage_taken, 0u) << "dimension " << dimension;
+    }
+}
+
+// A context made to replace another (makeReplacing) assigns its imports into
+// the rule storage of the context before that one once it is released; its
+// rules, metadata and bindings equal those of a context made without it.
+TEST(LevelSetSnapshotReuse, ReplacingContextsReuseTheRuleStorageOfReleasedOnes)
+{
+    for (const int dimension : {2, 3}) {
+        ReuseFixture fixture(dimension);
+        interfaces::LevelSetGeometrySnapshotReuseCache cache;
+        interfaces::LevelSetGeometrySnapshotPolicy policy;
+        policy.require_complete_exterior_boundary_partition = false;
+        policy.classification_only_full_cell_side =
+            geometry::CutIntegrationSide::Positive;
+        const std::vector<std::pair<Point, FE::Real>> motion{
+            {{{0.531, 0.487, 0.462}}, FE::Real{0.29}},
+            {{{0.5312, 0.4871, 0.4619}}, FE::Real{0.29}},
+            {{{0.5333, 0.4850, 0.4640}}, FE::Real{0.2903}},
+            {{{0.5600, 0.4500, 0.5000}}, FE::Real{0.31}},
+            {{{0.5601, 0.4500, 0.5001}}, FE::Real{0.31}},
+        };
+        std::shared_ptr<FE::assembly::CutIntegrationContext> installed;
+        ReuseFixture::Pair previous;
+        std::vector<const void*> storage_two_back;
+        std::vector<const void*> storage_one_back;
+        std::size_t reused_point_arrays = 0u;
+        for (std::size_t step = 0; step < motion.size(); ++step) {
+            const auto label = "dimension " + std::to_string(dimension) +
+                               " step " + std::to_string(step);
+            fixture.setLevelSet(motion[step].first, motion[step].second);
+            auto pair = fixture.build(cache, policy);
+            auto context =
+                FE::assembly::CutIntegrationContext::makeReplacing(installed.get());
+            context->addLevelSetGeometrySnapshot(
+                pair.reused, std::nullopt, geometry::CutIntegrationSide::Positive);
+            FE::assembly::CutIntegrationContext reference;
+            reference.addLevelSetGeometrySnapshot(
+                pair.reused, std::nullopt, geometry::CutIntegrationSide::Positive);
+            ASSERT_EQ(context->volumeRules().size(), reference.volumeRules().size())
+                << label;
+            ASSERT_EQ(context->metadata().size(), reference.metadata().size())
+                << label;
+            ASSERT_EQ(context->bindings().size(), reference.bindings().size())
+                << label;
+            std::vector<const void*> storage;
+            for (std::size_t i = 0; i < reference.volumeRules().size(); ++i) {
+                const auto& rule = context->volumeRules()[i];
+                expectSameVolumeRules(rule, reference.volumeRules()[i],
+                                      label + " rule " + std::to_string(i));
+                if (rule.points.capacity() > 0u) {
+                    storage.push_back(rule.points.data());
+                    reused_point_arrays += static_cast<std::size_t>(
+                        std::count(storage_two_back.begin(),
+                                   storage_two_back.end(),
+                                   static_cast<const void*>(rule.points.data())));
+                }
+                const auto& m = context->metadata()[i];
+                const auto& n = reference.metadata()[i];
+                EXPECT_EQ(m.cell, n.cell) << label;
+                EXPECT_EQ(m.parent_entity, n.parent_entity) << label;
+                EXPECT_EQ(std::memcmp(&m.volume_fraction, &n.volume_fraction,
+                                      sizeof(FE::Real)),
+                          0)
+                    << label;
+                EXPECT_EQ(m.side, n.side) << label;
+                EXPECT_EQ(std::memcmp(m.embedded_normal.data(),
+                                      n.embedded_normal.data(),
+                                      sizeof(m.embedded_normal)),
+                          0)
+                    << label;
+                EXPECT_EQ(m.provenance_id, n.provenance_id) << label;
+                EXPECT_EQ(m.cut_topology_id, n.cut_topology_id) << label;
+                EXPECT_EQ(m.revision_key, n.revision_key) << label;
+                EXPECT_EQ(m.cut_topology_revision, n.cut_topology_revision) << label;
+                EXPECT_EQ(m.quadrature_policy_key, n.quadrature_policy_key) << label;
+                EXPECT_EQ(m.source_value_revision, n.source_value_revision) << label;
+                EXPECT_EQ(m.level_set_snapshot_revision_key,
+                          n.level_set_snapshot_revision_key)
+                    << label;
+                EXPECT_EQ(context->volumeRuleIsClassificationOnly(i),
+                          reference.volumeRuleIsClassificationOnly(i))
+                    << label;
+            }
+            for (std::size_t i = 0; i < reference.bindings().size(); ++i) {
+                const auto& x = context->bindings()[i];
+                const auto& y = reference.bindings()[i];
+                EXPECT_EQ(x.parent_entity, y.parent_entity) << label;
+                EXPECT_EQ(x.kind, y.kind) << label;
+                EXPECT_EQ(x.side, y.side) << label;
+                EXPECT_EQ(x.cut_revision_key, y.cut_revision_key) << label;
+                EXPECT_EQ(x.cut_topology_revision, y.cut_topology_revision) << label;
+                EXPECT_EQ(x.quadrature_policy_key, y.quadrature_policy_key) << label;
+                EXPECT_EQ(x.source_value_revision, y.source_value_revision) << label;
+                EXPECT_EQ(x.visible_to_paths, y.visible_to_paths) << label;
+                EXPECT_EQ(x.marker, y.marker) << label;
+                EXPECT_EQ(x.level_set_snapshot_revision_key,
+                          y.level_set_snapshot_revision_key)
+                    << label;
+            }
+            EXPECT_EQ(context->classificationOnlyVolumeRuleCount(),
+                      reference.classificationOnlyVolumeRuleCount())
+                << label;
+            // Install the new context: the one it replaces is released, and
+            // its storage waits for the next context of the chain.
+            installed = context;
+            context.reset();
+            previous = std::move(pair);
+            storage_two_back = std::move(storage_one_back);
+            storage_one_back = std::move(storage);
+        }
+        // From the third context on, imports take the point arrays of the
+        // context released two steps before.
+        EXPECT_GT(reused_point_arrays, 0u) << "dimension " << dimension;
+    }
+}
+
 [[nodiscard]] bool sameRealArray(const Point& a, const Point& b) noexcept
 {
     return std::memcmp(a.data(), b.data(), sizeof(Point)) == 0;

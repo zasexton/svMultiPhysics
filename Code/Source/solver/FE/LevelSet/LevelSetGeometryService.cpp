@@ -1544,8 +1544,10 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
     synchronized_level_set_fields =
         syncActiveLevelSetVertexFieldsFromSolution(
             sim, requests, fe_solution);
-    context =
-        std::make_shared<svmp::FE::assembly::CutIntegrationContext>();
+    // The new context reuses the rule storage of the contexts it replaces
+    // (CutIntegrationContext::makeReplacing()).
+    context = svmp::FE::assembly::CutIntegrationContext::makeReplacing(
+        sim.fe_system->cutIntegrationContext());
     topology_bindings.reserve(requests.size());
     cell_structure_keys.reserve(requests.size());
   } catch (...) {

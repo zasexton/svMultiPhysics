@@ -51,6 +51,48 @@ them, and only for regions that are not carried.
 `LevelSetGeometrySnapshotReuseCache::Statistics::full_cell_records_carried`
 counts them.
 
+**Storage between rebuilds.**  A rebuild replaces the installed snapshot and
+context; the replaced ones are released once the new ones are installed.
+Their storage is kept for the next rebuild of the same chain instead of being
+freed, and the next build writes into it:
+
+- a snapshot built with a reuse cache hands its records back to the cache
+  when its last owner releases it; the next build assigns each copy of a
+  reused record into the released record of the same index, whose strings and
+  point lists keep their storage, and then fits each container to the
+  capacity a copy has (only a container larger than its content is
+  reallocated), so the snapshot holds and reports (`residentBytes()`) the
+  storage it would hold without the reuse;
+- a context made by `CutIntegrationContext::makeReplacing(previous)` (the
+  geometry service makes every rebuilt context this way) shares a storage pool
+  with the context it replaces; when it is released, its volume rules, their
+  metadata and bindings go to the pool, and the imports of the next context
+  of the chain assign into them
+  (`CutInterfaceVolumeRegion::assignCutQuadratureRule`,
+  `LevelSetInterfaceDomain::assignVolumeQuadratureRules`).
+
+What is written never depends on what storage it reuses: every field is
+assigned, so the results are bitwise those of a build into new storage
+(`test_LevelSetSnapshotReuse.cpp`:
+`ReplacingContextsReuseTheRuleStorageOfReleasedOnes` and the motion
+sequences).
+
+The kept storage costs memory.  Between rebuilds, beside the installed
+snapshot and context, the reuse cache holds the records of the snapshot
+released last, and the chain's pool holds the volume rules, metadata and
+bindings of the context released last; a release frees what was held before,
+so each holds at most one released object's storage.  During a snapshot
+build, the released records that no reused record takes stay allocated until
+the build returns.  A context takes the pool's storage when it is made and
+keeps what its imports did not take until it is released, and the rules it
+reuses keep their capacities: only snapshot records are fitted, so the
+cut-geometry memory report (`SVMP_CUT_MEMORY_REPORT`) shows the memory a
+context actually holds.  A rebuild therefore holds up to about one more
+snapshot's records and one more context's rules than a build into new
+storage.  In a 2D problem of 1,140 cells, about 70 of them cut, the maximum
+resident set of a 1,600-step run grew by 2.0 % to 3.3 % (4 to 7 MB of about
+210 MB).
+
 **Context and measures.**  A classification-only full-cell rule is imported
 into the cut integration context without its points (it released them right
 after import before), and its physical measure is taken from the positions

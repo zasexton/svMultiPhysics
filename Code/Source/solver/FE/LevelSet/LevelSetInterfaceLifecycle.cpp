@@ -207,17 +207,19 @@ void validateGeneratedInterfaceRuleProvenance(
     const interfaces::LevelSetInterfaceDomain& domain)
 {
     // validateRuleProvenance() reads only provenance fields.  Check every
-    // volume rule without materializing its points or sorting; when every
-    // rule passes nothing is thrown either way, and otherwise the sorted
-    // check below reports the same first failure as before.
+    // volume rule without materializing its points or sorting, each assigned
+    // into one rule whose storage the next one reuses; when every rule passes
+    // nothing is thrown either way, and otherwise the sorted check below
+    // reports the same first failure as before.
     bool volume_rules_valid = true;
     try {
+        geometry::CutQuadratureRule rule;
         for (const auto& region : domain.volumeRegions()) {
-            if (region.active() &&
-                !validateRuleProvenance(
-                     region.toCutQuadratureRuleWithoutPoints(
-                         domain.request()))
-                     .empty()) {
+            if (!region.active()) {
+                continue;
+            }
+            region.assignCutQuadratureRuleWithoutPoints(domain.request(), rule);
+            if (!validateRuleProvenance(rule).empty()) {
                 volume_rules_valid = false;
                 break;
             }

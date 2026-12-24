@@ -9,11 +9,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <numbers>
 #include <set>
 #include <span>
@@ -61,6 +64,15 @@ struct FullCellRecordReplay {
     // Index in the snapshot domain's volumeRegions() of the region the record
     // was built from or matched (volume records only).
     std::size_t source_region{std::numeric_limits<std::size_t>::max()};
+};
+
+// The records of a snapshot built with a reuse cache are handed back here
+// when the last owner releases the snapshot, so that the next build of the
+// cache copies its reused records into their storage instead of allocating
+// new storage (and freeing the released one).
+struct ReleasedRecordStorage {
+    std::mutex mutex{};
+    std::vector<LevelSetGeometryRuleRecord> records{};
 };
 
 } // namespace snapshot_reuse_detail
@@ -973,20 +985,21 @@ void materializeAuthoritativeFullCellPoints(
     }
 }
 
-void addRule(std::vector<LevelSetGeometryRuleRecord>& records,
-             LevelSetGeometryValidationLedger& ledger,
-             geometry::CutQuadratureRule rule,
-             LevelSetGeometryRuleRole role,
-             const assembly::IMeshAccess& mesh,
-             const LevelSetGeometrySnapshotPolicy& policy,
-             LevelSetGeometryMomentCertificate moment_certificate,
-             std::uint64_t source_topology_key,
-             LinearCornerStrictBranch construction_observation,
-             int physical_boundary_marker = -1,
-             std::vector<std::uint64_t> source_ids = {},
-             std::int64_t component_id = -1,
-             std::optional<LevelSetGeometryRetention>
-                 retention_override = std::nullopt)
+// The record of `rule` (see addRule()).
+[[nodiscard]] LevelSetGeometryRuleRecord makeRuleRecord(
+    LevelSetGeometryValidationLedger& ledger,
+    geometry::CutQuadratureRule rule,
+    LevelSetGeometryRuleRole role,
+    const assembly::IMeshAccess& mesh,
+    const LevelSetGeometrySnapshotPolicy& policy,
+    LevelSetGeometryMomentCertificate moment_certificate,
+    std::uint64_t source_topology_key,
+    LinearCornerStrictBranch construction_observation,
+    int physical_boundary_marker = -1,
+    std::vector<std::uint64_t> source_ids = {},
+    std::int64_t component_id = -1,
+    std::optional<LevelSetGeometryRetention> retention_override =
+        std::nullopt)
 {
     if (rule.kind == geometry::CutQuadratureKind::Volume &&
         rule.full_cell_equivalent) {
@@ -1035,7 +1048,36 @@ void addRule(std::vector<LevelSetGeometryRuleRecord>& records,
     } else {
         ++ledger.pruned_rule_count;
     }
-    records.push_back(std::move(record));
+    return record;
+}
+
+void addRule(std::vector<LevelSetGeometryRuleRecord>& records,
+             LevelSetGeometryValidationLedger& ledger,
+             geometry::CutQuadratureRule rule,
+             LevelSetGeometryRuleRole role,
+             const assembly::IMeshAccess& mesh,
+             const LevelSetGeometrySnapshotPolicy& policy,
+             LevelSetGeometryMomentCertificate moment_certificate,
+             std::uint64_t source_topology_key,
+             LinearCornerStrictBranch construction_observation,
+             int physical_boundary_marker = -1,
+             std::vector<std::uint64_t> source_ids = {},
+             std::int64_t component_id = -1,
+             std::optional<LevelSetGeometryRetention>
+                 retention_override = std::nullopt)
+{
+    records.push_back(makeRuleRecord(ledger,
+                                     std::move(rule),
+                                     role,
+                                     mesh,
+                                     policy,
+                                     std::move(moment_certificate),
+                                     source_topology_key,
+                                     construction_observation,
+                                     physical_boundary_marker,
+                                     std::move(source_ids),
+                                     component_id,
+                                     retention_override));
 }
 
 struct LinearCornerAffineRepresentation {
@@ -4052,6 +4094,11 @@ struct LevelSetGeometrySnapshotReuseCache::State {
     std::vector<snapshot_reuse_detail::FullCellRecordReplay> replay{};
     // Local cell -> 1 + index of the cell's first volume record (0: none).
     std::vector<std::uint32_t> first_volume_record_by_cell{};
+    // The records of the latest released snapshot of this cache (see
+    // ReleasedRecordStorage); a snapshot holds it weakly.
+    std::shared_ptr<snapshot_reuse_detail::ReleasedRecordStorage>
+        released_records{
+            std::make_shared<snapshot_reuse_detail::ReleasedRecordStorage>()};
 };
 
 LevelSetGeometrySnapshotReuseCache::LevelSetGeometrySnapshotReuseCache()
@@ -4279,6 +4326,37 @@ void restampReusedFullCellRecord(LevelSetGeometryRuleRecord& record,
     }
     record.component_id = stableComponentId(
         record.source_fragment_stable_ids, provenance.cut_topology_revision);
+}
+
+// Gives every container of `record` the capacity a copy of the record has:
+// a vector its size, a string its length or its local buffer.  A record
+// assigned into the storage of a released one keeps that storage's larger
+// capacities; fitted, it holds, and reports through
+// LevelSetGeometrySnapshot::residentBytes(), the storage of a copy, so nothing
+// a build reports depends on the storage it reused.  A container whose
+// capacity already fits keeps its storage.  These are the containers
+// residentBytes() counts; a container added to the record joins both.
+void fitRecordStorageToCopy(LevelSetGeometryRuleRecord& record)
+{
+    auto& rule = record.reference_rule;
+    auto& provenance = rule.provenance;
+    rule.points.shrink_to_fit();
+    for (auto* text : {&rule.policy.name,
+                       &provenance.embedded_geometry_id,
+                       &provenance.cut_topology_id,
+                       &provenance.implicit_geometry_mode,
+                       &provenance.implicit_quadrature_backend,
+                       &provenance.selected_implicit_quadrature_backend,
+                       &provenance.implicit_fallback_policy,
+                       &provenance.implicit_fallback_status,
+                       &provenance.geometry_tangent_policy,
+                       &rule.provenance_id,
+                       &record.topology_id}) {
+        text->shrink_to_fit();
+    }
+    record.physical_rule.points.shrink_to_fit();
+    record.source_fragment_stable_ids.shrink_to_fit();
+    record.moment_certificate.moments.shrink_to_fit();
 }
 
 // The same, with the stamps of `rule`.
@@ -4659,6 +4737,7 @@ std::size_t LevelSetGeometrySnapshot::residentBytes() const noexcept
         }
     }
     bytes += rules_.capacity() * sizeof(LevelSetGeometryRuleRecord);
+    // The containers of a record (fitRecordStorageToCopy() fits these).
     for (const auto& rule : rules_) {
         bytes += rule.reference_rule.points.capacity() *
                  sizeof(geometry::CutQuadraturePoint);
@@ -4773,6 +4852,21 @@ buildLevelSetGeometrySnapshot(
                                      mesh,
                                      policy);
     LevelSetGeometrySnapshotReuseCache::Statistics reuse_statistics;
+    // The records of the cache's latest released snapshot: the copy of a
+    // reused record is assigned into the released record of the same index
+    // (the released snapshot and the template order their records alike),
+    // keeping its storage.  The records not taken are freed with this build.
+    std::vector<LevelSetGeometryRuleRecord> released_records;
+    if (reuse) {
+        auto& storage = *reuse_cache->state().released_records;
+        const std::lock_guard<std::mutex> lock(storage.mutex);
+        released_records.swap(storage.records);
+    }
+    if (!reuse_context_matches) {
+        std::vector<LevelSetGeometryRuleRecord>().swap(released_records);
+    }
+    const auto released_taken =
+        std::make_unique<std::atomic<bool>[]>(released_records.size());
     reuse_statistics.context_matched = reuse_context_matches;
     std::vector<snapshot_reuse_detail::FullCellRecordReplay> record_replay;
     std::vector<unsigned char> record_reused;
@@ -4902,7 +4996,7 @@ buildLevelSetGeometrySnapshot(
         bool reused{false};
         bool carried{false};
         bool full_cell{false};
-        std::vector<LevelSetGeometryRuleRecord> record{};
+        std::optional<LevelSetGeometryRuleRecord> record{};
         LevelSetGeometryValidationLedger counts{};
         snapshot_reuse_detail::FullCellRecordReplay replay{};
     };
@@ -4944,8 +5038,17 @@ buildLevelSetGeometrySnapshot(
             const auto& replay = reuse_cache->state().replay[template_index];
             const auto& template_record =
                 reuse_templates->rules()[template_index];
-            outcome.record.push_back(template_record);
-            auto& record = outcome.record.back();
+            if (template_index < released_records.size() &&
+                !released_taken[template_index].exchange(
+                    true, std::memory_order_relaxed)) {
+                auto& kept = released_records[template_index];
+                kept = template_record;
+                fitRecordStorageToCopy(kept);
+                outcome.record.emplace(std::move(kept));
+            } else {
+                outcome.record.emplace(template_record);
+            }
+            auto& record = *outcome.record;
             restamp(record);
             // addRule()'s ledger counts.
             ++counts.rule_count;
@@ -5027,7 +5130,7 @@ buildLevelSetGeometrySnapshot(
                 ? makeParentCellMomentCertificate(mesh, rule)
                 : makeVolumeRegionMomentCertificate(
                       *region, rule, mesh.dimension(), policy.tolerance);
-        addRule(outcome.record,
+        outcome.record.emplace(makeRuleRecord(
                 counts,
                 std::move(rule),
                 LevelSetGeometryRuleRole::Interface,
@@ -5037,8 +5140,8 @@ buildLevelSetGeometrySnapshot(
                 volumeSourceTopologyKey(*region),
                 region->construction_observation,
                 /*physical_boundary_marker=*/-1, /*source_ids=*/{}, /*component_id=*/-1,
-                retention_for(region->parent_cell, region->side));
-        auto& record = outcome.record.back();
+                retention_for(region->parent_cell, region->side)));
+        auto& record = *outcome.record;
         if (reuse && full_cell_volume_rule) {
             outcome.replay.point_count = record.reference_rule.points.size();
         }
@@ -5135,7 +5238,7 @@ buildLevelSetGeometrySnapshot(
             if (outcome.error) {
                 std::rethrow_exception(outcome.error);
             }
-            records.push_back(std::move(outcome.record.front()));
+            records.push_back(std::move(*outcome.record));
             mergeScratchLedger(ledger, outcome.counts);
             if (!reuse) {
                 continue;
@@ -5163,7 +5266,7 @@ buildLevelSetGeometrySnapshot(
         firstSourceByStableId(interface_domain.fragments());
     struct InterfaceRuleOutcome {
         std::exception_ptr error{};
-        std::vector<LevelSetGeometryRuleRecord> record{};
+        std::optional<LevelSetGeometryRuleRecord> record{};
         LevelSetGeometryValidationLedger counts{};
     };
     std::vector<InterfaceRuleOutcome> interface_outcomes;
@@ -5191,7 +5294,7 @@ buildLevelSetGeometrySnapshot(
                         makeInterfaceFragmentMomentCertificate(
                             *fragment, rule, mesh.dimension());
                     const auto retention = phase_retention(rule);
-                    addRule(outcome.record,
+                    outcome.record.emplace(makeRuleRecord(
                             outcome.counts,
                             std::move(rule),
                             LevelSetGeometryRuleRole::Interface,
@@ -5206,7 +5309,7 @@ buildLevelSetGeometrySnapshot(
                             /*physical_boundary_marker=*/-1,
                             /*source_ids=*/{},
                             /*component_id=*/-1,
-                            retention);
+                            retention));
                 } catch (...) {
                     outcome.error = std::current_exception();
                 }
@@ -5217,7 +5320,7 @@ buildLevelSetGeometrySnapshot(
             if (outcome.error) {
                 std::rethrow_exception(outcome.error);
             }
-            records.push_back(std::move(outcome.record.front()));
+            records.push_back(std::move(*outcome.record));
             mergeScratchLedger(ledger, outcome.counts);
         }
     }
@@ -5592,16 +5695,39 @@ buildLevelSetGeometrySnapshot(
             }
         }
     }
-    auto snapshot = std::shared_ptr<const LevelSetGeometrySnapshot>(
-        new LevelSetGeometrySnapshot(
-            std::move(revision),
-            local_mesh_revision,
-            policy,
-            std::move(interface_domain),
-            std::move(contact_domains),
-            std::move(active_boundary_domains),
-            std::move(records),
-            ledger));
+    auto* const built = new LevelSetGeometrySnapshot(
+        std::move(revision),
+        local_mesh_revision,
+        policy,
+        std::move(interface_domain),
+        std::move(contact_domains),
+        std::move(active_boundary_domains),
+        std::move(records),
+        ledger);
+    std::shared_ptr<const LevelSetGeometrySnapshot> snapshot;
+    if (reuse) {
+        // On release the records go back to the cache (see
+        // ReleasedRecordStorage), if it still exists.
+        snapshot = std::shared_ptr<const LevelSetGeometrySnapshot>(
+            built,
+            [storage = std::weak_ptr<snapshot_reuse_detail::ReleasedRecordStorage>(
+                 reuse_cache->state().released_records)](
+                const LevelSetGeometrySnapshot* released) noexcept {
+                if (const auto kept = storage.lock()) {
+                    try {
+                        const std::lock_guard<std::mutex> lock(kept->mutex);
+                        kept->records.swap(
+                            const_cast<LevelSetGeometrySnapshot*>(released)
+                                ->rules_);
+                    } catch (...) {
+                        // The records are freed with the snapshot.
+                    }
+                }
+                delete released;
+            });
+    } else {
+        snapshot = std::shared_ptr<const LevelSetGeometrySnapshot>(built);
+    }
     if (reuse) {
         auto& state = reuse_cache->state();
         state.valid = true;

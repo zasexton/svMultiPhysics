@@ -458,6 +458,39 @@ public:
         return content_revision_;
     }
 
+    /**
+     * An empty context that will replace @p previous (null: none).  The
+     * contexts made this way to replace one another form a chain: when the
+     * last owner releases one, its volume rules, their metadata and bindings
+     * are kept for the next context of the chain, whose imports assign into
+     * their storage instead of allocating new storage.  The content of the
+     * new context does not depend on what is reused.
+     */
+    [[nodiscard]] static std::shared_ptr<CutIntegrationContext> makeReplacing(
+        const CutIntegrationContext* previous) {
+        auto pool = previous != nullptr && previous->recycled_rule_storage_.pool()
+                        ? previous->recycled_rule_storage_.pool()
+                        : std::make_shared<RuleStoragePool>();
+        std::shared_ptr<CutIntegrationContext> context(
+            new CutIntegrationContext(),
+            [kept = std::weak_ptr<RuleStoragePool>(pool)](
+                CutIntegrationContext* released) noexcept {
+                if (const auto target = kept.lock()) {
+                    try {
+                        const std::lock_guard<std::mutex> lock(target->mutex);
+                        target->storage.volume_rules.swap(released->volume_rules_);
+                        target->storage.metadata.swap(released->metadata_);
+                        target->storage.bindings.swap(released->bindings_);
+                    } catch (...) {
+                        // The storage is freed with the context.
+                    }
+                }
+                delete released;
+            });
+        context->recycled_rule_storage_.adopt(std::move(pool));
+        return context;
+    }
+
     void clear() {
         material_trajectory_bindings_.clear();
         material_trajectories_.clear();
@@ -696,7 +729,7 @@ private:
             if (keep_binding_alignment) {
                 const auto& stored_metadata = metadata_.back();
                 const auto& stored_rule = volume_rules_.back();
-                CutIntegrationBinding binding;
+                auto binding = recycled_rule_storage_.takeBinding();
                 binding.marker = marker;
                 binding.parent_entity = stored_metadata.parent_entity;
                 binding.kind = geometry::CutQuadratureKind::Volume;
@@ -1056,10 +1089,18 @@ public:
                        source->second == &region;
             };
         const auto pruned_phases = domain.prunedVolumePhases(minGeneratedCutVolumeFraction());
-        auto volume_rules =
-            classification_only_full_cell_side.has_value()
-                ? domain.volumeQuadratureRules(imported_without_points)
-                : domain.volumeQuadratureRules();
+        auto volume_rules = recycled_rule_storage_.takeVolumeRules(
+            domain.volumeRegions().size());
+        if (classification_only_full_cell_side.has_value()) {
+            domain.assignVolumeQuadratureRules(imported_without_points,
+                                               volume_rules);
+        } else {
+            domain.assignVolumeQuadratureRules(
+                [](const interfaces::CutInterfaceVolumeRegion&) noexcept {
+                    return false;
+                },
+                volume_rules);
+        }
         // Exact capacity for the imported rules: no growth slack in the
         // per-rule arrays.
         const auto imported_volume_rule_count = static_cast<std::size_t>(
@@ -1105,7 +1146,7 @@ public:
                 rule.released_point_count = static_cast<std::uint32_t>(
                     pointless_source->quadraturePointCount());
             }
-            CutCellAssemblyMetadata metadata;
+            auto metadata = recycled_rule_storage_.takeMetadata();
             metadata.cell = rule.provenance.parent_entity;
             metadata.parent_entity = rule.provenance.parent_entity;
             metadata.volume_fraction = rule.volume_fraction;
@@ -3894,6 +3935,82 @@ private:
         std::vector<geometry::CutQuadraturePoint>().swap(rule.points);
     }
 
+    // The volume rules, their metadata and bindings of a released context,
+    // whose storage the imports of the next context of its chain reuse (see
+    // makeReplacing()).
+    struct RuleStorage {
+        std::vector<geometry::CutQuadratureRule> volume_rules{};
+        std::vector<CutCellAssemblyMetadata> metadata{};
+        std::vector<CutIntegrationBinding> bindings{};
+    };
+    // Shared by the contexts of one chain: a released context of the chain
+    // leaves its storage here for the next one.
+    struct RuleStoragePool {
+        std::mutex mutex{};
+        RuleStorage storage{};
+    };
+    // A context's pool and the storage it took from it.  Copies start
+    // empty: only the context made by makeReplacing() returns its storage.
+    class RecycledRuleStorage {
+    public:
+        RecycledRuleStorage() = default;
+        RecycledRuleStorage(const RecycledRuleStorage&) noexcept {}
+        RecycledRuleStorage& operator=(const RecycledRuleStorage&) noexcept {
+            pool_.reset();
+            spare_ = RuleStorage{};
+            return *this;
+        }
+
+        void adopt(std::shared_ptr<RuleStoragePool> pool) {
+            pool_ = std::move(pool);
+            const std::lock_guard<std::mutex> lock(pool_->mutex);
+            std::swap(spare_, pool_->storage);
+        }
+        [[nodiscard]] const std::shared_ptr<RuleStoragePool>& pool() const noexcept {
+            return pool_;
+        }
+
+        // Up to `count` spare volume rules, to be assigned in place.
+        [[nodiscard]] std::vector<geometry::CutQuadratureRule>
+        takeVolumeRules(std::size_t count) {
+            std::vector<geometry::CutQuadratureRule> rules;
+            const auto taken = std::min(count, spare_.volume_rules.size());
+            rules.reserve(count);
+            for (std::size_t i = 0; i < taken; ++i) {
+                rules.push_back(std::move(
+                    spare_.volume_rules[spare_.volume_rules.size() - taken + i]));
+            }
+            spare_.volume_rules.resize(spare_.volume_rules.size() - taken);
+            return rules;
+        }
+        // A spare metadata record (or a new one), with the default value.
+        [[nodiscard]] CutCellAssemblyMetadata takeMetadata() {
+            static const CutCellAssemblyMetadata default_metadata{};
+            if (spare_.metadata.empty()) {
+                return default_metadata;
+            }
+            auto metadata = std::move(spare_.metadata.back());
+            spare_.metadata.pop_back();
+            metadata = default_metadata;
+            return metadata;
+        }
+        // A spare binding (or a new one), with the default value.
+        [[nodiscard]] CutIntegrationBinding takeBinding() {
+            static const CutIntegrationBinding default_binding{};
+            if (spare_.bindings.empty()) {
+                return default_binding;
+            }
+            auto binding = std::move(spare_.bindings.back());
+            spare_.bindings.pop_back();
+            binding = default_binding;
+            return binding;
+        }
+
+    private:
+        std::shared_ptr<RuleStoragePool> pool_{};
+        RuleStorage spare_{};
+    };
+
     void markModified() noexcept {
         ++content_revision_;
         if (content_revision_ == 0u) {
@@ -4015,6 +4132,7 @@ private:
     std::shared_ptr<const CutFieldDofMaps> field_dof_maps_;
     std::unordered_map<int, CutMaterialTrajectoryBinding> material_trajectory_bindings_;
     std::vector<std::shared_ptr<const CutVolumeMaterialTrajectory>> material_trajectories_;
+    RecycledRuleStorage recycled_rule_storage_{};
 };
 
 } // namespace assembly
