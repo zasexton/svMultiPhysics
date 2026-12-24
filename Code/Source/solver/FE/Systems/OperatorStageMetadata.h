@@ -142,9 +142,11 @@ struct OperatorStageMeasurementMetadata {
      *  step_start_time + rate_fraction dt. */
     Real rate_fraction{1.0};
     /**
-     * The step 1/|a_0| implied by the rate stencil at the stage, in the
-     * issuing integrator's arithmetic; state_time - step_start_time for a
-     * level without integrator parameters.
+     * The integrator's own statement of the step its rate implies at the
+     * stage: computed from its parameters, in its arithmetic, on a level with
+     * integrator parameters; state_time - step_start_time on a level without.
+     * It may differ in the last places from 1/|a_0| of rate_stencil, the step
+     * deltat_eff() takes (operatorStageEffectiveTimeStep).
      */
     Real rate_stencil_time{0.0};
     /** The operator's first-derivative stencil; present only on a level
@@ -321,6 +323,17 @@ struct OperatorStageTimeIdentities {
             ownStageSampleIndex(level).has_value();
     }
     return identities;
+}
+
+/// The step that deltat_eff() takes at @p level: 1/|a_0| of the operator's
+/// first-derivative stencil the level carries (rate_stencil), by the rule
+/// every assembly kernel evaluates (assembly::effectiveTimeStep); the level's
+/// rate_stencil_time when it carries none or a_0 is 0.
+[[nodiscard]] inline Real operatorStageEffectiveTimeStep(const OperatorStageMeasurementMetadata& level)
+{
+    assembly::TimeIntegrationContext context;
+    context.dt1 = level.rate_stencil;
+    return assembly::effectiveTimeStep(&context, level.rate_stencil_time);
 }
 
 } // namespace systems

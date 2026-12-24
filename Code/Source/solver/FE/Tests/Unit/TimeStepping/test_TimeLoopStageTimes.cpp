@@ -707,6 +707,81 @@ svmp::FE::assembly::TimeDerivativeStencil integratorStencil(const systems::TimeI
     return context.dt1.value_or(svmp::FE::assembly::TimeDerivativeStencil{});
 }
 
+/// The step deltat_eff() takes when @p integrator builds its context for a step of length @p dt
+/// (assembly::effectiveTimeStep on that context).
+Real integratorEffectiveStep(const systems::TimeIntegrator& integrator, double dt)
+{
+    const std::vector<Real> zeros(4u, Real{0.0});
+    const std::array<std::span<const Real>, 2> history{std::span<const Real>(zeros), std::span<const Real>(zeros)};
+    systems::SystemStateView view;
+    view.dt = dt;
+    view.effective_dt = dt;
+    view.u_history = history;
+    const auto context = integrator.buildContext(/*max_time_derivative_order=*/1, view);
+    return svmp::FE::assembly::effectiveTimeStep(&context, dt);
+}
+
+/// The residual ((deltat_eff() - w) v) dx of a one-field system, assembled at a step of length @p dt with
+/// @p integrator through the solve's assembly path (systems::TransientSystem::assemble, which builds the
+/// integrator's context from the view and installs it).  A second operator holds dt(u), so the system's
+/// temporal order is one.
+std::vector<Real> effectiveStepResidual(std::shared_ptr<const systems::TimeIntegrator> integrator, double dt,
+                                        Real w)
+{
+    namespace forms = svmp::FE::forms;
+    auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
+    auto space = std::make_shared<svmp::FE::spaces::H1Space>(ElementType::Tetra4, 1);
+    systems::FESystem sys(mesh);
+    const auto u_id = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
+    sys.addOperator("probe");
+    sys.addOperator("rate");
+    const auto u = forms::FormExpr::stateField(u_id, *space, "u");
+    const auto v = forms::FormExpr::testFunction(u_id, *space, "v");
+    (void)systems::installFormulation(
+        sys, "probe", {u_id}, ((forms::FormExpr::effectiveTimeStep() - forms::FormExpr::constant(w)) * v).dx());
+    (void)systems::installFormulation(sys, "rate", {u_id}, (forms::dt(u) * v).dx());
+    systems::SetupInputs inputs;
+    inputs.topology_override = ts_test::singleTetraTopology();
+    sys.setup({}, inputs);
+
+    const auto n = static_cast<std::size_t>(sys.dofHandler().getNumDofs());
+    const std::vector<Real> values(n, 1.0), previous(n, 0.5), rate(n, 0.25);
+    const std::array<std::span<const Real>, 2> history{previous, rate};
+    systems::SystemStateView state;
+    // The solve's view carries the history's step, the level's dt.
+    state.dt = dt;
+    state.dt_prev = dt;
+    state.u = values;
+    state.u_prev = previous;
+    state.u_prev2 = rate;
+    state.u_history = history;
+    systems::TransientSystem transient(sys, std::move(integrator));
+    systems::AssemblyRequest req;
+    req.op = "probe";
+    req.want_vector = true;
+    svmp::FE::assembly::DenseVectorView residual(static_cast<GlobalIndex>(n));
+    (void)transient.assemble(req, state, nullptr, &residual);
+    std::vector<Real> entries(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        entries[i] = residual[static_cast<GlobalIndex>(i)];
+    }
+    return entries;
+}
+
+/// The step of @p level checked against the integrator that solved it: operatorStageEffectiveTimeStep is
+/// the integrator's 1/|a_0| at the level's step bit for bit, and deltat_eff() assembled through the solve's
+/// path equals it exactly (every entry of the probe zero; two steps that differ would subtract exactly to a
+/// nonzero difference).
+void expectOperatorEffectiveStep(const systems::OperatorStageMeasurementMetadata& level,
+                                 const std::shared_ptr<const systems::TimeIntegrator>& integrator)
+{
+    const Real effective = systems::operatorStageEffectiveTimeStep(level);
+    EXPECT_EQ(bits(effective), bits(integratorEffectiveStep(*integrator, level.dt)));
+    for (const Real entry : effectiveStepResidual(integrator, level.dt, effective)) {
+        EXPECT_EQ(entry, Real{0.0});
+    }
+}
+
 } // namespace issued_level
 
 } // namespace
@@ -766,13 +841,25 @@ TEST(TimeLoopStageTimes, IssuesTheEndpointLevelBodyForBackwardEulerAndDG0)
                             integratorStencil(systems::BackwardDifferenceIntegrator{}, level.dt));
                 EXPECT_FALSE(level.expected_stage_geometry.has_value());
                 EXPECT_FALSE(issued.live_stamp.has_value());
+                // The step deltat_eff() takes at the level: the solving integrator's 1/|a_0|.
+                expectOperatorEffectiveStep(level, std::make_shared<systems::BackwardDifferenceIntegrator>());
             }
             if (interval.t0 == 1.0) {
-                // The F0.3 clock: 1.1 - 1 is not the step 0.1.
+                // The F0.3 clock: 1.1 - 1 is not the step 0.1, and 1/|a_0| is.
                 EXPECT_EQ(bits(stages.front().observation.time_level.rate_stencil_time), 0x3fb99999999999a0u);
+                EXPECT_EQ(bits(systems::operatorStageEffectiveTimeStep(stages.front().observation.time_level)),
+                          0x3fb999999999999au);
             }
         }
     }
+    // A level without a stencil, or with a stencil whose a_0 is zero, states its step as its rate-stencil time.
+    systems::OperatorStageMeasurementMetadata bare;
+    bare.rate_stencil_time = 0.25;
+    EXPECT_EQ(bits(systems::operatorStageEffectiveTimeStep(bare)), bits(0.25));
+    bare.rate_stencil = svmp::FE::assembly::TimeDerivativeStencil{.order = 1, .a = {Real{0.0}, Real{-4.0}}};
+    EXPECT_EQ(bits(systems::operatorStageEffectiveTimeStep(bare)), bits(0.25));
+    bare.rate_stencil = svmp::FE::assembly::TimeDerivativeStencil{.order = 1, .a = {Real{-8.0}, Real{8.0}}};
+    EXPECT_EQ(bits(systems::operatorStageEffectiveTimeStep(bare)), bits(0.125));
 }
 
 TEST(TimeLoopStageTimes, IssuesTheParameterLevelBodyForGeneralizedAlpha)
@@ -848,6 +935,14 @@ TEST(TimeLoopStageTimes, IssuesTheParameterLevelBodyForGeneralizedAlpha)
             EXPECT_TRUE(*level.rate_stencil == integratorStencil(stage_integrator, dt));
             EXPECT_FALSE(level.expected_stage_geometry.has_value());
             EXPECT_FALSE(stages[i].live_stamp.has_value());
+            // The step deltat_eff() takes at the level: the stage integrator's 1/|a_0|.
+            expectOperatorEffectiveStep(level, std::make_shared<ts::GeneralizedAlphaFirstOrderIntegrator>(
+                                                   ts::GeneralizedAlphaFirstOrderIntegratorOptions{
+                                                       .alpha_m = params.alpha_m,
+                                                       .alpha_f = params.alpha_f,
+                                                       .gamma = params.gamma,
+                                                       .history_rate_order = 0,
+                                                   }));
         }
     }
 }
