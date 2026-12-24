@@ -43,7 +43,9 @@
 #                        (BUILD.txt counts them as coverage mismatches).
 #   INSTALL=<dir>        default <WORK>/bin
 #   PYTHON=<python3>     interpreter of the generators and runners (NumPy)
-#   LAUNCHER=<mpiexec>   MPI launcher of the training runs (default mpiexec)
+#   LAUNCHER=<mpiexec>   MPI launcher of the training runs (default mpiexec); a
+#                        name is resolved on PATH, since the frozen runners
+#                        take the launcher as a path
 #   ENV=<file>           sourced first (toolchain), for sbatch --export=NONE
 #   TIMEOUT=<seconds>    limit of each training run (default 7200)
 #
@@ -96,6 +98,8 @@ PROFILE_ROOT=${PROFILE_ROOT:-$WORK/profiles}
 INSTALL=${INSTALL:-$WORK/bin}
 PYTHON=${PYTHON:-python3}
 LAUNCHER=${LAUNCHER:-mpiexec}
+LAUNCHER_PATH=$(command -v "$LAUNCHER") || { echo "build_ltopgo.sh: no MPI launcher $LAUNCHER" >&2; exit 2; }
+LAUNCHER=$LAUNCHER_PATH
 TIMEOUT=${TIMEOUT:-7200}
 RUNNER=$SRC/tests/cases/fluid/open_vessel_free_surface/unfitted_level_set/run_validation_matrix.py
 
@@ -128,7 +132,7 @@ if [ -n "$(git -C "$SRC" status --porcelain --untracked-files=no)" ]; then
 fi
 TOOLCHAIN="$(c++ --version | head -1) | $("$LAUNCHER" --version 2>&1 | head -1) | $(cmake --version | head -1)"
 note "commit $HEAD source $SRC work $WORK stages $STAGES jobs $JOBS host $(hostname) cpu \"$(cpu_model)\" job ${SLURM_JOB_ID:-none}"
-note "toolchain: $TOOLCHAIN"
+note "toolchain: $TOOLCHAIN; launcher $LAUNCHER"
 note "configure arguments: ${CONFIGURE_ARGS[*]+${CONFIGURE_ARGS[*]}}"
 
 configure() {  # <build dir> <log> <stage options...>
