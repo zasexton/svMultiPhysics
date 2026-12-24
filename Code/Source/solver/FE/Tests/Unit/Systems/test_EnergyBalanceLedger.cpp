@@ -1090,6 +1090,7 @@ TEST(EnergyBalanceLedger, CatalogueRefusesMembersTheLedgerDoesNotEvaluate)
         {"identity components", {.name = "n", .identity = {.components = 3u}}},
         {"failure", {.name = "n", .identity = {.failure = "text"}}},
         {"step mean", {.name = "n", .step_mean = true}},
+        {"functional read", {.name = "n", .functional_read = systems::FunctionalValueRead::Sum}},
     };
     for (const auto& [member, channel] : cases) {
         EXPECT_EQ(declare(channel), refused) << member;
@@ -1866,6 +1867,12 @@ TEST(ChannelModel, DeclarationDefectsThrowInvalidArgument)
         {"derive reading a component",
          {.name = "x", .identity = {.rule = Rule::LinearCombination, .terms = {termOf({componentOf("w")})}}}},
         {"derive with a sign count", {.name = "x", .identity = {.rule = Rule::LinearCombination, .terms = two, .signs = {1}}}},
+        {"functional read and a derive",
+         {.name = "x", .identity = {.rule = Rule::LinearCombination, .terms = one},
+          .functional_read = systems::FunctionalValueRead::Sum}},
+        {"functional read and a readout",
+         {.name = "x", .readout = systems::ChannelReadout{.record = "r", .channel = "c"},
+          .functional_read = systems::FunctionalValueRead::Max}},
     };
     for (const auto& [name, channel] : bad_channels) {
         const std::vector<ChannelDeclaration> channels{channel};
@@ -1874,6 +1881,42 @@ TEST(ChannelModel, DeclarationDefectsThrowInvalidArgument)
         RecordValues values;
         EXPECT_THROW(systems::deriveChannels(channels, values), std::invalid_argument) << name;
     }
+}
+
+TEST(ChannelModel, AChannelTakesItsValueFromOneSource)
+{
+    using systems::FunctionalValueRead;
+    const auto refusal = [](ChannelDeclaration channel) {
+        const std::vector<ChannelDeclaration> channels{std::move(channel)};
+        RecordValues values;
+        try {
+            systems::deriveChannels(channels, values);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("accepted");
+    };
+    const std::vector<ChannelTerm> one{termOf({valueOf("a")})};
+    // A channel read from a declared functional, of any member, is a plain channel to the rest of the model.
+    for (const auto read : {FunctionalValueRead::Sum, FunctionalValueRead::Max, FunctionalValueRead::Count}) {
+        EXPECT_EQ(refusal({.name = "x", .components = 3u, .functional_read = read}), "accepted");
+    }
+    const std::string both = "Channel 'x' takes its value from a declared functional and from a readout or a derive.";
+    EXPECT_EQ(refusal({.name = "x", .identity = {.rule = Rule::LinearCombination, .terms = one},
+                       .functional_read = FunctionalValueRead::Sum}),
+              both);
+    EXPECT_EQ(refusal({.name = "x", .readout = systems::ChannelReadout{.record = "r", .channel = "c"},
+                       .functional_read = FunctionalValueRead::Count}),
+              both);
+    // The member takes part in equality.
+    const ChannelDeclaration sum{.name = "x", .functional_read = FunctionalValueRead::Sum};
+    ChannelDeclaration max = sum;
+    max.functional_read = FunctionalValueRead::Max;
+    ChannelDeclaration plain = sum;
+    plain.functional_read.reset();
+    EXPECT_EQ(sum, sum);
+    EXPECT_NE(sum, max);
+    EXPECT_NE(sum, plain);
 }
 
 // ---------------------------------------------------------------------------

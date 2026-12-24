@@ -147,6 +147,12 @@ struct DeclaredChannelSource {
 /// OwnerValue readout reads.
 enum class ChannelPresence : std::uint8_t { Always, Optional, SingleOwner };
 
+/// The member of a declared functional's value (FunctionalFormValue) that a
+/// channel holds: Sum the integral (value), Max the largest integrand value
+/// over its quadrature points (maximum; a functional of one integral only),
+/// Count the number of those points (point_count).
+enum class FunctionalValueRead : std::uint8_t { Sum, Max, Count };
+
 /**
  * @brief One factor of a term: the value of the table named @p name ("{}"
  *        takes the instance name).
@@ -389,7 +395,9 @@ struct ChannelReadout {
  * zero when @p positive.  With a @p readout the value is read from another
  * record (readChannels).  The energy ledger evaluates name, nonnegative and
  * identity only, and the candidate builder the readout and the declared
- * @p source; its catalogue refuses the other members.
+ * @p source; its catalogue refuses the other members.  A channel takes its
+ * value from one place: a declared functional (@p functional_read), a
+ * readout or a derive identity.
  */
 struct ChannelDeclaration {
     std::string name{};
@@ -407,6 +415,12 @@ struct ChannelDeclaration {
     /// StepMean); a record of a state that no attempt produced holds the rate
     /// at that state.
     bool step_mean{false};
+    /// When set, the channel's value is read from the declared functional
+    /// named after it (catalogueEntryName); component k of a channel of
+    /// several components from the functional whose name ends in .k.  The
+    /// energy catalogue refuses it, and a channel that also takes a readout or
+    /// a derive is refused.
+    std::optional<FunctionalValueRead> functional_read{};
 
     bool operator==(const ChannelDeclaration&) const = default;
 };

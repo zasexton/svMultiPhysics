@@ -592,14 +592,18 @@ void requireCheckRow(const ChannelIdentity& row)
     requireVocabularyShape(row, label, row.components > 0u);
 }
 
-/// Refuses a channel whose identity is neither supplied nor a derive, or
-/// whose value would have no component.
+/// Refuses a channel whose identity is neither supplied nor a derive, whose
+/// value would have no component, or that takes its value from a declared
+/// functional and from a readout or a derive.
 void requireChannelDeclaration(const ChannelDeclaration& channel)
 {
     if (channel.components == 0u) {
         declarationDefect(channel.name, "declares no component");
     }
     const auto& identity = channel.identity;
+    if (channel.functional_read.has_value() && (channel.readout.has_value() || !plainIdentity(identity))) {
+        declarationDefect(channel.name, "takes its value from a declared functional and from a readout or a derive");
+    }
     if (plainIdentity(identity)) {
         return;
     }
@@ -1987,7 +1991,8 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
                 (!combination && (!identity.terms.empty() || !identity.signs.empty())) ||
                 identity.tolerance != ChannelTolerance{} || identity.components != 0u ||
                 !identity.failure.empty() || !identity.when.empty() || !identity.when_not.empty() ||
-                identity.separate_run || identity.replaces || channel.step_mean) {
+                identity.separate_run || identity.replaces || channel.step_mean ||
+                channel.functional_read.has_value()) {
                 throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
                                             "' declares a member the ledger does not evaluate.");
             }
