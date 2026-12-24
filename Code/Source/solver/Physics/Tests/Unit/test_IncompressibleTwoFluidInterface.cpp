@@ -831,11 +831,16 @@ TEST(IncompressibleTwoFluidInterface, PhaseBundlesPreserveEveryOrderedChannel) {
   using namespace FE::forms;
   using Forms = ns::Factories::IncompressibleTwoFluidInterfaceForms;
   using Phase = ns::Factories::IncompressiblePhaseSymbols;
-  const std::array<std::pair<const char*, FormExpr Forms::*>, 7> channels{{
+  const std::array<std::pair<const char*, FormExpr Forms::*>, 12> channels{{
       {"consistency", &Forms::consistency}, {"adjoint", &Forms::adjoint},
       {"penalty", &Forms::penalty}, {"surface energy", &Forms::surface_energy},
       {"pressure jump", &Forms::prescribed_pressure_jump},
-      {"viscous jump", &Forms::prescribed_viscous_traction_jump}, {"residual", &Forms::residual}}};
+      {"viscous jump", &Forms::prescribed_viscous_traction_jump}, {"residual", &Forms::residual},
+      {"negative viscous traction", &Forms::negative_viscous_traction},
+      {"negative pressure traction", &Forms::negative_pressure_traction},
+      {"positive viscous traction", &Forms::positive_viscous_traction},
+      {"positive pressure traction", &Forms::positive_pressure_traction},
+      {"penalty scale", &Forms::penalty_scale}}};
   for (const int dimension : {2, 3}) {
     const auto e = makeExpressions(dimension);
     const Phase negative{e.u_negative, e.p_negative, e.v_negative, e.q_negative};
@@ -884,6 +889,9 @@ TEST(IncompressibleTwoFluidInterface, PhaseBundlesPreserveEveryOrderedChannel) {
             const auto mu = FormExpr::constant(viscosities[phase]);
             const auto traction = (FormExpr::constant(2.0) * mu * sym(grad(velocities[phase]))) * n;
             const auto pressure_traction = (-pressures[phase] * identity) * n;
+            (phase == 0 ? expected.negative_viscous_traction : expected.positive_viscous_traction) = traction;
+            (phase == 0 ? expected.negative_pressure_traction : expected.positive_pressure_traction) =
+                pressure_traction;
             append(expected.consistency, measure(-w * inner(traction, e.v_negative)));
             append(expected.consistency, measure(-w * inner(pressure_traction, e.v_negative)));
             append(expected.consistency, measure(w * inner(traction, e.v_positive)));
@@ -900,6 +908,7 @@ TEST(IncompressibleTwoFluidInterface, PhaseBundlesPreserveEveryOrderedChannel) {
             penalty = penalty + FormExpr::constant(weights.harmonic_density) * hNormal() / FormExpr::effectiveTimeStep();
           }
           penalty = FormExpr::constant(parameters.nitsche_gamma) * penalty;
+          expected.penalty_scale = penalty;
           expected.penalty = measure(penalty * inner(e.u_negative, e.v_negative)) +
                              measure(-penalty * inner(e.u_negative, e.v_positive)) +
                              measure(-penalty * inner(e.u_positive, e.v_negative)) +

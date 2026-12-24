@@ -1524,10 +1524,17 @@ struct IncompressibleTwoFluidInterfaceWeights {
 /**
  * Each returned channel is already integrated on the generated interface.
  * Keeping the channels separate permits accepted-stage work and consistency
- * diagnostics to use the identical production expressions.
+ * diagnostics to use the identical production expressions.  The tractions
+ * (2 mu eps(u)) n and (-p I) n of each phase and the penalty scale are the
+ * integrands the channels are built from, unintegrated.
  */
 struct IncompressibleTwoFluidInterfaceForms {
   IncompressibleTwoFluidInterfaceWeights weights{};
+  FE::forms::FormExpr negative_viscous_traction{};
+  FE::forms::FormExpr negative_pressure_traction{};
+  FE::forms::FormExpr positive_viscous_traction{};
+  FE::forms::FormExpr positive_pressure_traction{};
+  FE::forms::FormExpr penalty_scale{};
   FE::forms::FormExpr consistency{};
   FE::forms::FormExpr adjoint{};
   FE::forms::FormExpr penalty{};
@@ -1702,6 +1709,11 @@ struct StablePositivePair {
 
   IncompressibleTwoFluidInterfaceForms forms;
   forms.weights = weights;
+  forms.negative_viscous_traction = negative_viscous_traction;
+  forms.negative_pressure_traction = negative_pressure_traction;
+  forms.positive_viscous_traction = positive_viscous_traction;
+  forms.positive_pressure_traction = positive_pressure_traction;
+  forms.penalty_scale = penalty_scale;
   // Keep every generated-interface integral block-separable: each term has
   // exactly one test and at most one trial function. This is algebraically
   // identical to -<{sigma(u,p)n}_w, [v]> and lets the mixed compiler retain
