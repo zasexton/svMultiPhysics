@@ -574,7 +574,16 @@ std::vector<svmp::FE::level_set::FunctionalGroupRecord> goldenStates(
             .set("backward_euler_kinetic_change_on_endpoint_domain", kinetic_change)
             .set("backward_euler_step_integrated_inertia_work", inertia_work)
             .set("backward_euler_time_discretization_loss", time_discretization_loss)
-            .set("backward_euler_kinetic_identity_residual", inertia_work - kinetic_change - time_discretization_loss);
+            .set("backward_euler_kinetic_identity_residual", inertia_work - kinetic_change - time_discretization_loss)
+            .set("energy_law_kinetic_after_on_sample_domain", kinetic_after)
+            .set("energy_law_energy_after", kinetic_after)
+            .set("energy_law_energy_before", kinetic_before)
+            .set("energy_law_remainder", time_discretization_loss)
+            .set("energy_law_pairing_sum_square", Real{0.0625} + inertia_work)
+            .set("energy_law_pairing_difference_square", Real{0.0625})
+            .set("energy_law_identity_left", Real{0.0625} + inertia_work + kinetic_before)
+            .set("energy_law_kinetic_transport_input", kinetic_before)
+            .set("energy_law_sample_qpoints", 4u);
         // An endpoint stage: the stage is the accepted endpoint, the level the
         // backward-Euler integrator issues for the step.
         provenance.stage_level = svmp::FE::timestepping::test::issuedEndpointLevel(
@@ -770,7 +779,11 @@ std::vector<std::string> historyStepTwoGoldenLines()
             "backward_euler_kinetic_before_on_endpoint_domain=0.3 backward_euler_kinetic_after=0.5 "
             "backward_euler_kinetic_change_on_endpoint_domain=0.2 "
             "backward_euler_step_integrated_inertia_work=0.25 backward_euler_time_discretization_loss=0.05 "
-            "backward_euler_kinetic_identity_residual=-1.3877787807814457e-17 contact_stage_time=0.4 "
+            "backward_euler_kinetic_identity_residual=-1.3877787807814457e-17 "
+            "energy_law_kinetic_after_on_sample_domain=0.5 energy_law_energy_after=0.5 energy_law_energy_before=0.3 "
+            "energy_law_remainder=0.05 energy_law_pairing_sum_square=0.3125 "
+            "energy_law_pairing_difference_square=0.0625 energy_law_identity_left=0.6125 "
+            "energy_law_kinetic_transport_input=0.3 energy_law_sample_qpoints=4 contact_stage_time=0.4 "
             "contact_stage_alpha_f=1 contact_stage_previous_state_revision=13 "
             "contact_stage_endpoint_state_revision=14 contact_stage_state_revision=202 "
             "contact_stage_snapshot_revision=102 contact_stage_source_value_revision=10 "
@@ -1160,7 +1173,16 @@ TEST(FunctionalRecords, PositionsNameTheirCatalogueEntries)
                  "backward_euler_kinetic_change_on_endpoint_domain"},
                 {C::endpoint_difference_step_integrated_inertia_work, "backward_euler_step_integrated_inertia_work"},
                 {C::endpoint_difference_time_discretization_loss, "backward_euler_time_discretization_loss"},
-                {C::endpoint_difference_kinetic_identity_residual, "backward_euler_kinetic_identity_residual"}},
+                {C::endpoint_difference_kinetic_identity_residual, "backward_euler_kinetic_identity_residual"},
+                {C::energy_law_kinetic_after_on_sample_domain, "energy_law_kinetic_after_on_sample_domain"},
+                {C::energy_law_energy_after, "energy_law_energy_after"},
+                {C::energy_law_energy_before, "energy_law_energy_before"},
+                {C::energy_law_remainder, "energy_law_remainder"},
+                {C::energy_law_pairing_sum_square, "energy_law_pairing_sum_square"},
+                {C::energy_law_pairing_difference_square, "energy_law_pairing_difference_square"},
+                {C::energy_law_identity_left, "energy_law_identity_left"},
+                {C::energy_law_kinetic_transport_input, "energy_law_kinetic_transport_input"},
+                {C::energy_law_sample_qpoints, "energy_law_sample_qpoints"}},
                C::count);
     using B = post::FreeSurfaceFunctionalBoundaryChannel;
     expect_row(group, true,
@@ -1562,14 +1584,7 @@ TEST(FunctionalRecords, EachGroupCheckRowRaisesItsText)
          inconsistent("backward-Euler endpoint kinetic energy")},
         {"S14 kinetic-energy change", true, bump(Group::endpoint_difference_kinetic_change_on_endpoint_domain),
          inconsistent("backward-Euler endpoint-domain kinetic-energy change")},
-        {"S14 identity residual", true, bump(Group::endpoint_difference_kinetic_identity_residual),
-         inconsistent("backward-Euler kinetic identity residual")},
-        {"S14 identity", true,
-         [](Records& r) {
-             add(owner(r)[Group::endpoint_difference_step_integrated_inertia_work], 0.01);
-             add(owner(r)[Group::endpoint_difference_kinetic_identity_residual], 0.01);
-         },
-         inconsistent("backward-Euler kinetic identity")},
+        {"S14 identity", true, bump(Group::energy_law_identity_left), inconsistent("backward-Euler kinetic identity")},
         {"S14 zero-duration revisions", true, keep, text("zero-duration kinetic baseline endpoint revisions differ"),
          0.0},
         {"S14 zero-duration baseline", true,
@@ -1628,7 +1643,11 @@ TEST(FunctionalRecords, EachGroupCheckRowRaisesItsText)
                  Group::endpoint_difference_kinetic_after, Group::endpoint_difference_kinetic_change_on_endpoint_domain,
                  Group::endpoint_difference_step_integrated_inertia_work,
                  Group::endpoint_difference_time_discretization_loss,
-                 Group::endpoint_difference_kinetic_identity_residual},
+                 Group::endpoint_difference_kinetic_identity_residual, Group::energy_law_kinetic_after_on_sample_domain,
+                 Group::energy_law_energy_after, Group::energy_law_energy_before, Group::energy_law_remainder,
+                 Group::energy_law_pairing_sum_square, Group::energy_law_pairing_difference_square,
+                 Group::energy_law_identity_left, Group::energy_law_kinetic_transport_input,
+                 Group::energy_law_sample_qpoints},
                 "backward-Euler kinetic work does not match its declaration or contains an invalid value");
     expectEachRow(cases);
 }
@@ -2265,7 +2284,16 @@ svmp::FE::level_set::FunctionalGroupRecord pinHistoryState(
             .set("backward_euler_kinetic_change_on_endpoint_domain", kinetic_change)
             .set("backward_euler_step_integrated_inertia_work", inertia_work)
             .set("backward_euler_time_discretization_loss", time_discretization_loss)
-            .set("backward_euler_kinetic_identity_residual", inertia_work - kinetic_change - time_discretization_loss);
+            .set("backward_euler_kinetic_identity_residual", inertia_work - kinetic_change - time_discretization_loss)
+            .set("energy_law_kinetic_after_on_sample_domain", kinetic_after)
+            .set("energy_law_energy_after", kinetic_after)
+            .set("energy_law_energy_before", kinetic_before)
+            .set("energy_law_remainder", time_discretization_loss)
+            .set("energy_law_pairing_sum_square", Real{0.0625} + inertia_work)
+            .set("energy_law_pairing_difference_square", Real{0.0625})
+            .set("energy_law_identity_left", Real{0.0625} + inertia_work + kinetic_before)
+            .set("energy_law_kinetic_transport_input", kinetic_before)
+            .set("energy_law_sample_qpoints", 6u);
     }
     svmp::Physics::test::InterfaceStageBuilder contact({
         .stage_level = svmp::FE::timestepping::test::issuedParameterLevel(
@@ -2535,7 +2563,12 @@ TEST(FunctionalRecords, HistoryRecordPrintsEachFieldFromItsOwnValue)
             "backward_euler_kinetic_change_on_endpoint_domain=0.18750000000000006 "
             "backward_euler_step_integrated_inertia_work=0.21484375000000006 "
             "backward_euler_time_discretization_loss=0.02734375 backward_euler_kinetic_identity_residual=0 "
-            "contact_stage_time=0.8571428571428571 contact_stage_alpha_f=0.7142857142857143 "
+            "energy_law_kinetic_after_on_sample_domain=0.40625000000000006 energy_law_energy_after=0.40625000000000006 "
+            "energy_law_energy_before=0.21875 energy_law_remainder=0.02734375 "
+            "energy_law_pairing_sum_square=0.27734375000000006 energy_law_pairing_difference_square=0.0625 "
+            "energy_law_identity_left=0.49609375000000006 energy_law_kinetic_transport_input=0.21875 "
+            "energy_law_sample_qpoints=6 contact_stage_time=0.8571428571428571 "
+            "contact_stage_alpha_f=0.7142857142857143 "
             "contact_stage_previous_state_revision=123 contact_stage_endpoint_state_revision=63 "
             "contact_stage_state_revision=132 contact_stage_snapshot_revision=142 "
             "contact_stage_source_value_revision=152 contact_stage_measure=0.171875 "

@@ -468,6 +468,13 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
                                    "attempt the participant counts.");
         }
     }
+    // The start rate the stage read, which the law's kinetic terms read at the step's start.
+    attempt_start_rate_.clear();
+    if (attempt_energy_law.has_value() && observation.start_rate_vector != nullptr) {
+        systems::SystemStateView start_rate;
+        start_rate.u_vector = observation.start_rate_vector;
+        attempt_start_rate_ = systems::captureFeOrderedVectorCollectively(start_rate, comm);
+    }
     // An attempt for which the integrator issues no law is not evaluated (recorded at its start).
     if (!attemptEvaluated()) {
         return;
@@ -612,6 +619,75 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
     }
     values.setNames(sources_.maintenance->residual_work_list, std::move(names));
     logRecord(renderRecord(*sources_.layouts.residual_work_staged, values, true));
+}
+
+namespace {
+
+/// The FE-ordered values of @p vector on every rank (collective).
+std::vector<Real> feOrdered(const backends::GenericVector& vector, const systems::CollectiveCommunicator& comm)
+{
+    systems::SystemStateView view;
+    view.u_vector = &vector;
+    return systems::captureFeOrderedVectorCollectively(view, comm);
+}
+
+/// @p law's levels from @p state_at(L) for states lag 0..deepest and, when the law reads rates, @p rate_at(L) for
+/// rates lag 0..deepest (an unavailable rate an empty vector), the newest last.
+template <class StateAt, class RateAt>
+analysis::EnergyStateSequence lawLevels(const timestepping::DiscreteEnergyLaw& law, const StateAt& state_at,
+                                        const RateAt& rate_at)
+{
+    const int state_lag = std::max(1, law.deepestLag(timestepping::EnergyLevelKind::State));
+    const int rate_lag = law.deepestLag(timestepping::EnergyLevelKind::Rate);
+    const int deepest = std::max(state_lag, rate_lag);
+    analysis::EnergyStateSequence levels;
+    levels.states.resize(static_cast<std::size_t>(deepest) + 1u);
+    for (int lag = 0; lag <= state_lag; ++lag) {
+        levels.states[static_cast<std::size_t>(deepest - lag)] = state_at(lag);
+    }
+    if (rate_lag >= 0) {
+        levels.rates.resize(levels.states.size());
+        for (int lag = 0; lag <= rate_lag; ++lag) {
+            levels.rates[static_cast<std::size_t>(deepest - lag)] = rate_at(lag);
+        }
+    }
+    return levels;
+}
+
+} // namespace
+
+InterfaceStageLawLevels EnergyBalanceStepParticipant::candidateLawLevels(const timestepping::TimeHistory& h) const
+{
+    InterfaceStageLawLevels out;
+    if (!attempt_energy_law.has_value()) {
+        return out;
+    }
+    const auto& comm = context_.active_comm;
+    out.law = &*attempt_energy_law;
+    out.levels = lawLevels(
+        *attempt_energy_law,
+        [&](int lag) { return feOrdered(lag == 0 ? h.u() : h.uPrevK(lag), comm); },
+        [&](int lag) {
+            if (lag == 0) {
+                return feOrdered(h.uDot(), comm);
+            }
+            return lag == 1 ? attempt_start_rate_ : std::vector<Real>{};
+        });
+    return out;
+}
+
+analysis::EnergyStateSequence EnergyBalanceStepParticipant::acceptedLawLevels(const timestepping::TimeHistory& h) const
+{
+    const auto& comm = context_.active_comm;
+    return lawLevels(
+        *attempt_energy_law,
+        [&](int lag) { return feOrdered(lag == 0 ? h.u() : h.uPrevK(lag + 1), comm); },
+        [&](int lag) {
+            if (lag == 0) {
+                return feOrdered(h.uDot(), comm);
+            }
+            return lag == 1 ? attempt_start_rate_ : std::vector<Real>{};
+        });
 }
 
 void EnergyBalanceStepParticipant::requireNoResidualWorkStageAtStepStart() const
@@ -880,13 +956,24 @@ void EnergyBalanceStepParticipant::publishAcceptedEnergy(timestepping::TimeHisto
         const auto accepted_extension_map_revision = context_.current_extension_map_revision();
         const auto accepted_state_solution = systems::captureFeOrderedVectorCollectively(h.u(), comm);
         std::vector<Real> previous_endpoint_solution;
+        std::optional<analysis::EnergyStateSequence> law_levels;
         if (attempt_energy_law.has_value()) {
-            // The state one lag back of the law's levels (after acceptance, lag L is history slot L + 1).
-            const int previous_slot = attempt_energy_law->deepestLag(timestepping::EnergyLevelKind::State) + 1;
-            if (h.historyDepth() < previous_slot) {
+            // The state one lag back (after acceptance, lag L is history slot L + 1); the history must hold the
+            // law's deepest state.
+            const int deepest = attempt_energy_law->deepestLag(timestepping::EnergyLevelKind::State) + 1;
+            if (h.historyDepth() < deepest) {
                 throw std::runtime_error(texts.previous_state_missing);
             }
-            previous_endpoint_solution = systems::captureFeOrderedVectorCollectively(h.uPrevK(previous_slot), comm);
+            previous_endpoint_solution = systems::captureFeOrderedVectorCollectively(h.uPrevK(2), comm);
+            // A law that reads more than the two newest states, or rates, at a level whose own stage is the
+            // attempt's end state reads its recorded levels; the two newest states are the record's default.
+            const bool own_stage_at_end = attempt_time_level.has_value() &&
+                                          attempt_time_level->status == timestepping::AttemptTimeLevelStatus::Resolved &&
+                                          timestepping::timeLevelStateIsAttemptEnd(attempt_time_level->level);
+            if (own_stage_at_end &&
+                (deepest > 2 || attempt_energy_law->deepestLag(timestepping::EnergyLevelKind::Rate) >= 0)) {
+                law_levels = acceptedLawLevels(h);
+            }
         }
         const auto accepted_state_revision =
             collectiveLevelSetMaintenanceAlgebraicRevision(accepted_state_solution, comm);
@@ -922,7 +1009,8 @@ void EnergyBalanceStepParticipant::publishAcceptedEnergy(timestepping::TimeHisto
                 .state_revision = accepted_state_revision,
                 .extension_map_revision = accepted_extension_map_revision,
                 .level = attempt_time_level.has_value() ? &attempt_time_level->level : nullptr,
-                .law = attempt_energy_law ? &*attempt_energy_law : nullptr},
+                .law = attempt_energy_law ? &*attempt_energy_law : nullptr,
+                .law_levels = law_levels.has_value() ? &*law_levels : nullptr},
             functionalGroupHistory(system).pendingStages(),
             std::span<const Real>(accepted_state_solution.data(), accepted_state_solution.size()),
             std::span<const Real>(previous_endpoint_solution.data(), previous_endpoint_solution.size()),

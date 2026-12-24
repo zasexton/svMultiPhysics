@@ -5878,11 +5878,17 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
 
   const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange(
       [&] {
+        // The attempt's law and level, as the energy participant passes them.
+        const auto attempt_law = svmp::FE::timestepping::test::issuedAttemptLaw(
+            svmp::FE::timestepping::SchemeKind::BackwardEuler,
+            {.step = 1u, .attempt = 0u, .start = 0.0, .end = 0.05, .dt = 0.05});
         ASSERT_NO_THROW((void)svmp::FE::level_set::recordAcceptedFunctionalGroups(
             *sim.fe_system,
             {.stamp = {.step = 1u, .time = svmp::FE::Real{0.05}, .dt = svmp::FE::Real{0.05}},
              .pre_maintenance_state_revision = state_revision,
-             .state_revision = state_revision},
+             .state_revision = state_revision,
+             .level = attempt_law.levelOrNull(),
+             .law = attempt_law.lawOrNull()},
             {},
             accepted_solution,
             previous_solution,
@@ -5916,8 +5922,12 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           "backward_euler_kinetic_after=2.0000000000000004 "
           "backward_euler_kinetic_change_on_endpoint_domain=1.5000000000000004 "
           "backward_euler_step_integrated_inertia_work=2.0000000000000004 "
-          "backward_euler_time_discretization_loss=0.5000000000000001 "
-          "backward_euler_kinetic_identity_residual=-1.1102230246251565e-16",
+          "backward_euler_time_discretization_loss=0.5 backward_euler_kinetic_identity_residual=-3.3306690738754696e-16 "
+          "energy_law_kinetic_after_on_sample_domain=2.0000000000000004 energy_law_energy_after=2.000000000000001 "
+          "energy_law_energy_before=0.5000000000000002 energy_law_remainder=0.5000000000000001 "
+          "energy_law_pairing_sum_square=2.2500000000000004 energy_law_pairing_difference_square=0.25000000000000006 "
+          "energy_law_identity_left=2.750000000000001 energy_law_kinetic_transport_input=0.5000000000000001 "
+          "energy_law_sample_qpoints=48",
       "[INFO] FunctionalRecords: accepted free-surface functionals "
           "diagnostic=free_surface_wall_history accepted_step=1 interface_marker=731 wall_marker=4242 "
           "wall_equilibrium_contact_angle_radians=none wall_wetted_area=8 wall_contact_measure=0 "
@@ -5993,11 +6003,17 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const auto record = [&](std::uint64_t step, svmp::FE::Real time,
                           svmp::FE::Real dt,
                           std::span<const svmp::FE::Real> kinetic_previous) {
+    // The attempt's law and level, as the energy participant passes them.
+    const auto attempt_law = svmp::FE::timestepping::test::issuedAttemptLaw(
+        svmp::FE::timestepping::SchemeKind::BackwardEuler,
+        {.step = step, .attempt = 0u, .start = time - dt, .end = time, .dt = dt});
     (void)svmp::FE::level_set::recordAcceptedFunctionalGroups(
         *run.sim.fe_system,
         {.stamp = {.step = step, .time = time, .dt = dt},
          .pre_maintenance_state_revision = run.state_revision,
-         .state_revision = run.state_revision},
+         .state_revision = run.state_revision,
+         .level = attempt_law.levelOrNull(),
+         .law = attempt_law.lawOrNull()},
         {}, accepted, kinetic_previous, functionalGroupCoverageTexts);
   };
   // The functional history, written here as no production call writes it.

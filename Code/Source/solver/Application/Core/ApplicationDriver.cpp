@@ -4258,7 +4258,10 @@ buildAcceptedFreeSurfaceContactStageCandidate(
     const std::optional<svmp::FE::timestepping::AttemptStageSnapshot>& capture,
     // The run's law sampling; the default states none (the contact stages
     // alone).
-    const svmp::FE::level_set::InterfaceStageLawSampling& law_sampling = {})
+    const svmp::FE::level_set::InterfaceStageLawSampling& law_sampling = {},
+    // The attempt's law and its recorded levels, for the law's kinetic terms
+    // at the level's own stage; null: none.
+    const svmp::FE::level_set::InterfaceStageLawLevels* law_levels = nullptr)
 {
   const auto comm = activeFESystemCommunicator(*sim.fe_system);
   ConservativePhaseContactStageCandidate contact_stage;
@@ -4324,7 +4327,7 @@ buildAcceptedFreeSurfaceContactStageCandidate(
         svmp::FE::level_set::evaluateAcceptedInterfaceStages(
             *sim.fe_system, declarations, contact_stage.evidence.stage_states,
             active_transaction, step_length, previous_state_revision,
-            endpoint_state_revision, law_sampling),
+            endpoint_state_revision, law_sampling, law_levels),
         law_sampling);
     contact_stage.evidence.boundary_constraints =
         svmp::FE::level_set::captureAcceptedStageBoundaryConstraints(
@@ -8620,6 +8623,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     h,
                     dynamic_contact_solve_attempt_index,
                     "final_candidate_contact_stage_temporal_provenance");
+            // The attempt's law and its levels at this candidate, where law
+            // samples are evaluated (collective).
+            const auto law_levels =
+                interface_stage_need.law_samples
+                    ? energy.candidateLawLevels(h)
+                    : svmp::FE::level_set::InterfaceStageLawLevels{};
             auto candidate =
                 buildAcceptedFreeSurfaceContactStageCandidate(
                     sim,
@@ -8637,7 +8646,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                         pending_phase_candidate.geometry_transaction.get()),
                     contact_stage.context(),
                     contact_stage.pendingCapture(),
-                    interface_stage_sampling);
+                    interface_stage_sampling,
+                    law_levels.law != nullptr ? &law_levels : nullptr);
             svmp::FE::level_set::functionalGroupHistory(*sim.fe_system)
                 .stagePendingStages(
                     std::move(candidate.records),

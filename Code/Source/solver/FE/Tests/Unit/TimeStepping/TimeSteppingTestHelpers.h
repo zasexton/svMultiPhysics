@@ -33,7 +33,9 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -294,6 +296,33 @@ issuedParameterLevel(const utils::GeneralizedAlphaFirstOrderParams& p, const Iss
                                                                                     const IssuedAttempt& a = {})
 {
     return issuedParameterLevel(utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf), a);
+}
+
+/// The energy law and the level that the integrator of @p scheme issues for the attempt @p a of a run on equal
+/// steps, as an energy participant holds them when it records the attempt's accepted state; neither for a step of
+/// zero length, and no law when the integrator issues none.  For an integrator whose row certifies an endpoint stage
+/// (the level is its endpoint level).
+struct IssuedAttemptLaw {
+    std::optional<DiscreteEnergyLaw> law{};
+    systems::OperatorStageMeasurementMetadata level{};
+    [[nodiscard]] const DiscreteEnergyLaw* lawOrNull() const noexcept { return law.has_value() ? &*law : nullptr; }
+    [[nodiscard]] const systems::OperatorStageMeasurementMetadata* levelOrNull() const noexcept
+    {
+        return law.has_value() ? &level : nullptr;
+    }
+};
+[[nodiscard]] inline IssuedAttemptLaw issuedAttemptLaw(SchemeKind scheme, const IssuedAttempt& a)
+{
+    if (!issuedRow(scheme).capabilities.endpoint_stage) {
+        throw std::invalid_argument("issuedAttemptLaw: the row certifies no endpoint stage");
+    }
+    IssuedAttemptLaw out;
+    if (!(a.dt > 0.0)) {
+        return out;
+    }
+    out.law = issuedEnergyLaw(schemeOptions(scheme), 1, a.dt, a.dt).law;
+    out.level = issuedEndpointLevel(scheme, a);
+    return out;
 }
 
 /// @p value moved by @p ulps machine epsilons of its scale, with the moved

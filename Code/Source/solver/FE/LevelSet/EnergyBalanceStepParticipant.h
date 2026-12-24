@@ -401,6 +401,13 @@ public:
     /// Requires that no staged residual work survived into a new attempt.
     void requireNoResidualWorkStageAtStepStart() const;
 
+    /// The current attempt's energy law and its recorded levels at the attempt's candidate, before acceptance
+    /// (collective): states lag L = TimeHistory::uPrevK(L) (lag 0 the state), and, when the law reads rates, lag 0
+    /// the rate (uDot) and lag 1 the start rate the observed stage read (held from the candidate stage), FE-ordered;
+    /// an empty law when the attempt holds none.  For the law's kinetic terms in the law-sample block at the
+    /// level's own stage (InterfaceStageLawLevels).
+    [[nodiscard]] InterfaceStageLawLevels candidateLawLevels(const timestepping::TimeHistory& h) const;
+
     /// Counts the attempts of the step of @p h and holds the energy law, the
     /// integration and the level the run's integrator issues for the attempt
     /// @p h holds.  An attempt of a run that evaluates residual work, for which
@@ -515,6 +522,12 @@ private:
     /// True when a support was installed after the residual scratch was
     /// created.
     bool residual_work_scratch_stale_{false};
+    /// The start rate the current attempt's observed stage read (CandidateStageObservation::start_rate_vector),
+    /// FE-ordered; empty when it read none.
+    std::vector<Real> attempt_start_rate_{};
+    /// The law's recorded levels after acceptance, the newest last: states lag L = uPrevK(L + 1) (lag 0 the
+    /// state), rates lag 0 uDot and lag 1 attempt_start_rate_ (collective).
+    [[nodiscard]] analysis::EnergyStateSequence acceptedLawLevels(const timestepping::TimeHistory& h) const;
 };
 
 #endif

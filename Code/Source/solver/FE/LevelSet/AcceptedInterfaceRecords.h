@@ -69,6 +69,7 @@
  * (TwoSidedStageHistory::stagePreMaintenanceEndpoint) as its raw state.
  */
 
+#include "Analysis/DiscreteEnergyIdentity.h"
 #include "Core/LogRecord.h"
 #include "Core/ParameterValue.h"
 #include "Core/Types.h"
@@ -298,6 +299,12 @@ struct FunctionalGroupEndpoint {
     /// the attempt's start); null when level is null, and when the
     /// participant evaluates no energy law for the run.
     const timestepping::DiscreteEnergyLaw* law{nullptr};
+    /// The law's recorded levels at the record's state, the newest last
+    /// (analysis::EnergyStateSequence, FE-ordered like the endpoint state),
+    /// for the law's kinetic terms where the level's own stage is the
+    /// attempt's end state; null: the previous state and the endpoint state are
+    /// the two newest states, and the law reads no rate.
+    const analysis::EnergyStateSequence* law_levels{nullptr};
 };
 
 // ---------------------------------------------------------------------------
@@ -389,8 +396,9 @@ struct EndpointDifferenceTexts {
 };
 
 /**
- * @brief The group of a record evaluated on the previous and the endpoint
- *        state of an accepted step (the endpoint-difference group).
+ * @brief The group of a record evaluated on the levels of an accepted step:
+ *        the kinetic terms of the attempt's energy law on the declared
+ *        quadratic quantity (the endpoint-difference group).
  *
  * Present, when the record is evaluated with a previous state that its gate
  * admits (recordAcceptedFunctionalGroups), in the record of every declaration
@@ -398,10 +406,28 @@ struct EndpointDifferenceTexts {
  * become present as +0.0, @p previous_revision and @p endpoint_revision hold
  * the field revisions of the declared slot @p field_slot on the two states,
  * and @p point_count the owned point count of the active side's volume rules,
- * which must equal the group's.  The declared quantity @p quantity is then
- * evaluated on the previous state (@p previous_value; its absolute mass under
- * "<prefix><previous_mass>") and on the difference of the two states
- * (@p difference_value, "<prefix><difference_mass>"), and @p derives run.
+ * which must equal the group's.
+ *
+ * The declared quantity @p quantity K must be a quadratic form of the state on
+ * a fixed geometry snapshot, K(x) = (M x, x) / 2 with M independent of x.
+ * With the attempt's energy law it is evaluated at the level's own stage, on
+ * that stage's geometry (the sample domain): on the previous state
+ * (@p previous_value, absolute mass "<prefix><previous_mass>") and on the
+ * endpoint state (@p after_value), and the law's terms with the mass stated by
+ * q = 2K (analysis::evaluateEnergyIdentity): the energy after and before
+ * (@p energy_after, @p energy_before), the remainder (@p remainder, the
+ * absolute mass of its evaluation under "<prefix><difference_mass>") and the
+ * two nonnegative halves of the pairing (@p pairing_sum_square,
+ * @p pairing_difference_square), with the domain's point count
+ * (@p sample_point_count).  Where the own stage's state is the attempt's end
+ * state they are evaluated on the record's snapshot (@p after_value is then the
+ * record's own value of the quantity, and @p sample_point_count its
+ * @p point_count); elsewhere the record reads them from its law-sample block at
+ * the own stage, which the per-point loop evaluated on that stage's geometry.
+ * Without a law (a record of a state that no attempt produced) the quantity is
+ * evaluated on the previous state and on the difference of the two states
+ * (@p difference_value, mass "<prefix><difference_mass>").  Then @p derives
+ * run, with the record's step length readable as "step_length".
  */
 struct EndpointDifferenceGroup {
     std::size_t group{0};
@@ -415,6 +441,13 @@ struct EndpointDifferenceGroup {
     std::string difference_value{};
     std::string previous_mass{};
     std::string difference_mass{};
+    std::string after_value{};
+    std::string energy_after{};
+    std::string energy_before{};
+    std::string remainder{};
+    std::string pairing_sum_square{};
+    std::string pairing_difference_square{};
+    std::string sample_point_count{};
     std::vector<systems::ChannelDeclaration> derives{};
     EndpointDifferenceTexts texts{};
 };
@@ -1080,6 +1113,15 @@ struct InterfaceStageLawSampling {
     bool exact_capture{false};
 };
 
+/// The energy law of an attempt and its recorded levels at the attempt's
+/// candidate, the newest last (analysis::EnergyStateSequence, FE-ordered like
+/// the points' states), for the law's kinetic terms in the law-sample block at
+/// the level's own stage (EndpointDifferenceGroup).
+struct InterfaceStageLawLevels {
+    const timestepping::DiscreteEnergyLaw* law{nullptr};
+    analysis::EnergyStateSequence levels{};
+};
+
 /// The law sampling of a run whose integrator answers @p row and issues @p source, and whose energy participant
 /// evaluates the integrator's energy laws when @p energy_laws_evaluated.  Reads only its arguments.
 [[nodiscard]] InterfaceStageLawSampling interfaceStageLawSampling(const systems::OperatorStageCapabilities& row,
@@ -1161,7 +1203,10 @@ struct InterfaceStageCaptureNeed {
  * snapshot, as the record evaluates it at its own state; the block holds the
  * step-mean channels of the table row and of each boundary row (every other
  * channel absent), the absolute masses of those quantities, and the provenance
- * of a stage block.
+ * of a stage block.  At the point of the level's own stage, with @p law_levels
+ * (its law and levels), the block also holds the kinetic terms of the law on
+ * that point's geometry (EndpointDifferenceGroup) for a record that carries
+ * the group.
  *
  * One InterfaceStageBlocks per declaration, in declaration order, each list in
  * point order; each block carries its point's level and sample index.
@@ -1174,7 +1219,8 @@ struct InterfaceStageCaptureNeed {
     Real step_length,
     std::uint64_t previous_state_revision,
     std::uint64_t endpoint_state_revision,
-    const InterfaceStageLawSampling& sampling);
+    const InterfaceStageLawSampling& sampling,
+    const InterfaceStageLawLevels* law_levels = nullptr);
 
 /**
  * @brief The fields whose operator-stage slices a capture keeps: per

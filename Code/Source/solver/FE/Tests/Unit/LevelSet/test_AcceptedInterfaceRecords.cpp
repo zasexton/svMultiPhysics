@@ -2162,8 +2162,8 @@ TEST(AcceptedInterfaceRecords, WorkDeclarationsKeepOneOwnerEach)
 // ---------------------------------------------------------------------------
 
 /// The catalogue of the evaluated records: two evaluated table channels and their total, a channel group's rate (a
-/// step mean) and point count, the endpoint-difference group's two revisions, point count and four values, and one
-/// instance channel per boundary row.
+/// step mean) and point count, the endpoint-difference group's two revisions, point count, four values and the energy
+/// law's kinetic terms on the sample domain, and one instance channel per boundary row.
 /// The evaluated record's catalogue; when @p staged, its boundaries tagged "evaluated" carry a stage block.
 std::shared_ptr<const RecordCatalogue> evaluatedCatalogue(bool staged = false)
 {
@@ -2182,6 +2182,13 @@ std::shared_ptr<const RecordCatalogue> evaluatedCatalogue(bool staged = false)
                      {.name = "before", .presence = kOptional},
                      {.name = "loss", .presence = kOptional},
                      {.name = "change", .presence = kOptional},
+                     {.name = "after_on_sample", .presence = kOptional},
+                     {.name = "energy_after", .presence = kOptional},
+                     {.name = "energy_before", .presence = kOptional},
+                     {.name = "remainder", .presence = kOptional},
+                     {.name = "sum_square", .presence = kOptional},
+                     {.name = "difference_square", .presence = kOptional},
+                     {.name = "sample_count", .presence = kOptional},
                      {.name = "{}measure", .nonnegative = true}},
         .admissible_selections = {{}},
         .slot_needs = {{.slot = "w", .switches = kExtra}},
@@ -2244,6 +2251,13 @@ FunctionalGroupEvaluation evaluatedData()
         .difference_value = "loss",
         .previous_mass = "kinetic_before",
         .difference_mass = "kinetic_loss",
+        .after_value = "after_on_sample",
+        .energy_after = "energy_after",
+        .energy_before = "energy_before",
+        .remainder = "remainder",
+        .pairing_sum_square = "sum_square",
+        .pairing_difference_square = "difference_square",
+        .sample_point_count = "sample_count",
         .derives = {derivedSum("change", {"after", "before"}, {1, -1})},
         .texts = {.previous_presence_differs = "difference presence",
                   .state_incomplete = "difference state",
@@ -2456,7 +2470,7 @@ TEST(AcceptedInterfaceRecords, TheLayoutsHoldEveryTouchedBoundaryAndTheAlwaysCha
         EXPECT_FALSE(record.geometry_pruning_occurred);
         ASSERT_EQ(record.boundaries.size(), 1u);
         EXPECT_EQ(record.boundaries.front().marker, e.s.boundary_marker);
-        ASSERT_EQ(record.values.size(), 12u);
+        ASSERT_EQ(record.values.size(), 19u);
         for (std::size_t i = 0; i < record.values.size(); ++i) {
             if (i < 3u) {
                 EXPECT_EQ(bitsOf(std::get<Real>(record.values[i])), bitsOf(0.0)) << i;
@@ -2608,6 +2622,7 @@ TEST(AcceptedInterfaceRecords, TheEndpointDifferenceGateFollowsTheAttemptsEnergy
             const auto records = recordedAt(e, c.level, c.law, c.with_previous);
             ASSERT_EQ(records.size(), 1u);
             EXPECT_EQ(presentAt(records.front(), "previous_revision"), c.present);
+            EXPECT_EQ(presentAt(records.front(), "energy_after"), c.present && c.law != nullptr);
             EXPECT_EQ(presentAt(records.front(), "change"), c.present);
             if (c.present) {
                 const auto before = declaredValues(e, e.previous, 1.0, 0.25, {"kinetic"});
@@ -2624,6 +2639,103 @@ TEST(AcceptedInterfaceRecords, TheEndpointDifferenceGateFollowsTheAttemptsEnergy
     }
 }
 
+// The kinetic terms of the attempt's law on the declared quadratic quantity: at a level whose state is the attempt's
+// end state they are the identity evaluator's terms on the record's snapshot with q = 2K over the previous and the
+// endpoint state (the newest state's value is the record's own), with the record's point count; off the end state
+// (a captured stage) the per-point loop evaluates them on the stage's geometry over the levels it is given, into the
+// law-sample block of the level's own stage, and the record reads them from it, with their masses.  On a
+// quadrilateral and on a triangle.
+TEST(AcceptedInterfaceRecords, TheKineticTermsAreTheLawsAtItsOwnStage)
+{
+    const ts_test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 1.0, .end = 1.25, .dt = 0.25};
+    const auto endpoint_level = ts_test::issuedEndpointLevel(timestepping::SchemeKind::BackwardEuler, attempt);
+    const auto endpoint_law =
+        timestepping::energyLawForStep(ts_test::schemeOptions(timestepping::SchemeKind::BackwardEuler), 1, 0.25, 0.25);
+    const auto stage_level = ts_test::issuedParameterLevel(0.5, attempt);
+    const auto stage_law = timestepping::energyLawForStep(
+        ts_test::schemeOptions(timestepping::SchemeKind::GeneralizedAlpha, 0.5), 1, 0.25, 0.25);
+    ASSERT_TRUE(timestepping::energyLawMatchesTimeLevel(stage_law, stage_level));
+    const auto real_at = [](const std::vector<RecordValue>& row, std::string_view name) {
+        return bitsOf(std::get<Real>(row.at(channelAt(name))));
+    };
+    forEvaluatedSystems([&](EvaluatedSystem& e) {
+        const auto q = [&](std::span<const Real> x) {
+            return Real{2.0} * declaredValues(e, x, 1.25, 0.25, {"kinetic"})[0].value;
+        };
+        // At the end state.
+        analysis::EnergyStateSequence two;
+        two.states = {e.previous, e.state};
+        const auto expected = analysis::evaluateEnergyIdentity(endpoint_law, two, 0, q);
+        const auto at_end = recordedAt(e, &endpoint_level, &endpoint_law, true);
+        ASSERT_EQ(at_end.size(), 1u);
+        const auto& values = at_end.front().values;
+        EXPECT_EQ(real_at(values, "energy_after"), bitsOf(expected.energy_after));
+        EXPECT_EQ(real_at(values, "energy_before"), bitsOf(expected.energy_before));
+        EXPECT_EQ(real_at(values, "remainder"), bitsOf(expected.algorithmic_remainder));
+        EXPECT_EQ(real_at(values, "sum_square"), bitsOf(expected.pairing_sum_square));
+        EXPECT_EQ(real_at(values, "difference_square"), bitsOf(expected.pairing_difference_square));
+        EXPECT_EQ(real_at(values, "before"), bitsOf(declaredValues(e, e.previous, 1.0, 0.25, {"kinetic"})[0].value));
+        EXPECT_EQ(real_at(values, "after_on_sample"), real_at(values, "after"));
+        EXPECT_EQ(std::get<std::uint64_t>(values.at(channelAt("sample_count"))),
+                  std::get<std::uint64_t>(values.at(channelAt("difference_count"))));
+    });
+    // Off the end state (each system records step 1 once): the levels of the attempt with rates, and the block of
+    // the own stage.
+    forEvaluatedSystems([&](EvaluatedSystem& e) {
+        const auto q = [&](std::span<const Real> x) {
+            return Real{2.0} * declaredValues(e, x, 1.25, 0.25, {"kinetic"})[0].value;
+        };
+        analysis::EnergyStateSequence levels;
+        levels.states = {e.previous, e.state};
+        std::vector<Real> start_rate(e.state.size());
+        std::vector<Real> end_rate(e.state.size());
+        for (std::size_t i = 0; i < e.state.size(); ++i) {
+            start_rate[i] = Real{0.125} * e.previous[i];
+            end_rate[i] = Real{4.0} * (e.state[i] - e.previous[i]);
+        }
+        levels.rates = {start_rate, end_rate};
+        std::vector<Real> stage_state(e.state.size());
+        for (std::size_t i = 0; i < stage_state.size(); ++i) {
+            stage_state[i] = Real{0.5} * e.state[i] + Real{0.5} * e.previous[i];
+        }
+        const InterfaceStageLawLevels law_levels{.law = &stage_law, .levels = levels};
+        const auto declarations = functionalGroupHistory(std::as_const(e.system())).declarations();
+        const std::vector<timestepping::AttemptStageState> points{{.level = stage_level, .state = stage_state}};
+        const InterfaceStageLawSampling sampling{.off_end = true, .exact_capture = true};
+        const auto blocks = evaluateAcceptedInterfaceStages(e.system(), declarations, points, nullptr, 0.25, 3u, 7u,
+                                                            sampling, &law_levels);
+        ASSERT_EQ(blocks[0].law_samples.size(), 1u);
+        const auto& block = blocks[0].law_samples[0];
+        const auto stage_expected = analysis::evaluateEnergyIdentity(stage_law, levels, 0, q);
+        EXPECT_EQ(real_at(block.values, "energy_after"), bitsOf(stage_expected.energy_after));
+        EXPECT_EQ(real_at(block.values, "energy_before"), bitsOf(stage_expected.energy_before));
+        EXPECT_EQ(real_at(block.values, "remainder"), bitsOf(stage_expected.algorithmic_remainder));
+        EXPECT_EQ(real_at(block.values, "sum_square"), bitsOf(stage_expected.pairing_sum_square));
+        EXPECT_EQ(real_at(block.values, "difference_square"), bitsOf(stage_expected.pairing_difference_square));
+        EXPECT_EQ(real_at(block.values, "after_on_sample"),
+                  bitsOf(declaredValues(e, e.state, stage_level.state_time, 0.25, {"kinetic"})[0].value));
+        EXPECT_TRUE(std::holds_alternative<std::uint64_t>(block.values.at(channelAt("sample_count"))));
+        // Without the levels no kinetic term is evaluated.
+        const auto bare = evaluateAcceptedInterfaceStages(e.system(), declarations, points, nullptr, 0.25, 3u, 7u,
+                                                          sampling);
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(bare[0].law_samples[0].values.at(channelAt("energy_after"))));
+
+        // The record reads the block of the own stage.
+        auto stage_records = stageOnlyRecords(declarations, blocks, sampling);
+        for (auto& block_of : stage_records[0].law_samples) {
+            block_of.endpoint_state_revision = 7u;
+        }
+        const auto off_end = recordedAt(e, &stage_level, &stage_law, true, stage_records);
+        ASSERT_EQ(off_end.size(), 1u);
+        for (const char* name : {"energy_after", "energy_before", "remainder", "sum_square", "difference_square",
+                                 "after_on_sample", "before"}) {
+            EXPECT_EQ(real_at(off_end.front().values, name), real_at(block.values, name)) << name;
+        }
+        EXPECT_EQ(off_end.front().values.at(channelAt("sample_count")), block.values.at(channelAt("sample_count")));
+        EXPECT_EQ(real_at(off_end.front().values, "rate"), real_at(block.values, "rate"));
+    });
+}
+
 // The rates keep their bits under the attempt's law: a record under an endpoint-difference law at its endpoint level
 // and one with no level hold equal rows, bit for bit: the table row, the boundary rows and a stage block whose level
 // observes the attempt's end, its two rates (one of them -0.0) as supplied; so do the evaluation entry's records under
@@ -2635,8 +2747,13 @@ TEST(AcceptedInterfaceRecords, RatesKeepTheirBitsUnderTheAttemptsEnergyLaw)
     const auto law = timestepping::energyLawForStep(options(timestepping::SchemeKind::BackwardEuler), 1, 0.25, 0.25);
     const ts_test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 1.0, .end = 1.25, .dt = 0.25};
     const auto level = ts_test::issuedEndpointLevel(timestepping::SchemeKind::BackwardEuler, attempt);
+    // The channels outside the endpoint-difference group, which under a law holds the law's kinetic terms.
     const auto words = [](const FunctionalGroupRecord& record) {
-        auto all = realBits(record.values);
+        std::vector<RecordValue> outside;
+        for (const char* name : {"volume", "area", "total", "rate", "count"}) {
+            outside.push_back(record.values.at(channelAt(name)));
+        }
+        auto all = realBits(outside);
         for (const auto& row : record.boundaries) {
             const auto row_words = realBits(row.values);
             all.insert(all.end(), row_words.begin(), row_words.end());

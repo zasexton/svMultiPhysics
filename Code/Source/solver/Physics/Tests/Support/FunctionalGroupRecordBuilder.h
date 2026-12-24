@@ -286,7 +286,8 @@ public:
             const auto& group = evaluation.endpoint_difference;
             table_.set(group.previous_revision, std::uint64_t{0u})
                 .set(group.endpoint_revision, std::uint64_t{0u})
-                .set(group.point_count, std::uint64_t{0u});
+                .set(group.point_count, std::uint64_t{0u})
+                .set(group.sample_point_count, std::uint64_t{0u});
             for (const auto& channel : group.channels) {
                 table_.set(channel, FE::Real{0.0});
             }

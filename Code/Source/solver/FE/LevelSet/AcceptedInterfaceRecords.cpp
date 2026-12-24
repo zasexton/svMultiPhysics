@@ -1848,7 +1848,7 @@ void evaluateLawSampleBlocksAtPoint(const systems::FESystem& system,
                                     std::span<const FunctionalGroupDeclaration> declarations,
                                     const timestepping::AttemptStageState& point, Real step_length,
                                     std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
-                                    const InterfaceStageLawSampling& sampling,
+                                    const InterfaceStageLawSampling& sampling, const InterfaceStageLawLevels* law_levels,
                                     std::vector<InterfaceStageBlocks>& blocks);
 
 /// Whether @p catalogue declares a channel of its row form (the instance row when @p instance_row) as a step mean.
@@ -1944,7 +1944,7 @@ std::vector<InterfaceStageBlocks> evaluateAcceptedInterfaceStages(
     const systems::FESystem& system, std::span<const FunctionalGroupDeclaration> declarations,
     std::span<const timestepping::AttemptStageState> points, ConservativePhaseGeometryTransaction* transaction,
     Real step_length, std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
-    const InterfaceStageLawSampling& sampling)
+    const InterfaceStageLawSampling& sampling, const InterfaceStageLawLevels* law_levels)
 {
     std::vector<InterfaceStageBlocks> blocks(declarations.size());
     const bool stage_blocks = std::any_of(declarations.begin(), declarations.end(),
@@ -1959,8 +1959,12 @@ std::vector<InterfaceStageBlocks> evaluateAcceptedInterfaceStages(
         evaluateStagesAtPoint(system, declarations, point, step_length, previous_state_revision,
                               endpoint_state_revision, blocks);
         if (off_end) {
+            // The last point is the level's own stage (timestepping::attemptStageStatesAtLevel), where the law's
+            // kinetic terms are evaluated.
+            const bool own_stage = &point == &points.back();
             evaluateLawSampleBlocksAtPoint(system, declarations, point, step_length, previous_state_revision,
-                                           endpoint_state_revision, sampling, blocks);
+                                           endpoint_state_revision, sampling, own_stage ? law_levels : nullptr,
+                                           blocks);
         }
     }
     return blocks;
@@ -4133,6 +4137,74 @@ Real stepMeanMass(const timestepping::DiscreteEnergyLaw& law, double step_start_
 /// The absolute masses of the declared functionals a record evaluated.
 using DeclaredMasses = std::vector<DeclaredFunctionalMass>;
 
+/// The kinetic terms of an attempt's energy law on the installed geometry (EndpointDifferenceGroup): the quantity
+/// on the state one lag back and on the newest state, and the law's terms with the mass stated by q = 2K.
+struct LawKineticTerms {
+    systems::FunctionalFormValue before{};
+    systems::FunctionalFormValue after{};
+    analysis::EnergyIdentityStep identity{};
+    /// sum over the law's remainder terms of |weight| times the absolute mass of q at the term's combination.
+    Real remainder_mass{0.0};
+};
+
+/// The kinetic terms of @p law at the newest step of @p levels with the declared quadratic quantity @p form, each
+/// evaluation at (@p time, @p dt) (the state one lag back at @p before_time) on the system's cut context, the quantity
+/// on the newest state only when @p newest_too (collective).
+LawKineticTerms lawKineticTerms(const systems::FESystem& system, const forms::FormExpr& form,
+                                const timestepping::DiscreteEnergyLaw& law, const analysis::EnergyStateSequence& levels,
+                                Real time, Real before_time, Real dt, const systems::CollectiveCommunicator& comm,
+                                bool newest_too)
+{
+    const auto value_at = [&](std::span<const Real> state, Real at) {
+        systems::SystemStateView view;
+        view.time = at;
+        view.dt = dt;
+        view.u = state;
+        return systems::evaluateFunctionalForms(system, std::vector<forms::FormExpr>{form}, view, comm).front();
+    };
+    if (levels.states.size() < 2u) {
+        throw std::logic_error("The kinetic terms of an energy law need at least two recorded states.");
+    }
+    const int step = static_cast<int>(levels.states.size()) - 2;
+    const auto& newest = levels.states.back();
+    const auto& previous = levels.states[levels.states.size() - 2u];
+    LawKineticTerms terms;
+    terms.before = value_at(previous, before_time);
+    if (newest_too) {
+        terms.after = value_at(newest, time);
+    }
+    const analysis::SymmetricQuadraticForm q = [&](std::span<const Real> x) {
+        return Real{2.0} * value_at(x, time).value;
+    };
+    terms.identity = analysis::evaluateEnergyIdentity(law, levels, step, q);
+    for (const auto& term : law.remainder) {
+        const auto combination = analysis::combineLevels(term.combination, levels, step);
+        terms.remainder_mass += std::abs(term.weight) * Real{2.0} * value_at(combination, time).absolute_mass;
+    }
+    return terms;
+}
+
+/// Enters the kinetic terms @p terms of the group @p group in @p table: the quantity on the previous state and, when
+/// @p after_too, on the newest state, the law's energy after and before, remainder and pairing halves.
+void enterLawKineticTerms(RecordValues& table, const EndpointDifferenceGroup& group, const LawKineticTerms& terms,
+                          bool after_too)
+{
+    table.set(group.previous_value, terms.before.value);
+    if (after_too) {
+        table.set(group.after_value, terms.after.value);
+    }
+    table.set(group.energy_after, terms.identity.energy_after)
+        .set(group.energy_before, terms.identity.energy_before)
+        .set(group.remainder, terms.identity.algorithmic_remainder)
+        .set(group.pairing_sum_square, terms.identity.pairing_sum_square)
+        .set(group.pairing_difference_square, terms.identity.pairing_difference_square);
+}
+
+/// The text of a record whose law's own stage, off the attempt's end state, has no law-sample block with the
+/// law's kinetic terms.
+constexpr const char* kNoKineticBlock =
+    "The kinetic terms of an attempt's energy law have no law-sample block at the law's own stage.";
+
 /// The record's declared quantities: each declared functional "<prefix><quantity>" evaluated on the record's snapshot
 /// at (@p time, @p dt) on @p state into its channels, the endpoint-difference group's quantity on @p previous and on
 /// the difference of the states, the step means under @p law when given (the record's own values at the points of
@@ -4148,6 +4220,7 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
                                                        const timestepping::DiscreteEnergyLaw* law,
                                                        double step_start_time,
                                                        const systems::OperatorStageMeasurementMetadata* level,
+                                                       const analysis::EnergyStateSequence* law_levels = nullptr,
                                                        bool step_mean_quantities_only = false)
 {
     std::vector<DeclaredMasses> out;
@@ -4169,6 +4242,7 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
         // The boundary and quantity of each per-boundary form (none for the group's own functionals).
         std::vector<std::optional<std::pair<int, std::string>>> boundary_of;
         const systems::FunctionalFormDeclaration* difference_form = nullptr;
+        std::optional<std::size_t> difference_index;
         for (const auto& functional : declared) {
             if (functional.name.compare(0, prefix.size(), prefix) != 0) {
                 continue;
@@ -4190,6 +4264,7 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
             }
             if (quantity == difference.quantity) {
                 difference_form = &functional;
+                difference_index = names.size();
             }
             names.push_back(functional.name);
             forms.push_back(functional.form);
@@ -4319,7 +4394,57 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
             masses.push_back(groupMass(prefix, names[k], values[k].absolute_mass));
         }
         const bool difference_present = holdsChannel(record, difference.previous_revision);
-        if (difference_present && difference_form != nullptr && previous.size() == state.size() && !previous.empty()) {
+        const bool law_terms = law != nullptr && level != nullptr;
+        if (difference_present && difference_form != nullptr && previous.size() == state.size() && !previous.empty() &&
+            law_terms) {
+            // The kinetic terms of the attempt's law at the level's own stage (its own sample, when it lists samples,
+            // has the level's state time and fraction), on that stage's geometry.
+            if (timestepping::timeLevelStateIsAttemptEnd(*level)) {
+                // At the record's own state, on its snapshot: the record's own value is the newest state's.
+                analysis::EnergyStateSequence two_states;
+                if (law_levels == nullptr) {
+                    two_states.states = {std::vector<Real>(previous.begin(), previous.end()),
+                                         std::vector<Real>(state.begin(), state.end())};
+                }
+                const auto terms = lawKineticTerms(system, difference_form->form, *law,
+                                                   law_levels != nullptr ? *law_levels : two_states, time, time - dt,
+                                                   dt, comm, /*newest_too=*/false);
+                enterLawKineticTerms(table, difference, terms, /*after_too=*/false);
+                table.set(difference.after_value, values.at(*difference_index).value);
+                const auto count_position = rowPosition(catalogue, difference.point_count, false);
+                table.set(difference.sample_point_count, record.values.at(count_position));
+                masses.push_back(groupMass(prefix, prefix + difference.previous_mass, terms.before.absolute_mass));
+                masses.push_back(groupMass(prefix, prefix + difference.difference_mass, terms.remainder_mass));
+            } else {
+                // Off the end state: the law-sample block of the own stage holds them.
+                const auto* block = blockAtFraction(record.law_samples, level->stage_fraction);
+                if (block == nullptr) {
+                    throw std::logic_error(kNoKineticBlock);
+                }
+                for (const auto* name : {&difference.previous_value, &difference.after_value, &difference.energy_after,
+                                         &difference.energy_before, &difference.remainder,
+                                         &difference.pairing_sum_square, &difference.pairing_difference_square,
+                                         &difference.sample_point_count}) {
+                    const auto& value = block->values.at(rowPosition(catalogue, *name, false));
+                    if (!present(value)) {
+                        throw std::logic_error(kNoKineticBlock);
+                    }
+                    table.set(*name, value);
+                }
+                for (const auto* mass_name : {&difference.previous_mass, &difference.difference_mass}) {
+                    const auto mass = std::find_if(
+                        block->declared_functional_masses.begin(), block->declared_functional_masses.end(),
+                        [&](const DeclaredFunctionalMass& candidate) { return candidate.name == prefix + *mass_name; });
+                    if (mass == block->declared_functional_masses.end()) {
+                        throw std::logic_error(kNoKineticBlock);
+                    }
+                    masses.push_back(*mass);
+                }
+            }
+        } else if (difference_present && difference_form != nullptr && previous.size() == state.size() &&
+                   !previous.empty()) {
+            // Without a law (a state that no attempt produced): the quantity on the previous state and on the
+            // difference of the states.
             std::vector<Real> change(state.size());
             for (std::size_t i = 0; i < change.size(); ++i) {
                 change[i] = state[i] - previous[i];
@@ -4354,6 +4479,8 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
             }
         }
         const std::vector<std::string_view> instance_names(instances.begin(), instances.end());
+        // The derive rows may select on the record's step length, as its checks do.
+        table.set("step_length", dt);
         if (!step_mean_quantities_only) {
             systems::deriveChannels(evaluation.derives, table, instance_names);
             for (const auto& group : evaluation.channel_groups) {
@@ -4479,7 +4606,7 @@ void evaluateLawSampleBlocksAtPoint(const systems::FESystem& system,
                                     std::span<const FunctionalGroupDeclaration> declarations,
                                     const timestepping::AttemptStageState& point, Real step_length,
                                     std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
-                                    const InterfaceStageLawSampling& sampling,
+                                    const InterfaceStageLawSampling& sampling, const InterfaceStageLawLevels* law_levels,
                                     std::vector<InterfaceStageBlocks>& blocks)
 {
     const auto& evaluation = ownerData(system).evaluation;
@@ -4501,7 +4628,7 @@ void evaluateLawSampleBlocksAtPoint(const systems::FESystem& system,
     }
     const auto masses = evaluateDeclaredQuantities(system, evaluation, point.state, {}, sampled_records,
                                                    point.level.state_time, step_length, nullptr, 0.0, nullptr,
-                                                   /*step_mean_quantities_only=*/true);
+                                                   nullptr, /*step_mean_quantities_only=*/true);
     for (std::size_t k = 0; k < sampled.size(); ++k) {
         const auto& record = sampled_records[k];
         const auto& catalogue = catalogueOf(declarations[sampled[k]]);
@@ -4522,6 +4649,35 @@ void evaluateLawSampleBlocksAtPoint(const systems::FESystem& system,
                 GroupBoundaryRow{.marker = row.marker, .values = stepMeanChannelsOf(catalogue, row.values, true)});
         }
         block.declared_functional_masses = masses[k];
+        // At the law's own stage, the kinetic terms of the law on this point's geometry, for a record that carries
+        // the group.
+        const auto& declaration = declarations[sampled[k]];
+        const auto& difference = evaluation.endpoint_difference;
+        if (law_levels != nullptr && law_levels->law != nullptr &&
+            switchSet(declaration, evaluation.channel_groups.at(difference.group).switch_name)) {
+            const auto form = systems::functionalForm(system, declaration.prefix, difference.quantity);
+            if (!form.has_value()) {
+                throw std::logic_error("The law-sample block of a record with kinetic terms has no declared quantity.");
+            }
+            const auto terms = lawKineticTerms(system, *form, *law_levels->law, law_levels->levels,
+                                               point.level.state_time, point.level.step_start_time, step_length,
+                                               systems::activeCollectiveCommunicator(system), /*newest_too=*/true);
+            RecordValues table;
+            enterLawKineticTerms(table, difference, terms, /*after_too=*/true);
+            const auto& owner_group = evaluation.channel_groups.at(difference.group);
+            table.set(difference.sample_point_count,
+                      record.values.at(rowPosition(catalogue, owner_group.point_count, false)));
+            for (const auto* name : {&difference.previous_value, &difference.after_value, &difference.energy_after,
+                                     &difference.energy_before, &difference.remainder, &difference.pairing_sum_square,
+                                     &difference.pairing_difference_square, &difference.sample_point_count}) {
+                block.values.at(rowPosition(catalogue, *name, false)) = *table.find(*name);
+            }
+            block.declared_functional_masses.push_back(
+                groupMass(declaration.prefix, declaration.prefix + difference.previous_mass,
+                          terms.before.absolute_mass));
+            block.declared_functional_masses.push_back(
+                groupMass(declaration.prefix, declaration.prefix + difference.difference_mass, terms.remainder_mass));
+        }
         blocks[sampled[k]].law_samples.push_back(std::move(block));
     }
 }
@@ -4714,7 +4870,7 @@ std::vector<FunctionalGroupRecord> recordAcceptedFunctionalGroups(
     const auto masses =
         evaluateDeclaredQuantities(system, evaluation, endpoint_state, previous, records, endpoint.stamp.time,
                                    endpoint.stamp.dt, law_evaluated ? endpoint.law : nullptr, step_start_time,
-                                   endpoint.level);
+                                   endpoint.level, law_evaluated ? endpoint.law_levels : nullptr);
     const auto failure = endpointWorkBindingFailure(endpoint.stamp.step, endpoint.stamp.dt, records, history,
                                                     declarations, evaluation.endpoint_difference, evaluation.binding);
     const bool bound = collectiveMinDouble(failure.empty() ? 1.0 : 0.0, comm) == 1.0;
