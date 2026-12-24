@@ -33,6 +33,7 @@
 #include "Constraints/SupportRestrictionConstraint.h"
 #include "Forms/PointEvaluator.h"
 #include "Auxiliary/AuxiliaryDerivativeProvider.h"
+#include "Systems/ExactAccumulator.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemsExceptions.h"
 #include "Systems/SummationRounding.h"
@@ -14667,20 +14668,15 @@ std::optional<std::array<Real, 3>> FESystem::evaluateFieldAtPoint(FieldId field,
         basis.evaluate_values(xi, values);
         FE_THROW_IF(values.size() != cell_dofs_local.size(), InvalidStateException,
                     "FESystem::evaluateFieldAtPoint: paired basis and coefficient extents differ");
-        using Work = long double;
-        Work sum = 0;
-        Work correction = 0;
+        // The exact sum of the basis values times both parts of each pair,
+        // rounded once.
+        ExactAccumulator sum;
         for (std::size_t i = 0; i < values.size(); ++i) {
             const auto dof = static_cast<std::size_t>(cell_dofs_local[i]);
-            const CoefficientPair coefficient{prescribed_coefficients[dof],
-                                              prescribed_low_parts[dof]};
-            const Work term = static_cast<Work>(values[i]) * coefficient.value();
-            const Work next = sum + term;
-            correction += std::abs(sum) >= std::abs(term)
-                ? (sum - next) + term : (term - next) + sum;
-            sum = next;
+            sum.addProduct(values[i], prescribed_coefficients[dof]);
+            sum.addProduct(values[i], prescribed_low_parts[dof]);
         }
-        return std::array<Real, 3>{static_cast<Real>(sum + correction), Real{0}, Real{0}};
+        return std::array<Real, 3>{sum.value(), Real{0}, Real{0}};
     }
 
     const auto v = rec.space->evaluate(xi, coeffs);

@@ -7,6 +7,8 @@
 
 #include "GlobalConstraint.h"
 
+#include "Systems/ExactAccumulator.h"
+
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -167,14 +169,15 @@ void GlobalConstraint::projectToConstrainedSpace(std::span<double> vec) const {
 }
 
 bool GlobalConstraint::checkSatisfaction(std::span<const double> vec) const {
-    long double magnitude = std::abs(target_value_);
+    systems::ExactAccumulator magnitude;
+    magnitude.add(std::abs(target_value_));
     for (std::size_t i = 0; i < weights_.size(); ++i) {
         const auto dof = dofs_[i];
         if (dof >= 0 && static_cast<std::size_t>(dof) < vec.size()) {
-            magnitude += std::abs(static_cast<long double>(weights_[i]) * vec[dof]);
+            magnitude.addProduct(std::abs(weights_[i]), std::abs(vec[static_cast<std::size_t>(dof)]));
         }
     }
-    return std::abs(computeResidual(vec)) <= options_.tolerance + 1e-14L * magnitude;
+    return std::abs(computeResidual(vec)) <= options_.tolerance + 1e-14 * magnitude.value();
 }
 
 double GlobalConstraint::computeResidual(std::span<const double> vec) const {
@@ -259,13 +262,14 @@ GlobalIndex GlobalConstraint::selectDofToPin() const {
 }
 
 void GlobalConstraint::normalizeWeights() {
-    long double scale = 0.0L;
-    for (double w : weights_) scale = std::max(scale, std::abs(static_cast<long double>(w)));
-    if (scale == 0.0L) return;
-    long double sum = 0.0L;
-    for (double w : weights_) sum += w / scale;
-    if (sum != 0.0L) {
-        for (double& w : weights_) w = static_cast<double>((w / scale) / sum);
+    double scale = 0.0;
+    for (double w : weights_) scale = std::max(scale, std::abs(w));
+    if (scale == 0.0) return;
+    systems::ExactAccumulator total;
+    for (double w : weights_) total.add(w / scale);
+    const double sum = total.value();
+    if (sum != 0.0) {
+        for (double& w : weights_) w = (w / scale) / sum;
     }
 }
 
@@ -294,24 +298,25 @@ double computeWeightedMean(std::span<const double> vec,
                             std::span<const double> weights) {
     if (dofs.empty() || dofs.size() != weights.size()) return 0.0;
 
-    long double scale = 0.0L;
+    double scale = 0.0;
     for (std::size_t i = 0; i < dofs.size(); ++i) {
         if (dofs[i] >= 0 && static_cast<std::size_t>(dofs[i]) < vec.size())
-            scale = std::max(scale, std::abs(static_cast<long double>(weights[i])));
+            scale = std::max(scale, std::abs(weights[i]));
     }
-    if (scale == 0.0L) return 0.0;
-    long double sum = 0.0L;
-    long double weight_sum = 0.0L;
+    if (scale == 0.0) return 0.0;
+    systems::ExactAccumulator sum;
+    systems::ExactAccumulator weight_sum;
 
     for (std::size_t i = 0; i < dofs.size(); ++i) {
         GlobalIndex dof = dofs[i];
         if (dof >= 0 && static_cast<std::size_t>(dof) < vec.size()) {
-            sum += (weights[i] / scale) * vec[static_cast<std::size_t>(dof)];
-            weight_sum += weights[i] / scale;
+            sum.addProduct(weights[i] / scale, vec[static_cast<std::size_t>(dof)]);
+            weight_sum.add(weights[i] / scale);
         }
     }
 
-    return weight_sum != 0.0L ? static_cast<double>(sum / weight_sum) : 0.0;
+    const double total_weight = weight_sum.value();
+    return total_weight != 0.0 ? sum.value() / total_weight : 0.0;
 }
 
 void subtractMean(std::span<double> vec, std::span<const GlobalIndex> dofs) {

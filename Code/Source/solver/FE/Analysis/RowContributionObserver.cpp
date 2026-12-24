@@ -15,6 +15,7 @@
 #include "Core/Logger.h"
 #include "Dofs/DofIndexSet.h"
 #include "Systems/FESystem.h"
+#include "Systems/ExactAccumulator.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemsExceptions.h"
 #include "Systems/TransientSystem.h"
@@ -229,7 +230,7 @@ void logNewtonFieldResidualDiagnostic(
 
     const auto field_begin = field_offset;
     const auto field_end = field_offset + field_dofs;
-    long double local_sq = 0.0L;
+    systems::ExactAccumulator local_sq;
     double local_sum = 0.0;
     double local_min = std::numeric_limits<double>::infinity();
     double local_max = -std::numeric_limits<double>::infinity();
@@ -243,8 +244,7 @@ void logNewtonFieldResidualDiagnostic(
             continue;
         }
         const double value = static_cast<double>(view->getVectorEntry(dof));
-        local_sq += static_cast<long double>(value) *
-                    static_cast<long double>(value);
+        local_sq.addProduct(value, value);
         local_sum += value;
         local_min = std::min(local_min, value);
         local_max = std::max(local_max, value);
@@ -257,14 +257,13 @@ void logNewtonFieldResidualDiagnostic(
         }
     }
 
-    double global_sq = static_cast<double>(local_sq);
     double global_sum = local_sum;
     double global_min = local_min;
     double global_max = local_max;
     double global_max_abs = local_max_abs;
     unsigned long long global_count = local_count;
 
-    global_sq = systems::collectiveSumDouble(global_sq, communicator);
+    const double global_sq = systems::collectiveExactSum(local_sq, communicator);
     global_sum = systems::collectiveSumDouble(global_sum, communicator);
     global_min = systems::collectiveMinDouble(global_min, communicator);
     global_max = systems::collectiveMaxDouble(global_max, communicator);

@@ -1192,12 +1192,12 @@ void hashBorderedConsistencyString(std::uint64_t& hash, const std::string& value
 std::string summarizeSparsePairsForTrace(std::span<const std::pair<GlobalIndex, Real>> entries,
                                          std::size_t max_items = 8)
 {
-    long double sq_norm = 0.0L;
+    ExactAccumulator sq_norm;
     Real max_abs = Real(0.0);
     GlobalIndex max_dof = INVALID_GLOBAL_INDEX;
     for (const auto& [dof, value] : entries) {
         const Real abs_value = std::abs(value);
-        sq_norm += static_cast<long double>(value) * static_cast<long double>(value);
+        sq_norm.addProduct(value, value);
         if (abs_value > max_abs) {
             max_abs = abs_value;
             max_dof = dof;
@@ -1206,7 +1206,7 @@ std::string summarizeSparsePairsForTrace(std::span<const std::pair<GlobalIndex, 
 
     std::ostringstream oss;
     oss << "nnz=" << entries.size()
-        << " l2=" << std::sqrt(static_cast<double>(sq_norm))
+        << " l2=" << std::sqrt(sq_norm.value())
         << " max_abs=" << max_abs
         << " max_dof=" << max_dof;
 

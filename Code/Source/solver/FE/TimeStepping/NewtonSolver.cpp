@@ -1374,30 +1374,17 @@ double auxiliaryResidualNormForConvergence(
     const systems::FESystem::BorderedCouplingData& bordered,
     const systems::CollectiveCommunicator& communicator)
 {
-    long double local_sq = 0.0L;
+    systems::ExactAccumulator local_sq;
     if (bordered.active) {
         for (const auto v : bordered.g) {
-            local_sq += static_cast<long double>(v) *
-                        static_cast<long double>(v);
+            local_sq.addProduct(v, v);
         }
     }
-
-#if FE_HAS_MPI
-    if (!bordered.globally_reduced && communicator.isParallel()) {
-        long double global_sq = 0.0L;
-        MPI_Allreduce(&local_sq,
-                      &global_sq,
-                      1,
-                      MPI_LONG_DOUBLE,
-                      MPI_SUM,
-                      communicator.native());
-        local_sq = global_sq;
-    }
-#else
-    (void)communicator;
-#endif
-
-    return std::sqrt(static_cast<double>(local_sq));
+    // An exact sum over the ranks: the norm does not depend on the partition.
+    const double squared = bordered.globally_reduced
+        ? local_sq.value()
+        : systems::collectiveExactSum(local_sq, communicator);
+    return std::sqrt(squared);
 }
 
 struct ResidualNormComponents {

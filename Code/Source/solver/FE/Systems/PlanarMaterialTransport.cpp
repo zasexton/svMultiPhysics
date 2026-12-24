@@ -3,6 +3,7 @@
  */
 
 #include "Systems/PlanarMaterialTransport.h"
+#include "Systems/ExactAccumulator.h"
 #include "Systems/detail/PlanarMaterialProducerEpoch.h"
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #include "Interfaces/detail/PlanarMaterialBalanceGeometry.h"
@@ -845,14 +846,17 @@ std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialC
         std::vector<std::size_t> order(edges.size());
         std::iota(order.begin(), order.end(), 0);
         // Sweep the axis with the smaller typical fractional edge width.
-        std::array<long double, 2> width{}, extent{};
+        std::array<Real, 2> width{}, extent{};
         for (unsigned d = 0; d < 2; ++d) {
             Real lo = std::numeric_limits<Real>::infinity(), hi = -lo;
+            ExactAccumulator total_width;
             for (const auto& e : edges) {
                 lo = std::min(lo, e.bounds[d]); hi = std::max(hi, e.bounds[2+d]);
-                width[d] += static_cast<long double>(e.bounds[2+d])-e.bounds[d];
+                total_width.add(e.bounds[2+d]);
+                total_width.add(-e.bounds[d]);
             }
-            extent[d] = static_cast<long double>(hi)-lo;
+            width[d] = total_width.value();
+            extent[d] = hi-lo;
         }
         const unsigned d = width[1]*extent[0] < width[0]*extent[1] ? 1 : 0;
         std::sort(order.begin(), order.end(), [&](auto a, auto b) {return edges[a].bounds[d]<edges[b].bounds[d]; });

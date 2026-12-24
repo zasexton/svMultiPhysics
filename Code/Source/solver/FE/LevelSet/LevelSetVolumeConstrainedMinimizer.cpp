@@ -1,5 +1,7 @@
 #include "LevelSet/LevelSetVolumeConstrainedMinimizer.h"
 
+#include "Systems/ExactAccumulator.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -106,12 +108,11 @@ void validateOptions(
         throw std::invalid_argument(
             "volume-constrained minimization vector sizes differ");
     }
-    long double value = 0.0L;
+    systems::ExactAccumulator value;
     for (std::size_t i = 0u; i < left.size(); ++i) {
-        value += static_cast<long double>(left[i]) *
-                 static_cast<long double>(right[i]);
+        value.addProduct(left[i], right[i]);
     }
-    return static_cast<Real>(value);
+    return value.value();
 }
 
 [[nodiscard]] Real norm(std::span<const Real> values)

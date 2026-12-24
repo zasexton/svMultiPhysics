@@ -9,6 +9,7 @@
 
 #include "Core/FEException.h"
 #include "Math/DenseLinearAlgebra.h"
+#include "Systems/ExactAccumulator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -477,15 +478,16 @@ Real multiplierSchurRatio(std::span<const Real> schur,
     const Dense sq = congruence(s, ref.split.complement, n, q);
     const Dense sxi = times(sq, xi, q, q, 1);
     const Dense pxi = times(ref.l_inverse, xi, q, q, 1);
-    long double num = 0.0L;
-    long double den = 0.0L;
+    systems::ExactAccumulator num;
+    systems::ExactAccumulator den;
     for (std::size_t i = 0; i < q; ++i) {
-        num += static_cast<long double>(xi[i]) * sxi[i];
-        den += static_cast<long double>(xi[i]) * pxi[i];
+        num.addProduct(xi[i], sxi[i]);
+        den.addProduct(xi[i], pxi[i]);
     }
-    FE_THROW_IF(!(den > 0.0L), InvalidArgumentException,
+    const Real denominator = den.value();
+    FE_THROW_IF(!(denominator > 0.0), InvalidArgumentException,
                 "multiplierSchurRatio: the multiplier vector lies in the gauge");
-    return static_cast<Real>(num / den);
+    return num.value() / denominator;
 }
 
 } // namespace analysis

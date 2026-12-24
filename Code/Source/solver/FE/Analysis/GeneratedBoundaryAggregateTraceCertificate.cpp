@@ -21,6 +21,7 @@
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Spaces/FunctionSpace.h"
 #include "Spaces/ProductSpace.h"
+#include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
 #include "Systems/FieldRegistry.h"
 
@@ -1492,7 +1493,7 @@ void assembleCellDenominator(
     std::span<const geometry::CutQuadratureRule* const> rules,
     std::span<const DofDescriptor> dofs,
     std::size_t dimension,
-    long double& measure,
+    systems::ExactAccumulator& measure,
     std::vector<Real>& positive_point_weights,
     std::vector<Real>& symmetric_strain_factor_rows)
 {
@@ -1513,8 +1514,7 @@ void assembleCellDenominator(
         }
         const auto mapped =
             geometry::mapCutQuadratureRuleToPhysical(mesh, *rule);
-        measure +=
-            static_cast<long double>(mapped.physical_measure);
+        measure.add(mapped.physical_measure);
         for (const auto& point : mapped.points) {
             if (!finitePositive(point.physical_weight) ||
                 positive_point_weights.size() >=
@@ -1586,7 +1586,7 @@ void assembleBoundaryNumerator(
     std::span<const DofDescriptor> dofs,
     std::size_t dimension,
     Real h_normal,
-    long double& measure,
+    Real& measure,
     std::vector<Real>& positive_point_weights,
     std::vector<Real>& traction_factor_rows)
 {
@@ -1603,8 +1603,7 @@ void assembleBoundaryNumerator(
         mesh.getCellType(local_cell), 1);
     const auto mapped =
         geometry::mapCutQuadratureRuleToPhysical(mesh, rule);
-    measure =
-        static_cast<long double>(mapped.physical_measure);
+    measure = mapped.physical_measure;
     const std::size_t n = dofs.size();
 
     for (const auto& point : mapped.points) {
@@ -1884,7 +1883,8 @@ struct LocalData {
                 "retained-volume provider P1 DOFs disagree with the "
                 "canonical report cell");
         }
-        long double retained_measure = 0.0L;
+        // The exact sum of the retained rules' measures, rounded once.
+        systems::ExactAccumulator retained_measure;
         assembleCellDenominator(
             mesh,
             local_found->second,
@@ -1894,8 +1894,7 @@ struct LocalData {
             retained_measure,
             contribution.positive_volume_point_weights,
             contribution.symmetric_strain_factor_rows);
-        contribution.retained_measure =
-            static_cast<Real>(retained_measure);
+        contribution.retained_measure = retained_measure.value();
         if (!finitePositive(contribution.retained_measure) ||
             !measuresAgree(
                 contribution.retained_measure,
@@ -2105,7 +2104,7 @@ struct LocalData {
         for (const auto& descriptor : dofs) {
             contribution.raw_dofs.push_back(descriptor.dof);
         }
-        long double physical_measure = 0.0L;
+        Real physical_measure = 0.0;
         contribution.h_normal = background.h_normal;
         assembleBoundaryNumerator(
             mesh,
@@ -2116,8 +2115,7 @@ struct LocalData {
             physical_measure,
             contribution.positive_boundary_point_weights,
             contribution.traction_factor_rows);
-        contribution.physical_measure =
-            static_cast<Real>(physical_measure);
+        contribution.physical_measure = physical_measure;
         if (!finitePositive(
                 contribution.physical_measure)) {
             reject("generated-boundary physical measure is invalid");

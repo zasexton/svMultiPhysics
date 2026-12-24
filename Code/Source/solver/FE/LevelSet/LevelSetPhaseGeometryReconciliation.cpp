@@ -12,6 +12,7 @@
 #include "LevelSet/LevelSetConservativePhaseWorkflow.h"
 #include "LevelSet/LevelSetGeometry.h"
 #include "LevelSet/LevelSetVolume.h"
+#include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
 #include "Systems/SummationRounding.h"
 
@@ -403,14 +404,15 @@ namespace {
 
 using svmp::FE::Real;
 
-/// The Euclidean norm of three components, accumulated in long double.
+/// The Euclidean norm of three components: the square root of their exact
+/// sum of squares, rounded once.
 [[nodiscard]] Real componentNorm(const std::array<Real, 3>& value) noexcept
 {
-  const long double squared =
-      static_cast<long double>(value[0]) * value[0] +
-      static_cast<long double>(value[1]) * value[1] +
-      static_cast<long double>(value[2]) * value[2];
-  return static_cast<Real>(std::sqrt(std::max(0.0L, squared)));
+  systems::ExactAccumulator squared;
+  for (const Real component : value) {
+    squared.addProduct(component, component);
+  }
+  return std::sqrt(std::max(Real{0.0}, squared.value()));
 }
 
 /// Two values of an audit agree within 64 machine epsilons.

@@ -9,6 +9,7 @@
 
 #include "Core/FEException.h"
 #include "Systems/EnergyBalanceLedger.h"
+#include "Systems/ExactAccumulator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -64,11 +65,11 @@ using timestepping::EnergyLevelKind;
 {
     work.assign(left.size(), Real(0));
     mass(left, work);
-    long double sum = 0.0L;
+    systems::ExactAccumulator sum;
     for (std::size_t i = 0; i < right.size(); ++i) {
-        sum += static_cast<long double>(work[i]) * static_cast<long double>(right[i]);
+        sum.addProduct(work[i], right[i]);
     }
-    return static_cast<Real>(sum);
+    return sum.value();
 }
 
 [[nodiscard]] Real squares(const std::vector<timestepping::EnergySquareTerm>& terms,
@@ -145,11 +146,11 @@ SymmetricOperatorApply denseSymmetricOperator(std::vector<Real> matrix, std::siz
         FE_THROW_IF(x.size() != n || y.size() != n, InvalidArgumentException,
                     "denseSymmetricOperator: vector size mismatch");
         for (std::size_t i = 0; i < n; ++i) {
-            long double sum = 0.0L;
+            systems::ExactAccumulator sum;
             for (std::size_t j = 0; j < n; ++j) {
-                sum += static_cast<long double>(matrix[i * n + j]) * static_cast<long double>(x[j]);
+                sum.addProduct(matrix[i * n + j], x[j]);
             }
-            y[i] = static_cast<Real>(sum);
+            y[i] = sum.value();
         }
     };
 }
