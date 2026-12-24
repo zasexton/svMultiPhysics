@@ -2563,8 +2563,9 @@ std::vector<FunctionalGroupRecord> recordedAt(EvaluatedSystem& e,
 }
 
 // The endpoint-difference group's gate, through the orchestrator: with an attempt level, the attempt's law must be
-// sampled at that level's observed end (an endpoint-difference law of the level's step at an endpoint level whose
-// integrator observes its attempts at their end); without a level, the previous state alone decides.
+// sampled where that level states (timestepping::energyLawMatchesTimeLevel: the law of the level's step, at its stage
+// and rate fractions); without a level, the previous state alone decides.  A law sampled off the end state reads the
+// step means of its samples' blocks, so its level without those blocks is refused.
 TEST(AcceptedInterfaceRecords, TheEndpointDifferenceGateFollowsTheAttemptsEnergyLaw)
 {
     const auto law = timestepping::energyLawForStep(ts_test::schemeOptions(timestepping::SchemeKind::BackwardEuler),
@@ -2572,6 +2573,9 @@ TEST(AcceptedInterfaceRecords, TheEndpointDifferenceGateFollowsTheAttemptsEnergy
     const ts_test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 1.0, .end = 1.25, .dt = 0.25};
     const auto endpoint_level = ts_test::issuedEndpointLevel(timestepping::SchemeKind::BackwardEuler, attempt);
     const auto parameter_level = ts_test::issuedParameterLevel(0.5, attempt);
+    const auto alpha_law = timestepping::energyLawForStep(
+        ts_test::schemeOptions(timestepping::SchemeKind::GeneralizedAlpha, 0.5), 1, 0.25, 0.25);
+    ASSERT_TRUE(timestepping::energyLawMatchesTimeLevel(alpha_law, parameter_level));
     const timestepping::AttemptTimeLevel unresolved{};
     auto off = law;
     off.step = std::nextafter(off.step, 1.0);
@@ -2581,11 +2585,14 @@ TEST(AcceptedInterfaceRecords, TheEndpointDifferenceGateFollowsTheAttemptsEnergy
         const timestepping::DiscreteEnergyLaw* law;
         bool with_previous;
         bool present;
+        bool refused = false;
     };
     const std::vector<Case> cases{
         {"the law at its endpoint level", &endpoint_level, &law, true, true},
         {"a level without a law", &endpoint_level, nullptr, true, false},
         {"the law at a parameter level", &parameter_level, &law, true, false},
+        {"the parameter law at its level without its samples' blocks", &parameter_level, &alpha_law, true, false,
+         true},
         {"the law at the default level", &unresolved.level, &law, true, false},
         {"the law one ulp off the step", &endpoint_level, &off, true, false},
         {"no level with a previous state", nullptr, nullptr, true, true},
@@ -2594,6 +2601,10 @@ TEST(AcceptedInterfaceRecords, TheEndpointDifferenceGateFollowsTheAttemptsEnergy
     for (const auto& c : cases) {
         SCOPED_TRACE(c.name);
         forEvaluatedSystems([&](EvaluatedSystem& e) {
+            if (c.refused) {
+                EXPECT_THROW((void)recordedAt(e, c.level, c.law, c.with_previous), std::logic_error);
+                return;
+            }
             const auto records = recordedAt(e, c.level, c.law, c.with_previous);
             ASSERT_EQ(records.size(), 1u);
             EXPECT_EQ(presentAt(records.front(), "previous_revision"), c.present);

@@ -333,14 +333,24 @@ EnergyBalanceStepParticipant::EnergyBalanceStepParticipant(const timestepping::S
     }
     declarations = functionalGroupHistory(std::as_const(*context_.sim.fe_system)).declarations();
     {
-        // The run fact: the row part first, then the history, then the source.
-        std::optional<timestepping::DiscreteEnergyLaw> law;
+        // The run fact: the row part first, then the history, then the source, then the geometry of the points off
+        // an attempt's end state that the declarations would evaluate.
+        const auto& scheme = context_.transient_scheme;
         const timestepping::TimeHistory* const history = context_.sim.time_history.get();
-        if (timestepping::capabilitiesObserveAttemptEnd(context_.transient_scheme.stage_capabilities) &&
-            history != nullptr) {
-            law = context_.transient_scheme.integration_source.energyLaw(*history).law;
+        bool law_issued = false;
+        if (scheme.stage_capabilities.observation_available && history != nullptr) {
+            const auto absence = scheme.integration_source.energyLaw(*history).absence;
+            law_issued = absence == timestepping::EnergyLawAbsence::None ||
+                         absence == timestepping::EnergyLawAbsence::StepChange;
         }
-        energy_law_evaluated = law.has_value() && timestepping::energyLawIsEndpointDifference(*law);
+        // A point off the end state is evaluated on its own geometry, which the transaction installs from the
+        // point's state; a host that stages the cut context regenerates no such geometry.
+        const bool sample_geometry_installable =
+            !context_.cut_context_staged_externally ||
+            !interfaceStageCaptureNeed(declarations, interfaceStageLawSampling(scheme.stage_capabilities,
+                                                                               scheme.integration_source, true))
+                 .law_samples;
+        energy_law_evaluated = law_issued && sample_geometry_installable;
     }
     interface_stage_need_ = interfaceStageCaptureNeed(
         declarations,
@@ -418,8 +428,19 @@ EnergyBalanceStepParticipant::EnergyBalanceStepParticipant(const timestepping::S
 
 timestepping::StepHook EnergyBalanceStepParticipant::hooks() const noexcept
 {
-    return evaluate_residual_work ? timestepping::StepHook::CandidateStage | timestepping::StepHook::SupportInstalled
-                                  : timestepping::StepHook::None;
+    if (evaluate_residual_work) {
+        return timestepping::StepHook::CandidateStage | timestepping::StepHook::SupportInstalled;
+    }
+    // Without an endpoint stage the attempt's level is the observed one.
+    if (energy_law_evaluated && !context_.transient_scheme.stage_capabilities.endpoint_stage) {
+        return timestepping::StepHook::CandidateStage;
+    }
+    return timestepping::StepHook::None;
+}
+
+bool EnergyBalanceStepParticipant::attemptEvaluated() const noexcept
+{
+    return evaluate_residual_work && attempt_energy_law.has_value();
 }
 
 void EnergyBalanceStepParticipant::onSupportInstalled(const timestepping::SupportInstallation&)
@@ -432,6 +453,25 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
     const auto& texts = sources_.texts;
     const auto& comm = context_.active_comm;
     auto& system = *context_.sim.fe_system;
+    auto& history = *context_.sim.time_history;
+    const auto& scheme = context_.transient_scheme;
+    const auto& level = observation.time_level;
+    // An integrator without an endpoint stage issues the attempt's level at its observation: the converged
+    // operator's stage.  The time loop numbers the attempts of a step from zero, the participant from one.
+    if (attempt_energy_law.has_value() && attempt_time_level.has_value() &&
+        attempt_time_level->status != timestepping::AttemptTimeLevelStatus::Resolved) {
+        attempt_time_level = timestepping::resolveAttemptTimeLevel(
+            scheme.stage_capabilities, scheme.stage_record_name, system.temporalOrder(), history,
+            static_cast<int>(attempt) - 1, &level);
+        if (attempt_time_level->status != timestepping::AttemptTimeLevelStatus::Resolved) {
+            throw std::logic_error("EnergyBalanceStepParticipant: the observed level is not the level of the "
+                                   "attempt the participant counts.");
+        }
+    }
+    // An attempt for which the integrator issues no law is not evaluated (recorded at its start).
+    if (!attemptEvaluated()) {
+        return;
+    }
     const auto expected_size = system.dofHandler().getNumDofs();
     if (residual_work_scratch_stale_) {
         // A support installed for the attempt replaced the layout the scratch is sized to, even when the new layout
@@ -445,13 +485,11 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
         systems::requireCollectivePhasePreparation(failure, comm, texts.stage_scratch_phase);
         residual_work_scratch_stale_ = false;
     }
-    // The attempt's energy law is sampled at the level, which observes the attempt's end; the observation holds the
-    // state and its stage stamp.
-    const auto& level = observation.time_level;
+    // The attempt's energy law is sampled where the level the integrator issued states the operator evaluated; the
+    // observation holds the state, the rate and the stage stamp.
     const bool local_stage_ready =
-        attempt_energy_law.has_value() && attempt_integration.has_value() &&
-        timestepping::energyLawSampledAtObservedEnd(*attempt_energy_law, level) &&
-        timestepping::candidateStageStateReady(observation, expected_size) &&
+        attempt_integration.has_value() && timestepping::energyLawMatchesTimeLevel(*attempt_energy_law, level) &&
+        timestepping::candidateStageIssuedLevelReady(observation, expected_size, scheme.stage_capabilities) &&
         systems::record_support::operatorStageBaseGeometryMatches(*level.expected_stage_geometry,
                                                                   system.meshAccess()) &&
         residual_work_scratch != nullptr && residual_work_scratch->size() == expected_size &&
@@ -464,7 +502,6 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
     }
 
     // The view the attempt's operator was solved at, as the observation states it.
-    auto& history = *context_.sim.time_history;
     const timestepping::CandidateStageStateView stage_view(observation, history, system);
     const systems::SystemStateView& stage_state = stage_view.view();
 
@@ -533,20 +570,30 @@ void EnergyBalanceStepParticipant::onCandidateStage(const timestepping::Candidat
         });
     }
 
+    // Where the level's state is the attempt's end state, the residuals were evaluated on the live converged state;
+    // a captured stage is the converged operator's state, which the integrator maps to the end state afterwards, so
+    // the work is bound to the end state when it is accepted (bindAcceptedEndpoint).
+    const bool at_end_state = timestepping::timeLevelStateIsAttemptEnd(level);
     const auto candidate_solution = systems::captureFeOrderedVectorCollectively(stage_state, comm);
-    const auto live_solution = systems::captureFeOrderedVectorCollectively(history.u(), comm);
+    std::vector<Real> live_solution;
+    if (at_end_state) {
+        live_solution = systems::captureFeOrderedVectorCollectively(history.u(), comm);
+    }
     const auto candidate_state_revision = collectiveLevelSetMaintenanceAlgebraicRevision(candidate_solution, comm);
-    systems::requireEndpointUnchanged(candidate_state_revision, live_solution, comm,
-                                      kMaintenanceAlgebraicRevisionDivergenceText, texts.stage_not_live.c_str());
+    if (at_end_state) {
+        systems::requireEndpointUnchanged(candidate_state_revision, live_solution, comm,
+                                          kMaintenanceAlgebraicRevisionDivergenceText, texts.stage_not_live.c_str());
+    }
     const auto& residual_work_record = *sources_.residual_work_record;
     const auto works =
         systems::evaluateResidualStepWork(pairings, residual_work_names_, level.dt, residual_work_record.subject);
     pending_residual_work.emplace(StagedResidualWork{
         .step = level.prospective_accepted_step,
         .attempt_index = static_cast<int>(level.prospective_attempt),
-        .time = level.state_time,
+        .time = level.step_end_time,
         .dt = level.dt,
         .algebraic_state_revision = candidate_state_revision,
+        .endpoint_state_revision = at_end_state ? candidate_state_revision : 0u,
         .pairings = std::move(pairings),
         .channels = Row(works.begin(), works.end()),
         .time_level = level,
@@ -586,13 +633,22 @@ void EnergyBalanceStepParticipant::beginAttempt(const timestepping::TimeHistory&
         ++attempt;
     }
     const auto& scheme = context_.transient_scheme;
+    attempt_energy_law.reset();
     if (energy_law_evaluated) {
-        attempt_energy_law = scheme.integration_source.energyLaw(h).law;
-    } else {
-        attempt_energy_law.reset();
+        auto issued = scheme.integration_source.energyLaw(h);
+        attempt_energy_law = std::move(issued.law);
+        if (evaluate_residual_work && !attempt_energy_law.has_value()) {
+            // The attempt is not evaluated: it stages no residual work and begins no balance, and the next balance
+            // reports the broken chain.
+            rank_log::setRecordConsolePrecision();
+            RecordValues values;
+            values.set("step", h.stepIndex() + 1)
+                .set("attempt", attempt)
+                .set("energy_law_absence", std::string(timestepping::energyLawAbsenceName(issued.absence)));
+            logRecord(renderRecord(*sources_.layouts.residual_work_not_evaluated_attempt, values, true));
+        }
     }
-    if (evaluate_residual_work && attempt_energy_law.has_value() &&
-        timestepping::energyLawIsEndpointDifference(*attempt_energy_law)) {
+    if (attemptEvaluated()) {
         attempt_integration = scheme.integration_source.integration(h);
     } else {
         attempt_integration.reset();
@@ -621,7 +677,7 @@ void EnergyBalanceStepParticipant::recordInitialBaseline(timestepping::TimeHisto
 void EnergyBalanceStepParticipant::requireStagedResidualWorkForAcceptance(const timestepping::TimeHistory& h,
                                                                           std::uint64_t step_acceptance_attempt)
 {
-    if (evaluate_residual_work) {
+    if (attemptEvaluated()) {
         const auto [minimum_stage_present, maximum_stage_present] =
             systems::collectiveMinMaxUint64(pending_residual_work.has_value() ? 1u : 0u, context_.active_comm);
         if (minimum_stage_present != 1u || maximum_stage_present != 1u) {
@@ -639,7 +695,7 @@ void EnergyBalanceStepParticipant::requireStagedResidualWorkForAcceptance(const 
 void EnergyBalanceStepParticipant::requireStagedResidualWorkAtCommitReady(const timestepping::TimeHistory& h,
                                                                           std::uint64_t step_acceptance_attempt)
 {
-    if (evaluate_residual_work) {
+    if (attemptEvaluated()) {
         const auto [minimum_stage_present, maximum_stage_present] =
             systems::collectiveMinMaxUint64(pending_residual_work.has_value() ? 1u : 0u, context_.active_comm);
         if (minimum_stage_present != 1u || maximum_stage_present != 1u ||
@@ -664,7 +720,7 @@ void EnergyBalanceStepParticipant::discardCandidate()
 
 void EnergyBalanceStepParticipant::requireAcceptedResidualWorkStage(const timestepping::TimeHistory& h)
 {
-    if (evaluate_residual_work) {
+    if (attemptEvaluated()) {
         const auto [minimum_stage_present, maximum_stage_present] =
             systems::collectiveMinMaxUint64(pending_residual_work.has_value() ? 1u : 0u, context_.active_comm);
         if (minimum_stage_present != 1u || maximum_stage_present != 1u ||
@@ -682,6 +738,10 @@ void EnergyBalanceStepParticipant::bindAcceptedEndpoint(timestepping::TimeHistor
         const auto endpoint_solution = systems::captureFeOrderedVectorCollectively(h.u(), comm);
         pending_pre_maintenance_endpoint_state_revision =
             collectiveLevelSetMaintenanceAlgebraicRevision(endpoint_solution, comm);
+        // A residual work evaluated at a stage off the attempt's end state belongs to this end state.
+        if (pending_residual_work.has_value() && pending_residual_work->endpoint_state_revision == 0u) {
+            pending_residual_work->endpoint_state_revision = pending_pre_maintenance_endpoint_state_revision;
+        }
         // The accepted attempt's step: the one beginAttempt held (acceptStep has advanced the history's index).
         const int attempt_step_index = attempt_step.has_value() ? *attempt_step : h.stepIndex() - 1;
         const bool attempt_evaluated = interfaceStageEvaluatedAtStep(
@@ -790,7 +850,7 @@ void EnergyBalanceStepParticipant::recordAcceptedStepMaintenanceAccount(
     pending_step_endpoint_channels = maintenanceStepEndpointChannels(schema, account, preceding_values);
     auto& endpoint_channels = *pending_step_endpoint_channels;
     endpoint_channels.set("owner_interface_marker", owner_marker);
-    if (evaluate_residual_work) {
+    if (attemptEvaluated()) {
         if (!pending_residual_work.has_value() || !account.maintenance_start.has_value()) {
             throw std::logic_error(texts.residual_chain_missing);
         }
@@ -798,7 +858,7 @@ void EnergyBalanceStepParticipant::recordAcceptedStepMaintenanceAccount(
         if (stage.step != account.step || stage.attempt_index < 0 ||
             static_cast<std::uint64_t>(stage.attempt_index + 1) != account.attempt || stage.time != account.time ||
             stage.dt != account.dt ||
-            stage.algebraic_state_revision != account.maintenance_start->algebraic_state_revision) {
+            stage.endpoint_state_revision != account.maintenance_start->algebraic_state_revision) {
             throw std::logic_error(texts.residual_chain_mismatch);
         }
         // The residual works by name, in the order of the residual-work record's channels.
@@ -820,7 +880,7 @@ void EnergyBalanceStepParticipant::publishAcceptedEnergy(timestepping::TimeHisto
         const auto accepted_extension_map_revision = context_.current_extension_map_revision();
         const auto accepted_state_solution = systems::captureFeOrderedVectorCollectively(h.u(), comm);
         std::vector<Real> previous_endpoint_solution;
-        if (attempt_energy_law.has_value() && timestepping::energyLawIsEndpointDifference(*attempt_energy_law)) {
+        if (attempt_energy_law.has_value()) {
             // The state one lag back of the law's levels (after acceptance, lag L is history slot L + 1).
             const int previous_slot = attempt_energy_law->deepestLag(timestepping::EnergyLevelKind::State) + 1;
             if (h.historyDepth() < previous_slot) {
@@ -1022,7 +1082,7 @@ void EnergyBalanceStepParticipant::publishAcceptedEnergy(timestepping::TimeHisto
             };
             if (pending_residual_work.has_value()) {
                 residual_work_rows[0] = pending_residual_work->channels;
-                facts.residual_work_state_revision = pending_residual_work->algebraic_state_revision;
+                facts.residual_work_state_revision = pending_residual_work->endpoint_state_revision;
                 facts.residual_work_level = pending_residual_work->time_level;
                 if (attempt_energy_law.has_value()) {
                     facts.evaluation_samples =
@@ -1086,7 +1146,7 @@ void EnergyBalanceStepParticipant::publishAcceptedEnergy(timestepping::TimeHisto
             pending_step_account.has_value() && pending_step_account->maintenance_start.has_value();
         const bool chain_start_matches =
             chain_start_available &&
-            pending_step_account->maintenance_start->algebraic_state_revision == stage.algebraic_state_revision;
+            pending_step_account->maintenance_start->algebraic_state_revision == stage.endpoint_state_revision;
         const auto& endpoint_channels = pending_step_endpoint_channels;
         const auto& list = sources_.maintenance->residual_work_list;
         const bool endpoint_channels_complete =

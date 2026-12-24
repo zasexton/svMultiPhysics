@@ -16024,8 +16024,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
 }
 
 // Byte goldens of the energy participant's records without a complete
-// record (F0.5): a participant of a generalized-alpha run does not evaluate
-// residual work (map entry R2.133, status not_evaluated); a step published
+// record (F0.5): a participant of a DG0 run, whose integrator issues no
+// energy law, does not evaluate residual work (map entry R2.133, status
+// not_evaluated; a generalized-alpha run's participant evaluates it and prints
+// nothing at construction); a step published
 // without a preceding accepted group prints the complete energy record as
 // not published (R2.132), after the functional records the recorder prints;
 // a rejected attempt after it is not published either.  Each call starts
@@ -16042,10 +16044,15 @@ TEST(ApplicationDriverLevelSetWorkflows,
   using energy_golden::linesFromDefaultPrecision;
   energy_golden::CompleteEnergyGoldenRun run;
   auto& h = run.history();
-  const auto not_evaluated = linesFromDefaultPrecision([&] {
+  const auto evaluated = linesFromDefaultPrecision([&] {
     const energy_golden::EnergyParticipant generalized_alpha(
         run.context(ts::SchemeKind::GeneralizedAlpha, "generalized_alpha"), energy_golden::energySources());
-    EXPECT_FALSE(generalized_alpha.evaluate_residual_work);
+    EXPECT_TRUE(generalized_alpha.evaluate_residual_work);
+  });
+  const auto not_evaluated = linesFromDefaultPrecision([&] {
+    const energy_golden::EnergyParticipant dg0(run.context(ts::SchemeKind::DG0, "dg0"),
+                                               energy_golden::energySources());
+    EXPECT_FALSE(dg0.evaluate_residual_work);
   });
   energy_golden::EnergyParticipant energy(
       run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
@@ -16061,9 +16068,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
     energy.recordRejectedAttempt(h, ts::StepRejectReason::CutTopologyChanged);
   });
 
+  const std::vector<std::string> expected_evaluated{
+      svmp::FE::test::kConsoleLineAtDefaultPrecision,
+  };
   const std::vector<std::string> expected_not_evaluated{
       "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
-          "status=not_evaluated scheme=generalized_alpha temporal_order=1 "
+          "status=not_evaluated scheme=dg0 temporal_order=1 "
           "reason=backward_euler_temporal_order_one_required",
       svmp::FE::test::kConsoleLineAtDefaultPrecision,
   };
@@ -16120,6 +16130,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "missing_requirements=preceding_complete_energy_history complete_energy_attempt_connected=false",
       svmp::FE::test::kConsoleLineAtDefaultPrecision,
   };
+  EXPECT_EQ(evaluated, expected_evaluated);
   EXPECT_EQ(not_evaluated, expected_not_evaluated);
   EXPECT_EQ(published, expected_published);
   EXPECT_EQ(rejected, expected_rejected);
@@ -16185,14 +16196,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
 #endif
 }
 
-// The energy participant evaluates residual work only in a run whose
-// integrator observes its attempts at their end and issues an
-// endpoint-difference energy law: of the runs below, backward Euler alone
-// hooks the candidate stage.  DG0 and
-// generalized-alpha, whose attempts the time loop observes, and BDF2,
-// VSVO-BDF and the theta method, whose attempts it does not, evaluate none.
+// The energy participant evaluates residual work in a run whose integrator
+// hands every converged attempt to the candidate stage and issues energy
+// laws: of the runs below, backward Euler and generalized-alpha hook the
+// candidate stage.  DG0, whose attempts the time loop observes but which
+// issues no law, and BDF2, VSVO-BDF and the theta method, whose attempts it
+// does not observe, evaluate none.
 TEST(ApplicationDriverLevelSetWorkflows,
-     EnergyParticipantEvaluatesResidualWorkOnlyForAnEndpointWorkIntegrator)
+     EnergyParticipantEvaluatesResidualWorkForAnObservedIntegratorThatIssuesLaws)
 {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
   GTEST_SKIP() << "Requires FE built with Mesh integration.";
@@ -16206,7 +16217,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
         ts::SchemeKind::VSVO_BDF, ts::SchemeKind::ThetaMethod}) {
     const auto name = ts::test::issuedRow(scheme).record_name;
     const energy_golden::EnergyParticipant energy(run.context(scheme, name), energy_golden::energySources());
-    const bool evaluated = scheme == ts::SchemeKind::BackwardEuler;
+    const bool evaluated =
+        scheme == ts::SchemeKind::BackwardEuler || scheme == ts::SchemeKind::GeneralizedAlpha;
     EXPECT_EQ(energy.evaluate_residual_work, evaluated) << name;
     EXPECT_TRUE(energy.hooks() ==
                 (evaluated ? ts::StepHook::CandidateStage | ts::StepHook::SupportInstalled
@@ -16409,11 +16421,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
 }
 
 // The energy participant records the step's kinetic work only in a run
-// whose integrator certifies endpoint work: with backward Euler the initial
-// baseline and the published accepted functional record carry the
-// backward-Euler kinetic work, with DG0 and generalized-alpha neither does.
+// whose energy laws it evaluates: with backward Euler the initial baseline
+// and the published accepted functional record carry the kinetic work, with
+// DG0, which issues no law, neither does.  A generalized-alpha run's
+// baseline carries it too; its attempt, whose observed stage and law
+// samples this test never evaluates, is refused when its endpoint is bound.
 TEST(ApplicationDriverLevelSetWorkflows,
-     EnergyParticipantRecordsKineticWorkOnlyForAnEndpointWorkIntegrator)
+     EnergyParticipantRecordsKineticWorkOnlyForARunWhoseLawsItEvaluates)
 {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
   GTEST_SKIP() << "Requires FE built with Mesh integration.";
@@ -16438,11 +16452,15 @@ TEST(ApplicationDriverLevelSetWorkflows,
     energy.beginAttempt(h);
     scatterFeOrderedSolution(h.u(), run.solution);
     h.acceptStep(h.dt());
+    const long expected = scheme == ts::SchemeKind::DG0 ? 0 : 1;
+    EXPECT_EQ(kinetic_lines(baseline), expected) << name;
+    if (scheme == ts::SchemeKind::GeneralizedAlpha) {
+      EXPECT_THROW(energy.bindAcceptedEndpoint(h), std::runtime_error) << name;
+      continue;
+    }
     energy.bindAcceptedEndpoint(h);
     const auto published = linesFromDefaultPrecision(
         [&] { energy.publishAcceptedEnergy(h); });
-    const long expected = scheme == ts::SchemeKind::BackwardEuler ? 1 : 0;
-    EXPECT_EQ(kinetic_lines(baseline), expected) << name;
     EXPECT_EQ(kinetic_lines(published), expected) << name;
   }
 #endif
@@ -17194,6 +17212,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
       run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
   ASSERT_TRUE(energy.has_functional);
   energy.evaluate_residual_work = true;
+  // The attempt's law, as beginAttempt holds it: the attempt is evaluated.
+  energy.attempt_energy_law =
+      ts::issuedEnergyLaw(ts::test::schemeOptions(ts::SchemeKind::BackwardEuler), 8, 0.05, 0.05).law;
+  ASSERT_TRUE(energy.attempt_energy_law.has_value());
   energy.pending_residual_work.emplace(
       energy_golden::EnergyParticipant::StagedResidualWork{
           .step = 8u,
@@ -17201,6 +17223,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           .time = 0.4,
           .dt = 0.05,
           .algebraic_state_revision = 71u,
+          .endpoint_state_revision = 71u,
           // The row of the residual-work record, in its channels' order:
           // convection, pressure continuity, nonconservative body force, weak
           // boundary, VMS PSPG, cut stabilization, ghost penalty.

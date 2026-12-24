@@ -3690,6 +3690,7 @@ inline constexpr const char* kCurrentGroupCoverage = "[svMultiPhysics::Applicati
         .layouts =
             {
                 .residual_work_not_evaluated = &residualWorkStageNotEvaluatedRecordLayout(),
+                .residual_work_not_evaluated_attempt = &residualWorkStageNotEvaluatedAttemptRecordLayout(),
                 .residual_work_staged = &residualWorkStageStagedRecordLayout(),
                 .residual_work_discarded = &residualWorkStageDiscardedRecordLayout(),
                 .residual_work_accepted = &residualWorkStageAcceptedRecordLayout(),

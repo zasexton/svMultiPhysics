@@ -208,8 +208,11 @@ struct EnergyBalanceStepTexts {
 
 /// The record layouts of the step participant (data).
 struct EnergyBalanceStepLayouts {
-    /// The residual work of a run that evaluates none.
+    /// The residual work of a run that evaluates none, and of an attempt for
+    /// which the run's integrator issues no energy law ("energy_law_absence":
+    /// timestepping::energyLawAbsenceName of why).
     const RecordLayout* residual_work_not_evaluated{nullptr};
+    const RecordLayout* residual_work_not_evaluated_attempt{nullptr};
     /// A staged, a discarded and an accepted residual work.
     const RecordLayout* residual_work_staged{nullptr};
     const RecordLayout* residual_work_discarded{nullptr};
@@ -338,19 +341,30 @@ void logAccountEndpointChannels(const EnergyBalanceStepSources& sources,
  * Built from the run's step context (held by copy) and the formulation's
  * sources, it reads the system's declared functional groups, residual-work
  * channels and external-work coverage and agrees them across the active
- * communicator (collective).  It evaluates residual work when residual-work
- * channels are declared and the run's energy law is evaluated
- * (energy_law_evaluated): the issued row observes the attempts at their end
- * (timestepping::capabilitiesObserveAttemptEnd) and the integrator issues the
- * attempt the history holds at construction an endpoint-difference law.  It
- * then takes the candidate stage and the support installations
- * (StepHook::CandidateStage | StepHook::SupportInstalled); a host calls the
- * other members at its points of the step.  A participant serves one run.
+ * communicator (collective).  It evaluates the energy laws the run's
+ * integrator issues (energy_law_evaluated), and residual work when
+ * residual-work channels are declared, unless the integrator issues none for
+ * the run: it hands no converged attempt to the candidate-stage hook, or the
+ * history it holds at construction has no law and no step change states why
+ * (timestepping::EnergyLawAbsence), or the run's declarations evaluate a law
+ * sample off an attempt's end state that its geometry cannot be installed at
+ * (StepContext::cut_context_staged_externally).  Each attempt holds its own
+ * law; an attempt without one is recorded as not evaluated and stages
+ * nothing.  It takes the candidate stage and the support installations
+ * (StepHook::CandidateStage | StepHook::SupportInstalled) when it evaluates
+ * residual work, and the candidate stage alone when it evaluates the laws of a
+ * run whose levels are not the attempts' end states (the observed level is the
+ * attempt's); a host calls the other members at its points of the step.  A
+ * participant serves one run.
  */
 class EnergyBalanceStepParticipant final : public timestepping::IStepParticipant {
 public:
-    /// The staged residual work of one candidate: its attempt and interval,
-    /// the state revision, the pairings and the residual-work record's row
+    /// The staged residual work of one candidate: its attempt and interval
+    /// (time is the attempt's end), the revision of the state the residuals
+    /// were evaluated at and of the attempt's end state it is bound to (the
+    /// same when the observed level's state is the attempt's end state,
+    /// timestepping::timeLevelStateIsAttemptEnd; otherwise zero until
+    /// bindAcceptedEndpoint), the pairings and the residual-work record's row
     /// (each channel's step work), and the observed stage's time level.
     struct StagedResidualWork {
         std::uint64_t step{0u};
@@ -358,6 +372,7 @@ public:
         double time{0.0};
         double dt{0.0};
         std::uint64_t algebraic_state_revision{0u};
+        std::uint64_t endpoint_state_revision{0u};
         std::vector<systems::ResidualWorkPairing> pairings{};
         std::vector<std::optional<Real>> channels{};
         systems::OperatorStageMeasurementMetadata time_level{};
@@ -366,7 +381,9 @@ public:
     EnergyBalanceStepParticipant(const timestepping::StepContext& context, const EnergyBalanceStepSources& sources);
 
     /// CandidateStage and SupportInstalled when residual work is evaluated;
-    /// None otherwise.
+    /// CandidateStage when the run's laws are evaluated and its integrator
+    /// certifies no endpoint stage (the observed level is the attempt's); None
+    /// otherwise.
     [[nodiscard]] timestepping::StepHook hooks() const noexcept override;
 
     /// A support installed for the attempt replaces the layout the residual
@@ -374,9 +391,11 @@ public:
     /// stage, inside one phase agreement.
     void onSupportInstalled(const timestepping::SupportInstallation& installation) override;
 
-    /// Assembles, with the attempt's integrator, and stages the residual work
-    /// of a converged operator stage at which the attempt's energy law is
-    /// sampled (collective).
+    /// Takes the observed level as the attempt's where the integrator
+    /// certifies no endpoint stage, then assembles, with the attempt's
+    /// integrator, and stages the residual work of a converged operator stage
+    /// at which the attempt's energy law is sampled (collective).  An attempt
+    /// without a law stages nothing.
     void onCandidateStage(const timestepping::CandidateStageObservation& observation) override;
 
     /// Requires that no staged residual work survived into a new attempt.
@@ -384,7 +403,9 @@ public:
 
     /// Counts the attempts of the step of @p h and holds the energy law, the
     /// integration and the level the run's integrator issues for the attempt
-    /// @p h holds.
+    /// @p h holds.  An attempt of a run that evaluates residual work, for which
+    /// the integrator issues no law, is recorded as not evaluated
+    /// (layouts.residual_work_not_evaluated_attempt).
     void beginAttempt(const timestepping::TimeHistory& h);
 
     /// Records the initial group baseline once, before the first solve.
@@ -405,9 +426,10 @@ public:
     /// Requires the accepted step to match its staged residual work.
     void requireAcceptedResidualWorkStage(const timestepping::TimeHistory& h);
 
-    /// Records the pre-maintenance endpoint revision of the accepted step and
-    /// binds the pending stages of the functional group store to it when the
-    /// accepted attempt was evaluated at its stage points
+    /// Records the pre-maintenance endpoint revision of the accepted step,
+    /// binds the staged residual work evaluated off the attempt's end state
+    /// to it, and binds the pending stages of the functional group store to it
+    /// when the accepted attempt was evaluated at its stage points
     /// (interfaceStageEvaluatedAtStep for the attempt's step) (collective).
     void bindAcceptedEndpoint(timestepping::TimeHistory& h);
 
@@ -443,22 +465,30 @@ public:
     std::span<const systems::ResidualWorkDeclaration> residual_work_declarations{};
     const std::optional<systems::ExternalWorkCoverage>& boundary_coverage;
     bool evaluate_residual_work{false};
-    /// The run's integrator observes its attempts at their end
-    /// (capabilitiesObserveAttemptEnd on the issued row) and issues the attempt
-    /// the history holds at construction an endpoint-difference energy law.  The
-    /// history and the source are read only when the row part holds; no
-    /// history, or a default source, issues no law.
+    /// The run fact: the participant evaluates the energy laws the run's
+    /// integrator issues.  The integrator hands every converged attempt to the
+    /// candidate-stage hook (observation_available on the issued row), the
+    /// history it holds at construction has a law or states a step change
+    /// (EnergyLawAbsence None or StepChange; a run of DG0, which issues none,
+    /// or a history with no valid step stays unevaluated), and no declaration
+    /// evaluates a law sample off an attempt's end state of a run whose cut
+    /// context the host stages (the geometry of such a point cannot be
+    /// installed from its state).  The history and the source are read only
+    /// when the row part holds; no history, or a default source, issues no
+    /// law.
     bool energy_law_evaluated{false};
     /// The energy law the run's integrator issued for the current attempt, held
-    /// from beginAttempt; absent unless energy_law_evaluated.
+    /// from beginAttempt; absent unless energy_law_evaluated and the
+    /// integrator issues one for the attempt.
     std::optional<timestepping::DiscreteEnergyLaw> attempt_energy_law{};
     /// The current attempt's integrator and stage map, held from beginAttempt;
-    /// absent unless residual work is evaluated and the held law has the
-    /// endpoint-difference form.
+    /// absent unless residual work is evaluated and a law is held.
     std::optional<timestepping::StepIntegration> attempt_integration{};
     /// The level of the current attempt as the run's integrator issues it,
-    /// resolved from beginAttempt (resolveAttemptTimeLevel; the default level
-    /// unless Resolved); the publication records the accepted attempt at it.
+    /// resolved from beginAttempt (resolveAttemptTimeLevel), and for an
+    /// integrator without an endpoint stage from the observed level at the
+    /// candidate stage (the default level unless Resolved); the publication
+    /// records the accepted attempt at it.
     std::optional<timestepping::AttemptTimeLevel> attempt_time_level{};
     bool complete_balance_available{false};
     std::optional<StagedResidualWork> pending_residual_work;
@@ -471,6 +501,10 @@ public:
     std::optional<RecordValues> pending_step_endpoint_channels;
 
 private:
+    /// Whether the current attempt's residual work is evaluated: residual work
+    /// is evaluated for the run and the integrator issued the attempt a law.
+    [[nodiscard]] bool attemptEvaluated() const noexcept;
+
     const timestepping::StepContext context_;
     EnergyBalanceStepSources sources_;
     /// What the declarations need at the stage points of each attempt under the run's law sampling

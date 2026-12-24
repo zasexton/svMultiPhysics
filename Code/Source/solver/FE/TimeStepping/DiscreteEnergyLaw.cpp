@@ -357,6 +357,21 @@ DiscreteEnergyLaw energyLawForStep(const TimeLoopOptions& options,
     FE_THROW(InvalidArgumentException, answer.refusal);
 }
 
+std::string_view energyLawAbsenceName(EnergyLawAbsence absence) noexcept
+{
+    switch (absence) {
+        case EnergyLawAbsence::None:
+            return "none";
+        case EnergyLawAbsence::NotIssued:
+            return "not_issued";
+        case EnergyLawAbsence::StepChange:
+            return "step_change";
+        case EnergyLawAbsence::InvalidStep:
+            return "invalid_step";
+    }
+    return "invalid_step";
+}
+
 IssuedEnergyLaw issuedEnergyLaw(const TimeLoopOptions& options, const TimeHistory& history)
 {
     const bool continuing_rate = history.stepIndex() > 0 && history.hasUDotState();

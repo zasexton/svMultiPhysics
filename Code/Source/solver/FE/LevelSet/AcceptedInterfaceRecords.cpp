@@ -4701,10 +4701,10 @@ std::vector<FunctionalGroupRecord> recordAcceptedFunctionalGroups(
         attachChannelGroup(system, group, endpoint_state, records, declarations);
     }
     const auto history = functionalGroupHistory(std::as_const(system)).history();
-    // The endpoint-difference group's gate: the attempt's law sampled at its observed end, or no attempt level
-    // (the previous state alone decides).
+    // The endpoint-difference group's gate: the attempt's law sampled where the attempt's level states, or no
+    // attempt level (the previous state alone decides).
     const bool law_evaluated = endpoint.law != nullptr && endpoint.level != nullptr &&
-                               timestepping::energyLawSampledAtObservedEnd(*endpoint.law, *endpoint.level);
+                               timestepping::energyLawMatchesTimeLevel(*endpoint.law, *endpoint.level);
     const std::span<const Real> previous =
         endpoint.level == nullptr || law_evaluated ? previous_state : std::span<const Real>{};
     attachEndpointDifference(system, evaluation, previous, endpoint_state, records, declarations);

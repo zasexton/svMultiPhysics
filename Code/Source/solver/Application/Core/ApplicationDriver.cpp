@@ -2695,20 +2695,22 @@ std::uint64_t collectiveLevelSetMaintenanceAlgebraicRevision(
 
 /// The values the level-set maintenance ledger reads of the declared functional groups on @p state at (time, dt):
 /// FE's evaluateFunctionalGroups, with @p law the energy law of the attempt whose end state, or a maintenance edit of
-/// it, @p state is, read through the formulation's ledger schema (NavierStokesPostProcessing.h).  Collective.
+/// it, @p state is and @p level that attempt's level, read through the formulation's ledger schema
+/// (NavierStokesPostProcessing.h).  Collective.
 std::vector<svmp::FE::level_set::InterfaceChannelValues> levelSetMaintenanceInterfaceValues(
     const svmp::FE::systems::FESystemHandle& sim,
     std::span<const svmp::FE::Real> state,
     svmp::FE::Real time,
     svmp::FE::Real dt,
-    const svmp::FE::timestepping::DiscreteEnergyLaw* law)
+    const svmp::FE::timestepping::DiscreteEnergyLaw* law,
+    const svmp::FE::systems::OperatorStageMeasurementMetadata* level = nullptr)
 {
   if (!sim.fe_system) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Level-set maintenance work provenance requires an FE system.");
   }
   return svmp::FE::level_set::interfaceChannelValuesOf(
-      *sim.fe_system, svmp::FE::level_set::evaluateFunctionalGroups(*sim.fe_system, state, time, dt, law),
+      *sim.fe_system, svmp::FE::level_set::evaluateFunctionalGroups(*sim.fe_system, state, time, dt, law, level),
       *svmp::Physics::formulations::navier_stokes::post::maintenanceLedgerSchema());
 }
 
@@ -7772,11 +7774,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       activeFESystemCommunicator(*sim.fe_system);
   // What a maintenance work row records of a candidate state.
   const auto maintenance_rows_at = [&](svmp::FE::Real time, svmp::FE::Real dt,
-                                       const svmp::FE::timestepping::DiscreteEnergyLaw* law) {
+                                       const svmp::FE::timestepping::DiscreteEnergyLaw* law,
+                                       const svmp::FE::systems::OperatorStageMeasurementMetadata* level) {
     return svmp::FE::level_set::MaintenanceRowSource{
           .functional_values =
-              [&, time, dt, law](std::span<const svmp::FE::Real> candidate) {
-                return levelSetMaintenanceInterfaceValues(sim, candidate, time, dt, law);
+              [&, time, dt, law, level](std::span<const svmp::FE::Real> candidate) {
+                return levelSetMaintenanceInterfaceValues(sim, candidate, time, dt, law, level);
               },
           .algebraic_state_revision =
               [&](std::span<const svmp::FE::Real> candidate) {
@@ -7870,6 +7873,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   // The free-surface step participants share an FE step context
   // (FE/TimeStepping/StepContext.h): the run's FE system, time-integration
   // selection, active FE communicator and the driver services they call.
+  // The host stages the cut context of a carried material run before each
+  // frozen inner solve: the participants and the geometry participant read
+  // the one fact.
+  const bool cut_context_staged_externally = carried_flow != nullptr;
   const svmp::FE::timestepping::StepContext free_surface_step_context{
       .sim = svmp::FE::timestepping::RunComponents(sim),
       .transient_scheme =
@@ -7880,6 +7887,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
            .integration_source =
                svmp::FE::timestepping::stepIntegrationSource(opts)},
       .active_comm = velocity_extension_artifact_comm,
+      .cut_context_staged_externally = cut_context_staged_externally,
       .collectiveMeshBoundaryStateFingerprint =
           [](const svmp::FE::backends::GenericVector& state,
              const svmp::MeshComm& comm) {
@@ -7947,6 +7955,15 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       energy.evaluate_residual_work;
   const std::optional<svmp::FE::timestepping::DiscreteEnergyLaw>& attempt_energy_law =
       energy.attempt_energy_law;
+  // The level of the attempt the energy participant holds, where resolved.
+  const auto attempt_time_level_of_energy = [&energy]()
+      -> const svmp::FE::systems::OperatorStageMeasurementMetadata* {
+    const auto& resolved = energy.attempt_time_level;
+    return resolved.has_value() &&
+                   resolved->status == svmp::FE::timestepping::AttemptTimeLevelStatus::Resolved
+               ? &resolved->level
+               : nullptr;
+  };
   const std::uint64_t& free_surface_energy_attempt =
       energy.attempt;
   // Accepted contact stages: FE's attempt-stage participant
@@ -8058,7 +8075,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                   interface_stage_need.evaluates() &&
                   !parseBoolEnv("SVMP_DISABLE_CUT_CONTEXT_REINSTALL", false),
               .expected_request_policy_key = expected_cut_request_policy_key,
-              .externally_staged = carried_flow != nullptr}));
+              .externally_staged = cut_context_staged_externally}));
   addLevelSetVelocityExtensionParticipant(
       *generated_state,
       sim,
@@ -8284,7 +8301,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             h.stepIndex() + 1,
             velocity_extension_artifact_comm);
         const auto maintenance_work_rows = maintenance_rows_at(
-            h.attemptEndTime(), h.dt(), attempt_energy_law ? &*attempt_energy_law : nullptr);
+            h.attemptEndTime(), h.dt(), attempt_energy_law ? &*attempt_energy_law : nullptr,
+            attempt_time_level_of_energy());
         (void)nr;
         std::optional<ConservativePhaseCandidateStageSnapshot>
             consumed_conservative_phase_stage;
@@ -9025,7 +9043,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         h.stepIndex(),
         velocity_extension_artifact_comm);
     const auto maintenance_work_rows = maintenance_rows_at(
-        h.time(), h.dt(), attempt_energy_law ? &*attempt_energy_law : nullptr);
+        h.time(), h.dt(), attempt_energy_law ? &*attempt_energy_law : nullptr, attempt_time_level_of_energy());
     energy.requireAcceptedResidualWorkStage(h);
     fitted_ale_stage.commitAccepted(h);
     two_fluid_stage.commitAccepted(h);
@@ -9153,7 +9171,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         maintenance_work_due
             ? levelSetMaintenanceInterfaceValues(
                   sim, pre_maintenance_solution, h.time(), h.dt(),
-                  attempt_energy_law ? &*attempt_energy_law : nullptr)
+                  attempt_energy_law ? &*attempt_energy_law : nullptr,
+                  attempt_time_level_of_energy())
             : std::vector<svmp::FE::level_set::InterfaceChannelValues>{};
     std::vector<LevelSetMaintenanceRequest>
         maintenance_requests_before_transaction;

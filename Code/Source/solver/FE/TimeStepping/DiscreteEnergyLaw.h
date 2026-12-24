@@ -57,6 +57,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace svmp {
@@ -184,6 +185,9 @@ enum class EnergyLawAbsence : std::uint8_t { None, NotIssued, StepChange, Invali
 
 /// The energy law the integrator issues for an attempt, or why there is none (law is empty exactly when absence is
 /// not None).
+/// The record word of @p absence: "none", "not_issued", "step_change" or "invalid_step".
+[[nodiscard]] std::string_view energyLawAbsenceName(EnergyLawAbsence absence) noexcept;
+
 struct IssuedEnergyLaw {
     std::optional<DiscreteEnergyLaw> law{};
     EnergyLawAbsence absence{EnergyLawAbsence::NotIssued};

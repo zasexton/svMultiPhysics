@@ -1386,16 +1386,16 @@ struct FunctionalGroupCoverage {
  * state revisions and the stage records' coverage and markers agreed, the
  * layouts, each channel group attached with @p endpoint_state, the
  * endpoint-difference group attached when @p previous_state is given and the
- * gate admits it: the endpoint carries a level and a law with
- * timestepping::energyLawSampledAtObservedEnd, or it carries no level (the
- * previous state alone decides).  The declared quantities, the step means
+ * gate admits it: the endpoint carries a level and a law sampled where the
+ * level states (timestepping::energyLawMatchesTimeLevel), or it carries no
+ * level (the previous state alone decides).  The declared quantities, the step means
  * when the endpoint's law is evaluated there, the derive rows, the binding of
  * the endpoint-difference groups to the latest accepted group
  * (endpointWorkBindingFailure; *@p endpoint_work_bound, and the binding
  * record when some rank cannot bind), each record's cut-topology revision and
  * its stage blocks (the stage-only record of its interface, whose own block's
- * step means are formed when the record's law is evaluated and the block's
- * level observes its attempt's end), the latest group checked and the
+ * step means are formed when the record's law is evaluated), the latest group
+ * checked and the
  * centroid secants of a new step derived.  Each record takes the law-sample
  * blocks of its declaration's stage-only record (the record of the same
  * position in @p stage_records, one per declaration) before its quantities

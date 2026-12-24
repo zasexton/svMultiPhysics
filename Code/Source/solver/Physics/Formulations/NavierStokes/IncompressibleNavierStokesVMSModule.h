@@ -1273,6 +1273,21 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
     return layout;
 }
 
+/// R2.133 of an attempt that is not evaluated: the run's integrator issues no energy law for it.
+[[nodiscard]] inline const FE::RecordLayout& residualWorkStageNotEvaluatedAttemptRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "residual work stage",
+        .diagnostic = "free_surface_residual_work_stage",
+        .entries = {FE::recordLiteral("status", "not_evaluated_attempt"), FE::recordField("step"),
+                    FE::recordField("attempt"),
+                    FE::recordLabel("reason", {{"step_change", "energy_law_step_change"},
+                                               {"invalid_step", "energy_law_invalid_step"}},
+                                    "energy_law_not_issued", "energy_law_absence")}};
+    return layout;
+}
+
 /// R2.133 of a staged residual work: each work of the list "residual_work" ("<channel>_work").
 [[nodiscard]] inline const FE::RecordLayout& residualWorkStageStagedRecordLayout()
 {

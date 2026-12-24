@@ -89,6 +89,12 @@ struct StepContext {
     /// The active FE communicator of the run.
     svmp::MeshComm active_comm{};
 
+    /// The host stages the cut context before each frozen inner solve, so the
+    /// cut geometry of a state inside an attempt is not regenerated from that
+    /// state (the value the host gives
+    /// level_set::LevelSetGeometryParticipant::Options::externally_staged).
+    bool cut_context_staged_externally{false};
+
     /// Communicator-wide fingerprint of the content of a distributed FE
     /// vector (the host's mesh-boundary state fingerprint).  Collective.
     std::function<std::uint64_t(
