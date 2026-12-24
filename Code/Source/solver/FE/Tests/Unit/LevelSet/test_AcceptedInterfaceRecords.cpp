@@ -2942,10 +2942,11 @@ TwoSidedStageTexts twoSidedTexts()
     texts.evaluation = {
         .coverage_differs = "coverage differs",
         .inputs_differ = "inputs differ",
+        .coefficient_words_differ = "coefficient words differ",
         .snapshot = {.missing = "no snapshot for {}",
                      .revision_differs = "snapshot revision differs",
                      .stale = "snapshot stale {}"},
-        .remote_failure = "remote failure",
+        .evaluation_failed = "evaluation failed {}",
         .presence_differs = "presence differs",
         .local_inputs = "local inputs",
         .samples = {.missing_slot_data = "missing slot data",
@@ -3219,6 +3220,37 @@ quad_cut::SnapshotSystem twoSidedSystem(quad_cut::SnapshotSystem (*make)(const q
     return s;
 }
 
+/// The evaluators of the four field slots of a two-sided test system
+/// (addTwoSidedFields: u-, p-, u+, p+) on @p state and the parent-cell measure
+/// of its mesh, as sampleTwoSidedStage takes them.  Not copied: the slots
+/// point at the evaluators.
+struct TwoSidedSlotEvaluators {
+    TwoSidedSlotEvaluators(const systems::FESystem& system, std::span<const Real> state)
+        : u_minus(interfaces::makeSnapshotVectorFieldEvaluator(systems::snapshotFieldAccess(system, 0), state, "x",
+                                                               true, "vector")),
+          p_minus(interfaces::makeSnapshotScalarFieldEvaluator(systems::snapshotFieldAccess(system, 1), state, "x")),
+          u_plus(interfaces::makeSnapshotVectorFieldEvaluator(systems::snapshotFieldAccess(system, 2), state, "x", true,
+                                                              "vector")),
+          p_plus(interfaces::makeSnapshotScalarFieldEvaluator(systems::snapshotFieldAccess(system, 3), state, "x")),
+          parent_measure([&system](GlobalIndex cell) {
+              return geometry::physicalCellMeasureFromMapping(system.meshAccess(), cell);
+          })
+    {
+    }
+    TwoSidedSlotEvaluators(const TwoSidedSlotEvaluators&) = delete;
+    TwoSidedSlotEvaluators& operator=(const TwoSidedSlotEvaluators&) = delete;
+
+    interfaces::SnapshotVectorEvaluator u_minus;
+    interfaces::LevelSetGeometryScalarEvaluator p_minus;
+    interfaces::SnapshotVectorEvaluator u_plus;
+    interfaces::LevelSetGeometryScalarEvaluator p_plus;
+    std::array<interfaces::SnapshotSlotSample, 4> slots{{{.vector = &u_minus, .side = Side::Negative},
+                                                         {.scalar = &p_minus, .side = Side::Negative},
+                                                         {.vector = &u_plus, .side = Side::Positive},
+                                                         {.scalar = &p_plus, .side = Side::Positive}}};
+    std::function<Real(GlobalIndex)> parent_measure;
+};
+
 // The evaluation on both cell kinds: the record's rows hold the group's
 // samples under their channels and the evaluation catalogue's derives in
 // today's association; an optional moment without its coefficient is
@@ -3341,19 +3373,9 @@ TEST(TwoSidedStages, OneGroupIsSampledAndFinalisedOnGivenEvaluatorsAsTheEvaluati
     const auto evaluated = evaluateTwoSidedStages(system, declarations, state, 0.0625, comm, texts);
     ASSERT_EQ(evaluated.size(), 1u);
 
-    const auto u_minus =
-        interfaces::makeSnapshotVectorFieldEvaluator(systems::snapshotFieldAccess(system, 0), state, "x", true, "vector");
-    const auto p_minus = interfaces::makeSnapshotScalarFieldEvaluator(systems::snapshotFieldAccess(system, 1), state, "x");
-    const auto u_plus =
-        interfaces::makeSnapshotVectorFieldEvaluator(systems::snapshotFieldAccess(system, 2), state, "x", true, "vector");
-    const auto p_plus = interfaces::makeSnapshotScalarFieldEvaluator(systems::snapshotFieldAccess(system, 3), state, "x");
-    const std::array<interfaces::SnapshotSlotSample, 4> slots{{{.vector = &u_minus, .side = Side::Negative},
-                                                               {.scalar = &p_minus, .side = Side::Negative},
-                                                               {.vector = &u_plus, .side = Side::Positive},
-                                                               {.scalar = &p_plus, .side = Side::Positive}}};
-    const auto parent_measure = [&system](GlobalIndex cell) {
-        return geometry::physicalCellMeasureFromMapping(system.meshAccess(), cell);
-    };
+    const TwoSidedSlotEvaluators evaluators(system, state);
+    const auto& slots = evaluators.slots;
+    const auto& parent_measure = evaluators.parent_measure;
     const auto flags = systems::gatherCheckStepFlags(*declaration.evaluation_catalogue);
     const auto samples = sampleTwoSidedStage(*s.snapshot, declaration, slots, parent_measure, flags, 0.0625, texts);
     ASSERT_TRUE(samples.group.has_value());
@@ -3448,7 +3470,9 @@ TEST(TwoSidedStages, AreOneRecordStoreOfTheSystemCreatedOnFirstUse)
     EXPECT_TRUE(twoSidedStageHistory(view).history().empty());
 }
 
-// The evaluation's collective and local refusals.
+// The evaluation's collective refusals, and its one agreed refusal of a
+// local failure, whose own text the group's rank-local samples
+// (sampleTwoSidedStage) keep.
 TEST(TwoSidedStages, TheEvaluationRefusesWithItsTexts)
 {
     auto s = twoSidedSystem(quad_cut::quadSystem, ElementType::Quad4, 0u);
@@ -3460,12 +3484,25 @@ TEST(TwoSidedStages, TheEvaluationRefusesWithItsTexts)
     const auto evaluate = [&](std::span<const TwoSidedStageDeclaration> declared, std::span<const Real> at, Real word) {
         return twoSidedRefusal([&] { (void)evaluateTwoSidedStages(system, declared, at, word, comm, texts); });
     };
+    // The local step on the snapshot, with the flags gathered from the declaration's own evaluation catalogue.
+    const auto sample = [&](const TwoSidedStageDeclaration& declaration, std::span<const Real> at, Real word) {
+        const TwoSidedSlotEvaluators evaluators(system, at);
+        const auto flags = systems::gatherCheckStepFlags(*declaration.evaluation_catalogue);
+        return twoSidedRefusal([&] {
+            (void)sampleTwoSidedStage(*s.snapshot, declaration, evaluators.slots, evaluators.parent_measure, flags,
+                                      word, texts);
+        });
+    };
+    const std::string failed = "evaluation failed 107";
     EXPECT_EQ(evaluate(declarations, state, 0.0625), "accepted");
+    EXPECT_EQ(sample(declarations[0], state, 0.0625), "accepted");
     EXPECT_TRUE(evaluateTwoSidedStages(system, {}, state, 0.0625, comm, texts).empty());
     EXPECT_EQ(evaluate(declarations, {}, 0.0625), "inputs differ");
     // A time word that applies must be positive and finite.
-    EXPECT_EQ(evaluate(declarations, state, 0.0), "local inputs");
-    EXPECT_EQ(evaluate(declarations, state, std::numeric_limits<Real>::infinity()), "local inputs");
+    EXPECT_EQ(evaluate(declarations, state, 0.0), failed);
+    EXPECT_EQ(sample(declarations[0], state, 0.0), "local inputs");
+    EXPECT_EQ(evaluate(declarations, state, std::numeric_limits<Real>::infinity()), failed);
+    EXPECT_EQ(sample(declarations[0], state, std::numeric_limits<Real>::infinity()), "local inputs");
     // An interface whose snapshot the context does not hold.
     auto elsewhere = declarations[0];
     elsewhere.interface.isovalue = 0.5;
@@ -3477,10 +3514,11 @@ TEST(TwoSidedStages, TheEvaluationRefusesWithItsTexts)
     std::vector<Real> large = state;
     for (auto& x : large) x *= 1.0e200;
     const std::array<TwoSidedStageDeclaration, 1> overflowing{non_finite};
-    EXPECT_EQ(evaluate(overflowing, large, 0.0625), "a sum is not finite");
+    EXPECT_EQ(evaluate(overflowing, large, 0.0625), failed);
+    EXPECT_EQ(sample(non_finite, large, 0.0625), "a sum is not finite");
     // The check-step flags are those gathered at install: an installed
     // declaration's copy with an equal evaluation catalogue is evaluated, one
-    // with another catalogue is refused.
+    // with another catalogue is a local defect, refused with the agreed text.
     auto equal_catalogue = declarations[0];
     equal_catalogue.evaluation_catalogue =
         std::make_shared<const RecordCatalogue>(*declarations[0].evaluation_catalogue);
@@ -3491,16 +3529,31 @@ TEST(TwoSidedStages, TheEvaluationRefusesWithItsTexts)
     changed.subject = "another evaluation";
     other_catalogue.evaluation_catalogue = std::make_shared<const RecordCatalogue>(std::move(changed));
     const std::array<TwoSidedStageDeclaration, 1> other{other_catalogue};
-    EXPECT_EQ(evaluate(other, state, 0.0625),
-              "A two-sided group is evaluated without an installed declaration of its interface and evaluation "
-              "catalogue.");
+    EXPECT_EQ(evaluate(other, state, 0.0625), failed);
     // Local check steps beyond the evaluation catalogue's steps.
     auto too_many = declarations[0];
     auto data = *declarations[0].evaluation;
     data.local_check_steps = 4u;
     too_many.evaluation = std::make_shared<const TwoSidedEvaluationData>(std::move(data));
     const std::array<TwoSidedStageDeclaration, 1> beyond{too_many};
-    EXPECT_EQ(evaluate(beyond, state, 0.0625), "Test two-sided evaluation checks are run for 4 steps of 3.");
+    EXPECT_EQ(evaluate(beyond, state, 0.0625), failed);
+    EXPECT_EQ(sample(too_many, state, 0.0625), "Test two-sided evaluation checks are run for 4 steps of 3.");
+    // A declaration without its record catalogue, and one with a coefficient
+    // the law cannot read: the group's words are read without either defect
+    // (no reals; the reals before that coefficient), so the sampling body is
+    // reached and its local work refuses the defect with the agreed text.
+    auto uncatalogued = declarations[0];
+    uncatalogued.catalogue = nullptr;
+    const std::array<TwoSidedStageDeclaration, 1> without_catalogue{uncatalogued};
+    EXPECT_EQ(evaluate(without_catalogue, state, 0.0625), failed);
+    EXPECT_EQ(sample(uncatalogued, state, 0.0625), "A two-sided group declaration has no record catalogue.");
+    auto unreadable = declarations[0];
+    unreadable.coefficients[gain] = params::Value{std::string("gain")};
+    const std::array<TwoSidedStageDeclaration, 1> unreadable_coefficient{unreadable};
+    EXPECT_EQ(evaluate(unreadable_coefficient, state, 0.0625), failed);
+    EXPECT_EQ(sample(unreadable, state, 0.0625),
+              "A two-sided group's law reads a coefficient that is not a real, an integer, a boolean or a "
+              "three-component vector.");
     // A mesh whose revisions moved after the snapshot: the snapshot is stale,
     // refused with the agreed text.
     s.mesh->enableRevisionTracking(99u, 98u, 97u, 96u);

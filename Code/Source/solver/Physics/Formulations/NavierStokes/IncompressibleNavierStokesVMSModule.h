@@ -1931,14 +1931,16 @@ inline constexpr const char* kTwoFluidSuppliedPhaseStateText =
                                 "across the FE communicator.",
             .inputs_differ = "[svMultiPhysics::Application] Two-fluid stage diagnostics require an authoritative cut "
                              "context and a communicator-consistent stage solution.",
+            .coefficient_words_differ = "[svMultiPhysics::Application] Two-fluid diagnostic coefficients differ "
+                                        "across the FE communicator.",
             .snapshot = {.missing = "[svMultiPhysics::Application] Two-fluid stage diagnostics cannot resolve the "
                                     "declared authoritative snapshot for marker {}.",
                          .revision_differs = "[svMultiPhysics::Application] Two-fluid snapshot revision differs "
                                              "across the FE communicator.",
                          .stale = "[svMultiPhysics::Application] Two-fluid geometry snapshot is stale or incomplete "
                                   "on at least one rank for marker {}."},
-            .remote_failure = "[svMultiPhysics::Application] Another FE communicator rank could not evaluate the "
-                              "two-fluid stage diagnostics.",
+            .evaluation_failed = "[svMultiPhysics::Application] Two-fluid stage diagnostics evaluation failed on at "
+                                 "least one rank for marker {}.",
             .presence_differs = "[svMultiPhysics::Application] Two-fluid prescribed diagnostic applicability differs "
                                 "across the FE communicator.",
             .local_inputs = "incompressible two-fluid diagnostics require a matching revision-complete snapshot, "

@@ -4608,4 +4608,96 @@ TEST(IncompressibleTwoFluidModuleMPI,
 #endif
 }
 
+// The evaluation runs the one collective sampling body of the interface
+// groups: it agrees the group's coefficient words before it samples, and
+// refuses a local failure of the samples on every rank with one text naming
+// the interface.  Each rank holds the two-fluid system on its one-triangle
+// mesh with the snapshot of interface 71.  The last rank then evaluates a
+// copy of the declaration with another surface tension: every rank refuses
+// with the formulation's coefficient text (at one rank the only rank's copy
+// is evaluated).  Then the last rank evaluates with a non-finite time word,
+// which its own samples refuse: every rank refuses with the formulation's
+// evaluation-failed text for the interface.  Then the last rank evaluates a
+// copy without its record catalogue, whose words that rank reads without a
+// throw but with no reals: every rank refuses with the coefficient text (at
+// one rank the copy is the only rank's, and its samples refuse it with the
+// evaluation-failed text).  Every rank evaluating that copy refuses with the
+// evaluation-failed text.  A rank whose outcome differs fails the test on
+// every rank.  Registered at 2 ranks in Physics_Tests_MPI_2.
+TEST(IncompressibleTwoFluidModuleMPI,
+     EveryRankRefusesTheEvaluationWithOneTextWhenOneRankDiffers) {
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "the run fixture needs the mesh library";
+#else
+#if FE_HAS_MPI
+  const FE::systems::CollectiveCommunicator world(MPI_COMM_WORLD);
+#else
+  const FE::systems::CollectiveCommunicator world;
+#endif
+  using Declarations = std::span<const FE::level_set::TwoSidedStageDeclaration>;
+  TwoFluidParticipantRun run;
+  const auto& system = *run.fe_system;
+  const Declarations declarations =
+      FE::level_set::twoSidedStageHistory(system).declarations();
+  ASSERT_EQ(declarations.size(), 1u);
+  const std::vector<FE::Real> state(
+      static_cast<std::size_t>(system.dofHandler().getNumDofs()),
+      FE::Real{0.0});
+  const bool last = world.rank() == world.size() - 1;
+  const auto outcome = [&](Declarations declared,
+                           FE::Real time_word) -> std::string {
+    try {
+      return "records " +
+             std::to_string(FE::level_set::evaluateTwoSidedStages(
+                                system, declared, state, time_word, world,
+                                ns::twoFluidStageTexts().evaluation)
+                                .size());
+    } catch (const std::exception& error) {
+      return error.what();
+    }
+  };
+  const std::string differ_text =
+      "[svMultiPhysics::Application] Two-fluid diagnostic coefficients "
+      "differ across the FE communicator.";
+  const std::string failure_text =
+      "[svMultiPhysics::Application] Two-fluid stage diagnostics evaluation "
+      "failed on at least one rank for marker 71.";
+  const auto agreed = outcome(declarations, FE::Real{0.1});
+  EXPECT_EQ(agreed, "records 1");
+
+  auto other = declarations[0];
+  other.coefficients[ns::post::TwoFluidStageCoefficient::surface_tension] =
+      FE::params::Value{FE::Real{0.5}};
+  const std::array<FE::level_set::TwoSidedStageDeclaration, 1> others{other};
+  const auto coefficients =
+      outcome(last ? Declarations(others) : declarations, FE::Real{0.1});
+  const std::string coefficient_text =
+      world.size() > 1 ? differ_text : "records 1";
+  EXPECT_EQ(coefficients, coefficient_text);
+
+  const auto failure = outcome(
+      declarations,
+      last ? std::numeric_limits<FE::Real>::quiet_NaN() : FE::Real{0.1});
+  EXPECT_EQ(failure, failure_text);
+
+  auto uncatalogued = declarations[0];
+  uncatalogued.catalogue = nullptr;
+  const std::array<FE::level_set::TwoSidedStageDeclaration, 1> without{
+      uncatalogued};
+  const auto one_without =
+      outcome(last ? Declarations(without) : declarations, FE::Real{0.1});
+  const std::string one_without_text =
+      world.size() > 1 ? differ_text : failure_text;
+  EXPECT_EQ(one_without, one_without_text);
+  const auto all_without = outcome(without, FE::Real{0.1});
+  EXPECT_EQ(all_without, failure_text);
+  EXPECT_FALSE(FE::systems::collectiveAnyTrue(
+      agreed != "records 1" || coefficients != coefficient_text ||
+          failure != failure_text || one_without != one_without_text ||
+          all_without != failure_text,
+      world))
+      << "a rank's evaluation differs from the agreed outcome";
+#endif
+}
+
 } // namespace

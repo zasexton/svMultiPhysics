@@ -1622,6 +1622,65 @@ void evaluateStageBoundaryFunctionals(const systems::FESystem& system, const Fun
     takeStageRows(stage, table, names, stage_catalogue);
 }
 
+/// One list of words of an interface group that every rank must hold, and
+/// the text that refuses it.
+struct GroupWordList {
+    std::span<const Real> words{};
+    std::string_view text{};
+};
+
+/// The rank-local result of an interface group's collective sampling and the
+/// agreed snapshot it was taken on.
+template <class Local>
+struct CollectiveGroupSample {
+    const interfaces::LevelSetGeometrySnapshot* snapshot{nullptr};
+    Local local;
+};
+
+/**
+ * The one collective sampling body of a declared interface group, which the
+ * stage blocks (evaluateGroupStage) and the two-sided groups
+ * (evaluateTwoSidedStages) share: each list of @p words agreed across @p comm
+ * in order (systems::requireCoefficientWordConsensus with its text); the
+ * agreed snapshot of @p interface (agreedInterfaceSnapshot: an interface
+ * marker, or the identity of a LevelSetGeometryDeclaration, with
+ * @p snapshot_texts); then @p local_work on that snapshot on each rank.  A
+ * throw out of the local work on any rank is refused on every rank with
+ * @p failure_text ("{}" taking the interface marker) as std::runtime_error, so
+ * that no rank leaves the sequence of collectives alone; the failing rank's
+ * own reason is not part of the text.  Collective.
+ */
+template <class Interface, class LocalWork>
+auto sampleInterfaceGroupCollectively(const systems::FESystem& system, const assembly::CutIntegrationContext& context,
+                                      const Interface& interface, std::span<const GroupWordList> words,
+                                      const InterfaceSnapshotAgreementTexts& snapshot_texts,
+                                      std::string_view failure_text, const systems::CollectiveCommunicator& comm,
+                                      LocalWork&& local_work)
+    -> CollectiveGroupSample<std::invoke_result_t<LocalWork&, const interfaces::LevelSetGeometrySnapshot&>>
+{
+    using Local = std::invoke_result_t<LocalWork&, const interfaces::LevelSetGeometrySnapshot&>;
+    for (const auto& list : words) {
+        systems::requireCoefficientWordConsensus(list.words, comm, list.text);
+    }
+    const auto& snapshot = agreedInterfaceSnapshot(context, system.meshAccess(), interface, comm, snapshot_texts);
+    std::optional<Local> local;
+    try {
+        local.emplace(local_work(snapshot));
+    } catch (...) {
+        local.reset();
+    }
+    if (systems::collectiveMinDouble(local.has_value() ? 1.0 : 0.0, comm) != 1.0) {
+        int marker = -1;
+        if constexpr (std::is_same_v<Interface, LevelSetGeometryDeclaration>) {
+            marker = interface.interface_marker;
+        } else {
+            marker = interface;
+        }
+        throw std::runtime_error(RecordValues::instanceText(failure_text, std::to_string(marker)));
+    }
+    return {&snapshot, std::move(*local)};
+}
+
 /// The stage block of the group @p declaration at @p point.  Collective.
 AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
                                           const FunctionalGroupDeclaration& declaration,
@@ -1645,33 +1704,33 @@ AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
     // The group's words, then each stage boundary's: marker, tag word and
     // effective coefficients in spec order.
     const auto boundary_text = RecordValues::instanceText(texts.boundary_words_differ, marker_text);
-    systems::requireCoefficientWordConsensus(
-        std::array<Real, 3>{static_cast<Real>(interface_marker), static_cast<Real>(field),
-                            static_cast<Real>(boundaries.size())},
-        comm, texts.group_words_differ);
+    const std::array<Real, 3> group_words{static_cast<Real>(interface_marker), static_cast<Real>(field),
+                                          static_cast<Real>(boundaries.size())};
+    std::vector<std::vector<Real>> boundary_words;
+    boundary_words.reserve(boundaries.size());
     for (const auto* boundary : boundaries) {
-        std::vector<Real> words{static_cast<Real>(boundary->marker), static_cast<Real>(boundary->tags)};
+        auto& words = boundary_words.emplace_back(
+            std::vector<Real>{static_cast<Real>(boundary->marker), static_cast<Real>(boundary->tags)});
         for (std::size_t i = 0; i < catalogue.boundary_coefficient_specs.size(); ++i) {
             words.push_back(coefficientReal(catalogue.boundary_coefficient_specs[i],
                                             i < boundary->coefficients.size() ? boundary->coefficients[i]
                                                                               : std::nullopt));
         }
-        systems::requireCoefficientWordConsensus(words, comm, boundary_text);
     }
-    const auto& snapshot = agreedInterfaceSnapshot(context, system.meshAccess(), interface_marker, comm, texts.snapshot);
-    std::optional<AcceptedInterfaceStage> local;
-    try {
-        const auto evaluator = interfaces::makeSnapshotVectorFieldEvaluator(
-            systems::snapshotFieldAccess(system, field), point.state, texts.field_context,
-            /*allow_scalar_product_fast_path=*/true, texts.field_name);
-        local = sampleInterfaceStage(snapshot, declaration, evaluator);
-    } catch (const std::exception&) {
-        local.reset();
+    std::vector<GroupWordList> word_lists{{group_words, texts.group_words_differ}};
+    for (const auto& words : boundary_words) {
+        word_lists.push_back({words, boundary_text});
     }
-    if (systems::collectiveMinDouble(local.has_value() ? 1.0 : 0.0, comm) != 1.0) {
-        throw std::runtime_error(RecordValues::instanceText(texts.evaluation_failed, marker_text));
-    }
-    auto stage = std::move(*local);
+    auto sampled = sampleInterfaceGroupCollectively(
+        system, context, interface_marker, word_lists, texts.snapshot, texts.evaluation_failed, comm,
+        [&](const interfaces::LevelSetGeometrySnapshot& agreed) {
+            const auto evaluator = interfaces::makeSnapshotVectorFieldEvaluator(
+                systems::snapshotFieldAccess(system, field), point.state, texts.field_context,
+                /*allow_scalar_product_fast_path=*/true, texts.field_name);
+            return sampleInterfaceStage(agreed, declaration, evaluator);
+        });
+    const auto& snapshot = *sampled.snapshot;
+    auto stage = std::move(sampled.local);
     const std::array<std::uint64_t, 1> row_count{stage.boundaries.size()};
     systems::requireWordConsensus(row_count, comm,
                                   RecordValues::instanceText(texts.boundary_count_differs, marker_text));
@@ -2016,17 +2075,20 @@ Real stabilizationCoefficient(const TwoSidedStageDeclaration& declaration, const
     return coefficientReal(coefficient.spec, coefficient.value);
 }
 
-/// The law's coefficient inputs: each coefficient's effective value as its
-/// reals in spec order (a real, an integer or a boolean as one real, a vector
-/// as its components; absent without a value or a default: +0.0), and per
-/// real whether the declaration holds its coefficient.
-void lawCoefficients(const TwoSidedStageDeclaration& declaration, std::vector<Real>& values,
-                     std::vector<std::uint8_t>& present)
+/// The law's coefficient inputs of the coefficients @p coefficients declared
+/// by @p specs, appended to @p values and @p present: each coefficient's
+/// effective value as its reals in spec order (a real, an integer or a boolean
+/// as one real, a vector as its components; absent without a value or a
+/// default: +0.0), and per real whether its coefficient is held.  False at the
+/// first coefficient of another kind, the lists then ending before it.  Throws
+/// nothing of its own, so that a group's words can be read with it before any
+/// collective.
+bool appendLawCoefficients(std::span<const params::Spec> specs,
+                           std::span<const std::optional<params::Value>> coefficients, std::vector<Real>& values,
+                           std::vector<std::uint8_t>& present)
 {
-    const auto& specs = recordCatalogueOf(declaration).coefficient_specs;
     for (std::size_t i = 0; i < specs.size(); ++i) {
-        const std::optional<params::Value> held =
-            i < declaration.coefficients.size() ? declaration.coefficients[i] : std::nullopt;
+        const std::optional<params::Value> held = i < coefficients.size() ? coefficients[i] : std::nullopt;
         const auto effective = params::valueOrDefault(specs[i], held);
         const std::uint8_t holds = held.has_value() ? 1u : 0u;
         const auto append = [&](Real x) {
@@ -2037,24 +2099,44 @@ void lawCoefficients(const TwoSidedStageDeclaration& declaration, std::vector<Re
             append(Real{0.0});
             continue;
         }
-        std::visit(
+        const bool read = std::visit(
             [&](const auto& x) {
                 using T = std::decay_t<decltype(x)>;
                 if constexpr (std::is_same_v<T, Real>) {
                     append(x);
+                    return true;
                 } else if constexpr (std::is_same_v<T, int>) {
                     append(static_cast<Real>(x));
+                    return true;
                 } else if constexpr (std::is_same_v<T, bool>) {
                     append(x ? Real{1.0} : Real{0.0});
+                    return true;
                 } else if constexpr (std::is_same_v<T, params::Vector3>) {
                     for (const Real component : x) append(component);
+                    return true;
                 } else {
-                    throw std::invalid_argument(
-                        "A two-sided group's law reads a coefficient that is not a real, an integer, a boolean or a "
-                        "three-component vector.");
+                    return false;
                 }
             },
             *effective);
+        if (!read) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The law's coefficient inputs of @p declaration (appendLawCoefficients of
+/// its record catalogue's specs); a declaration without a record catalogue,
+/// or a coefficient of another kind, is a defect of the data.
+void lawCoefficients(const TwoSidedStageDeclaration& declaration, std::vector<Real>& values,
+                     std::vector<std::uint8_t>& present)
+{
+    if (!appendLawCoefficients(recordCatalogueOf(declaration).coefficient_specs, declaration.coefficients, values,
+                               present)) {
+        throw std::invalid_argument(
+            "A two-sided group's law reads a coefficient that is not a real, an integer, a boolean or a "
+            "three-component vector.");
     }
 }
 
@@ -2963,26 +3045,30 @@ std::vector<TwoSidedStageRecord> evaluateTwoSidedStages(const systems::FESystem&
     std::vector<TwoSidedStageRecord> records;
     records.reserve(declarations.size());
     for (const auto& declaration : declarations) {
-        // The agreed snapshot of the declared interface: found by its identity on every rank, of one revision, and
-        // every snapshot current on every rank.
-        const auto& snapshot =
-            agreedInterfaceSnapshot(*context, system.meshAccess(), declaration.interface, comm, texts.snapshot);
-        std::optional<interfaces::SnapshotSampleAccumulators> local;
+        // The group's words: its interface marker, the count of the reals its law reads of its coefficients (so that
+        // lists of another length are refused at the count), then those reals.  They are read without a throw, so that
+        // every rank reaches the body's collectives: a declaration without a record catalogue gives no reals, and the
+        // reals end before a coefficient the law cannot read.  Such a defect is then refused on every rank, by these
+        // words when it makes them differ, and otherwise by the local work's own read under the body's failure text.
+        std::vector<Real> words{static_cast<Real>(declaration.interface.interface_marker), Real{0.0}};
+        if (declaration.catalogue) {
+            std::vector<std::uint8_t> held;
+            static_cast<void>(appendLawCoefficients(declaration.catalogue->coefficient_specs,
+                                                    declaration.coefficients, words, held));
+        }
+        words[1] = static_cast<Real>(words.size() - 2u);
+        const std::array<GroupWordList, 1> word_lists{{{words, texts.coefficient_words_differ}}};
+        // The agreed snapshot of the declared interface (found by its identity on every rank, of one revision, and
+        // every snapshot current on every rank), then the rank-local samples.
         const CheckStepFlags* step_flags = nullptr;
-        std::exception_ptr local_failure;
-        try {
-            step_flags = &installedEvaluationStepFlags(system, declaration);
-            local.emplace(sampleTwoSidedGroup(system, declaration, *step_flags, snapshot, state, time_word, texts));
-        } catch (...) {
-            local_failure = std::current_exception();
-        }
-        if (systems::collectiveAnyTrue(local_failure != nullptr, comm)) {
-            if (local_failure != nullptr) {
-                std::rethrow_exception(local_failure);
-            }
-            throw std::runtime_error(std::string(texts.remote_failure));
-        }
-        auto samples = std::move(*local);
+        auto sampled = sampleInterfaceGroupCollectively(
+            system, *context, declaration.interface, word_lists, texts.snapshot, texts.evaluation_failed, comm,
+            [&](const interfaces::LevelSetGeometrySnapshot& agreed) {
+                step_flags = &installedEvaluationStepFlags(system, declaration);
+                return sampleTwoSidedGroup(system, declaration, *step_flags, agreed, state, time_word, texts);
+            });
+        const auto& snapshot = *sampled.snapshot;
+        auto samples = std::move(sampled.local);
         // The presence of each optional moment, agreed before the reduction.
         for (const auto& moment : evaluationDataOf(declaration).moments) {
             if (moment.present_with.empty()) {

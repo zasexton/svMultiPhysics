@@ -1042,10 +1042,12 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
  * level's provenance (its time identities with the data's factor, the step
  * length and its parameters, nonzero state revisions), its state time and
  * @p step_length, the state size and the cut integration context agreed;
- * then per group, in declaration order: its words and each stage boundary's
- * agreed, the agreed snapshot of its interface (agreedInterfaceSnapshot),
- * its rank-local block (sampleInterfaceStage on the declared field slot's
- * values) agreed to exist on every rank, its boundary count agreed, its
+ * then per group, in declaration order, the one collective sampling body of
+ * the interface groups (that of the two-sided groups too): its words and
+ * each stage boundary's agreed, the agreed snapshot of its interface
+ * (agreedInterfaceSnapshot), its rank-local block (sampleInterfaceStage on
+ * the declared field slot's values), a local failure on any rank refused on
+ * every rank (evaluation_failed); then its boundary count agreed, its
  * samples reduced in order (interfaces::reduceSnapshotSamples), the reduced
  * block finalised with its provenance (systems::acceptedStageRevision of the
  * revisions, the snapshot, the level and the state) in an agreed phase, and
@@ -1527,9 +1529,10 @@ struct TwoSidedStageRecord {
  * @brief The owner's texts of the evaluation of two-sided groups.
  *
  * The collective refusals, each thrown as std::runtime_error on every rank
- * ("{}" in the snapshot texts takes the interface marker), the local refusal of
- * an evaluation's inputs (std::invalid_argument, thrown on its rank, the
- * other ranks throwing remote_failure), and the sampler's texts.
+ * ("{}" in the snapshot texts and in evaluation_failed takes the interface
+ * marker), and the local refusals of the sampler (sampleTwoSidedStage,
+ * std::invalid_argument on its rank: local_inputs and the sampler's texts),
+ * which the evaluation refuses on every rank with evaluation_failed.
  */
 struct TwoSidedStageEvaluationTexts {
     /// The number of declarations differs across ranks.
@@ -1537,11 +1540,14 @@ struct TwoSidedStageEvaluationTexts {
     /// Some rank has no cut integration context, an empty state, or a state
     /// of another size.
     std::string_view inputs_differ{};
+    /// A group's interface marker or the reals its law reads of its
+    /// coefficients differ across ranks.
+    std::string_view coefficient_words_differ{};
     /// The agreed snapshot of the declared interface (agreedInterfaceSnapshot
     /// by identity: missing, revision_differs and stale).
     InterfaceSnapshotAgreementTexts snapshot{};
-    /// Another rank's local evaluation failed.
-    std::string_view remote_failure{};
+    /// The local evaluation failed on some rank ("{}").
+    std::string_view evaluation_failed{};
     /// The presence of an optional moment differs across ranks.
     std::string_view presence_differs{};
     /// The snapshot is not revision-complete or not of the declared marker,
@@ -1758,15 +1764,21 @@ private:
  *
  * The declarations' count agreed (texts.coverage_differs); a cut
  * integration context, a non-empty state and one state size on every rank
- * (texts.inputs_differ).  Per declaration: the agreed snapshot of its
+ * (texts.inputs_differ).  Per declaration, the one collective sampling body
+ * of the interface groups (that of the stage blocks too): the group's words
+ * agreed (texts.coefficient_words_differ: its interface marker, the count of
+ * the reals its law reads of its coefficients, and those reals, each
+ * coefficient's effective value in spec order; read without a throw, none
+ * without a record catalogue and ending before a coefficient the law cannot
+ * read, whose defect the samples then refuse); the agreed snapshot of its
  * interface (agreedInterfaceSnapshot by identity, texts.snapshot: found on
  * every rank, one revision on every rank, every snapshot of the context
  * current on every rank); the rank-local samples (the evaluation catalogue's check-step flags
  * gathered at the install of the declaration of the same interface marker
  * and evaluation catalogue on @p system, a declaration without one being a
  * defect; sampleTwoSidedStage with each slot's evaluator on @p state and
- * the parent-cell measure of the system's mesh), a local failure agreed
- * (rethrown on its rank, texts.remote_failure elsewhere); the presence of
+ * the parent-cell measure of the system's mesh), a local failure on any
+ * rank refused on every rank (texts.evaluation_failed); the presence of
  * each optional moment agreed; the samples reduced
  * (interfaces::reduceSnapshotSamples); the record of the reduced sums
  * (finalizeTwoSidedStage).  The records hold their
