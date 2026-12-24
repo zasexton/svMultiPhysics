@@ -3133,7 +3133,7 @@ std::shared_ptr<const RecordCatalogue> twoSidedRecordCatalogue()
                    ChannelIdentity{.rule = Rule::PresentIff, .operands = {"time_word", "declared.step_switch"}},
                    ChannelIdentity{.rule = Rule::LinearCombination,
                                    .operands = {"time_word"},
-                                   .terms = {ChannelTerm{.factors = {valueOf("level.rate_stencil_time")}}},
+                                   .terms = {ChannelTerm{.factors = {valueOf("level.effective_time_step")}}},
                                    .tolerance = {.kind = Tolerance::Agree, .factor = 1024.0}},
                    ChannelIdentity{.rule = Rule::PresentIff, .operands = {"target_error", "target"}},
                    ChannelIdentity{.rule = Rule::LinearCombination,
@@ -3458,6 +3458,16 @@ TwoSidedStageDeclaration twoSidedDeclaration(int marker, std::uint32_t switches 
     };
 }
 
+/// A level that carries no stencil and states the step @p step, the step deltat_eff() takes at it
+/// (systems::operatorStageEffectiveTimeStep), at the state time 1.
+systems::OperatorStageMeasurementMetadata levelOfStep(Real step)
+{
+    systems::OperatorStageMeasurementMetadata level;
+    level.state_time = 1.0;
+    level.rate_stencil_time = step;
+    return level;
+}
+
 std::string twoSidedRefusal(const std::function<void()>& call)
 {
     try {
@@ -3710,7 +3720,7 @@ TEST(TwoSidedStages, TheEvaluationSamplesBothSidesAndTheTraceOnBothCellKinds)
             ASSERT_EQ(declarations.size(), 1u);
             const auto state = twoSidedState(system);
             const auto comm = systems::activeCollectiveCommunicator(system);
-            const auto records = evaluateTwoSidedStages(system, declarations, state, 0.0625, comm,
+            const auto records = evaluateTwoSidedStages(system, declarations, state, levelOfStep(0.0625), comm,
                                                         twoSidedTexts().evaluation);
             ASSERT_EQ(records.size(), 1u);
             const auto& record = records[0];
@@ -3813,7 +3823,7 @@ TEST(TwoSidedStages, OneGroupIsSampledAndFinalisedOnGivenEvaluatorsAsTheEvaluati
     const auto state = twoSidedState(system);
     const auto comm = systems::activeCollectiveCommunicator(system);
     const auto texts = twoSidedTexts().evaluation;
-    const auto evaluated = evaluateTwoSidedStages(system, declarations, state, 0.0625, comm, texts);
+    const auto evaluated = evaluateTwoSidedStages(system, declarations, state, levelOfStep(0.0625), comm, texts);
     ASSERT_EQ(evaluated.size(), 1u);
 
     const TwoSidedSlotEvaluators evaluators(system, state);
@@ -3925,7 +3935,8 @@ TEST(TwoSidedStages, TheEvaluationRefusesWithItsTexts)
     const auto texts = twoSidedTexts().evaluation;
     const auto state = twoSidedState(system);
     const auto evaluate = [&](std::span<const TwoSidedStageDeclaration> declared, std::span<const Real> at, Real word) {
-        return twoSidedRefusal([&] { (void)evaluateTwoSidedStages(system, declared, at, word, comm, texts); });
+        return twoSidedRefusal(
+            [&] { (void)evaluateTwoSidedStages(system, declared, at, levelOfStep(word), comm, texts); });
     };
     // The local step on the snapshot, with the flags gathered from the declaration's own evaluation catalogue.
     const auto sample = [&](const TwoSidedStageDeclaration& declaration, std::span<const Real> at, Real word) {
@@ -3939,7 +3950,7 @@ TEST(TwoSidedStages, TheEvaluationRefusesWithItsTexts)
     const std::string failed = "evaluation failed 107";
     EXPECT_EQ(evaluate(declarations, state, 0.0625), "accepted");
     EXPECT_EQ(sample(declarations[0], state, 0.0625), "accepted");
-    EXPECT_TRUE(evaluateTwoSidedStages(system, {}, state, 0.0625, comm, texts).empty());
+    EXPECT_TRUE(evaluateTwoSidedStages(system, {}, state, levelOfStep(0.0625), comm, texts).empty());
     EXPECT_EQ(evaluate(declarations, {}, 0.0625), "inputs differ");
     // A time word that applies must be positive and finite.
     EXPECT_EQ(evaluate(declarations, state, 0.0), failed);
@@ -4076,8 +4087,7 @@ TEST(TwoSidedStages, StagingBindingAndCommitPublishAndPrintTheRecord)
     const auto comm = systems::activeCollectiveCommunicator(system);
     const auto level = twoSidedLevel(system);
     const auto evaluate = [&] {
-        return evaluateTwoSidedStages(system, history.declarations(), state, level.rate_stencil_time, comm,
-                                      twoSidedTexts().evaluation);
+        return evaluateTwoSidedStages(system, history.declarations(), state, level, comm, twoSidedTexts().evaluation);
     };
     auto records = evaluate();
     ASSERT_EQ(records.size(), 1u);
@@ -4215,8 +4225,8 @@ TEST(TwoSidedStages, StagingBindingAndCommitPublishAndPrintTheRecord)
     // A replay of the step with another record is refused.
     auto other_state = state;
     other_state.front() += 1.0;
-    const auto other_records = evaluateTwoSidedStages(system, history.declarations(), other_state,
-                                                      level.rate_stencil_time, comm, twoSidedTexts().evaluation);
+    const auto other_records =
+        evaluateTwoSidedStages(system, history.declarations(), other_state, level, comm, twoSidedTexts().evaluation);
     history.stage(level, other_records);
     history.stagePreMaintenanceEndpoint(other_records, 31u);
     const auto other_raw = twoSidedPhaseIntegralState(history.pending()[0], history.pending()[0].stage.state_revision);
@@ -4260,8 +4270,9 @@ TEST(TwoSidedStages, ThePhaseIntegralAuditComparesTheEndpointBeforeAndAfterMaint
     for (auto& value : stage_state) {
         value *= 0.5;
     }
-    history.stage(level, evaluateTwoSidedStages(system, history.declarations(), stage_state, level.rate_stencil_time,
-                                                comm, twoSidedTexts().evaluation));
+    history.stage(level,
+                  evaluateTwoSidedStages(system, history.declarations(), stage_state, level, comm,
+                                         twoSidedTexts().evaluation));
     ASSERT_EQ(history.pending().size(), 1u);
     svmp::FE::test::MaintainingConfiguration maintaining(s.interface_marker);
     const std::array requests{maintaining.request()};
@@ -4272,16 +4283,16 @@ TEST(TwoSidedStages, ThePhaseIntegralAuditComparesTheEndpointBeforeAndAfterMaint
                                               .evaluation_phase = "test/audit evaluation"};
     // Without the raw state there is no audit.
     EXPECT_EQ(twoSidedRefusal([&] {
-                  (void)auditTwoSidedPhaseIntegrals(system, requests, endpoint, 62u, level.dt, comm, batch_texts);
+                  (void)auditTwoSidedPhaseIntegrals(system, requests, endpoint, 62u, comm, batch_texts);
               }),
               "pending incomplete");
     // The raw state: the group at the endpoint before maintenance (revision 61).
-    const auto before = evaluateAuditedTwoSidedStages(system, endpoint, level.dt, comm);
+    const auto before = evaluateAuditedTwoSidedStages(system, endpoint, comm);
     ASSERT_EQ(before.size(), 1u);
     EXPECT_EQ(before[0].geometry_revision.snapshot_revision_key, s.revision());
     history.stagePreMaintenanceEndpoint(before, 61u);
     // Maintenance left the field unchanged: the corrected endpoint (revision 62).
-    const auto audits = auditTwoSidedPhaseIntegrals(system, requests, endpoint, 62u, level.dt, comm, batch_texts);
+    const auto audits = auditTwoSidedPhaseIntegrals(system, requests, endpoint, 62u, comm, batch_texts);
     ASSERT_EQ(audits.size(), 1u);
     EXPECT_TRUE(audits[0].satisfied);
     EXPECT_EQ(audits[0].raw_algebraic_revision, 61u);

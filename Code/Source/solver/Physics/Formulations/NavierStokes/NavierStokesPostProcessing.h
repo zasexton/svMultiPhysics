@@ -2306,10 +2306,10 @@ struct TwoFluidLawOutput {
 
 /// The record catalogue of an accepted two-fluid interface (map entry R1.9): the interface values (table row) and
 /// each phase's values (instance row, "{}" taking the phase name), the declaration's coefficients and switches, and
-/// the staging checks over the values with the declared coefficients ("declared.<key>") and the stage's rate stencil
-/// time ("level.rate_stencil_time"): the interface values' flags and identities, then the phases', under the texts of
-/// a supplied state; the jump integrals against their phase differences and the three prescribed-jump errors against
-/// their raw moments, finiteValuesAgree(..., 1024), each with its own text.
+/// the staging checks over the values with the declared coefficients ("declared.<key>") and the step deltat_eff()
+/// takes at the stage ("level.effective_time_step"): the interface values' flags and identities, then the phases',
+/// under the texts of a supplied state; the jump integrals against their phase differences and the three
+/// prescribed-jump errors against their raw moments, finiteValuesAgree(..., 1024), each with its own text.
 [[nodiscard]] inline const std::shared_ptr<const FE::systems::RecordCatalogue>& twoFluidStageCatalogue()
 {
     using Rule = FE::systems::ChannelIdentity::Rule;
@@ -2392,7 +2392,7 @@ struct TwoFluidLawOutput {
                 {.rule = Rule::PresentIff,
                  .operands = {"transient_penalty_effective_dt", "declared.include_transient_penalty"}},
                 {.rule = Rule::LinearCombination, .operands = {"transient_penalty_effective_dt"},
-                 .terms = {{.factors = {{"level.rate_stencil_time"}}}}, .tolerance = {Tolerance::Agree, 1024.0}},
+                 .terms = {{.factors = {{"level.effective_time_step"}}}}, .tolerance = {Tolerance::Agree, 1024.0}},
                 {.rule = Rule::MomentBound,
                  .terms = {{.factors = {{"normal_flux_jump"}, {"normal_flux_jump"}}},
                            {.factors = {{"interface_measure"}, {"velocity_jump_normal_sq"}}}},

@@ -3248,6 +3248,15 @@ FE::systems::OperatorStageMeasurementMetadata certifiedTwoFluidStage(
   return level;
 }
 
+/// A level that carries no stencil and states the step @p step, the step
+/// deltat_eff() takes at it (FE::systems::operatorStageEffectiveTimeStep).
+FE::systems::OperatorStageMeasurementMetadata twoFluidLevelOfStep(FE::Real step) {
+  FE::systems::OperatorStageMeasurementMetadata level;
+  level.state_time = FE::Real{0.1};
+  level.rate_stencil_time = step;
+  return level;
+}
+
 /// The certified level the integrator issues under the options of @p scheme
 /// for attempt @p attempt of step 1 from t = 0 to 0.1 with dt = 0.1.
 FE::systems::OperatorStageMeasurementMetadata makeTwoFluidStageMetadata(
@@ -5327,7 +5336,10 @@ TEST(IncompressibleTwoFluidModule,
 // with its readiness text before the store is reached.  The staged record
 // holds the issued level: its consensus words are the level's, so a
 // generalized-alpha record carries the integrator's issued parameters, and
-// the interface state is evaluated with the level's rate-stencil time.
+// the interface state is evaluated with the step deltat_eff() takes at the
+// level (FE::systems::operatorStageEffectiveTimeStep): its rate-stencil time
+// when it carries no stencil, and the integrator's 1/|a_0| when it does,
+// which from t = 1 is not the clock difference.
 TEST(IncompressibleTwoFluidModule,
      StageParticipantStagesTheIssuedLevelOfTheRunsIntegrator) {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
@@ -5370,6 +5382,22 @@ TEST(IncompressibleTwoFluidModule,
        issuedParameterLevel(0.5, kTwoFluidAttempt)},
       {"generalized-alpha at alpha_f = 1", ts::SchemeKind::GeneralizedAlpha,
        issuedParameterLevel(0.0, kTwoFluidAttempt)},
+      {"backward Euler from t = 1 with its stencil", ts::SchemeKind::BackwardEuler,
+       [] {
+         auto level = issuedEndpointLevel(
+             ts::SchemeKind::BackwardEuler,
+             {.step = 1u, .attempt = 1u, .start = 1.0, .end = 1.1, .dt = 0.1});
+         const std::vector<FE::Real> zeros(1u, FE::Real{0.0});
+         const std::array<std::span<const FE::Real>, 1> history{
+             std::span<const FE::Real>(zeros)};
+         FE::systems::SystemStateView view;
+         view.dt = level.dt;
+         view.u_history = history;
+         level.rate_stencil = FE::systems::BackwardDifferenceIntegrator{}
+                                  .buildContext(1, view)
+                                  .dt1;
+         return level;
+       }()},
   };
   for (const auto& row : accepted) {
     SCOPED_TRACE(row.name);
@@ -5390,9 +5418,15 @@ TEST(IncompressibleTwoFluidModule,
     const auto values = two_fluid_group::valuesOf(pending.front());
     ASSERT_TRUE(two_fluid_group::present(values, "transient_penalty_effective_dt"));
     EXPECT_EQ(ts::test::bits(two_fluid_group::real(values, "transient_penalty_effective_dt")),
-              ts::test::bits(row.level.rate_stencil_time));
+              ts::test::bits(FE::systems::operatorStageEffectiveTimeStep(row.level)));
     run.records().discardPending();
   }
+  // From t = 1 the stencil's step 0.1 is not the clock difference 1.1 - 1.
+  const auto& from_one = accepted.back().level;
+  ASSERT_TRUE(from_one.rate_stencil.has_value());
+  EXPECT_EQ(ts::test::bits(FE::systems::operatorStageEffectiveTimeStep(from_one)),
+            std::uint64_t{0x3fb999999999999au});
+  EXPECT_EQ(ts::test::bits(from_one.rate_stencil_time), std::uint64_t{0x3fb99999999999a0u});
   // The generalized-alpha record carries the four issued parameters.
   ASSERT_EQ(accepted[2].level.integrator_parameters.size(), 4u);
 
@@ -5484,8 +5518,9 @@ TEST(IncompressibleTwoFluidModuleMPI,
     try {
       return "records " +
              std::to_string(FE::level_set::evaluateTwoSidedStages(
-                                system, declarations, state, FE::Real{0.1},
-                                world, ns::twoFluidStageTexts().evaluation)
+                                system, declarations, state,
+                                twoFluidLevelOfStep(FE::Real{0.1}), world,
+                                ns::twoFluidStageTexts().evaluation)
                                 .size());
     } catch (const std::exception& error) {
       return error.what();
@@ -5548,7 +5583,8 @@ TEST(IncompressibleTwoFluidModuleMPI,
     try {
       return "records " +
              std::to_string(FE::level_set::evaluateTwoSidedStages(
-                                system, declared, state, time_word, world,
+                                system, declared, state,
+                                twoFluidLevelOfStep(time_word), world,
                                 ns::twoFluidStageTexts().evaluation)
                                 .size());
     } catch (const std::exception& error) {

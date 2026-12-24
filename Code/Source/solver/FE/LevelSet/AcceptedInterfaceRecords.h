@@ -1868,8 +1868,9 @@ public:
      * live mesh the level's stage geometry; per record its provenance
      * (texts.stage_supplied_state) and the record catalogue's check steps
      * over its values, the declared values ("declared.<name>") and
-     * "level.rate_stencil_time".  Then the words, and the staging with the
-     * history room reserved.
+     * "level.effective_time_step", the step deltat_eff() takes at the level
+     * (systems::operatorStageEffectiveTimeStep).  Then the words, and the
+     * staging with the history room reserved.
      */
     void stage(systems::OperatorStageMeasurementMetadata level, std::span<const TwoSidedStageRecord> records);
 
@@ -1954,9 +1955,10 @@ private:
 
 /**
  * @brief The record of each declaration of @p declarations evaluated at the
- *        state @p state (FE ordered) on the authoritative snapshot of its
- *        interface, with the time word @p time_word.  Collective over
- *        @p comm.
+ *        state @p state (FE ordered) of the issued level @p level on the
+ *        authoritative snapshot of its interface, with the time word the step
+ *        deltat_eff() takes at the level
+ *        (systems::operatorStageEffectiveTimeStep).  Collective over @p comm.
  *
  * The declarations' count agreed (texts.coverage_differs); a cut
  * integration context, a non-empty state and one state size on every rank
@@ -1985,7 +1987,7 @@ private:
     const systems::FESystem& system,
     std::span<const TwoSidedStageDeclaration> declarations,
     std::span<const Real> state,
-    Real time_word,
+    const systems::OperatorStageMeasurementMetadata& level,
     const systems::CollectiveCommunicator& comm,
     const TwoSidedStageEvaluationTexts& texts);
 
@@ -2055,18 +2057,20 @@ private:
 /**
  * @brief The record of each declaration of @p system that requires the
  *        phase-integral audit, in declaration order, evaluated at the state
- *        @p state (FE ordered) with the time word @p time_word on the snapshot
- *        of its interface current now (evaluateTwoSidedStages with the
- *        owner's evaluation texts).  Collective over @p comm.
+ *        @p state (FE ordered) of the endpoint of the pending group's attempt
+ *        on the snapshot of its interface current now, with the time word the
+ *        step deltat_eff() takes at the attempt's staged level, the pending
+ *        group's (systems::operatorStageEffectiveTimeStep; evaluateTwoSidedStages
+ *        with the owner's evaluation texts).  Collective over @p comm.
  *
  * Evaluated at an attempt's endpoint before and after maintenance, these are
  * the two states of the phase-integral audit (stagePreMaintenanceEndpoint,
- * auditTwoSidedPhaseIntegrals).
+ * auditTwoSidedPhaseIntegrals).  A pending group that is not one record per
+ * declaration is refused (the owner's texts.audit_coverage).
  */
 [[nodiscard]] std::vector<TwoSidedStageRecord> evaluateAuditedTwoSidedStages(
     const systems::FESystem& system,
     std::span<const Real> state,
-    Real time_word,
     const systems::CollectiveCommunicator& comm);
 
 /// The texts of auditTwoSidedPhaseIntegrals (std::runtime_error, agreed in
@@ -2089,8 +2093,10 @@ struct PhaseIntegralBatchTexts {
  *        Collective over @p comm.
  *
  * In an agreed phase: one pending record per declaration, a nonzero
- * corrected revision and a finite, positive @p time_word; per such
- * declaration exactly one of @p requests maintains its interface
+ * corrected revision and, per such declaration, a finite, positive step
+ * deltat_eff() takes at its pending record's level
+ * (systems::operatorStageEffectiveTimeStep); per such declaration exactly
+ * one of @p requests maintains its interface
  * (matchingConservativePhaseRequest) and the pending record repeats the
  * declaration; that request's relative tolerance finite and positive; the
  * pending record keeps its raw state (texts.pending_incomplete).  Then the
@@ -2103,7 +2109,6 @@ struct PhaseIntegralBatchTexts {
     std::span<const ConservativePhaseRequest> requests,
     std::span<const Real> corrected_state,
     std::uint64_t corrected_revision,
-    Real time_word,
     const systems::CollectiveCommunicator& comm,
     const PhaseIntegralBatchTexts& texts);
 
@@ -2149,8 +2154,8 @@ struct TwoSidedStageParticipantTexts {
  * attempts are not observed is refused.  At the candidate stage of an armed
  * run it requires the stage ready (timestepping::requireCandidateStageReady),
  * certifies the stage's level with the state and rate fingerprints, captures
- * the FE-ordered stage state, evaluates the declarations at the level's
- * rate-stencil time (evaluateTwoSidedStages), stages them, and captures the
+ * the FE-ordered stage state, evaluates the declarations at the issued level
+ * (evaluateTwoSidedStages), stages them, and captures the
  * aggregation reports of the declared slots' fields once per candidate.  The
  * host binds the solve evidence at the final gate, discards the candidate or
  * publishes the accepted step.

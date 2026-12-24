@@ -8396,7 +8396,6 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                       svmp::FE::level_set::evaluateAuditedTwoSidedStages(
                           *sim.fe_system,
                           staged_phase_solution,
-                          static_cast<svmp::FE::Real>(h.dt()),
                           velocity_extension_artifact_comm),
                       collectiveMeshBoundaryStateFingerprint(
                           h.u(), velocity_extension_artifact_comm));
@@ -8514,7 +8513,6 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     requests.all(),
                     corrected_solution,
                     corrected_algebraic_revision,
-                    static_cast<svmp::FE::Real>(h.dt()),
                     velocity_extension_artifact_comm,
                     svmp::Physics::formulations::navier_stokes::
                         kTwoFluidPhaseIntegralBatchTexts);

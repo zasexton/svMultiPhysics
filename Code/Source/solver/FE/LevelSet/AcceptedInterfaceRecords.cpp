@@ -2891,12 +2891,12 @@ void TwoSidedStageHistory::stage(systems::OperatorStageMeasurementMetadata level
                          local.numbering_revision != expected.numbering_revision,
                      texts.stage_supplied_state);
             // The record catalogue's check steps over the record's values, the
-            // declared values and the level's rate-stencil time.
+            // declared values and the step deltat_eff() takes at the level.
             RecordValues values;
             enterRecordRows(values, supplied);
             enterDeclaredGroupValues(values, declaration.switches, declaration.coefficients,
                                      recordCatalogueOf(declaration));
-            values.set("level.rate_stencil_time", level.rate_stencil_time);
+            values.set("level.effective_time_step", systems::operatorStageEffectiveTimeStep(level));
             if (const auto failure = systems::firstCatalogueCheckFailure(
                     recordCatalogueOf(declaration), store_->check_step_flags[index][0], values)) {
                 refuse(std::string(*failure));
@@ -3175,7 +3175,10 @@ ConstTwoSidedStageHistory twoSidedStageHistory(const systems::FESystem& system) 
     return ConstTwoSidedStageHistory(system);
 }
 
-std::vector<TwoSidedStageRecord> evaluateTwoSidedStages(const systems::FESystem& system,
+namespace {
+
+/// The records of @p declarations at @p state with the time word @p time_word (evaluateTwoSidedStages). Collective.
+std::vector<TwoSidedStageRecord> evaluateTwoSidedGroups(const systems::FESystem& system,
                                                         std::span<const TwoSidedStageDeclaration> declarations,
                                                         std::span<const Real> state, Real time_word,
                                                         const systems::CollectiveCommunicator& comm,
@@ -3236,6 +3239,19 @@ std::vector<TwoSidedStageRecord> evaluateTwoSidedStages(const systems::FESystem&
     return records;
 }
 
+} // namespace
+
+std::vector<TwoSidedStageRecord> evaluateTwoSidedStages(const systems::FESystem& system,
+                                                        std::span<const TwoSidedStageDeclaration> declarations,
+                                                        std::span<const Real> state,
+                                                        const systems::OperatorStageMeasurementMetadata& level,
+                                                        const systems::CollectiveCommunicator& comm,
+                                                        const TwoSidedStageEvaluationTexts& texts)
+{
+    return evaluateTwoSidedGroups(system, declarations, state, systems::operatorStageEffectiveTimeStep(level), comm,
+                                  texts);
+}
+
 PhaseIntegralState twoSidedPhaseIntegralState(const TwoSidedStageRecord& record, std::uint64_t algebraic_revision)
 {
     const auto& channels = evaluationDataOf(record.declaration).audit_channels;
@@ -3268,7 +3284,7 @@ PhaseIntegralState twoSidedPhaseIntegralState(const TwoSidedStageRecord& record,
 }
 
 std::vector<TwoSidedStageRecord> evaluateAuditedTwoSidedStages(const systems::FESystem& system,
-                                                               std::span<const Real> state, Real time_word,
+                                                               std::span<const Real> state,
                                                                const systems::CollectiveCommunicator& comm)
 {
     const ConstTwoSidedStageHistory history(system);
@@ -3281,13 +3297,21 @@ std::vector<TwoSidedStageRecord> evaluateAuditedTwoSidedStages(const systems::FE
     const auto* store = system.findAttachment<TwoSidedStageStore>();
     const auto evaluation_texts = store != nullptr && store->texts.has_value() ? store->texts->evaluation
                                                                                 : TwoSidedStageEvaluationTexts{};
-    return evaluateTwoSidedStages(system, audited, state, time_word, comm, evaluation_texts);
+    // The time word of the attempt's operator: the step deltat_eff() takes at the level one certified stage staged
+    // every declaration of the pending group with.  The pending group is the same on every rank.
+    const auto pending = history.pending();
+    Real time_word{0.0};
+    if (!audited.empty()) {
+        refuseIf(pending.size() != history.declarations().size(), storeTexts(*store).audit_coverage);
+        time_word = systems::operatorStageEffectiveTimeStep(pending.front().stage);
+    }
+    return evaluateTwoSidedGroups(system, audited, state, time_word, comm, evaluation_texts);
 }
 
 std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(const systems::FESystem& system,
                                                             std::span<const ConservativePhaseRequest> requests,
                                                             std::span<const Real> corrected_state,
-                                                            std::uint64_t corrected_revision, Real time_word,
+                                                            std::uint64_t corrected_revision,
                                                             const systems::CollectiveCommunicator& comm,
                                                             const PhaseIntegralBatchTexts& texts)
 {
@@ -3297,9 +3321,19 @@ std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(const systems::FESys
     std::vector<std::size_t> required_indices;
     std::vector<Real> tolerances;
     systems::runCollectivePreparation(comm, texts.preparation_phase, [&] {
-        if (pending.size() != declarations.size() || corrected_revision == 0u || !std::isfinite(time_word) ||
-            !(time_word > Real{0.0})) {
+        if (pending.size() != declarations.size() || corrected_revision == 0u) {
             throw std::runtime_error(std::string(texts.pending_incomplete));
+        }
+        // The step deltat_eff() takes at each audited declaration's pending level, the corrected endpoint's time
+        // word.
+        for (std::size_t index = 0; index < declarations.size(); ++index) {
+            if ((declarations[index].switches & kAuditSwitch) == 0u) {
+                continue;
+            }
+            const Real step = systems::operatorStageEffectiveTimeStep(pending[index].stage);
+            if (!std::isfinite(step) || !(step > Real{0.0})) {
+                throw std::runtime_error(std::string(texts.pending_incomplete));
+            }
         }
         for (std::size_t index = 0; index < declarations.size(); ++index) {
             const auto& declaration = declarations[index];
@@ -3330,7 +3364,7 @@ std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(const systems::FESys
         return {};
     }
     const auto& owner_texts = storeTexts(*system.findAttachment<TwoSidedStageStore>());
-    const auto corrected = evaluateAuditedTwoSidedStages(system, corrected_state, time_word, comm);
+    const auto corrected = evaluateAuditedTwoSidedStages(system, corrected_state, comm);
     std::vector<PhaseIntegralAudit> audits;
     systems::runCollectivePreparation(comm, texts.evaluation_phase, [&] {
         audits.reserve(required_indices.size());
@@ -3442,9 +3476,7 @@ void TwoSidedStageParticipant::onCandidateStage(const timestepping::CandidateSta
     const auto declarations = history.declarations();
     const auto& owner_texts = history.texts();
     const auto evaluation_texts = owner_texts.has_value() ? owner_texts->evaluation : TwoSidedStageEvaluationTexts{};
-    // The level's rate-stencil time is the time word of the stage's rate.
-    const auto records =
-        evaluateTwoSidedStages(*context_.system, declarations, state, level->rate_stencil_time, comm, evaluation_texts);
+    const auto records = evaluateTwoSidedStages(*context_.system, declarations, state, *level, comm, evaluation_texts);
     history.stage(std::move(*level), records);
     std::vector<constraints::SmallCutAggregationRefreshReport> captured;
     systems::runCollectivePreparation(comm, texts_.capture_phase, [&] {
