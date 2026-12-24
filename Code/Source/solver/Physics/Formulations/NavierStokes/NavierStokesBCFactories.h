@@ -1846,9 +1846,9 @@ struct StablePositivePair {
  *        (FE::level_set::TwoSidedStageDeclaration).
  *
  * One functional for each component of each sum of the group's evaluation
- * catalogue (post::twoFluidStageEvaluationCatalogue(): its supplied channels,
- * the snapshot revision and the time word of post::twoFluidStageEvaluation()
- * aside), in the catalogue's order, the sums of a phase's volume once for
+ * catalogue (post::twoFluidStageEvaluationCatalogue(): the channels it reads
+ * from declared functionals, FE::systems::ChannelDeclaration::functional_read),
+ * in the catalogue's order, the sums of a phase's volume once for
  * each phase (kTwoFluidPhaseNames, negative first), each named by its
  * catalogue entry without the group's prefix (FE::systems::catalogueEntryName,
  * with the component for a channel of several).  A sum whose target is not
@@ -1991,12 +1991,10 @@ struct StablePositivePair {
   };
 
   const auto& catalogue = *post::twoFluidStageEvaluationCatalogue();
-  const auto& evaluation = *post::twoFluidStageEvaluation();
   std::vector<const FE::systems::ChannelDeclaration*> interface_channels;
   std::vector<const FE::systems::ChannelDeclaration*> phase_channels;
   for (const auto& channel : catalogue.channels) {
-    if (channel.identity.rule == FE::systems::ChannelIdentity::Rule::Supplied &&
-        channel.name != evaluation.snapshot_revision && channel.name != evaluation.time_word) {
+    if (channel.functional_read.has_value()) {
       (FE::systems::isInstanceChannel(channel) ? phase_channels : interface_channels).push_back(&channel);
     }
   }

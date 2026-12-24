@@ -18,7 +18,6 @@
 #include "FE/Assembly/CutIntegrationContext.h"
 #include "FE/Assembly/GlobalSystemView.h"
 #include "FE/Dofs/EntityDofMap.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/IncompressibleTwoFluidPointLaw.h"
 #include "FE/Interfaces/LevelSetInterfaceDomain.h"
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
@@ -35,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -1302,9 +1302,11 @@ struct StageSystem {
 /// channel of the interface forms at the system's symbols is installed as an
 /// operator of its own on the fields it tests: "consistency", "adjoint",
 /// "penalty", "surface".
+FE::level_set::TwoSidedStageDeclaration stageGroup(const StageSystem& e);
+
 StageSystem stageSystem(bool quad, ns::Factories::IncompressibleTwoFluidInterfaceParameters parameters,
                         bool channels = false,
-                        const std::array<FE::Real, 3>& triangle_cut = {{-0.5, -0.5, 0.5}}) {
+                        const std::array<FE::Real, 3>& triangle_cut = {{-0.5, -0.5, 0.5}}, bool group = false) {
   StageSystem e;
   const auto type = quad ? FE::ElementType::Quad4 : FE::ElementType::Triangle3;
   parameters.interface_marker = quad ? 107 : 151;
@@ -1338,6 +1340,9 @@ StageSystem stageSystem(bool quad, ns::Factories::IncompressibleTwoFluidInterfac
         options.extra_trial_fields = all;
         (void)FE::systems::installFormulation(system, op, std::span<const FE::FieldId>(*fields), channel, options);
       }
+    }
+    if (group) {
+      FE::level_set::twoSidedStageHistory(system).declare(stageGroup(e), ns::twoFluidStageTexts());
     }
     FE::systems::SetupOptions setup;
     setup.use_constraints_in_assembly = false;
@@ -1511,12 +1516,12 @@ FE::Real allowed(const FE::systems::FunctionalFormValue& value, const Masses& ma
   return (static_cast<FE::Real>(value.point_count) + FE::Real{32.0}) * kEpsilon * mass;
 }
 
-/// The sums of the group's point law on the snapshot of @p e at its state
-/// (FE::level_set::sampleTwoSidedStage with the evaluators of its fields,
-/// FE::level_set::twoSidedStageSums) with the time word @p dt.
-FE::RecordValues lawSums(const StageSystem& e, FE::Real dt) {
+/// The module's two-sided group on the fields of @p e (u- 0, p- 1, u+ 2, p+ 3, the level set phi 4, the snapshot's
+/// source) at its interface: the module's data and the coefficients of its parameters and body force, its
+/// functionals (e.functionals()) under the module's prefix.
+FE::level_set::TwoSidedStageDeclaration stageGroup(const StageSystem& e) {
   const auto& p = e.parameters;
-  const auto d = two_fluid_group::declaration(
+  auto d = two_fluid_group::declaration(
       two_fluid_group::Coefficients{.dimension = p.dimension,
                                     .negative_density = p.negative_density,
                                     .positive_density = p.positive_density,
@@ -1529,46 +1534,27 @@ FE::RecordValues lawSums(const StageSystem& e, FE::Real dt) {
                                     .prescribed_viscous_traction_jump = p.prescribed_viscous_traction_jump,
                                     .body_force = e.body_force},
       p.interface_marker);
-  const auto access = [&](const char* name) {
-    return FE::systems::snapshotFieldAccess(e.system(), e.system().findFieldByName(name));
-  };
-  const auto u_minus = FE::interfaces::makeSnapshotVectorFieldEvaluator(access("u_minus"), e.state, "u-");
-  const auto p_minus = FE::interfaces::makeSnapshotScalarFieldEvaluator(access("p_minus"), e.state, "p-");
-  const auto u_plus = FE::interfaces::makeSnapshotVectorFieldEvaluator(access("u_plus"), e.state, "u+");
-  const auto p_plus = FE::interfaces::makeSnapshotScalarFieldEvaluator(access("p_plus"), e.state, "p+");
-  constexpr auto negative = FE::geometry::CutIntegrationSide::Negative;
-  constexpr auto positive = FE::geometry::CutIntegrationSide::Positive;
-  const std::array<FE::interfaces::SnapshotSlotSample, 4> slots{{{.vector = &u_minus, .side = negative},
-                                                                 {.scalar = &p_minus, .side = negative},
-                                                                 {.vector = &u_plus, .side = positive},
-                                                                 {.scalar = &p_plus, .side = positive}}};
-  const FE::Real parent_measure =
-      e.s.mesh->getCellType(0) == FE::ElementType::Quad4 ? FE::Real{1.0} : FE::Real{0.5};
-  const auto samples = FE::level_set::sampleTwoSidedStage(
-      *e.s.snapshot, d, slots, [parent_measure](FE::GlobalIndex) { return parent_measure; },
-      two_fluid_group::stepFlags(*d.evaluation_catalogue), dt, ns::twoFluidStageTexts().evaluation);
-  return FE::level_set::twoSidedStageSums(d, *samples.group);
+  d.interface.level_set_field = 4;
+  d.interface.domain_id = "sharp_boundary_test";
+  for (FE::FieldId field = 0; field < 4; ++field) {
+    d.fields[static_cast<std::size_t>(field)].requirement.field = field;
+  }
+  d.switches = 0u;
+  d.functionals = e.functionals();
+  return d;
 }
 
-/// The point law's value of the functional @p name in @p sums: its
-/// channel's sum, component k of an array sum for "<channel>.<k>".
-FE::Real lawValue(const FE::RecordValues& sums, const std::string& name) {
-  const auto dot = name.rfind('.');
-  if (dot != std::string::npos && dot + 2u == name.size() &&
-      std::isdigit(static_cast<unsigned char>(name.back())) != 0) {
-    const auto* array = sums.find(name.substr(0, dot));
-    if (array != nullptr && std::holds_alternative<std::vector<FE::Real>>(*array)) {
-      return std::get<std::vector<FE::Real>>(*array).at(static_cast<std::size_t>(name.back() - '0'));
-    }
-  }
-  const auto* value = sums.find(name);
-  if (value == nullptr) {
-    throw std::logic_error("the point law has no sum " + name);
-  }
-  if (std::holds_alternative<std::uint64_t>(*value)) {
-    return static_cast<FE::Real>(std::get<std::uint64_t>(*value));
-  }
-  return std::get<FE::Real>(*value);
+/// The named values of the record of the group declared on @p e (stageSystem with a group), evaluated by FE at its
+/// state at a level that carries no stencil and states the step @p dt (FE::level_set::evaluateTwoSidedStages).
+FE::RecordValues groupValues(const StageSystem& e, FE::Real dt) {
+  FE::systems::OperatorStageMeasurementMetadata level;
+  level.rate_stencil_time = dt;
+  const auto declarations = FE::level_set::twoSidedStageHistory(e.system()).declarations();
+  const auto records = FE::level_set::evaluateTwoSidedStages(e.system(), declarations, e.state, level,
+                                                             FE::systems::activeCollectiveCommunicator(e.system()),
+                                                             ns::twoFluidStageTexts().evaluation);
+  EXPECT_EQ(records.size(), 1u);
+  return records.empty() ? FE::RecordValues{} : two_fluid_group::valuesOf(records.front());
 }
 
 /// The residual of the operator @p op of @p e assembled alone at its state
@@ -1713,45 +1699,62 @@ TEST(IncompressibleTwoFluidInterface, StageFunctionalsAreTheEvaluationSumsInCata
 
 // On the quadrilateral cut at x = 1/2 and on the triangle cut at y = 1/2,
 // with affine phases, both prescribed jumps, surface tension and the
-// transient penalty, every functional agrees with the sum of the group's
-// point law on the same snapshot and state (FE::level_set::sampleTwoSidedStage):
-// a count equals it; a largest value and a sum agree within (N + 32) eps of
-// the absolute mass of its scale form (or of its own), N its points.  The
-// counts, measures, normal integral, normal fluxes, pressure-jump integral
-// and the phases' volumes and first moments have their hand values; the
-// normal points from the negative into the positive phase.
-TEST(IncompressibleTwoFluidInterface, StageFunctionalsAgreeWithThePointLawOnTheQuadrilateralAndTheTriangle) {
+// transient penalty, the group's record as FE evaluates it
+// (FE::level_set::evaluateTwoSidedStages) holds each functional's read bit
+// for bit: a count its point count, every other sum its integral, and a
+// phase's velocity integral and largest squared speed through its mean
+// velocity and largest speed.  The counts, measures, normal integral, normal fluxes,
+// pressure-jump integral and the phases' volumes and first moments have their
+// hand values; the normal points from the negative into the positive phase.
+TEST(IncompressibleTwoFluidInterface, StageFunctionalsTakeTheirHandValuesOnTheQuadrilateralAndTheTriangle) {
   for (const bool quad : {true, false}) {
     SCOPED_TRACE(quad ? "Quad4" : "Triangle3");
-    auto e = stage_functionals::stageSystem(quad, stage_functionals::stageParameters());
+    auto e = stage_functionals::stageSystem(quad, stage_functionals::stageParameters(), false, {{-0.5, -0.5, 0.5}},
+                                            /*group=*/true);
     stage_functionals::setAffinePhases(e);
     constexpr FE::Real dt = 0.25;
     const auto functionals = e.functionals();
     ASSERT_EQ(functionals.size(), 72u);
     const auto values = stage_functionals::evaluate(e, functionals, dt);
-    const auto sums = stage_functionals::lawSums(e, dt);
-    const auto masses = stage_functionals::scaleMasses(e, dt);
-    FE::Real largest_ratio{0.0};
+    const auto record = stage_functionals::groupValues(e, dt);
+    const auto bits = [](FE::Real x) { return std::bit_cast<std::uint64_t>(x); };
     for (const auto& functional : functionals) {
       SCOPED_TRACE(functional.name);
       const auto& value = values.at(functional.name);
-      const auto law = stage_functionals::lawValue(sums, functional.name);
+      const auto dot = functional.name.rfind('.');
+      const bool component = dot != std::string::npos && dot + 2u == functional.name.size() &&
+                             std::isdigit(static_cast<unsigned char>(functional.name.back())) != 0;
+      const auto channel = component ? functional.name.substr(0, dot) : functional.name;
+      if (record.find(channel) == nullptr) {
+        continue;
+      }
       if (stage_functionals::countRead(functional.name)) {
-        EXPECT_EQ(static_cast<FE::Real>(value.point_count), law);
+        EXPECT_EQ(two_fluid_group::count(record, channel), value.point_count);
       } else if (stage_functionals::maximumRead(functional.name)) {
         ASSERT_TRUE(value.maximum.has_value());
-        EXPECT_LE(std::abs(*value.maximum - law), FE::Real{32.0} * stage_functionals::kEpsilon * std::abs(law))
-            << *value.maximum << " against " << law;
+        EXPECT_EQ(bits(two_fluid_group::real(record, channel)), bits(*value.maximum));
+      } else if (component) {
+        EXPECT_EQ(bits(two_fluid_group::reals(record, channel).at(
+                      static_cast<std::size_t>(functional.name.back() - '0'))),
+                  bits(value.value));
       } else {
-        const FE::Real allowed = stage_functionals::allowed(value, masses, functional.name);
-        EXPECT_LE(std::abs(value.value - law), allowed) << value.value << " against " << law;
-        if (allowed > 0.0) {
-          largest_ratio = std::max(largest_ratio, std::abs(value.value - law) / allowed);
-        }
+        EXPECT_EQ(bits(two_fluid_group::real(record, channel)), bits(value.value));
       }
     }
-    RecordProperty(quad ? "largest_ratio_to_bound_quad4" : "largest_ratio_to_bound_triangle3",
-                   ::testing::PrintToString(largest_ratio));
+    for (const std::string side : {"negative", "positive"}) {
+      SCOPED_TRACE(side);
+      const auto& largest = values.at(side + ".maximum_velocity_squared").maximum;
+      ASSERT_TRUE(largest.has_value());
+      EXPECT_EQ(bits(two_fluid_group::real(record, side + ".maximum_quadrature_speed")),
+                bits(std::sqrt(std::max(FE::Real{0.0}, *largest))));
+      const auto mean = two_fluid_group::reals(record, side + ".mean_velocity");
+      ASSERT_EQ(mean.size(), 3u);
+      for (std::size_t k = 0; k < 3u; ++k) {
+        EXPECT_EQ(bits(mean[k]),
+                  bits(values.at(side + ".velocity_integral." + std::to_string(k)).value /
+                                 values.at(side + ".volume").value));
+      }
+    }
 
     // The hand values: the quadrilateral's interface x = 1/2 of length 1 with normal +x, its phases the halves
     // x < 1/2 and x > 1/2 with one point each at their centroids; the triangle's interface y = 1/2 for x in
@@ -1787,15 +1790,18 @@ TEST(IncompressibleTwoFluidInterface, StageFunctionalsAgreeWithThePointLawOnTheQ
       near(values.at("negative.velocity_integral.1").value, 0.5 * stage_functionals::negativeVelocity(0.25, 0.5)[1]);
       near(values.at("positive.pressure_integral").value, 0.5 * stage_functionals::positivePressure(0.75, 0.5)[0]);
     }
-    // The orientation: the normal integral and both fluxes have the law's signs, and are not zero.
-    for (const char* name : {"negative_normal_flux", "positive_normal_flux"}) {
+    // The orientation: the normal integral is positive (the normal points from the negative into the positive
+    // phase), and both fluxes have the signs of their hand values and are not zero.
+    using Field = stage_functionals::PlaneVector (*)(FE::Real, FE::Real);
+    for (const auto& [name, velocity] :
+         {std::pair<const char*, Field>{"negative_normal_flux", &stage_functionals::negativeVelocity},
+          std::pair<const char*, Field>{"positive_normal_flux", &stage_functionals::positiveVelocity}}) {
       SCOPED_TRACE(name);
       EXPECT_NE(values.at(name).value, 0.0);
-      EXPECT_EQ(std::signbit(values.at(name).value), std::signbit(stage_functionals::lawValue(sums, name)));
+      EXPECT_EQ(std::signbit(values.at(name).value), std::signbit(on_interface(velocity, normal)));
     }
     const auto normal_name = "interface_normal_integral." + std::to_string(normal);
     EXPECT_GT(values.at(normal_name).value, 0.0);
-    EXPECT_GT(stage_functionals::lawValue(sums, normal_name), 0.0);
   }
 }
 
@@ -2051,283 +2057,124 @@ TEST(IncompressibleTwoFluidInterface, StagePenaltyWorkFollowsItsStepWithinTheSte
   }
 }
 
-// The group of the module sampled on one snapshot with point evaluators of
-// each phase's velocity and pressure (FE::level_set::sampleTwoSidedStage)
-// and finalised (finalizeTwoSidedStage): the raw interface and phase
-// measures of the record.
+// The group of the module declared on a snapshot system and evaluated by FE
+// (FE::level_set::evaluateTwoSidedStages): the raw interface and phase
+// measures of the record on the quadrilateral cut at x = 1/2 (normal +x), with
+// constant phases u- = (1, 2), p- = 5, u+ = (0, 1), p+ = 2 and the prescribed
+// pressure jump 3: two interface points and one point of each phase, the
+// measures, normal integral, normal fluxes, pressure and traction jumps, the
+// three Nitsche works and the prescribed errors, and each phase's volume,
+// mass, momentum, mean velocity, largest speed, kinetic energy, pressure
+// moments, body-force moment and hydrostatic residual.  The install admits
+// the coefficients (their specs, at the spatial dimension).
 TEST(IncompressibleTwoFluidDiagnostics,
      EvaluatesRawInterfaceAndPhaseMeasuresOnOneSnapshot) {
   using namespace two_fluid_group;
-  RevisionTrackedTriangleMeshAccess mesh;
-  const auto snapshot = makeTwoFluidDiagnosticSnapshot(mesh, 71);
-
-  FE::interfaces::SnapshotVectorEvaluator u_negative;
-  u_negative.value =
-      [](FE::GlobalIndex,
-         const std::array<FE::Real, 3>&,
-         const FE::geometry::CutQuadratureProvenance&) {
-        return std::array<FE::Real, 3>{{1.0, 2.0, 0.0}};
-      };
-  u_negative.physical_gradient =
-      [](FE::GlobalIndex,
-         const std::array<FE::Real, 3>&,
-         const FE::geometry::CutQuadratureProvenance&) {
-        return FE::interfaces::
-            SnapshotVectorGradient{{
-                {{1.0, 2.0, 0.0}},
-                {{3.0, 4.0, 0.0}},
-                {{0.0, 0.0, 0.0}},
-            }};
-      };
-  FE::interfaces::LevelSetGeometryScalarEvaluator p_negative;
-  p_negative.value =
-      [](FE::GlobalIndex,
-         const std::array<FE::Real, 3>&,
-         const FE::geometry::CutQuadratureProvenance&) {
-        return FE::Real{5.0};
-      };
-  p_negative.reference_gradient =
-      [](FE::GlobalIndex,
-         const std::array<FE::Real, 3>&,
-         const FE::geometry::CutQuadratureProvenance&) {
-        return std::array<FE::Real, 3>{{2.0, -1.0, 0.0}};
-      };
-
-  FE::interfaces::SnapshotVectorEvaluator u_positive;
-  u_positive.value =
-      [](FE::GlobalIndex,
-         const std::array<FE::Real, 3>&,
-         const FE::geometry::CutQuadratureProvenance&) {
-        return std::array<FE::Real, 3>{{0.0, 1.0, 0.0}};
-      };
-  u_positive.physical_gradient =
-      [](FE::GlobalIndex,
-         const std::array<FE::Real, 3>&,
-         const FE::geometry::CutQuadratureProvenance&) {
-        return FE::interfaces::
-            SnapshotVectorGradient{{
-                {{-1.0, 1.0, 0.0}},
-                {{2.0, 0.0, 0.0}},
-                {{0.0, 0.0, 0.0}},
-            }};
-      };
-  FE::interfaces::LevelSetGeometryScalarEvaluator p_positive;
-  p_positive.value =
-      [](FE::GlobalIndex,
-         const std::array<FE::Real, 3>&,
-         const FE::geometry::CutQuadratureProvenance&) {
-        return FE::Real{2.0};
-      };
-  p_positive.reference_gradient =
-      [](FE::GlobalIndex,
-         const std::array<FE::Real, 3>&,
-         const FE::geometry::CutQuadratureProvenance&) {
-        return std::array<FE::Real, 3>{{3.0, -1.0, 0.0}};
-      };
-
-  const Coefficients parameters{
-      .dimension = 2,
-      .negative_density = FE::Real{4.0},
-      .positive_density = FE::Real{2.0},
-      .negative_viscosity = FE::Real{2.0},
-      .positive_viscosity = FE::Real{1.0},
-      .nitsche_gamma = FE::Real{6.0},
-      .surface_tension = FE::Real{0.5},
-      .include_transient_penalty = true,
-      .prescribed_pressure_jump = FE::Real{3.0},
-      .body_force = {{FE::Real{0.5}, FE::Real{-0.25}, FE::Real{0.0}}},
-  };
-  // The record of the group with the coefficients @p with, sampled with
-  // @p negative_pressure as the negative phase's pressure; the parent cell's
-  // measure is 1/2.
-  const auto evaluate = [&](const Coefficients& with,
-                            const FE::interfaces::LevelSetGeometryScalarEvaluator& negative_pressure) {
-    const auto d = declaration(with, 71);
-    const std::array<FE::interfaces::SnapshotSlotSample, 4> slots{{
-        {.vector = &u_negative, .side = FE::geometry::CutIntegrationSide::Negative},
-        {.scalar = &negative_pressure, .side = FE::geometry::CutIntegrationSide::Negative},
-        {.vector = &u_positive, .side = FE::geometry::CutIntegrationSide::Positive},
-        {.scalar = &p_positive, .side = FE::geometry::CutIntegrationSide::Positive},
-    }};
-    const auto samples = FE::level_set::sampleTwoSidedStage(
-        *snapshot, d, slots, [](FE::GlobalIndex) { return FE::Real{0.5}; }, stepFlags(*d.evaluation_catalogue),
-        FE::Real{0.25}, ns::twoFluidStageTexts().evaluation);
-    return valuesOf(finalize(d, FE::level_set::twoSidedStageSums(d, *samples.group), snapshot->revision(),
-                             FE::Real{0.25}));
-  };
-  const auto state = evaluate(parameters, p_negative);
+  auto parameters = stage_functionals::stageParameters();
+  parameters.prescribed_viscous_traction_jump.reset();
+  auto e = stage_functionals::stageSystem(true, parameters, false, {{-0.5, -0.5, 0.5}}, /*group=*/true);
+  using V = stage_functionals::PlaneVector;
+  stage_functionals::setField(e, "u_minus", [](FE::Real, FE::Real) { return V{1.0, 2.0}; });
+  stage_functionals::setField(e, "p_minus", [](FE::Real, FE::Real) { return V{5.0, 0.0}; });
+  stage_functionals::setField(e, "u_plus", [](FE::Real, FE::Real) { return V{0.0, 1.0}; });
+  stage_functionals::setField(e, "p_plus", [](FE::Real, FE::Real) { return V{2.0, 0.0}; });
+  const auto state = stage_functionals::groupValues(e, FE::Real{0.25});
   constexpr FE::Real tolerance = FE::Real{1.0e-13};
+  const auto near = [&](std::string_view name, FE::Real expected) {
+    EXPECT_NEAR(real(state, name), expected, tolerance) << name;
+  };
+  const auto near3 = [&](std::string_view name, std::array<FE::Real, 3> expected) {
+    const auto values = reals(state, name);
+    ASSERT_EQ(values.size(), 3u) << name;
+    for (std::size_t k = 0; k < 3u; ++k) {
+      EXPECT_NEAR(values[k], expected[k], tolerance) << name << "[" << k << "]";
+    }
+  };
 
-  EXPECT_EQ(count(state, "snapshot_revision"),
-            snapshot->revision().snapshot_revision_key);
+  EXPECT_EQ(count(state, "snapshot_revision"), e.s.revision());
   ASSERT_TRUE(present(state, "transient_penalty_effective_dt"));
-  EXPECT_NEAR(real(state, "transient_penalty_effective_dt"),
-              FE::Real{0.25},
-              tolerance);
-  EXPECT_EQ(count(state, "interface_quadrature_points"), 1u);
-  EXPECT_NEAR(real(state, "interface_measure"), FE::Real{0.5}, tolerance);
-  EXPECT_NEAR(real(state, "velocity_jump_sq"), FE::Real{1.0}, tolerance);
-  EXPECT_NEAR(real(state, "velocity_jump_normal_sq"), FE::Real{0.5}, tolerance);
-  EXPECT_NEAR(real(state, "velocity_jump_tangential_sq"),
-              FE::Real{0.5},
-              tolerance);
-  EXPECT_NEAR(real(state, "negative_normal_flux"), FE::Real{0.5}, tolerance);
-  EXPECT_NEAR(real(state, "positive_normal_flux"), FE::Real{0.0}, tolerance);
-  EXPECT_NEAR(real(state, "normal_flux_jump"), FE::Real{0.5}, tolerance);
-  EXPECT_NEAR(real(state, "negative_mass_flux"), FE::Real{2.0}, tolerance);
-  EXPECT_NEAR(real(state, "positive_mass_flux"), FE::Real{0.0}, tolerance);
-  EXPECT_NEAR(reals(state, "negative_traction_integral")[0],
-              FE::Real{-0.5},
-              tolerance);
-  EXPECT_NEAR(reals(state, "negative_traction_integral")[1],
-              FE::Real{5.0},
-              tolerance);
-  EXPECT_NEAR(reals(state, "positive_traction_integral")[0],
-              FE::Real{-2.0},
-              tolerance);
-  EXPECT_NEAR(reals(state, "positive_traction_integral")[1],
-              FE::Real{1.5},
-              tolerance);
-  EXPECT_NEAR(reals(state, "traction_jump_integral")[0],
-              FE::Real{1.5},
-              tolerance);
-  EXPECT_NEAR(reals(state, "traction_jump_integral")[1],
-              FE::Real{3.5},
-              tolerance);
-  EXPECT_NEAR(real(state, "traction_jump_sq"), FE::Real{29.0}, tolerance);
-  EXPECT_NEAR(real(state, "traction_jump_normal_integral"),
-              FE::Real{1.5},
-              tolerance);
-  EXPECT_NEAR(real(state, "pressure_jump_integral"), FE::Real{1.5}, tolerance);
-  EXPECT_NEAR(real(state, "mean_pressure_jump"), FE::Real{3.0}, tolerance);
-  EXPECT_NEAR(real(state, "pressure_jump_sq"), FE::Real{4.5}, tolerance);
+  EXPECT_EQ(real(state, "transient_penalty_effective_dt"), FE::Real{0.25});
+  // The interface x = 1/2 of length 1: [u] = (1, 1), [p] = 3, t- = (-5, 0), t+ = (-2, 0), no viscous traction.
+  EXPECT_EQ(count(state, "interface_quadrature_points"), 2u);
+  near("interface_measure", 1.0);
+  near3("interface_normal_integral", {1.0, 0.0, 0.0});
+  near("velocity_jump_sq", 2.0);
+  near("velocity_jump_normal_sq", 1.0);
+  near("velocity_jump_tangential_sq", 1.0);
+  near("negative_normal_flux", 1.0);
+  near("positive_normal_flux", 0.0);
+  near("normal_flux_jump", 1.0);
+  near("negative_mass_flux", 4.0);
+  near("positive_mass_flux", 0.0);
+  near3("negative_traction_integral", {-5.0, 0.0, 0.0});
+  near3("positive_traction_integral", {-2.0, 0.0, 0.0});
+  near3("traction_jump_integral", {-3.0, 0.0, 0.0});
+  near("traction_jump_sq", 9.0);
+  near("traction_jump_normal_integral", -3.0);
+  near3("negative_viscous_traction_integral", {0.0, 0.0, 0.0});
+  near3("viscous_traction_jump_integral", {0.0, 0.0, 0.0});
+  near("viscous_traction_jump_sq", 0.0);
+  near("pressure_jump_integral", 3.0);
+  near("mean_pressure_jump", 3.0);
+  near("pressure_jump_sq", 9.0);
   ASSERT_TRUE(present(state, "prescribed_pressure_jump_error_sq"));
-  EXPECT_NEAR(real(state, "prescribed_pressure_jump_error_sq"),
-              FE::Real{0.0},
-              tolerance);
+  near("prescribed_pressure_jump_error_sq", 0.0);
+  EXPECT_FALSE(present(state, "prescribed_viscous_traction_jump_error_sq"));
   ASSERT_TRUE(present(state, "prescribed_stress_jump_residual_sq"));
-  EXPECT_NEAR(real(state, "prescribed_stress_jump_residual_sq"),
-              FE::Real{42.5},
-              tolerance);
-  EXPECT_NEAR(real(state, "surface_energy_work"),
-              FE::Real{2.0} / FE::Real{3.0},
-              tolerance);
-  EXPECT_NEAR(real(state, "nitsche_consistency_work"),
-              FE::Real{-7.0} / FE::Real{6.0},
-              tolerance);
-  // The adjoint reverses the pressure part {p}_w [u].n = 3 * 1 * 0.5.
-  EXPECT_NEAR(real(state, "nitsche_adjoint_work"),
-              FE::Real{-25.0} / FE::Real{6.0},
-              tolerance);
-  EXPECT_NEAR(real(state, "nitsche_penalty_work"), FE::Real{132.0}, tolerance);
+  near("prescribed_stress_jump_residual_sq", 0.0);
+  near("surface_energy_work", 0.0);
+  // The traction weights mu+/(mu- + mu+) = 0.2 and mu-/(mu- + mu+) = 0.8: -(0.2 t- + 0.8 t+).[u] = 2.6, and the
+  // adjoint reverses the pressure part.
+  near("nitsche_consistency_work", 2.6);
+  near("nitsche_adjoint_work", -2.6);
+  EXPECT_GT(real(state, "nitsche_penalty_work"), 0.0);
 
+  // Each phase: the half of the square on its side, with one point at its centroid; b = (0.5, -2).
   EXPECT_EQ(count(state, "negative.quadrature_point_count"), 1u);
-  EXPECT_NEAR(real(state, "negative.volume"), FE::Real{0.375}, tolerance);
-  EXPECT_NEAR(real(state, "negative.mass"), FE::Real{1.5}, tolerance);
-  EXPECT_NEAR(reals(state, "negative.momentum")[0], FE::Real{1.5}, tolerance);
-  EXPECT_NEAR(reals(state, "negative.momentum")[1], FE::Real{3.0}, tolerance);
-  EXPECT_EQ(reals(state, "negative.mean_velocity"),
-            (std::vector<FE::Real>{1.0, 2.0, 0.0}));
-  EXPECT_NEAR(real(state, "negative.maximum_quadrature_speed"),
-              std::sqrt(FE::Real{5.0}),
-              tolerance);
-  EXPECT_NEAR(real(state, "negative.kinetic_energy"),
-              FE::Real{3.75},
-              tolerance);
-  EXPECT_NEAR(real(state, "negative.pressure_integral"),
-              FE::Real{1.875},
-              tolerance);
-  EXPECT_NEAR(real(state, "negative.mean_pressure"),
-              FE::Real{5.0},
-              tolerance);
-  EXPECT_NEAR(real(state, "negative.pressure_squared_integral"),
-              FE::Real{9.375},
-              tolerance);
-  EXPECT_EQ(reals(state, "negative.pressure_gradient_integral"),
-            (std::vector<FE::Real>{0.75, -0.375, 0.0}));
-  EXPECT_EQ(reals(state, "negative.body_force_density_integral"),
-            (std::vector<FE::Real>{0.75, -0.375, 0.0}));
-  EXPECT_EQ(reals(state, "negative.hydrostatic_residual_integral"),
-            (std::vector<FE::Real>{0.0, 0.0, 0.0}));
-  EXPECT_NEAR(real(state, "negative.hydrostatic_residual_squared"),
-              FE::Real{0.0},
-              tolerance);
+  near("negative.volume", 0.5);
+  near("negative.mass", 2.0);
+  near3("negative.momentum", {2.0, 4.0, 0.0});
+  near3("negative.mean_velocity", {1.0, 2.0, 0.0});
+  near("negative.maximum_quadrature_speed", std::sqrt(FE::Real{5.0}));
+  near("negative.kinetic_energy", 5.0);
+  near("negative.pressure_integral", 2.5);
+  near("negative.mean_pressure", 5.0);
+  near("negative.pressure_squared_integral", 12.5);
+  near3("negative.pressure_gradient_integral", {0.0, 0.0, 0.0});
+  near3("negative.body_force_density_integral", {1.0, -4.0, 0.0});
+  near3("negative.hydrostatic_residual_integral", {-1.0, 4.0, 0.0});
+  near("negative.hydrostatic_residual_squared", 34.0);
   EXPECT_EQ(count(state, "positive.quadrature_point_count"), 1u);
-  EXPECT_NEAR(real(state, "positive.volume"), FE::Real{0.125}, tolerance);
-  EXPECT_NEAR(real(state, "positive.mass"), FE::Real{0.25}, tolerance);
-  EXPECT_NEAR(reals(state, "positive.momentum")[0], FE::Real{0.0}, tolerance);
-  EXPECT_NEAR(reals(state, "positive.momentum")[1], FE::Real{0.25}, tolerance);
-  EXPECT_EQ(reals(state, "positive.mean_velocity"),
-            (std::vector<FE::Real>{0.0, 1.0, 0.0}));
-  EXPECT_NEAR(real(state, "positive.maximum_quadrature_speed"),
-              FE::Real{1.0},
-              tolerance);
-  EXPECT_NEAR(real(state, "positive.kinetic_energy"),
-              FE::Real{0.125},
-              tolerance);
-  EXPECT_NEAR(real(state, "positive.pressure_integral"),
-              FE::Real{0.25},
-              tolerance);
-  EXPECT_NEAR(real(state, "positive.mean_pressure"),
-              FE::Real{2.0},
-              tolerance);
-  EXPECT_NEAR(real(state, "positive.pressure_squared_integral"),
-              FE::Real{0.5},
-              tolerance);
-  EXPECT_EQ(reals(state, "positive.pressure_gradient_integral"),
-            (std::vector<FE::Real>{0.375, -0.125, 0.0}));
-  EXPECT_EQ(reals(state, "positive.body_force_density_integral"),
-            (std::vector<FE::Real>{0.125, -0.0625, 0.0}));
-  EXPECT_EQ(reals(state, "positive.hydrostatic_residual_integral"),
-            (std::vector<FE::Real>{0.25, -0.0625, 0.0}));
-  EXPECT_NEAR(real(state, "positive.hydrostatic_residual_squared"),
-              FE::Real{0.53125},
-              tolerance);
-
-  auto composed_parameters = parameters;
-  composed_parameters.prescribed_viscous_traction_jump =
-      std::array<FE::Real, 3>{{
-          FE::Real{6.0}, FE::Real{7.0}, FE::Real{0.0}}};
-  const auto composed_state = evaluate(composed_parameters, p_negative);
-  EXPECT_EQ(reals(composed_state, "interface_normal_integral"),
-            (std::vector<FE::Real>{0.5, 0.0, 0.0}));
-  EXPECT_EQ(reals(composed_state, "viscous_traction_jump_integral"),
-            (std::vector<FE::Real>{3.0, 3.5, 0.0}));
-  EXPECT_NEAR(real(composed_state, "viscous_traction_jump_sq"),
-              FE::Real{42.5},
-              tolerance);
-  ASSERT_TRUE(present(composed_state, "prescribed_viscous_traction_jump_error_sq"));
-  EXPECT_NEAR(
-      real(composed_state, "prescribed_viscous_traction_jump_error_sq"),
-      FE::Real{0.0},
-      tolerance);
-  ASSERT_TRUE(present(composed_state, "prescribed_stress_jump_residual_sq"));
-  EXPECT_NEAR(real(composed_state, "prescribed_stress_jump_residual_sq"),
-              FE::Real{0.0},
-              tolerance);
-
-  auto missing_pressure_gradient = p_negative;
-  missing_pressure_gradient.reference_gradient = {};
-  EXPECT_THROW((void)evaluate(parameters, missing_pressure_gradient), std::invalid_argument);
-
-  // A non-finite body force gives a non-finite hydrostatic residual, which
-  // the phase-volume point refuses.
-  auto nonfinite_body_force = parameters;
-  nonfinite_body_force.body_force[0] =
-      std::numeric_limits<FE::Real>::quiet_NaN();
-  EXPECT_THROW((void)evaluate(nonfinite_body_force, p_negative), std::invalid_argument);
+  near("positive.volume", 0.5);
+  near("positive.mass", 1.0);
+  near3("positive.momentum", {0.0, 1.0, 0.0});
+  near3("positive.mean_velocity", {0.0, 1.0, 0.0});
+  near("positive.maximum_quadrature_speed", 1.0);
+  near("positive.kinetic_energy", 0.5);
+  near("positive.pressure_integral", 1.0);
+  near("positive.mean_pressure", 2.0);
+  near("positive.pressure_squared_integral", 2.0);
+  near3("positive.body_force_density_integral", {0.5, -2.0, 0.0});
+  near3("positive.hydrostatic_residual_integral", {-0.5, 2.0, 0.0});
+  near("positive.hydrostatic_residual_squared", 8.5);
 
   // The install admits the coefficients (their specs, at the spatial
   // dimension): a non-finite body force and one out of the plane are refused.
+  const Coefficients admitted{.dimension = 2,
+                              .negative_density = FE::Real{4.0},
+                              .positive_density = FE::Real{2.0},
+                              .body_force = {{FE::Real{0.5}, FE::Real{-0.25}, FE::Real{0.0}}}};
   const auto inadmissible = [&](const Coefficients& with) {
     const auto d = declaration(with, 71);
     return FE::systems::firstInadmissibleCoefficient(d.catalogue->coefficient_specs,
                                                     d.catalogue->coefficient_conditions, d.switches,
                                                     d.coefficients, 2);
   };
-  EXPECT_FALSE(inadmissible(parameters).has_value());
+  EXPECT_FALSE(inadmissible(admitted).has_value());
+  auto nonfinite_body_force = admitted;
+  nonfinite_body_force.body_force[0] = std::numeric_limits<FE::Real>::quiet_NaN();
   EXPECT_EQ(inadmissible(nonfinite_body_force), std::optional<std::size_t>(Coefficient::body_force));
-  auto out_of_plane_body_force = parameters;
+  auto out_of_plane_body_force = admitted;
   out_of_plane_body_force.body_force[2] = FE::Real{1.0};
   EXPECT_EQ(inadmissible(out_of_plane_body_force), std::optional<std::size_t>(Coefficient::body_force));
 }

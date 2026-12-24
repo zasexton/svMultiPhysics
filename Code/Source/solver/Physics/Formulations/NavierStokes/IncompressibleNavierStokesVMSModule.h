@@ -1789,6 +1789,11 @@ struct TwoFluidStageSlot {
 /// The names of the group's field slots, in TwoFluidStageSlot order.
 inline constexpr std::array<std::string_view, 4> kTwoFluidStageSlotNames{
     "negative_velocity", "negative_pressure", "positive_velocity", "positive_pressure"};
+/// The prefix of the names of the group's functionals: "two_fluid.<interface marker>.".
+[[nodiscard]] inline std::string twoFluidStageFunctionalPrefix(int interface_marker)
+{
+    return "two_fluid." + std::to_string(interface_marker) + ".";
+}
 
 /// The unknown fields of a two-fluid system in solver order (the builder's
 /// solver-layout contract): the level set, the phase indicator, the two
@@ -1831,6 +1836,8 @@ inline constexpr const char* kTwoFluidSuppliedPhaseStateText =
                         "describe two unknown velocity/pressure pairs and one scalar level set",
         .conflicting_owner =
             "FESystem::declareTwoFluidAcceptedStageDiagnostics: interface marker already has a conflicting owner",
+        .functional_coverage = "FESystem::declareTwoFluidAcceptedStageDiagnostics: the declared functionals do not "
+                               "cover the interface and phase sums of the evaluation",
         .stage_invalid = "FESystem::stageTwoFluidAcceptedStageDiagnostics: setup, operator-stage metadata, pending "
                          "state, or declaration coverage is invalid",
         .stage_end_time = "FESystem::stageTwoFluidAcceptedStageDiagnostics: step end does not match start plus dt",
@@ -1971,26 +1978,8 @@ inline constexpr const char* kTwoFluidSuppliedPhaseStateText =
                                 "across the FE communicator.",
             .local_inputs = "incompressible two-fluid diagnostics require a matching revision-complete snapshot, "
                             "parent-cell measure evaluator, and valid effective step",
-            .samples = {
-                .incomplete_revision = "incompressible two-fluid diagnostics require a matching revision-complete "
-                                       "snapshot, parent-cell measure evaluator, and valid effective step",
-                .missing_slot_data = "incompressible two-fluid diagnostics require velocity value/physical-gradient "
-                                     "and pressure value/reference-gradient evaluators for each phase",
-                .invalid_volume_rule =
-                    "incompressible two-fluid diagnostics encountered an inconsistent phase-volume rule",
-                .classification_only_volume = "incompressible two-fluid diagnostics require phase-volume points "
-                                              "that the snapshot stores classification-only",
-                .invalid_volume_point =
-                    "incompressible two-fluid diagnostics encountered invalid phase-volume quadrature",
-                .nonfinite_volume_point =
-                    "incompressible two-fluid phase field evaluator returned a non-finite value or gradient",
-                .invalid_trace_rule = "incompressible two-fluid diagnostics encountered an inconsistent interface rule",
-                .invalid_normal_length = "incompressible two-fluid diagnostics require a positive finite parent-cell "
-                                         "measure and normal length scale",
-                .invalid_trace_point = "incompressible two-fluid diagnostics encountered invalid interface quadrature",
-                .nonfinite_trace_slot = "incompressible two-fluid diagnostics field evaluator returned a non-finite "
-                                        "interface value",
-                .trace_projection = "incompressible two-fluid diagnostics velocity-jump projection identity failed"}}};
+            .functionals_differ = "[svMultiPhysics::Application] Two-fluid stage diagnostics functional count differs "
+                                  "across the FE communicator."}};
     return texts;
 }
 

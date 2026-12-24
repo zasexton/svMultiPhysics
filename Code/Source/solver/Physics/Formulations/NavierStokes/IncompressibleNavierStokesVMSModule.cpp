@@ -33,7 +33,6 @@
 #include "Physics/Options/NavierStokesOptionSchema.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
-#include "Physics/Formulations/NavierStokes/TwoFluid/IncompressibleTwoFluidPointLaw.h"
 #include "FE/TimeStepping/ConstantStepRequirement.h"
 #include "FE/Systems/StageEndpointMap.h"
 #include "FE/TimeStepping/OverlappingFieldInitialization.h"
@@ -1216,7 +1215,8 @@ void IncompressibleNavierStokesVMSModule::registerTwoFluidOn(fs::FESystem& syste
                          ? static_cast<std::uint32_t>(FE::level_set::TwoSidedStageSwitch::PhaseIntegralAudit)
                          : 0u),
         .coefficients = std::vector<std::optional<FE::params::Value>>(Coefficient::count),
-        .point_law = &two_fluid::incompressibleTwoFluidPointLaw,
+        .prefix = twoFluidStageFunctionalPrefix(interface_marker),
+        .functionals = Factories::incompressibleTwoFluidStageFunctionals(negative, positive, interface_parameters, o.body_force),
         .owner = "incompressible_two_fluid",
         .catalogue = post::twoFluidStageCatalogue(),
         .evaluation_catalogue = post::twoFluidStageEvaluationCatalogue(),

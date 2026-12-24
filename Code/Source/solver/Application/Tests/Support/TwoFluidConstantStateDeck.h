@@ -40,6 +40,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -307,6 +308,92 @@ inline std::vector<std::string> runDeck()
         kMainConsolePrecision);
     std::cout.flags(flags);
     return lines;
+}
+
+/**
+ * @brief The accepted interface record (map entry R1.9) of the deck's
+ *        backward-Euler run on one rank, as the driver prints it.
+ *
+ * The run is at rest, so every value is exact, and the two-rank run prints
+ * the same values: only the snapshot's revision keys and the algebraic
+ * revisions, which follow the rank count, differ (withoutRevisionKeys).
+ */
+inline constexpr const char* kInterfaceRecord =
+    "[INFO] TwoFluidStageRecords: accepted two-fluid interface diagnostics "
+    "diagnostic=two_fluid_interface_history semantics=operator_stage scheme='BackwardEuler' "
+    "accepted_step=1 attempt=0 state_time=0.01 interface_marker=71 "
+    "snapshot_revision=15947026554533694356 transient_penalty_effective_dt=0.01 "
+    "interface_quadrature_points=16 interface_measure=1 interface_normal_integral_0=1 "
+    "interface_normal_integral_1=0 interface_normal_integral_2=0 velocity_jump_sq=0 "
+    "velocity_jump_normal_sq=0 velocity_jump_tangential_sq=0 negative_normal_flux=0 "
+    "positive_normal_flux=0 normal_flux_jump=0 negative_mass_flux=0 positive_mass_flux=0 "
+    "mean_pressure_jump=0 pressure_jump_sq=0 pressure_jump_integral=0 traction_jump_sq=0 "
+    "traction_jump_normal_integral=0 negative_traction_integral_0=0 negative_traction_integral_1=0 "
+    "negative_traction_integral_2=0 positive_traction_integral_0=0 positive_traction_integral_1=0 "
+    "positive_traction_integral_2=0 traction_jump_integral_0=0 traction_jump_integral_1=0 "
+    "traction_jump_integral_2=0 viscous_traction_jump_sq=0 negative_viscous_traction_integral_0=0 "
+    "negative_viscous_traction_integral_1=0 negative_viscous_traction_integral_2=0 "
+    "positive_viscous_traction_integral_0=0 positive_viscous_traction_integral_1=0 "
+    "positive_viscous_traction_integral_2=0 viscous_traction_jump_integral_0=0 "
+    "viscous_traction_jump_integral_1=0 viscous_traction_jump_integral_2=0 surface_energy_work=0 "
+    "nitsche_consistency_work=0 nitsche_adjoint_work=0 nitsche_penalty_work=0 "
+    "negative_phase_quadrature_points=84 negative_density=10000 negative_volume=0.61 "
+    "negative_mass=6100 negative_momentum_0=0 negative_momentum_1=0 "
+    "negative_momentum_2=0 negative_mean_velocity_0=0 negative_mean_velocity_1=0 "
+    "negative_mean_velocity_2=0 negative_maximum_quadrature_speed=0 negative_kinetic_energy=0 "
+    "negative_pressure_integral=0 negative_mean_pressure=0 negative_pressure_squared_integral=0 "
+    "negative_pressure_gradient_integral_0=0 negative_pressure_gradient_integral_1=0 "
+    "negative_pressure_gradient_integral_2=0 negative_body_force_density_integral_0=0 "
+    "negative_body_force_density_integral_1=0 negative_body_force_density_integral_2=0 "
+    "negative_hydrostatic_residual_integral_0=0 negative_hydrostatic_residual_integral_1=0 "
+    "negative_hydrostatic_residual_integral_2=0 negative_hydrostatic_residual_sq=0 "
+    "positive_phase_quadrature_points=60 positive_density=1 positive_volume=0.39 "
+    "positive_mass=0.39 positive_momentum_0=0 positive_momentum_1=0 "
+    "positive_momentum_2=0 positive_mean_velocity_0=0 positive_mean_velocity_1=0 "
+    "positive_mean_velocity_2=0 positive_maximum_quadrature_speed=0 positive_kinetic_energy=0 "
+    "positive_pressure_integral=0 positive_mean_pressure=0 positive_pressure_squared_integral=0 "
+    "positive_pressure_gradient_integral_0=0 positive_pressure_gradient_integral_1=0 "
+    "positive_pressure_gradient_integral_2=0 positive_body_force_density_integral_0=0 "
+    "positive_body_force_density_integral_1=0 positive_body_force_density_integral_2=0 "
+    "positive_hydrostatic_residual_integral_0=0 positive_hydrostatic_residual_integral_1=0 "
+    "positive_hydrostatic_residual_integral_2=0 positive_hydrostatic_residual_sq=0 "
+    "prescribed_pressure_jump_applicable=false prescribed_viscous_traction_jump_applicable=false "
+    "prescribed_stress_jump_residual_applicable=false momentum_reconciliation_applicable=true "
+    "corrected_snapshot_revision=15947026554533694356 raw_algebraic_revision=16193283668203482397 "
+    "corrected_algebraic_revision=16193283668203482397 momentum_relative_tolerance=1e-10 "
+    "velocity_update_applied=false negative_momentum_delta_norm=0 negative_allowed_momentum_delta=0 "
+    "positive_momentum_delta_norm=0 positive_allowed_momentum_delta=0 "
+    "momentum_reconciliation_satisfied=true accepted_stage_numerics_applicable=true "
+    "nonlinear_converged=true nonlinear_iterations=0 nonlinear_initial_residual_norm=0 "
+    "nonlinear_final_residual_norm=0 nonlinear_reason='converged' linear_converged=true "
+    "linear_iterations=0 linear_relative_residual=0 "
+    "linear_reason='not_required_exact_entry_convergence' blockschur_outer_iterations=0 "
+    "negative_velocity_aggregate_dofs=10 negative_pressure_aggregate_dofs=5 "
+    "positive_velocity_aggregate_dofs=10 positive_pressure_aggregate_dofs=5 "
+    "pressure_stabilization_work=unavailable phase_iteration_scope=shared_coupled_solve";
+
+/**
+ * @brief @p line with the value of each of its revision keys replaced by
+ *        "<revision>": snapshot_revision, corrected_snapshot_revision,
+ *        raw_algebraic_revision and corrected_algebraic_revision (the words
+ *        of the snapshot and of the state, which follow the rank count).
+ */
+inline std::string withoutRevisionKeys(const std::string& line)
+{
+    std::string out;
+    std::istringstream words(line);
+    std::string word;
+    while (words >> word) {
+        const auto equals = word.find('=');
+        const auto key = word.substr(0, equals);
+        if (equals != std::string::npos &&
+            (key == "snapshot_revision" || key == "corrected_snapshot_revision" ||
+             key == "raw_algebraic_revision" || key == "corrected_algebraic_revision")) {
+            word = key + "=<revision>";
+        }
+        out += out.empty() ? word : " " + word;
+    }
+    return out;
 }
 
 /**

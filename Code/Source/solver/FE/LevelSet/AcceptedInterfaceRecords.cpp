@@ -1704,6 +1704,41 @@ auto sampleInterfaceGroupCollectively(const systems::FESystem& system, const ass
     return {&snapshot, std::move(*local)};
 }
 
+/// Where an interface group's declared functionals are evaluated: at an
+/// issued level (its state time), or, with no level, at the clock @p time;
+/// with the step the evaluation's view carries, its dt, which deltat_eff()
+/// takes when no stencil is given.
+struct GroupFunctionalPoint {
+    const systems::OperatorStageMeasurementMetadata* level{nullptr};
+    Real time{0.0};
+    Real step{0.0};
+};
+
+/// The values of @p forms at @p point on @p state, evaluated in one call
+/// after every rank agrees on their count (@p count_text): at a level
+/// systems::evaluateFunctionalFormsAtLevel, at a clock the same agreement
+/// (systems::requireWordConsensus) and then systems::evaluateFunctionalForms.
+/// Collective.
+std::vector<systems::FunctionalFormValue> evaluateGroupFunctionals(const systems::FESystem& system,
+                                                                   std::span<const forms::FormExpr> forms,
+                                                                   std::span<const Real> state,
+                                                                   const GroupFunctionalPoint& point,
+                                                                   const systems::CollectiveCommunicator& comm,
+                                                                   std::string_view count_text)
+{
+    if (point.level != nullptr) {
+        return systems::evaluateFunctionalFormsAtLevel(system, forms, state, *point.level, point.step, comm,
+                                                       count_text);
+    }
+    const auto count = static_cast<std::uint64_t>(forms.size());
+    systems::requireWordConsensus(std::span<const std::uint64_t>(&count, 1u), comm, count_text);
+    systems::SystemStateView view;
+    view.time = point.time;
+    view.dt = point.step;
+    view.u = state;
+    return systems::evaluateFunctionalForms(system, forms, view, comm);
+}
+
 /// The stage block of the group @p declaration at @p point.  Collective.
 AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
                                           const FunctionalGroupDeclaration& declaration,
@@ -2205,12 +2240,6 @@ KeyedCoefficient keyedCoefficient(const TwoSidedStageDeclaration& declaration, s
                                                                  : std::nullopt};
 }
 
-/// Whether the declaration holds coefficient @p key.
-bool holdsCoefficient(const TwoSidedStageDeclaration& declaration, std::string_view key)
-{
-    return keyedCoefficient(declaration, key).value.has_value();
-}
-
 /// The effective value of coefficient @p key: its value or its spec's default.
 std::optional<params::Value> effectiveCoefficient(const TwoSidedStageDeclaration& declaration, std::string_view key)
 {
@@ -2226,17 +2255,16 @@ Real stabilizationCoefficient(const TwoSidedStageDeclaration& declaration, const
     return coefficientReal(coefficient.spec, coefficient.value);
 }
 
-/// The law's coefficient inputs of the coefficients @p coefficients declared
-/// by @p specs, appended to @p values and @p present: each coefficient's
-/// effective value as its reals in spec order (a real, an integer or a boolean
-/// as one real, a vector as its components; absent without a value or a
-/// default: +0.0), and per real whether its coefficient is held.  False at the
-/// first coefficient of another kind, the lists then ending before it.  Throws
-/// nothing of its own, so that a group's words can be read with it before any
-/// collective.
-bool appendLawCoefficients(std::span<const params::Spec> specs,
-                           std::span<const std::optional<params::Value>> coefficients, std::vector<Real>& values,
-                           std::vector<std::uint8_t>& present)
+/// The reals of the coefficients @p coefficients declared by @p specs,
+/// appended to @p values and @p present: each coefficient's effective value as
+/// its reals in spec order (a real, an integer or a boolean as one real, a
+/// vector as its components; absent without a value or a default: +0.0), and
+/// per real whether its coefficient is held.  False at the first coefficient
+/// of another kind, the lists then ending before it.  Throws nothing of its
+/// own, so that a group's words can be read with it before any collective.
+bool appendCoefficientReals(std::span<const params::Spec> specs,
+                            std::span<const std::optional<params::Value>> coefficients, std::vector<Real>& values,
+                            std::vector<std::uint8_t>& present)
 {
     for (std::size_t i = 0; i < specs.size(); ++i) {
         const std::optional<params::Value> held = i < coefficients.size() ? coefficients[i] : std::nullopt;
@@ -2277,20 +2305,6 @@ bool appendLawCoefficients(std::span<const params::Spec> specs,
     return true;
 }
 
-/// The law's coefficient inputs of @p declaration (appendLawCoefficients of
-/// its record catalogue's specs); a declaration without a record catalogue,
-/// or a coefficient of another kind, is a defect of the data.
-void lawCoefficients(const TwoSidedStageDeclaration& declaration, std::vector<Real>& values,
-                     std::vector<std::uint8_t>& present)
-{
-    if (!appendLawCoefficients(recordCatalogueOf(declaration).coefficient_specs, declaration.coefficients, values,
-                               present)) {
-        throw std::invalid_argument(
-            "A two-sided group's law reads a coefficient that is not a real, an integer, a boolean or a "
-            "three-component vector.");
-    }
-}
-
 /// Whether the declaration's time word applies: its switch coefficient holds
 /// true (no switch: always).
 bool timeWordApplies(const TwoSidedStageDeclaration& declaration)
@@ -2303,12 +2317,104 @@ bool timeWordApplies(const TwoSidedStageDeclaration& declaration)
     return value.has_value() && params::get<bool>(*value).value_or(false);
 }
 
-/// Whether moment @p moment is sampled for @p declaration.
-bool momentPresent(const TwoSidedStageDeclaration& declaration, const TwoSidedMoment& moment)
+/// One read of a two-sided group's evaluation catalogue: a channel that
+/// takes its value from a declared functional (functional_read), on one side
+/// for a channel of each side, with the forms of its components resolved
+/// among the system's declared functionals (empty where none is declared).
+struct CatalogueRead {
+    const systems::ChannelDeclaration* channel{nullptr};
+    std::optional<std::string_view> instance{};
+    std::vector<std::optional<forms::FormExpr>> forms{};
+
+    /// The table entry the read fills (catalogueEntryName).
+    [[nodiscard]] std::string entry() const { return systems::catalogueEntryName(channel->name, {}, instance); }
+    /// Every component's functional is declared.
+    [[nodiscard]] bool present() const noexcept
+    {
+        return std::all_of(forms.begin(), forms.end(), [](const auto& form) { return form.has_value(); });
+    }
+};
+
+/// The name of the functional of component @p k of channel @p channel on the
+/// side @p instance (none for a channel of the group): its catalogue entry,
+/// with ".<k>" for a channel of several components.
+std::string functionalEntryName(const systems::ChannelDeclaration& channel, std::optional<std::string_view> instance,
+                                std::size_t k)
 {
-    return moment.present_with.empty() ||
-           std::any_of(moment.present_with.begin(), moment.present_with.end(),
-                       [&](const std::string& key) { return holdsCoefficient(declaration, key); });
+    return systems::catalogueEntryName(channel.name, {}, instance,
+                                       channel.components > 1u ? std::optional<std::size_t>(k) : std::nullopt);
+}
+
+/// The reads of the evaluation catalogue of @p declaration, in channel order
+/// and each side's in side order, resolved on @p system under the
+/// declaration's prefix (systems::functionalForm).  Not collective.
+std::vector<CatalogueRead> catalogueReads(const systems::FESystem& system, const TwoSidedStageDeclaration& declaration)
+{
+    const auto& catalogue = evaluationCatalogueOf(declaration);
+    const auto& sides = evaluationDataOf(declaration).sides;
+    std::vector<CatalogueRead> reads;
+    for (const auto& channel : catalogue.channels) {
+        if (!channel.functional_read.has_value()) {
+            continue;
+        }
+        const bool per_side = systems::isInstanceChannel(channel);
+        for (std::size_t side = 0; side < (per_side ? sides.size() : 1u); ++side) {
+            CatalogueRead read{.channel = &channel};
+            if (per_side) {
+                read.instance = sides[side];
+            }
+            for (std::size_t k = 0; k < channel.components; ++k) {
+                read.forms.push_back(
+                    systems::functionalForm(system, declaration.prefix, functionalEntryName(channel, read.instance, k)));
+            }
+            reads.push_back(std::move(read));
+        }
+    }
+    return reads;
+}
+
+/// Whether the functionals of @p declaration cover the reads of its
+/// evaluation catalogue: one per component of each read (a channel's, once
+/// per side for a channel of each side), all of an always-present channel's
+/// and all or none of an optional one's, a Max read's one integral
+/// (systems::isSingleIntegral), and no functional that no read names.
+bool functionalsCoverReads(const TwoSidedStageDeclaration& declaration)
+{
+    const auto& catalogue = evaluationCatalogueOf(declaration);
+    const auto& sides = evaluationDataOf(declaration).sides;
+    const auto& functionals = declaration.functionals;
+    std::vector<bool> named(functionals.size(), false);
+    for (const auto& channel : catalogue.channels) {
+        if (!channel.functional_read.has_value()) {
+            continue;
+        }
+        const bool per_side = systems::isInstanceChannel(channel);
+        for (std::size_t side = 0; side < (per_side ? sides.size() : 1u); ++side) {
+            const std::optional<std::string_view> instance =
+                per_side ? std::optional<std::string_view>(sides[side]) : std::nullopt;
+            std::size_t found = 0u;
+            for (std::size_t k = 0; k < channel.components; ++k) {
+                const auto name = functionalEntryName(channel, instance, k);
+                const auto it = std::find_if(functionals.begin(), functionals.end(),
+                                             [&](const systems::FunctionalFormDeclaration& f) { return f.name == name; });
+                if (it == functionals.end()) {
+                    continue;
+                }
+                const auto index = static_cast<std::size_t>(it - functionals.begin());
+                if (named[index] || (*channel.functional_read == systems::FunctionalValueRead::Max &&
+                                     !systems::isSingleIntegral(it->form))) {
+                    return false;
+                }
+                named[index] = true;
+                ++found;
+            }
+            if (found != channel.components &&
+                (found != 0u || channel.presence == systems::ChannelPresence::Always)) {
+                return false;
+            }
+        }
+    }
+    return std::all_of(named.begin(), named.end(), [](bool x) { return x; });
 }
 
 /// Enters into @p table what the evaluation of @p declaration knows before
@@ -2336,37 +2442,6 @@ void enterEvaluationInputs(RecordValues& table, const TwoSidedStageDeclaration& 
     }
 }
 
-} // namespace
-
-RecordValues twoSidedStageSums(const TwoSidedStageDeclaration& declaration,
-                               const interfaces::SnapshotSampleAccumulators::Group& group)
-{
-    RecordValues table;
-    const auto& data = evaluationDataOf(declaration);
-    for (std::size_t part = 0; part < data.frames.size(); ++part) {
-        table.set(data.frames[part].point_count, group.point_counts[part]);
-        table.set(data.frames[part].measure, group.measures[part]);
-    }
-    std::size_t offset = 0u;
-    for (const auto& moment : data.moments) {
-        if (!momentPresent(declaration, moment)) {
-            table.setAbsent(moment.channel);
-            continue;
-        }
-        const auto width = interfaces::sampleMomentWidth(moment.moment);
-        const auto first = group.sums.begin() + static_cast<std::ptrdiff_t>(offset);
-        if (width == 1u) {
-            table.set(moment.channel, *first);
-        } else {
-            table.set(moment.channel, std::vector<Real>(first, first + static_cast<std::ptrdiff_t>(width)));
-        }
-        offset += width;
-    }
-    return table;
-}
-
-namespace {
-
 /// The side names of @p declaration as instance names.
 std::vector<std::string_view> sideInstances(const TwoSidedStageDeclaration& declaration)
 {
@@ -2374,9 +2449,9 @@ std::vector<std::string_view> sideInstances(const TwoSidedStageDeclaration& decl
     return {sides[0], sides[1]};
 }
 
-/// The evaluation table of @p declaration before its derives: the group sums
-/// @p sums (twoSidedStageSums), its inputs and the side names as the name list
-/// "sides".
+/// The evaluation table of @p declaration before its derives: the group's
+/// functional reads @p sums by channel entry name, its inputs and the side
+/// names as the name list "sides".
 RecordValues evaluationTable(const TwoSidedStageDeclaration& declaration, std::uint64_t snapshot_revision,
                              RecordValues sums, Real time_word)
 {
@@ -2598,21 +2673,6 @@ struct TwoSidedStageFamily {
     }
 };
 
-/// The parent-cell measure of a cell of @p mesh, cached per cell.
-std::function<Real(GlobalIndex)> cachedParentMeasure(const assembly::IMeshAccess& mesh)
-{
-    auto measures = std::make_shared<std::map<GlobalIndex, Real>>();
-    return [mesh = &mesh, measures](GlobalIndex cell) {
-        const auto existing = measures->find(cell);
-        if (existing != measures->end()) {
-            return existing->second;
-        }
-        const auto value = geometry::physicalCellMeasureFromMapping(*mesh, cell);
-        measures->emplace(cell, value);
-        return value;
-    };
-}
-
 /// The check-step flags of the evaluation catalogue of @p declaration,
 /// gathered when its interface's declaration was installed
 /// (TwoSidedStageStore); a declaration that no installed declaration of its
@@ -2633,91 +2693,97 @@ const CheckStepFlags& installedEvaluationStepFlags(const systems::FESystem& syst
     return store->check_step_flags[static_cast<std::size_t>(installed - store->groups.declarations.data())][1];
 }
 
-/// The rank-local samples of @p declaration on @p snapshot at @p state
-/// (sampleTwoSidedStage on the evaluators of its field slots' fields).
-interfaces::SnapshotSampleAccumulators sampleTwoSidedGroup(const systems::FESystem& system,
-                                                           const TwoSidedStageDeclaration& declaration,
-                                                           const CheckStepFlags& step_flags,
-                                                           const interfaces::LevelSetGeometrySnapshot& snapshot,
-                                                           std::span<const Real> state, Real time_word,
-                                                           const TwoSidedStageEvaluationTexts& texts)
+/**
+ * The sums of the group of @p declaration on @p snapshot at @p state: the
+ * local work of the collective sampling body.  Every rank first agrees that
+ * its inputs hold (texts.local_inputs; @p resolved says whether the reads
+ * @p reads could be resolved), then the reads' present forms are evaluated in
+ * one call at @p point (evaluateGroupFunctionals, texts.functionals_differ)
+ * and each read entered by its catalogue entry; @p step_flags receives the
+ * evaluation catalogue's installed check-step flags.  Collective; every throw
+ * out of it happens on every rank.
+ */
+RecordValues evaluateTwoSidedFunctionals(const systems::FESystem& system, const TwoSidedStageDeclaration& declaration,
+                                         std::span<const CatalogueRead> reads, bool resolved,
+                                         const interfaces::LevelSetGeometrySnapshot& snapshot,
+                                         std::span<const Real> state, const GroupFunctionalPoint& point,
+                                         const CheckStepFlags*& step_flags, const systems::CollectiveCommunicator& comm,
+                                         const TwoSidedStageEvaluationTexts& texts)
 {
-    const auto& data = evaluationDataOf(declaration);
-    if (data.slot_texts.size() != declaration.fields.size()) {
-        throw std::invalid_argument("A two-sided group's data does not hold one evaluator text per field slot.");
+    bool inputs_hold = false;
+    try {
+        step_flags = &installedEvaluationStepFlags(system, declaration);
+        const bool applies = timeWordApplies(declaration);
+        std::vector<Real> reals;
+        std::vector<std::uint8_t> held;
+        inputs_hold = resolved && declaration.catalogue &&
+                      appendCoefficientReals(declaration.catalogue->coefficient_specs, declaration.coefficients, reals,
+                                             held) &&
+                      snapshot.revision().complete() &&
+                      snapshot.revision().interface_marker == declaration.interface.interface_marker &&
+                      std::isfinite(point.step) && (!applies || point.step > Real{0.0}) &&
+                      std::all_of(reads.begin(), reads.end(), [](const CatalogueRead& read) {
+                          return read.present() || read.channel->presence != systems::ChannelPresence::Always;
+                      });
+    } catch (...) {
+        inputs_hold = false;
     }
-    // One evaluator per slot, as its shape reads it.
-    std::vector<interfaces::SnapshotVectorEvaluator> vectors(declaration.fields.size());
-    std::vector<interfaces::LevelSetGeometryScalarEvaluator> scalars(declaration.fields.size());
-    std::vector<interfaces::SnapshotSlotSample> slots;
-    for (std::size_t i = 0; i < declaration.fields.size(); ++i) {
-        const auto& slot = declaration.fields[i];
-        const auto access = systems::snapshotFieldAccess(system, slot.requirement.field);
-        interfaces::SnapshotSlotSample sample{.side = slotSide(slot)};
-        if (slot.shape == systems::FieldShapeKind::VectorField) {
-            vectors[i] = interfaces::makeSnapshotVectorFieldEvaluator(access, state, data.slot_texts[i].context,
-                                                                     /*allow_scalar_product_fast_path=*/true,
-                                                                     data.slot_texts[i].field_name);
-            sample.vector = &vectors[i];
-        } else {
-            scalars[i] = interfaces::makeSnapshotScalarFieldEvaluator(access, state, data.slot_texts[i].context);
-            sample.scalar = &scalars[i];
+    if (systems::collectiveAnyTrue(!inputs_hold, comm)) {
+        throw std::invalid_argument(std::string(texts.local_inputs));
+    }
+    std::vector<forms::FormExpr> forms;
+    for (const auto& read : reads) {
+        if (read.present()) {
+            for (const auto& form : read.forms) {
+                forms.push_back(*form);
+            }
         }
-        slots.push_back(sample);
     }
-    return sampleTwoSidedStage(snapshot, declaration, slots, cachedParentMeasure(system.meshAccess()), step_flags,
-                               time_word, texts);
+    const auto values = evaluateGroupFunctionals(system, forms, state, point, comm, texts.functionals_differ);
+    RecordValues sums;
+    std::size_t next = 0u;
+    for (const auto& read : reads) {
+        const auto entry = read.entry();
+        if (!read.present()) {
+            sums.setAbsent(entry);
+            continue;
+        }
+        const auto components = read.forms.size();
+        const auto read_member = *read.channel->functional_read;
+        if (read_member == systems::FunctionalValueRead::Count && components == 1u) {
+            sums.set(entry, values[next++].point_count);
+            continue;
+        }
+        std::vector<Real> reals;
+        reals.reserve(components);
+        for (std::size_t k = 0; k < components; ++k) {
+            const auto& value = values[next++];
+            switch (read_member) {
+            case systems::FunctionalValueRead::Sum:
+                reals.push_back(value.value);
+                break;
+            case systems::FunctionalValueRead::Max:
+                if (!value.maximum.has_value()) {
+                    throw std::invalid_argument("A two-sided group reads the largest value of a functional that is "
+                                                "not one integral.");
+                }
+                reals.push_back(*value.maximum);
+                break;
+            case systems::FunctionalValueRead::Count:
+                reals.push_back(static_cast<Real>(value.point_count));
+                break;
+            }
+        }
+        if (components == 1u) {
+            sums.set(entry, reals.front());
+        } else {
+            sums.set(entry, std::move(reals));
+        }
+    }
+    return sums;
 }
 
 } // namespace
-
-interfaces::SnapshotSampleAccumulators sampleTwoSidedStage(const interfaces::LevelSetGeometrySnapshot& snapshot,
-                                                           const TwoSidedStageDeclaration& declaration,
-                                                           std::span<const interfaces::SnapshotSlotSample> slots,
-                                                           std::function<Real(GlobalIndex)> parent_measure,
-                                                           std::span<const std::vector<systems::ChannelDeclaration>>
-                                                               step_flags,
-                                                           Real time_word, const TwoSidedStageEvaluationTexts& texts)
-{
-    const auto& data = evaluationDataOf(declaration);
-    const bool applies = timeWordApplies(declaration);
-    if (slots.size() != declaration.fields.size()) {
-        throw std::invalid_argument("A two-sided group is sampled without one evaluator per field slot.");
-    }
-    if (!snapshot.revision().complete() ||
-        snapshot.revision().interface_marker != declaration.interface.interface_marker || !std::isfinite(time_word) ||
-        (applies && !(time_word > Real{0.0}))) {
-        throw std::invalid_argument(std::string(texts.local_inputs));
-    }
-    interfaces::SnapshotSampleSpec spec;
-    spec.slots.assign(slots.begin(), slots.end());
-    spec.volume_reads = data.volume_reads;
-    spec.trace_reads = data.trace_reads;
-    spec.jump_pairs = data.jump_pairs;
-    spec.parent_measure = std::move(parent_measure);
-    lawCoefficients(declaration, spec.group_coefficients, spec.group_coefficient_present);
-    spec.group_coefficients.push_back(time_word);
-    spec.group_coefficient_present.push_back(applies ? 1u : 0u);
-    spec.law = declaration.point_law;
-    spec.law_output_count = data.law_output_count;
-    for (const auto& moment : data.moments) {
-        if (momentPresent(declaration, moment)) {
-            spec.moments.push_back(moment.moment);
-        }
-    }
-    spec.texts = texts.samples;
-    auto samples = interfaces::sampleSnapshot(snapshot, spec);
-    // The leading check steps on this rank's own samples.
-    if (data.local_check_steps > 0u) {
-        const auto table = evaluationTable(declaration, snapshot.revision().snapshot_revision_key,
-                                           twoSidedStageSums(declaration, *samples.group), time_word);
-        if (const auto failure = systems::firstCatalogueCheckFailure(evaluationCatalogueOf(declaration), step_flags,
-                                                                     table, data.local_check_steps)) {
-            throw std::invalid_argument(std::string(*failure));
-        }
-    }
-    return samples;
-}
 
 TwoSidedStageRecord finalizeTwoSidedStage(const TwoSidedStageDeclaration& declaration,
                                           std::span<const std::vector<systems::ChannelDeclaration>> step_flags,
@@ -2753,6 +2819,7 @@ CanonicalWords twoSidedStageDeclarationWords(const TwoSidedStageDeclaration& dec
     appendCanonicalWord(words, declaration.switches);
     appendCoefficientWords(words, declaration.coefficients);
     appendCanonicalString(words, declaration.owner);
+    appendCanonicalString(words, declaration.prefix);
     return words;
 }
 
@@ -2826,6 +2893,15 @@ void TwoSidedStageHistory::declare(TwoSidedStageDeclaration declaration, const T
     if (const auto* existing = declarationForMarker(groups.declarations(), interface.interface_marker)) {
         refuseIf(!sameTwoSidedStageDeclaration(*existing, declaration), texts.conflicting_owner);
         return;
+    }
+    // The functionals: they cover the evaluation catalogue's reads, then each is declared under the prefix.
+    refuseIf(!functionalsCoverReads(declaration), texts.functional_coverage);
+    for (const auto& functional : declaration.functionals) {
+        systems::declareFunctionalForm(*system_, systems::FunctionalFormDeclaration{.name = declaration.prefix +
+                                                                                            functional.name,
+                                                                                    .kind = functional.kind,
+                                                                                    .form = functional.form,
+                                                                                    .owner = declaration.owner});
     }
     std::array<std::vector<std::vector<systems::ChannelDeclaration>>, 2> step_flags{
         systems::gatherCheckStepFlags(catalogue), systems::gatherCheckStepFlags(evaluation_catalogue)};
@@ -3177,10 +3253,11 @@ ConstTwoSidedStageHistory twoSidedStageHistory(const systems::FESystem& system) 
 
 namespace {
 
-/// The records of @p declarations at @p state with the time word @p time_word (evaluateTwoSidedStages). Collective.
+/// The records of @p declarations at @p state evaluated at @p point, whose step is the time word
+/// (evaluateTwoSidedStages). Collective.
 std::vector<TwoSidedStageRecord> evaluateTwoSidedGroups(const systems::FESystem& system,
                                                         std::span<const TwoSidedStageDeclaration> declarations,
-                                                        std::span<const Real> state, Real time_word,
+                                                        std::span<const Real> state, const GroupFunctionalPoint& point,
                                                         const systems::CollectiveCommunicator& comm,
                                                         const TwoSidedStageEvaluationTexts& texts)
 {
@@ -3199,42 +3276,52 @@ std::vector<TwoSidedStageRecord> evaluateTwoSidedGroups(const systems::FESystem&
     std::vector<TwoSidedStageRecord> records;
     records.reserve(declarations.size());
     for (const auto& declaration : declarations) {
-        // The group's words: its interface marker, the count of the reals its law reads of its coefficients (so that
-        // lists of another length are refused at the count), then those reals.  They are read without a throw, so that
-        // every rank reaches the body's collectives: a declaration without a record catalogue gives no reals, and the
-        // reals end before a coefficient the law cannot read.  Such a defect is then refused on every rank, by these
-        // words when it makes them differ, and otherwise by the local work's own read under the body's failure text.
+        // The reads of the evaluation catalogue among the system's declared functionals, resolved without a throw:
+        // a declaration whose reads cannot be resolved is refused by the evaluation's agreed inputs.
+        std::vector<CatalogueRead> reads;
+        bool resolved = true;
+        try {
+            reads = catalogueReads(system, declaration);
+        } catch (...) {
+            reads.clear();
+            resolved = false;
+        }
+        // The presence of each optional channel's functionals, agreed before the evaluation: their count first, so
+        // that lists of another length are refused at the count, then each read's presence.
+        std::vector<Real> presence{Real{0.0}};
+        for (const auto& read : reads) {
+            if (read.channel->presence != systems::ChannelPresence::Always) {
+                presence.push_back(read.present() ? Real{1.0} : Real{0.0});
+            }
+        }
+        presence[0] = static_cast<Real>(presence.size() - 1u);
+        systems::requireCoefficientWordConsensus(presence, comm, texts.presence_differs);
+        // The group's words: its interface marker, the count of the reals of its coefficients (so that lists of
+        // another length are refused at the count), then those reals.  They are read without a throw, so that every
+        // rank reaches the body's collectives: a declaration without a record catalogue gives no reals, and the
+        // reals end before a coefficient of another kind.  Such a defect is then refused on every rank, by these
+        // words when it makes them differ, and otherwise by the evaluation's agreed inputs under the body's
+        // failure text.
         std::vector<Real> words{static_cast<Real>(declaration.interface.interface_marker), Real{0.0}};
         if (declaration.catalogue) {
             std::vector<std::uint8_t> held;
-            static_cast<void>(appendLawCoefficients(declaration.catalogue->coefficient_specs,
-                                                    declaration.coefficients, words, held));
+            static_cast<void>(appendCoefficientReals(declaration.catalogue->coefficient_specs,
+                                                     declaration.coefficients, words, held));
         }
         words[1] = static_cast<Real>(words.size() - 2u);
         const std::array<GroupWordList, 1> word_lists{{{words, texts.coefficient_words_differ}}};
         // The agreed snapshot of the declared interface (found by its identity on every rank, of one revision, and
-        // every snapshot current on every rank), then the rank-local samples.
+        // every snapshot current on every rank), then the evaluation of the group's functionals on it.
         const CheckStepFlags* step_flags = nullptr;
         auto sampled = sampleInterfaceGroupCollectively(
             system, *context, declaration.interface, word_lists, texts.snapshot, texts.evaluation_failed, comm,
             [&](const interfaces::LevelSetGeometrySnapshot& agreed) {
-                step_flags = &installedEvaluationStepFlags(system, declaration);
-                return sampleTwoSidedGroup(system, declaration, *step_flags, agreed, state, time_word, texts);
+                return evaluateTwoSidedFunctionals(system, declaration, reads, resolved, agreed, state, point,
+                                                   step_flags, comm, texts);
             });
         const auto& snapshot = *sampled.snapshot;
-        auto samples = std::move(sampled.local);
-        // The presence of each optional moment, agreed before the reduction.
-        for (const auto& moment : evaluationDataOf(declaration).moments) {
-            if (moment.present_with.empty()) {
-                continue;
-            }
-            const std::array<Real, 1> present{momentPresent(declaration, moment) ? Real{1.0} : Real{0.0}};
-            systems::requireCoefficientWordConsensus(present, comm, texts.presence_differs);
-        }
-        interfaces::reduceSnapshotSamples(samples, comm);
         records.push_back(finalizeTwoSidedStage(declaration, *step_flags, snapshot.revision(),
-                                                snapshot.localMeshRevision(),
-                                                twoSidedStageSums(declaration, *samples.group), time_word));
+                                                snapshot.localMeshRevision(), std::move(sampled.local), point.step));
     }
     return records;
 }
@@ -3248,8 +3335,11 @@ std::vector<TwoSidedStageRecord> evaluateTwoSidedStages(const systems::FESystem&
                                                         const systems::CollectiveCommunicator& comm,
                                                         const TwoSidedStageEvaluationTexts& texts)
 {
-    return evaluateTwoSidedGroups(system, declarations, state, systems::operatorStageEffectiveTimeStep(level), comm,
-                                  texts);
+    return evaluateTwoSidedGroups(system, declarations, state,
+                                  GroupFunctionalPoint{.level = &level,
+                                                       .time = level.state_time,
+                                                       .step = systems::operatorStageEffectiveTimeStep(level)},
+                                  comm, texts);
 }
 
 PhaseIntegralState twoSidedPhaseIntegralState(const TwoSidedStageRecord& record, std::uint64_t algebraic_revision)
@@ -3297,15 +3387,17 @@ std::vector<TwoSidedStageRecord> evaluateAuditedTwoSidedStages(const systems::FE
     const auto* store = system.findAttachment<TwoSidedStageStore>();
     const auto evaluation_texts = store != nullptr && store->texts.has_value() ? store->texts->evaluation
                                                                                 : TwoSidedStageEvaluationTexts{};
-    // The time word of the attempt's operator: the step deltat_eff() takes at the level one certified stage staged
-    // every declaration of the pending group with.  The pending group is the same on every rank.
+    // The clock of the attempt's end and the time word of its operator: the step deltat_eff() takes at the level one
+    // certified stage staged every declaration of the pending group with.  The pending group is the same on every
+    // rank.
     const auto pending = history.pending();
-    Real time_word{0.0};
+    GroupFunctionalPoint point;
     if (!audited.empty()) {
         refuseIf(pending.size() != history.declarations().size(), storeTexts(*store).audit_coverage);
-        time_word = systems::operatorStageEffectiveTimeStep(pending.front().stage);
+        point.time = pending.front().stage.step_end_time;
+        point.step = systems::operatorStageEffectiveTimeStep(pending.front().stage);
     }
-    return evaluateTwoSidedGroups(system, audited, state, time_word, comm, evaluation_texts);
+    return evaluateTwoSidedGroups(system, audited, state, point, comm, evaluation_texts);
 }
 
 std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(const systems::FESystem& system,
@@ -4405,14 +4497,8 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
             }
         }
         // The evaluation is collective: every rank must state the same forms.
-        const auto form_count = static_cast<std::uint64_t>(forms.size());
-        systems::requireWordConsensus(std::span<const std::uint64_t>(&form_count, 1u), comm,
-                                      filled(texts.forms_differ, {marker}));
-        systems::SystemStateView view;
-        view.time = time;
-        view.dt = dt;
-        view.u = state;
-        const auto values = systems::evaluateFunctionalForms(system, forms, view, comm);
+        const auto values = evaluateGroupFunctionals(system, forms, state, GroupFunctionalPoint{.time = time, .step = dt},
+                                                     comm, filled(texts.forms_differ, {marker}));
 
         // The record's values by name: its table row, each boundary row under "row.<i>.", the name list
         // boundary_rows and the declaration's values, which the derive rows read.

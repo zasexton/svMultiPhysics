@@ -55,11 +55,11 @@
  * captured for them.
  *
  * A two-sided group (TwoSidedStageDeclaration) is a declared group of
- * quantities of both sides of one interface: its field slots of the two
- * sides are sampled, on the agreed snapshot of the interface, on the volume
- * of each side and on the two-sided trace of the interface
- * (evaluateTwoSidedStages) at the issued stage level of every
- * converged attempt (TwoSidedStageParticipant), its records are staged,
+ * quantities of both sides of one interface: the measured 0-forms it
+ * declares on the volume of each side and on the interface are evaluated,
+ * on the agreed snapshot of the interface, into the channels of its
+ * evaluation catalogue (evaluateTwoSidedStages) at the issued stage level of
+ * every converged attempt (TwoSidedStageParticipant), its records are staged,
  * bound to the phase-integral audit of a maintenance step and to the
  * accepted solve's evidence, and published with the accepted step
  * (TwoSidedStageHistory), sharing the words and install checks of the
@@ -85,6 +85,7 @@
 #include "Systems/AcceptedStageRecords.h"
 #include "Systems/EnergyBalanceLedger.h"
 #include "Systems/FieldRegistry.h"
+#include "Systems/FunctionalForms.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/OperatorStageMetadata.h"
 #include "Systems/SystemCollectives.h"
@@ -1555,21 +1556,20 @@ struct TwoSidedEvaluationData;
  * The interface identity (holding the level-set field), the field slots of
  * the two sides (requirement.interface_side Minus or Plus), the operator, the
  * switch word (TwoSidedStageSwitch bits), the coefficient values in the
- * catalogue's coefficient_specs order (absent: std::nullopt), the stateless
- * per-point law of the volume and two-sided trace frames, the owner, the
+ * catalogue's coefficient_specs order (absent: std::nullopt), the prefix of
+ * the names of the group's functionals, those functionals, the owner, the
  * record catalogue (its channels, staging checks and coefficient specs), the
- * evaluation catalogue (the derivations and checks of the reduced samples)
- * and the evaluation data.  The law, the catalogues and the evaluation data
- * are not words and take no part in equality.
+ * evaluation catalogue (the channels the functionals fill, and the
+ * derivations and checks of their values) and the evaluation data.  The
+ * functionals, the catalogues and the evaluation data are not words and take
+ * no part in equality.
  *
- * The law reads its coefficients (interfaces::SnapshotLawInputs) as reals:
- * each coefficient's effective value in spec order (its value or its spec's
- * default), a real, an integer or a boolean as one real and a Vector3 as its
- * three components, a coefficient with neither as +0.0; then the time word.
- * The presence entry of each real says whether the declaration holds its
- * coefficient (of the time word: whether it applies).  A coefficient of any
- * other kind (a real array among them) is refused when the law's inputs are
- * built.
+ * Each functional is a measured 0-form named by its catalogue entry without
+ * the prefix: the channel of the evaluation catalogue that reads it
+ * (ChannelDeclaration::functional_read), "{}" taking the side's name for a
+ * channel of each side and ".<k>" its component k for a channel of several
+ * (systems::catalogueEntryName).  The install declares each as "<prefix>"
+ * followed by its name, under the declaration's owner.
  */
 struct TwoSidedStageDeclaration {
     LevelSetGeometryDeclaration interface{};
@@ -1577,7 +1577,8 @@ struct TwoSidedStageDeclaration {
     systems::OperatorTag operator_tag{};
     std::uint32_t switches{0};
     std::vector<std::optional<params::Value>> coefficients{};
-    interfaces::SnapshotPointLaw point_law{nullptr};
+    std::string prefix{};
+    std::vector<systems::FunctionalFormDeclaration> functionals{};
     std::string owner{};
     std::shared_ptr<const systems::RecordCatalogue> catalogue{};
     std::shared_ptr<const systems::RecordCatalogue> evaluation_catalogue{};
@@ -1586,29 +1587,13 @@ struct TwoSidedStageDeclaration {
 
 /// The canonical words of @p declaration: the interface identity, each field
 /// slot, the operator tag, the switch word, each coefficient (a presence word,
-/// then its value) and the owner, every real equal to zero written as +0.
+/// then its value), the owner and the functionals' prefix, every real equal
+/// to zero written as +0.
 [[nodiscard]] CanonicalWords twoSidedStageDeclarationWords(const TwoSidedStageDeclaration& declaration);
 
 /// Two declarations with the same words.
 [[nodiscard]] bool sameTwoSidedStageDeclaration(const TwoSidedStageDeclaration& a,
                                                 const TwoSidedStageDeclaration& b);
-
-/// The texts of one field slot's evaluator: its diagnostic context and the
-/// name of a vector field's quantity (makeSnapshotVectorFieldEvaluator).
-struct TwoSidedSlotTexts {
-    std::string context{};
-    std::string field_name{};
-};
-
-/// A declared moment of a two-sided evaluation and the evaluation table's
-/// channel its sums fill (a real, or the real array of its accumulators).  It
-/// is sampled when the declaration holds one of the coefficients named in
-/// @p present_with (empty: always); otherwise its channel is absent.
-struct TwoSidedMoment {
-    interfaces::SampleMoment moment{};
-    std::string channel{};
-    std::vector<std::string> present_with{};
-};
 
 /// The channels of a side's phase integral as the audit of a maintenance step
 /// reads them from a record's side row (PhaseIntegralSideState): its
@@ -1623,37 +1608,24 @@ struct PhaseIntegralChannels {
 };
 
 /**
- * @brief How a two-sided group is evaluated (evaluateTwoSidedStages).
+ * @brief How a two-sided group is evaluated (evaluateTwoSidedStages), beside
+ *        the channels its functionals fill.
  *
- * The frames' reads of the declaration's field slots (their indices) on a
- * volume point and on a trace point, in order, and the jump pairs; the
- * texts of each slot's evaluator; the law's output count; the moments with
- * their channels; per group frame part (the negative side's volume, the
- * positive side's volume, the trace) its point-count and measure channels;
- * the channel of the evaluated snapshot's revision key; the time word's
+ * The channel of the evaluated snapshot's revision key; the time word's
  * channel and the Bool coefficient under which it applies (empty: always);
  * the coefficients entered as declared, absent when the declaration does not
  * hold them ((key, channel) pairs); the names of the two sides' instances of
- * the record catalogue (the negative side first); the number of leading
- * check steps of the evaluation catalogue that also run on each rank's own
- * samples before the reduction; and the side channels of the phase-integral
- * audit.  The evaluation table and a record's check table hold the side
- * names as the name list "sides" (a check step's instances).
+ * the record catalogue and of the evaluation catalogue (the negative side
+ * first); and the side channels of the phase-integral audit.  The evaluation
+ * table and a record's check table hold the side names as the name list
+ * "sides" (a check step's instances).
  */
 struct TwoSidedEvaluationData {
-    std::vector<interfaces::SnapshotSlotRead> volume_reads{};
-    std::vector<interfaces::SnapshotSlotRead> trace_reads{};
-    std::vector<interfaces::SnapshotJumpPair> jump_pairs{};
-    std::vector<TwoSidedSlotTexts> slot_texts{};
-    std::size_t law_output_count{0};
-    std::vector<TwoSidedMoment> moments{};
-    std::array<InterfaceStageFrameChannels, 3> frames{};
     std::string snapshot_revision{};
     std::string time_word{};
     std::string time_word_switch{};
     std::vector<std::pair<std::string, std::string>> declared_as_is{};
     std::array<std::string, 2> sides{};
-    std::size_t local_check_steps{0};
     PhaseIntegralChannels audit_channels{};
 };
 
@@ -1726,9 +1698,9 @@ struct TwoSidedStageRecord {
  *
  * The collective refusals, each thrown as std::runtime_error on every rank
  * ("{}" in the snapshot texts and in evaluation_failed takes the interface
- * marker), and the local refusals of the sampler (sampleTwoSidedStage,
- * std::invalid_argument on its rank: local_inputs and the sampler's texts),
- * which the evaluation refuses on every rank with evaluation_failed.
+ * marker).  A refusal of the evaluation of the group's functionals
+ * (local_inputs, functionals_differ, and the evaluator's own) is refused on
+ * every rank with evaluation_failed.
  */
 struct TwoSidedStageEvaluationTexts {
     /// The number of declarations differs across ranks.
@@ -1744,12 +1716,18 @@ struct TwoSidedStageEvaluationTexts {
     InterfaceSnapshotAgreementTexts snapshot{};
     /// The local evaluation failed on some rank ("{}").
     std::string_view evaluation_failed{};
-    /// The presence of an optional moment differs across ranks.
+    /// The presence of an optional channel's functionals differs across
+    /// ranks.
     std::string_view presence_differs{};
-    /// The snapshot is not revision-complete or not of the declared marker,
-    /// or the time word is not finite, or not positive where it applies.
+    /// On some rank the snapshot is not revision-complete or not of the
+    /// declared marker, the time word is not finite, or not positive where it
+    /// applies, the declaration lacks its record catalogue or holds a
+    /// coefficient that is not a real, an integer, a boolean or a
+    /// three-component vector, or a channel that is always present has no
+    /// functional.
     std::string_view local_inputs{};
-    interfaces::SnapshotSampleTexts samples{};
+    /// The number of the group's functionals differs across ranks.
+    std::string_view functionals_differ{};
 };
 
 /**
@@ -1770,6 +1748,8 @@ struct TwoSidedStageTexts {
     std::string fields_not_distinct{};
     std::string field_shapes{};
     std::string conflicting_owner{};
+    /// The functionals do not cover the reads of the evaluation catalogue.
+    std::string functional_coverage{};
     // ---- staging ----
     std::string stage_invalid{};
     std::string stage_end_time{};
@@ -1842,9 +1822,18 @@ public:
      * slot's) registered, then distinct from every later one; the level-set
      * field a scalar volume field and each slot's field its slot's
      * (fieldSlotHolds); then a declaration of the same marker is a replay
-     * when it has the same words and a conflict otherwise.  A declaration
-     * without its catalogues or evaluation data is a defect
-     * (std::invalid_argument).
+     * when it has the same words and a conflict otherwise.  A new
+     * declaration's functionals must cover the reads of its evaluation
+     * catalogue (texts.functional_coverage): one functional per component
+     * of every channel that takes its value from a declared functional
+     * (ChannelDeclaration::functional_read), once for each side for a
+     * channel of each side, all of an always-present channel's and all or
+     * none of an optional one's, a Max read's functional one integral
+     * (systems::isSingleIntegral), and no functional that no channel reads.
+     * Each is then declared on the system as "<prefix><name>" under the
+     * declaration's owner (systems::declareFunctionalForm, whose refusals
+     * stand).  A declaration without its catalogues or evaluation data is a
+     * defect (std::invalid_argument).
      */
     void declare(TwoSidedStageDeclaration declaration, const TwoSidedStageTexts& texts);
 
@@ -1962,24 +1951,36 @@ private:
  *
  * The declarations' count agreed (texts.coverage_differs); a cut
  * integration context, a non-empty state and one state size on every rank
- * (texts.inputs_differ).  Per declaration, the one collective sampling body
- * of the interface groups (that of the stage blocks too): the group's words
- * agreed (texts.coefficient_words_differ: its interface marker, the count of
- * the reals its law reads of its coefficients, and those reals, each
- * coefficient's effective value in spec order; read without a throw, none
- * without a record catalogue and ending before a coefficient the law cannot
- * read, whose defect the samples then refuse); the agreed snapshot of its
- * interface (agreedInterfaceSnapshot by identity, texts.snapshot: found on
- * every rank, one revision on every rank, every snapshot of the context
- * current on every rank); the rank-local samples (the evaluation catalogue's check-step flags
- * gathered at the install of the declaration of the same interface marker
- * and evaluation catalogue on @p system, a declaration without one being a
- * defect; sampleTwoSidedStage with each slot's evaluator on @p state and
- * the parent-cell measure of the system's mesh), a local failure on any
- * rank refused on every rank (texts.evaluation_failed); the presence of
- * each optional moment agreed; the samples reduced
- * (interfaces::reduceSnapshotSamples); the record of the reduced sums
- * (finalizeTwoSidedStage).  The records hold their
+ * (texts.inputs_differ).  Per declaration: the reads of its evaluation
+ * catalogue resolved among the system's declared functionals (a channel
+ * that takes its value from a declared functional, per side and component,
+ * as "<prefix>" followed by its catalogue entry; not collective) and the
+ * presence of each optional channel's functionals agreed
+ * (texts.presence_differs); then the one collective sampling body of the
+ * interface groups (that of the stage blocks too): the group's words agreed
+ * (texts.coefficient_words_differ: its interface marker, the count of the
+ * reals of its coefficients, and those reals, each coefficient's effective
+ * value in spec order; read without a throw, none without a record catalogue
+ * and ending before a coefficient that is not a real, an integer, a boolean
+ * or a three-component vector); the agreed snapshot of its interface
+ * (agreedInterfaceSnapshot by identity, texts.snapshot: found on every rank,
+ * one revision on every rank, every snapshot of the context current on
+ * every rank); and the evaluation of its functionals on that snapshot.  That
+ * evaluation, a failure of which on any rank is refused on every rank
+ * (texts.evaluation_failed), first agrees that every rank's inputs hold
+ * (texts.local_inputs: the snapshot revision-complete and of the declared
+ * marker, the time word finite, and positive where it applies, the record
+ * catalogue held and every coefficient one whose reals the words read, the
+ * evaluation catalogue's check-step flags gathered at the install of the
+ * declaration of the same interface marker and evaluation catalogue on
+ * @p system, and every read of an always-present channel resolved), then the
+ * count of the present reads' forms (texts.functionals_differ), then
+ * evaluates them in one call at the level on @p state
+ * (systems::evaluateFunctionalFormsAtLevel), exactly and the same at every
+ * rank count, and enters each read: its integral (Sum), its largest
+ * integrand value (Max) or its point count (Count); a channel of several
+ * components as one array; an absent optional channel absent.  The record
+ * of those sums (finalizeTwoSidedStage).  The records hold their
  * declaration, the snapshot's revisions and their rows; their stage is the
  * caller's.
  */
@@ -1992,42 +1993,11 @@ private:
     const TwoSidedStageEvaluationTexts& texts);
 
 /**
- * @brief The rank-local samples of the group of @p declaration on @p snapshot
- *        with the evaluators @p slots of its field slots (one per slot, in
- *        order) and the parent-cell measure @p parent_measure at the time
- *        word @p time_word (interfaces::sampleSnapshot).
- *
- * The snapshot must be revision-complete and of the declared marker and the
- * time word finite, and positive where it applies (texts.local_inputs).  The
- * frames read and pair the slots as the evaluation data states; the law
- * reads the declaration's coefficients and the time word; the moments are
- * those the declaration holds a coefficient for.  The leading local check
- * steps of the evaluation catalogue (@p step_flags: its gathered flags) then
- * run on the samples.  Each refusal throws std::invalid_argument; @p slots of
- * another count is a defect.
- */
-[[nodiscard]] interfaces::SnapshotSampleAccumulators sampleTwoSidedStage(
-    const interfaces::LevelSetGeometrySnapshot& snapshot,
-    const TwoSidedStageDeclaration& declaration,
-    std::span<const interfaces::SnapshotSlotSample> slots,
-    std::function<Real(GlobalIndex)> parent_measure,
-    std::span<const std::vector<systems::ChannelDeclaration>> step_flags,
-    Real time_word,
-    const TwoSidedStageEvaluationTexts& texts);
-
-/// The sums of @p group, the samples of the group of @p declaration, under
-/// the channels of its evaluation data: each frame part's point count and
-/// measure, and each present moment's sums (a real, or the real array of its
-/// accumulators), every absent moment's channel absent.
-[[nodiscard]] RecordValues twoSidedStageSums(const TwoSidedStageDeclaration& declaration,
-                                             const interfaces::SnapshotSampleAccumulators::Group& group);
-
-/**
  * @brief The record of @p declaration evaluated on the snapshot of
  *        @p revision (rank-local mesh revision @p local_mesh_revision) from
  *        the reduced sums @p sums of its group at the time word @p time_word.
  *
- * @p sums holds the group's sums by name (twoSidedStageSums).  The
+ * @p sums holds the group's functional reads by channel entry name.  The
  * declaration's inputs (the snapshot's key, the time word where it
  * applies, the declared values and the coefficients entered as declared) and
  * the side names complete the evaluation table, which the evaluation
@@ -2061,7 +2031,9 @@ private:
  *        on the snapshot of its interface current now, with the time word the
  *        step deltat_eff() takes at the attempt's staged level, the pending
  *        group's (systems::operatorStageEffectiveTimeStep; evaluateTwoSidedStages
- *        with the owner's evaluation texts).  Collective over @p comm.
+ *        with the owner's evaluation texts, its functionals evaluated at the
+ *        clock of the attempt's end, the level's step_end_time, through
+ *        systems::evaluateFunctionalForms).  Collective over @p comm.
  *
  * Evaluated at an attempt's endpoint before and after maintenance, these are
  * the two states of the phase-integral audit (stagePreMaintenanceEndpoint,

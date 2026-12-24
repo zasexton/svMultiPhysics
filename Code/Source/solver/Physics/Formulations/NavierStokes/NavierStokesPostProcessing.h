@@ -2267,9 +2267,9 @@ inline void declareFreeSurfaceEnergyFunctionals(FE::systems::FormulationBuilder&
 }
 
 // ---------------------------------------------------------------------------
-// The two-fluid accepted-stage group (FE::level_set::TwoSidedStageDeclaration): its coefficients, its point law's
-// coefficients and outputs, the record catalogue of map entry R1.9 with its staging checks, and how the volume of
-// each phase and the interface are evaluated (the field slots are the module's TwoFluidStageSlot)
+// The two-fluid accepted-stage group (FE::level_set::TwoSidedStageDeclaration): its coefficients, the record
+// catalogue of map entry R1.9 with its staging checks, and how the volume of each phase and the interface are
+// evaluated (the field slots are the module's TwoFluidStageSlot)
 // ---------------------------------------------------------------------------
 
 /// TwoSidedStageDeclaration::coefficients (coefficient_specs order); each enumerator is spelled as its Spec::key.
@@ -2278,29 +2278,6 @@ struct TwoFluidStageCoefficient {
         dimension, negative_density, positive_density, negative_viscosity, positive_viscosity, nitsche_gamma,
         surface_tension, include_transient_penalty, pressure_stabilization_coefficient, prescribed_pressure_jump,
         prescribed_viscous_traction_jump, body_force, count
-    };
-};
-/// The point law's coefficients (FE::interfaces::SnapshotLawInputs::coefficients): the reals of the declaration's
-/// coefficients in TwoFluidStageCoefficient order, each vector as its three components, then the time word (the
-/// effective step of the transient penalty).
-struct TwoFluidLawCoefficient {
-    enum : std::size_t {
-        dimension, negative_density, positive_density, negative_viscosity, positive_viscosity, nitsche_gamma,
-        surface_tension, include_transient_penalty, pressure_stabilization_coefficient, prescribed_pressure_jump,
-        prescribed_viscous_traction_jump, body_force = prescribed_viscous_traction_jump + 3,
-        effective_dt = body_force + 3
-    };
-};
-/// The point law's outputs: at a volume point its phase's hydrostatic residual; at an interface point each phase's
-/// traction and viscous traction and their jumps (three components each), the surface-energy, Nitsche consistency,
-/// adjoint and penalty densities and the squared errors against the prescribed jumps.
-struct TwoFluidLawOutput {
-    enum : std::uint16_t {
-        hydrostatic_residual = 0, negative_traction = 3, positive_traction = 6, traction_jump = 9,
-        negative_viscous_traction = 12, positive_viscous_traction = 15, viscous_traction_jump = 18,
-        surface_energy_density = 21, nitsche_consistency_density, nitsche_adjoint_density, nitsche_penalty_density,
-        prescribed_pressure_jump_error_squared, prescribed_viscous_traction_jump_error_squared,
-        prescribed_stress_jump_residual_squared, count
     };
 };
 
@@ -2572,10 +2549,11 @@ struct TwoFluidLawOutput {
     return catalogue;
 }
 
-/// The evaluation catalogue of the group: the sums of the volume of each phase and of the interface (the evaluation
-/// data's moments and frame channels), the values derived from them in today's operand order, and the finalize's
-/// checks as ordered calls, each failure the first of today's finalize:
-/// - every sum finite (also on each rank before the reduction);
+/// The evaluation catalogue of the group: the sums of the volume of each phase and of the interface, each read from
+/// the declared functional named after it (its integral, its largest value or its point count;
+/// Factories::incompressibleTwoFluidStageFunctionals), the values derived from them in today's operand order, and the
+/// finalize's checks as ordered calls, each failure the first of today's finalize:
+/// - every sum finite;
 /// - positive two-phase coverage, nonnegative squares and the prescribed targets' applicability;
 /// - the jump projection identity (512), the five interface moment bounds and the two jump-integral identities per
 ///   component (2048), each with its own text;
@@ -2591,6 +2569,9 @@ struct TwoFluidLawOutput {
     using Scale = FE::systems::ChannelTolerance::Scale;
     using Read = FE::systems::ChannelFactor::Read;
     constexpr auto Optional = FE::systems::ChannelPresence::Optional;
+    constexpr auto Sum = FE::systems::FunctionalValueRead::Sum;
+    constexpr auto Max = FE::systems::FunctionalValueRead::Max;
+    constexpr auto Count = FE::systems::FunctionalValueRead::Count;
     constexpr const char* kNonFiniteSums = "incompressible two-fluid diagnostics produced a non-finite accumulator";
     constexpr const char* kCoverage = "incompressible two-fluid diagnostics require positive two-phase coverage, "
                                       "nonnegative squared measures, and exact target applicability";
@@ -2603,43 +2584,43 @@ struct TwoFluidLawOutput {
                 // The sums of the interface.
                 {.name = "snapshot_revision", .positive = true},
                 {.name = "transient_penalty_effective_dt", .presence = Optional},
-                {.name = "interface_quadrature_points", .positive = true},
-                {.name = "interface_measure", .positive = true},
-                {.name = "interface_normal_integral", .components = 3},
-                {.name = "velocity_jump_sq", .nonnegative = true},
-                {.name = "velocity_jump_normal_sq", .nonnegative = true},
-                {.name = "velocity_jump_tangential_sq", .nonnegative = true},
-                {.name = "negative_normal_flux"},
-                {.name = "positive_normal_flux"},
-                {.name = "negative_traction_integral", .components = 3},
-                {.name = "positive_traction_integral", .components = 3},
-                {.name = "traction_jump_integral", .components = 3},
-                {.name = "traction_jump_normal_integral"},
-                {.name = "traction_jump_sq", .nonnegative = true},
-                {.name = "negative_viscous_traction_integral", .components = 3},
-                {.name = "positive_viscous_traction_integral", .components = 3},
-                {.name = "viscous_traction_jump_integral", .components = 3},
-                {.name = "viscous_traction_jump_sq", .nonnegative = true},
-                {.name = "pressure_jump_integral"},
-                {.name = "pressure_jump_sq", .nonnegative = true},
-                {.name = "surface_energy_work"},
-                {.name = "nitsche_consistency_work"},
-                {.name = "nitsche_adjoint_work"},
-                {.name = "nitsche_penalty_work", .nonnegative = true},
-                {.name = "prescribed_pressure_jump_error_sq", .presence = Optional},
-                {.name = "prescribed_viscous_traction_jump_error_sq", .presence = Optional},
-                {.name = "prescribed_stress_jump_residual_sq", .presence = Optional},
+                {.name = "interface_quadrature_points", .positive = true, .functional_read = Count},
+                {.name = "interface_measure", .positive = true, .functional_read = Sum},
+                {.name = "interface_normal_integral", .components = 3, .functional_read = Sum},
+                {.name = "velocity_jump_sq", .nonnegative = true, .functional_read = Sum},
+                {.name = "velocity_jump_normal_sq", .nonnegative = true, .functional_read = Sum},
+                {.name = "velocity_jump_tangential_sq", .nonnegative = true, .functional_read = Sum},
+                {.name = "negative_normal_flux", .functional_read = Sum},
+                {.name = "positive_normal_flux", .functional_read = Sum},
+                {.name = "negative_traction_integral", .components = 3, .functional_read = Sum},
+                {.name = "positive_traction_integral", .components = 3, .functional_read = Sum},
+                {.name = "traction_jump_integral", .components = 3, .functional_read = Sum},
+                {.name = "traction_jump_normal_integral", .functional_read = Sum},
+                {.name = "traction_jump_sq", .nonnegative = true, .functional_read = Sum},
+                {.name = "negative_viscous_traction_integral", .components = 3, .functional_read = Sum},
+                {.name = "positive_viscous_traction_integral", .components = 3, .functional_read = Sum},
+                {.name = "viscous_traction_jump_integral", .components = 3, .functional_read = Sum},
+                {.name = "viscous_traction_jump_sq", .nonnegative = true, .functional_read = Sum},
+                {.name = "pressure_jump_integral", .functional_read = Sum},
+                {.name = "pressure_jump_sq", .nonnegative = true, .functional_read = Sum},
+                {.name = "surface_energy_work", .functional_read = Sum},
+                {.name = "nitsche_consistency_work", .functional_read = Sum},
+                {.name = "nitsche_adjoint_work", .functional_read = Sum},
+                {.name = "nitsche_penalty_work", .nonnegative = true, .functional_read = Sum},
+                {.name = "prescribed_pressure_jump_error_sq", .presence = Optional, .functional_read = Sum},
+                {.name = "prescribed_viscous_traction_jump_error_sq", .presence = Optional, .functional_read = Sum},
+                {.name = "prescribed_stress_jump_residual_sq", .presence = Optional, .functional_read = Sum},
                 // The sums of a phase's volume.
-                {.name = "{}.quadrature_point_count", .positive = true},
-                {.name = "{}.volume", .positive = true},
-                {.name = "{}.velocity_integral", .components = 3},
-                {.name = "{}.velocity_squared_integral", .nonnegative = true},
-                {.name = "{}.maximum_velocity_squared", .nonnegative = true},
-                {.name = "{}.pressure_integral"},
-                {.name = "{}.pressure_squared_integral", .nonnegative = true},
-                {.name = "{}.pressure_gradient_integral", .components = 3},
-                {.name = "{}.hydrostatic_residual_integral", .components = 3},
-                {.name = "{}.hydrostatic_residual_squared", .nonnegative = true},
+                {.name = "{}.quadrature_point_count", .positive = true, .functional_read = Count},
+                {.name = "{}.volume", .positive = true, .functional_read = Sum},
+                {.name = "{}.velocity_integral", .components = 3, .functional_read = Sum},
+                {.name = "{}.velocity_squared_integral", .nonnegative = true, .functional_read = Sum},
+                {.name = "{}.maximum_velocity_squared", .nonnegative = true, .functional_read = Max},
+                {.name = "{}.pressure_integral", .functional_read = Sum},
+                {.name = "{}.pressure_squared_integral", .nonnegative = true, .functional_read = Sum},
+                {.name = "{}.pressure_gradient_integral", .components = 3, .functional_read = Sum},
+                {.name = "{}.hydrostatic_residual_integral", .components = 3, .functional_read = Sum},
+                {.name = "{}.hydrostatic_residual_squared", .nonnegative = true, .functional_read = Sum},
                 // The derived values: the flux jump, the mass fluxes and the mean pressure jump of the interface;
                 // each phase's density, mass, momentum, mean velocity, largest speed, kinetic energy, mean pressure
                 // and body-force moment.
@@ -2850,113 +2831,20 @@ struct TwoFluidLawOutput {
     return catalogue;
 }
 
-/// How the group is evaluated (FE::level_set::evaluateTwoSidedStages): on a phase-volume point the phase's velocity
-/// value, pressure value and pressure gradient, on an interface point both phases' velocity values and gradients and
-/// pressure values, in the evaluation order of the record; the velocity and pressure jumps; the point law; the sums
-/// of the interface and of each phase's volume (twoFluidStageEvaluationCatalogue's names); the time word, the
-/// effective step of the transient penalty under include_transient_penalty; the prescribed targets as declared; the
-/// sums' finiteness (the evaluation catalogue's first two steps) also on each rank before the reduction; and the
-/// phase-integral audit of each phase's momentum (its density, volume, mass, momentum and largest speed).
+/// How the group is evaluated (FE::level_set::evaluateTwoSidedStages) beside the sums its functionals fill: the time
+/// word, the effective step of the transient penalty under include_transient_penalty; the prescribed targets as
+/// declared; and the phase-integral audit of each phase's momentum (its density, volume, mass, momentum and largest
+/// speed).
 [[nodiscard]] inline const std::shared_ptr<const FE::level_set::TwoSidedEvaluationData>& twoFluidStageEvaluation()
 {
-    using FE::interfaces::frameQuantity;
-    using FE::interfaces::jumpPart;
-    using FE::interfaces::lawOutput;
-    using FE::interfaces::slotGradient;
-    using FE::interfaces::slotValue;
-    using Q = FE::interfaces::SnapshotFrameQuantity;
-    using K = FE::interfaces::SampleMomentKind;
-    using P = FE::interfaces::SnapshotJumpPart;
-    using D = FE::interfaces::SnapshotSlotData;
-    using S = TwoFluidStageSlot;
-    using O = TwoFluidLawOutput;
-    constexpr auto trace = FE::interfaces::SnapshotFrameKind::TwoSidedTrace;
-    constexpr auto volume = FE::interfaces::SnapshotFrameKind::Volume;
-    constexpr auto negative = FE::geometry::CutIntegrationSide::Negative;
-    constexpr auto positive = FE::geometry::CutIntegrationSide::Positive;
     static const std::shared_ptr<const FE::level_set::TwoSidedEvaluationData> data =
         std::make_shared<const FE::level_set::TwoSidedEvaluationData>(FE::level_set::TwoSidedEvaluationData{
-            .volume_reads = {{S::negative_velocity, D::Value}, {S::negative_pressure, D::Value},
-                             {S::negative_pressure, D::Gradient}, {S::positive_velocity, D::Value},
-                             {S::positive_pressure, D::Value}, {S::positive_pressure, D::Gradient}},
-            .trace_reads = {{S::negative_velocity, D::Value}, {S::positive_velocity, D::Value},
-                            {S::negative_velocity, D::Gradient}, {S::positive_velocity, D::Gradient},
-                            {S::negative_pressure, D::Value}, {S::positive_pressure, D::Value}},
-            .jump_pairs = {{S::negative_velocity, S::positive_velocity}, {S::negative_pressure, S::positive_pressure}},
-            .slot_texts = {{"[svMultiPhysics::Application] Two-fluid negative-phase stage", "velocity"},
-                           {"[svMultiPhysics::Application] Two-fluid negative-phase stage", ""},
-                           {"[svMultiPhysics::Application] Two-fluid positive-phase stage", "velocity"},
-                           {"[svMultiPhysics::Application] Two-fluid positive-phase stage", ""}},
-            .law_output_count = O::count,
-            .moments = {
-                {{trace, frameQuantity(Q::Normal), K::Integral}, "interface_normal_integral"},
-                {{trace, jumpPart(0, P::SquaredNorm), K::Integral}, "velocity_jump_sq"},
-                {{trace, jumpPart(0, P::NormalPartSquared), K::Integral}, "velocity_jump_normal_sq"},
-                {{trace, jumpPart(0, P::TangentialRemainder), K::Integral}, "velocity_jump_tangential_sq"},
-                {{trace, slotValue(S::negative_velocity, 3), K::NormalComponent}, "negative_normal_flux"},
-                {{trace, slotValue(S::positive_velocity, 3), K::NormalComponent}, "positive_normal_flux"},
-                {{trace, lawOutput(O::negative_traction, 3), K::Integral}, "negative_traction_integral"},
-                {{trace, lawOutput(O::positive_traction, 3), K::Integral}, "positive_traction_integral"},
-                {{trace, lawOutput(O::traction_jump, 3), K::Integral}, "traction_jump_integral"},
-                {{trace, lawOutput(O::traction_jump, 3), K::NormalComponent}, "traction_jump_normal_integral"},
-                {{trace, lawOutput(O::traction_jump, 3), K::SquaredNorm}, "traction_jump_sq"},
-                {{trace, lawOutput(O::negative_viscous_traction, 3), K::Integral},
-                 "negative_viscous_traction_integral"},
-                {{trace, lawOutput(O::positive_viscous_traction, 3), K::Integral},
-                 "positive_viscous_traction_integral"},
-                {{trace, lawOutput(O::viscous_traction_jump, 3), K::Integral}, "viscous_traction_jump_integral"},
-                {{trace, lawOutput(O::viscous_traction_jump, 3), K::SquaredNorm}, "viscous_traction_jump_sq"},
-                {{trace, jumpPart(1, P::Jump, 1), K::Integral}, "pressure_jump_integral"},
-                {{trace, jumpPart(1, P::Jump, 1), K::SquaredNorm}, "pressure_jump_sq"},
-                {{trace, lawOutput(O::surface_energy_density), K::Integral}, "surface_energy_work"},
-                {{trace, lawOutput(O::nitsche_consistency_density), K::Integral}, "nitsche_consistency_work"},
-                {{trace, lawOutput(O::nitsche_adjoint_density), K::Integral}, "nitsche_adjoint_work"},
-                {{trace, lawOutput(O::nitsche_penalty_density), K::Integral}, "nitsche_penalty_work"},
-                {{trace, lawOutput(O::prescribed_pressure_jump_error_squared), K::Integral},
-                 "prescribed_pressure_jump_error_sq", {"prescribed_pressure_jump"}},
-                {{trace, lawOutput(O::prescribed_viscous_traction_jump_error_squared), K::Integral},
-                 "prescribed_viscous_traction_jump_error_sq", {"prescribed_viscous_traction_jump"}},
-                {{trace, lawOutput(O::prescribed_stress_jump_residual_squared), K::Integral},
-                 "prescribed_stress_jump_residual_sq", {"prescribed_pressure_jump", "prescribed_viscous_traction_jump"}},
-                {{volume, slotValue(S::negative_velocity, 3), K::Integral, negative}, "negative.velocity_integral"},
-                {{volume, slotValue(S::negative_velocity, 3), K::SquaredNorm, negative},
-                 "negative.velocity_squared_integral"},
-                {{volume, slotValue(S::negative_velocity, 3), K::MaximumSquaredNorm, negative},
-                 "negative.maximum_velocity_squared"},
-                {{volume, slotValue(S::negative_pressure, 1), K::Integral, negative}, "negative.pressure_integral"},
-                {{volume, slotValue(S::negative_pressure, 1), K::SquaredNorm, negative},
-                 "negative.pressure_squared_integral"},
-                {{volume, slotGradient(S::negative_pressure), K::Integral, negative},
-                 "negative.pressure_gradient_integral"},
-                {{volume, lawOutput(O::hydrostatic_residual, 3), K::Integral, negative},
-                 "negative.hydrostatic_residual_integral"},
-                {{volume, lawOutput(O::hydrostatic_residual, 3), K::SquaredNorm, negative},
-                 "negative.hydrostatic_residual_squared"},
-                {{volume, slotValue(S::positive_velocity, 3), K::Integral, positive}, "positive.velocity_integral"},
-                {{volume, slotValue(S::positive_velocity, 3), K::SquaredNorm, positive},
-                 "positive.velocity_squared_integral"},
-                {{volume, slotValue(S::positive_velocity, 3), K::MaximumSquaredNorm, positive},
-                 "positive.maximum_velocity_squared"},
-                {{volume, slotValue(S::positive_pressure, 1), K::Integral, positive}, "positive.pressure_integral"},
-                {{volume, slotValue(S::positive_pressure, 1), K::SquaredNorm, positive},
-                 "positive.pressure_squared_integral"},
-                {{volume, slotGradient(S::positive_pressure), K::Integral, positive},
-                 "positive.pressure_gradient_integral"},
-                {{volume, lawOutput(O::hydrostatic_residual, 3), K::Integral, positive},
-                 "positive.hydrostatic_residual_integral"},
-                {{volume, lawOutput(O::hydrostatic_residual, 3), K::SquaredNorm, positive},
-                 "positive.hydrostatic_residual_squared"},
-            },
-            .frames = {{{"negative.quadrature_point_count", "negative.volume"},
-                        {"positive.quadrature_point_count", "positive.volume"},
-                        {"interface_quadrature_points", "interface_measure"}}},
             .snapshot_revision = "snapshot_revision",
             .time_word = "transient_penalty_effective_dt",
             .time_word_switch = "include_transient_penalty",
             .declared_as_is = {{"prescribed_pressure_jump", "prescribed_pressure_jump_target"},
                                {"prescribed_viscous_traction_jump", "prescribed_viscous_traction_jump_target"}},
             .sides = {std::string(kTwoFluidPhaseNames[0]), std::string(kTwoFluidPhaseNames[1])},
-            .local_check_steps = 2u,
             .audit_channels = {.coefficient = "{}.density",
                                .measure = "{}.volume",
                                .weighted_measure = "{}.mass",

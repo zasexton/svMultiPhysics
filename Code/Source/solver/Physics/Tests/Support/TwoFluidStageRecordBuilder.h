@@ -15,10 +15,12 @@
  *        own data, records finalised from hand-made sums, and a record's
  *        values by name.
  *
- * A declaration holds the module's catalogues, evaluation data and point law
- * (NavierStokesPostProcessing.h, TwoFluid/IncompressibleTwoFluidPointLaw.h)
- * and the coefficients of a test.  A record of a test is stated as the
- * reduced sums of its group by channel name and finalised as FE finalises an
+ * A declaration holds the module's catalogues, evaluation data and the
+ * prefix of its functionals (NavierStokesPostProcessing.h,
+ * IncompressibleNavierStokesVMSModule.h) and the coefficients of a test, and
+ * no functionals: it is finalised, never installed.  A record of a test is
+ * stated as the sums of its group by channel name and finalised as FE
+ * finalises an
  * evaluated group (FE::level_set::finalizeTwoSidedStage), so the tests and
  * production share one finalisation; a record is then read and edited by
  * the names of the record catalogue (FE::level_set::twoSidedStageRecordValues,
@@ -31,7 +33,6 @@
 #include "FE/Systems/EnergyBalanceLedger.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
-#include "Physics/Formulations/NavierStokes/TwoFluid/IncompressibleTwoFluidPointLaw.h"
 
 #include <gtest/gtest.h>
 
@@ -80,8 +81,8 @@ struct Coefficients {
 };
 
 /// A declaration of interface @p marker with @p c and the module's catalogues,
-/// evaluation data and law; its level set is field 0 and its slots the fields
-/// 2 (u-), 4 (p-), 3 (u+) and 5 (p+).
+/// evaluation data and functional prefix; its level set is field 0 and its
+/// slots the fields 2 (u-), 4 (p-), 3 (u+) and 5 (p+).
 inline Declaration declaration(const Coefficients& c, int marker = 71) {
   const auto slot = [](std::size_t index, FE::FieldId field, bool minus, bool vector) {
     return FE::level_set::FieldSlot{
@@ -104,7 +105,7 @@ inline Declaration declaration(const Coefficients& c, int marker = 71) {
       .operator_tag = "equations",
       .switches = kEvidence,
       .coefficients = std::vector<std::optional<FE::params::Value>>(Coefficient::count),
-      .point_law = &ns::two_fluid::incompressibleTwoFluidPointLaw,
+      .prefix = ns::twoFluidStageFunctionalPrefix(marker),
       .owner = "incompressible_two_fluid",
       .catalogue = post::twoFluidStageCatalogue(),
       .evaluation_catalogue = post::twoFluidStageEvaluationCatalogue(),
@@ -131,18 +132,42 @@ inline std::vector<std::vector<FE::systems::ChannelDeclaration>> stepFlags(
   return FE::systems::gatherCheckStepFlags(catalogue);
 }
 
-/// The reduced sums of the group with every frame part's count and measure
-/// and every moment zero, the moments of the prescribed targets present
-/// as @p d holds the targets (FE::level_set::twoSidedStageSums of a zero
-/// group).
+/// The sums of the group with every read of its evaluation catalogue zero (a
+/// point count 0, an integral or a largest value +0.0, per component), the
+/// sums of the prescribed jumps present as @p d holds their targets, as the
+/// module declares their functionals
+/// (Factories::incompressibleTwoFluidStageFunctionals).
 inline RecordValues zeroSums(const Declaration& d) {
-  FE::interfaces::SnapshotSampleAccumulators::Group group;
-  std::size_t width = 0u;
-  for (const auto& moment : d.evaluation->moments) {
-    width += FE::interfaces::sampleMomentWidth(moment.moment);
+  const bool pressure = d.coefficients[Coefficient::prescribed_pressure_jump].has_value();
+  const bool viscous = d.coefficients[Coefficient::prescribed_viscous_traction_jump].has_value();
+  const auto present = [&](std::string_view name) {
+    if (name == "prescribed_pressure_jump_error_sq") return pressure;
+    if (name == "prescribed_viscous_traction_jump_error_sq") return viscous;
+    if (name == "prescribed_stress_jump_residual_sq") return pressure || viscous;
+    return true;
+  };
+  RecordValues sums;
+  for (const auto& channel : d.evaluation_catalogue->channels) {
+    if (!channel.functional_read.has_value()) {
+      continue;
+    }
+    const bool per_side = FE::systems::isInstanceChannel(channel);
+    for (std::size_t side = 0; side < (per_side ? 2u : 1u); ++side) {
+      const auto name = FE::systems::catalogueEntryName(
+          channel.name, {},
+          per_side ? std::optional<std::string_view>(d.evaluation->sides[side]) : std::nullopt);
+      if (!present(channel.name)) {
+        sums.setAbsent(name);
+      } else if (*channel.functional_read == FE::systems::FunctionalValueRead::Count) {
+        sums.set(name, std::uint64_t{0});
+      } else if (channel.components > 1u) {
+        sums.set(name, std::vector<FE::Real>(channel.components, FE::Real{0.0}));
+      } else {
+        sums.set(name, FE::Real{0.0});
+      }
+    }
   }
-  group.sums.assign(width, FE::Real{0.0});
-  return FE::level_set::twoSidedStageSums(d, group);
+  return sums;
 }
 
 /// The geometry revision of a snapshot of @p d's interface: source value

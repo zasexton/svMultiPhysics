@@ -6415,8 +6415,9 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
 // record) and the accepted interface record (R1.9, which the record store
 // prints on rank 0 of the system's communicator), with the console line
 // after them at the 17 digits the candidate gate's records leave; rank 1
-// prints neither.  The serial run is
-// OpenVesselExamples.TwoFluidRunPrintsItsReconciliationAndInterfaceRecords.
+// prints neither.  The record's values are the serial run's
+// (OpenVesselExamples.TwoFluidRunPrintsItsReconciliationAndInterfaceRecords,
+// kInterfaceRecord): only the revision keys differ.
 TEST(ApplicationDriverLevelSetWorkflowsMPI,
      TwoFluidRunPrintsItsRecordsOnTheRootOnly)
 {
@@ -6449,8 +6450,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         "diagnostic=two_fluid_interface_history semantics=operator_stage scheme='BackwardEuler' "
         "accepted_step=1 attempt=0 state_time=0.01 interface_marker=71 "
         "snapshot_revision=634360546206968320 transient_penalty_effective_dt=0.01 "
-        "interface_quadrature_points=16 interface_measure=0.9999999999999998 "
-        "interface_normal_integral_0=0.9999999999999998 interface_normal_integral_1=0 "
+        "interface_quadrature_points=16 interface_measure=1 "
+        "interface_normal_integral_0=1 interface_normal_integral_1=0 "
         "interface_normal_integral_2=0 velocity_jump_sq=0 velocity_jump_normal_sq=0 "
         "velocity_jump_tangential_sq=0 negative_normal_flux=0 positive_normal_flux=0 normal_flux_jump=0 "
         "negative_mass_flux=0 positive_mass_flux=0 mean_pressure_jump=0 pressure_jump_sq=0 "
@@ -6464,8 +6465,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         "positive_viscous_traction_integral_2=0 viscous_traction_jump_integral_0=0 "
         "viscous_traction_jump_integral_1=0 viscous_traction_jump_integral_2=0 surface_energy_work=0 "
         "nitsche_consistency_work=0 nitsche_adjoint_work=0 nitsche_penalty_work=0 "
-        "negative_phase_quadrature_points=84 negative_density=10000 negative_volume=0.6100000000000001 "
-        "negative_mass=6100.000000000001 negative_momentum_0=0 negative_momentum_1=0 "
+        "negative_phase_quadrature_points=84 negative_density=10000 negative_volume=0.61 "
+        "negative_mass=6100 negative_momentum_0=0 negative_momentum_1=0 "
         "negative_momentum_2=0 negative_mean_velocity_0=0 negative_mean_velocity_1=0 "
         "negative_mean_velocity_2=0 negative_maximum_quadrature_speed=0 negative_kinetic_energy=0 "
         "negative_pressure_integral=0 negative_mean_pressure=0 negative_pressure_squared_integral=0 "
@@ -6474,8 +6475,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         "negative_body_force_density_integral_1=0 negative_body_force_density_integral_2=0 "
         "negative_hydrostatic_residual_integral_0=0 negative_hydrostatic_residual_integral_1=0 "
         "negative_hydrostatic_residual_integral_2=0 negative_hydrostatic_residual_sq=0 "
-        "positive_phase_quadrature_points=60 positive_density=1 positive_volume=0.3900000000000001 "
-        "positive_mass=0.3900000000000001 positive_momentum_0=0 positive_momentum_1=0 "
+        "positive_phase_quadrature_points=60 positive_density=1 positive_volume=0.39 "
+        "positive_mass=0.39 positive_momentum_0=0 positive_momentum_1=0 "
         "positive_momentum_2=0 positive_mean_velocity_0=0 positive_mean_velocity_1=0 "
         "positive_mean_velocity_2=0 positive_maximum_quadrature_speed=0 positive_kinetic_energy=0 "
         "positive_pressure_integral=0 positive_mean_pressure=0 positive_pressure_squared_integral=0 "
@@ -6503,8 +6504,14 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
     };
   }
   EXPECT_EQ(records, expected) << "rank " << rank;
+  // The two ranks evaluate the values of one rank: the accepted interface
+  // record is the one-rank run's (kInterfaceRecord) but for its revision keys.
+  const bool same_values =
+      rank != 0 || (records.size() == 3u && deck::withoutRevisionKeys(records[1]) ==
+                                                 deck::withoutRevisionKeys(deck::kInterfaceRecord));
+  EXPECT_TRUE(same_values) << "the two-rank record's values differ from the one-rank run's";
   EXPECT_FALSE(svmp::FE::systems::collectiveAnyTrue(
-      records != expected,
+      records != expected || !same_values,
       feCollectiveCommunicator(svmp::MeshComm(MPI_COMM_WORLD))))
       << "a rank printed records other than its golden";
 #endif
