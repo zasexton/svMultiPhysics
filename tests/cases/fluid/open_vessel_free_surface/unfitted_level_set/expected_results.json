@@ -1,6 +1,13 @@
 {
   "case": "flat_hydrostatic_offset_free_surface",
   "purpose": "Small OOP unfitted level-set free-surface hydrostatic equilibrium regression.",
+  "mesh": {
+    "element": "Quad4",
+    "cells": [8, 8],
+    "domain": [[0.0, 1.0], [0.0, 1.0]],
+    "reason": "8 x 8 leaves three rows of uncut active cells below the cut row, which root the small-cut aggregation of the cut cells; at 2 x 2 every active cell was cut and the deck was refused at setup",
+    "provenance": "structured_quad_mesh and write_boundary_surfaces of linear_sloshing_2d/generate_case.py at zero amplitude (depth 0.45, length 1, tank height 1, density 998.2, gravity 9.81), with the velocity written as exact zeros"
+  },
   "run": {
     "time_step": 0.0025,
     "time_steps": 20,

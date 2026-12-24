@@ -312,7 +312,7 @@ def _vtk_ascii_arrays(path):
     for element in ET.parse(path).getroot().iter("DataArray"):
         name = element.get("Name")
         values = (element.text or "").split()
-        if name in ("GlobalNodeID", "connectivity", "offsets") and values:
+        if name in ("GlobalNodeID", "connectivity", "offsets", "types") and values:
             arrays.setdefault(name, [int(float(value)) for value in values])
     return arrays
 
@@ -323,6 +323,15 @@ def _vtk_points(path):
 
     element = ET.parse(path).getroot().find(".//Points/DataArray")
     return np.asarray([float(value) for value in element.text.split()]).reshape(-1, 3)
+
+
+def _vtk_point_data(path, name):
+    """A named ascii point-data array of a VTK XML file, one row per point."""
+    import numpy as np
+
+    element = ET.parse(path).getroot().find(f".//PointData/DataArray[@Name='{name}']")
+    values = np.asarray([float(value) for value in element.text.split()])
+    return values.reshape(-1, int(element.get("NumberOfComponents", "1")))
 
 
 def _vtk_facets(arrays, global_ids=None):
@@ -369,6 +378,71 @@ def test_spheric_unfitted_decks_have_disjoint_face_files(case_name):
             counts[facet] = counts.get(facet, 0) + 1
     boundary = {facet for facet, count in counts.items() if count == 1}
     assert set(owners) == boundary
+
+
+def test_flat_hydrostatic_deck_roots_every_cut_cell_in_an_uncut_active_neighbour():
+    # The Quad4 flat hydrostatic deck, regenerated at 8 x 8 cells.  At 2 x 2
+    # every active cell was cut, so small-cut aggregation had no uncut active
+    # cell to root the cut cells in and refused the deck at setup.  The mesh
+    # carries the analytic state of expected_results.json (phi = y - h,
+    # p = rho g (h - y), zero velocity); the frozen tolerances are unchanged.
+    import numpy as np
+
+    case_dir = (Path(__file__).resolve().parents[1]
+                / "tests/cases/fluid/open_vessel_free_surface/unfitted_level_set")
+    expected = json.loads((case_dir / "expected_results.json").read_text())
+    assert expected["analytic_solution"]["free_surface_height"] == 0.45
+    assert expected["verification"]["suggested_tolerances"] == {
+        "area_abs": 1.0e-5, "centroid_abs": 1.0e-5, "interface_height_abs": 1.0e-5,
+        "pressure_wet_rms_abs": 5.0e-2, "pressure_wet_max_abs": 1.0e-1,
+        "velocity_wet_max": 1.0e-12, "wet_volume_relative_drift": 1.0e-5}
+    assert expected["mesh"]["cells"] == [8, 8]
+    height = expected["analytic_solution"]["free_surface_height"]
+    rho_g = expected["fluid"]["density"] * expected["fluid"]["gravity"]
+
+    mesh = ET.parse(case_dir / "solver.xml").getroot().find("Add_mesh")
+    mesh_path = case_dir / mesh.findtext("Mesh_file_path")
+    arrays = _vtk_ascii_arrays(mesh_path)
+    points = _vtk_points(mesh_path)
+    assert arrays["GlobalNodeID"] == list(range(81))
+    assert set(arrays["types"]) == {9} and len(arrays["types"]) == 64
+    assert arrays["offsets"] == list(range(4, 257, 4))
+    cells = np.asarray(arrays["connectivity"]).reshape(-1, 4)
+    grid = np.linspace(0.0, 1.0, 9)
+    np.testing.assert_array_equal(np.unique(points[:, 0]), grid)
+    np.testing.assert_array_equal(np.unique(points[:, 1]), grid)
+
+    y = points[:, 1]
+    phi = _vtk_point_data(mesh_path, "phi")[:, 0]
+    np.testing.assert_allclose(phi, y - height, rtol=0.0, atol=1.0e-15)
+    np.testing.assert_allclose(_vtk_point_data(mesh_path, "Pressure")[:, 0], rho_g * (height - y),
+                               rtol=1.0e-15, atol=0.0)
+    assert not np.any(_vtk_point_data(mesh_path, "Velocity"))
+
+    # LevelSetNegative is the active side: three uncut rows, the cut row above them.
+    uncut_active = np.all(phi[cells] < 0.0, axis=1)
+    cut = (phi[cells].min(axis=1) < 0.0) & (phi[cells].max(axis=1) > 0.0)
+    assert (int(uncut_active.sum()), int(cut.sum())) == (24, 8)
+    edges_of = [{tuple(sorted((int(cell[k]), int(cell[(k + 1) % 4])))) for k in range(4)}
+                for cell in cells]
+    roots = np.flatnonzero(uncut_active)
+    for index in np.flatnonzero(cut):
+        assert any(edges_of[index] & edges_of[root] for root in roots)
+
+    # Every boundary edge is in exactly one face file, at the mesh's coordinates.
+    counts = {}
+    for edges in edges_of:
+        for edge in edges:
+            counts[edge] = counts.get(edge, 0) + 1
+    owners = {}
+    for face in mesh.findall("Add_face"):
+        face_path = case_dir / face.findtext("Face_file_path")
+        face_arrays = _vtk_ascii_arrays(face_path)
+        np.testing.assert_array_equal(_vtk_points(face_path), points[face_arrays["GlobalNodeID"]])
+        for edge in _vtk_facets(face_arrays, face_arrays["GlobalNodeID"]):
+            owners.setdefault(edge, []).append(face.get("name"))
+    assert all(len(names) == 1 for names in owners.values())
+    assert set(owners) == {edge for edge, count in counts.items() if count == 1}
 
 
 @pytest.mark.parametrize("case_name", sorted(SPHERIC_UNFITTED_DECKS))
