@@ -27,7 +27,8 @@
  * capturedLogLinesAfterPrecisionChange runs the code after a change of the
  * console precision and appends the console line that follows it, so a
  * golden also shows the precision the code leaves on the console stream.
- * withoutDiagnostics drops the records of host measurements.
+ * withoutDiagnostics drops the records of host measurements, and
+ * lineFieldValue reads one key=value field of a captured line.
  * expectSameLines compares lines with their golden and, on a difference,
  * names the first differing line and prints the actual lines as the string
  * literals of a golden.
@@ -122,6 +123,27 @@ inline std::vector<std::string> withoutDiagnostics(std::vector<std::string> line
         return false;
     });
     return lines;
+}
+
+/**
+ * @brief The text of the field @p key of a captured line ("" when the line
+ *        has no such field).
+ *
+ * A record and a manifest print each field as " <key>=<value>" with a value
+ * free of spaces, so the value runs from after the '=' to the next space or
+ * the end of the line.  A key is matched whole: " step=" does not match
+ * " prospective_step=".
+ */
+inline std::string lineFieldValue(std::string_view line, std::string_view key)
+{
+    const std::string needle = " " + std::string(key) + "=";
+    const auto at = line.find(needle);
+    if (at == std::string_view::npos) {
+        return {};
+    }
+    const auto begin = at + needle.size();
+    const auto end = line.find(' ', begin);
+    return std::string(line.substr(begin, end == std::string_view::npos ? std::string_view::npos : end - begin));
 }
 
 /// The console line capturedLogLinesAfterPrecisionChange appends on the

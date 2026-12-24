@@ -16,6 +16,7 @@
 #include "Systems/FESystem.h"
 #include "Systems/FormsInstaller.h"
 #include "Systems/SystemManifest.h"
+#include "Tests/Support/CapturedLogLines.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 
 #include <algorithm>
@@ -66,18 +67,8 @@ ManifestSystem buildSystem(
     return out;
 }
 
-/// Value of `key=` in a manifest line ("" when absent).
-[[nodiscard]] std::string valueOf(const std::string& line, std::string_view key)
-{
-    const std::string needle = " " + std::string(key) + "=";
-    const auto at = line.find(needle);
-    if (at == std::string::npos) {
-        return {};
-    }
-    const auto begin = at + needle.size();
-    const auto end = line.find(' ', begin);
-    return line.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
-}
+/// The value of `key=` in a manifest line ("" when absent).
+using svmp::FE::test::lineFieldValue;
 
 /// Term lines of the residual forms (the trees as written; tangent trees
 /// come from differentiation).  Residuals affine in the state are installed
@@ -99,7 +90,7 @@ ManifestSystem buildSystem(
 {
     std::vector<std::string> out;
     for (const auto& line : lines) {
-        out.push_back(valueOf(line, key));
+        out.push_back(lineFieldValue(line, key));
     }
     return out;
 }
@@ -212,7 +203,7 @@ TEST(SystemManifest, MeasuresAppearInTermAndGroupLines)
     const auto terms = linesContaining(kernelManifestLines(*a.system), " term=");
     const auto has = [&](std::string_view domain, std::string_view marker_key, std::string_view marker) {
         return std::any_of(terms.begin(), terms.end(), [&](const std::string& line) {
-            return valueOf(line, "domain") == domain && valueOf(line, marker_key) == marker;
+            return lineFieldValue(line, "domain") == domain && lineFieldValue(line, marker_key) == marker;
         });
     };
     EXPECT_TRUE(has("Cell", "bm", "-1"));
@@ -335,7 +326,7 @@ TEST(SystemManifest, BoundaryDataFactoriesGiveTheManifestsOfTheSpelledOutConditi
     if (forms::jit::llvmJITEnabled()) {
         bool keyed = false;
         for (const auto& line : typed_kernels) {
-            const auto key = valueOf(line, "key");
+            const auto key = lineFieldValue(line, "key");
             keyed = keyed || (!key.empty() && key != "-");
         }
         EXPECT_TRUE(keyed);
