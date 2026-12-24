@@ -1435,6 +1435,63 @@ TEST(StepIntegrationSource, IntegrationIsTheStepIntegrationOfTheAttempt)
                  svmp::FE::InvalidArgumentException);
 }
 
+// A step whose levels list evaluation samples is integrated per sample: for
+// every scheme and steps 0-2, the source's sample integration holds one
+// integrator per sample of the level it issues for that step and none
+// otherwise, with no step integrator where it holds some.  Each is the
+// backward-difference integrator its theta step solves with, its
+// time-derivative and other terms weighted by the stage weights of the
+// sample: no time-derivative term and the sample's weight on the others at
+// the start sample, both terms in full and the sample's weight at the end.
+// The weighting rule returns the base itself for unit weights.
+TEST(StepIntegrationSource, SampleIntegrationWeightsEachSampleAsItsSolveDoes)
+{
+    const auto base = std::make_shared<const svmp::FE::systems::BackwardDifferenceIntegrator>();
+    EXPECT_EQ(ts::weightedStageIntegrator(base, ts::StageWeights{}), base);
+    systems::SystemStateView view;
+    view.dt = 0.1;
+    view.dt_prev = 0.1;
+    const auto reference = base->buildContext(1, view);
+    ASSERT_TRUE(reference.dt1.has_value());
+    std::size_t sampled = 0u;
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto source = ts::stepIntegrationSource(schemeOptions(scheme));
+        for (const int step : {0, 1, 2}) {
+            SCOPED_TRACE(::testing::Message() << static_cast<int>(scheme) << " step " << step);
+            const auto level = ts_test::issuedEndpointLevel(
+                scheme, {.step = static_cast<std::uint64_t>(step + 1), .attempt = 0u, .start = 1.0, .end = 1.1,
+                         .dt = 0.1});
+            const auto samples = source.samples(level, step);
+            const auto integration = source.sampleIntegration(step);
+            ASSERT_EQ(integration.sample_integrators.size(), samples.size());
+            EXPECT_EQ(source.listsSamples(step), !samples.empty());
+            if (samples.empty()) {
+                continue;
+            }
+            ++sampled;
+            EXPECT_EQ(integration.integrator, nullptr);
+            EXPECT_FALSE(integration.stage_map.transforms_stage);
+            for (std::size_t k = 0; k < samples.size(); ++k) {
+                SCOPED_TRACE(k);
+                const auto& integrator = integration.sample_integrators[k];
+                ASSERT_NE(integrator, nullptr);
+                EXPECT_EQ(integrator->name(), base->name());
+                const auto context = integrator->buildContext(1, view);
+                const bool start = samples[k].stage_fraction == Real{0.0};
+                EXPECT_EQ(bits(context.time_derivative_term_weight), bits(start ? 0.0 : 1.0));
+                EXPECT_EQ(bits(context.non_time_derivative_term_weight), bits(samples[k].weight));
+                const auto expected = start ? ts::thetaStepAdditionWeights(0.5) : ts::thetaStepStageWeights(0.5);
+                EXPECT_EQ(bits(context.time_derivative_term_weight), bits(expected.time_derivative));
+                EXPECT_EQ(bits(context.non_time_derivative_term_weight), bits(expected.non_time_derivative));
+                ASSERT_TRUE(context.dt1.has_value());
+                EXPECT_EQ(context.dt1->a, reference.dt1->a);
+            }
+        }
+    }
+    EXPECT_GE(sampled, 1u);
+    EXPECT_TRUE(ts::StepIntegrationSource{}.sampleIntegration(0).sample_integrators.empty());
+}
+
 // The energy law and the time level of an attempt agree where the integrator
 // issues both: for every scheme, steps 0-2 and step ratios {1, 0.5, 2}, the law
 // the run's source issues for the history of a run that carries its rate

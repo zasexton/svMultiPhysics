@@ -46,6 +46,11 @@ namespace timestepping {
 struct StepIntegration {
     std::shared_ptr<const systems::TimeIntegrator> integrator{};
     systems::StageEndpointMap stage_map{};   ///< identity for an endpoint step
+    /// For a step whose levels list evaluation samples (StepIntegrationSource::sampleIntegration): one integrator per
+    /// sample, in the samples' order, with which the solve assembles the residual it adds at that sample, its
+    /// time-derivative and other terms weighted by the sample's StageWeights (weightedStageIntegrator); integrator is
+    /// then null, since no one integrator holds the step.  Empty otherwise.
+    std::vector<std::shared_ptr<const systems::TimeIntegrator>> sample_integrators{};
 };
 
 /**
@@ -136,6 +141,14 @@ public:
     /// history.stepIndex(), history.dt(), history.dtPrev()).  Throws where that refuses, and
     /// InvalidArgumentException for a default source, which reads nothing from @p history.
     [[nodiscard]] StepIntegration integration(const TimeHistory& history) const;
+
+    /// The integration of the step with index @p step_index when listsSamples(step_index): no step integrator, the
+    /// identity map, and one sample integrator per sample that samples() lists for the step's levels, in that order:
+    /// the backward-difference integrator the theta step solves with, weighted by thetaStepAdditionWeights at the
+    /// start sample and by thetaStepStageWeights at the end sample (weightedStageIntegrator), the weights whose
+    /// non-time-derivative part each sample's weight states.  Without samples (and for a default source) an empty
+    /// integration.  Depends only on the run's options and the step index.
+    [[nodiscard]] StepIntegration sampleIntegration(int step_index) const;
 
     [[nodiscard]] friend bool operator==(const StepIntegrationSource&, const StepIntegrationSource&) = default;
 

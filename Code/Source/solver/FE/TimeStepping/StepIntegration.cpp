@@ -123,6 +123,22 @@ StepIntegration StepIntegrationSource::integration(const TimeHistory& history) c
     return stepIntegrationForStep(options, history.stepIndex(), history.dt(), history.dtPrev());
 }
 
+StepIntegration StepIntegrationSource::sampleIntegration(int step_index) const
+{
+    StepIntegration out;
+    const auto theta = startingThetaAtStep(starting_theta_, step_index);
+    if (!theta.has_value()) {
+        return out;
+    }
+    // The theta step's two residuals as its solve assembles them (TimeLoop's theta step): the start state's with the
+    // addition weights, then the end state's with the stage weights, both on the backward-difference integrator; in
+    // the order of samples().
+    const auto base = std::make_shared<const systems::BackwardDifferenceIntegrator>();
+    out.sample_integrators.push_back(weightedStageIntegrator(base, thetaStepAdditionWeights(*theta)));
+    out.sample_integrators.push_back(weightedStageIntegrator(base, thetaStepStageWeights(*theta)));
+    return out;
+}
+
 StepIntegrationSource stepIntegrationSource(const TimeLoopOptions& options) noexcept
 {
     StepIntegrationSource source;

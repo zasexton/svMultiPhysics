@@ -528,9 +528,9 @@ TEST(DiscreteEnergyIdentity, CarriedRateGeneralizedAlphaHoldsOnTheTimeLoopSequen
 
 namespace {
 
-/// The largest entry of the model operator's residual, assembled through @p stage at @p state.
-[[nodiscard]] Real residualMaximum(systems::TransientSystem& stage, const systems::SystemStateView& state,
-                                   std::size_t n)
+/// The model operator's residual, assembled through @p stage at @p state.
+[[nodiscard]] std::vector<Real> residualVector(systems::TransientSystem& stage, const systems::SystemStateView& state,
+                                               std::size_t n)
 {
     systems::AssemblyRequest req;
     req.op = "op";
@@ -539,9 +539,17 @@ namespace {
     out.zero();
     const auto result = stage.assemble(req, state, nullptr, &out);
     EXPECT_TRUE(result.success) << result.error_message;
+    const auto values = out.data().first(n);
+    return std::vector<Real>(values.begin(), values.end());
+}
+
+/// The largest entry of the model operator's residual, assembled through @p stage at @p state.
+[[nodiscard]] Real residualMaximum(systems::TransientSystem& stage, const systems::SystemStateView& state,
+                                   std::size_t n)
+{
     Real maximum = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        maximum = std::max(maximum, std::abs(out.data()[i]));
+    for (const Real entry : residualVector(stage, state, n)) {
+        maximum = std::max(maximum, std::abs(entry));
     }
     return maximum;
 }
@@ -639,6 +647,88 @@ TEST(DiscreteEnergyIdentity, CandidateStageStateViewReassemblesTheConvergedStage
             }
         }
     }
+}
+
+// The sample views of a level with evaluation samples state what its solve
+// read at each sample: at the starting step of a BDF2 run (its theta step),
+// the operator's residual assembled at each sample with that sample's
+// integrator (StepIntegrationSource::sampleIntegration) at the sample's view
+// (the observation's own view at the end sample, CandidateStageStateView's
+// sample view at the start state for the start sample) sums to the residual
+// the solve drove to the Newton tolerance; either sample alone does not.  The
+// sample view takes the sample's state time and state, the bordered values it
+// is given and the history's slots, as the own view does.
+TEST(DiscreteEnergyIdentity, TheSampleViewsOfAStartingStepReassembleItsSolvedResidual)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    const auto model = buildModel();
+    auto& sys = *model->system;
+    const auto n = model->n;
+    const double dt = 0.05;
+    const auto run = runModel(*model, SchemeKind::BDF2, dt, 1);
+    ASSERT_EQ(run.sequence.states.size(), 2u);
+
+    auto factory = createTestFactory();
+    auto history = TimeHistory::allocate(*factory, static_cast<GlobalIndex>(n), 2, false);
+    setVectorByDof(history.uPrev(), run.sequence.states[0]);
+    setVectorByDof(history.uPrev2(), run.sequence.states[0]);
+    setVectorByDof(history.u(), run.sequence.states[1]);
+    history.setStepIndex(0);
+    history.setTime(0.0);
+    history.setDt(dt);
+    history.setPrevDt(dt);
+    history.primeDtHistory(dt);
+
+    const auto source = stepIntegrationSource(run.options);
+    auto level = endpointTimeLevel(operatorStageCapabilities(run.options, 1), operatorStageRecordName(run.options), 1,
+                                   1u, 0u, 0.0, dt, dt);
+    level.evaluation_samples = source.samples(level, 0);
+    ASSERT_EQ(level.evaluation_samples.size(), 2u);
+    ASSERT_EQ(systems::ownStageSampleIndex(level), std::optional<std::size_t>{1u});
+    CandidateStageObservation observation;
+    observation.state_vector = &history.u();
+    observation.time_level = level;
+    const auto integration = source.sampleIntegration(0);
+    ASSERT_EQ(integration.sample_integrators.size(), 2u);
+
+    const CandidateStageStateView end_view(observation, history, sys);
+    const std::vector<Real> bordered{};
+    const CandidateStageStateView start_view(observation, 0u, history.uPrev(), bordered, history, sys);
+    const auto& start = start_view.view();
+    const auto& end = end_view.view();
+    EXPECT_EQ(bits(start.time), bits(level.evaluation_samples[0].state_time));
+    EXPECT_EQ(bits(start.time), bits(0.0));
+    EXPECT_EQ(bits(start.dt), bits(dt));
+    EXPECT_EQ(bits(start.effective_dt), bits(dt));
+    EXPECT_EQ(start.u.data(), history.uPrevSpan().data());
+    EXPECT_EQ(start.u_vector, &history.uPrev());
+    EXPECT_EQ(start.u_prev.data(), end.u_prev.data());
+    EXPECT_EQ(start.u_prev2.data(), end.u_prev2.data());
+    EXPECT_EQ(start.u_history.size(), end.u_history.size());
+    EXPECT_EQ(bits(start.dt_prev), bits(end.dt_prev));
+    EXPECT_TRUE(start.bordered_global_values.empty());
+    EXPECT_EQ(bits(end.time), bits(dt));
+    EXPECT_EQ(end.u.data(), history.u().localSpan().data());
+    EXPECT_THROW((void)CandidateStageStateView(observation, 2u, history.uPrev(), bordered, history, sys),
+                 InvalidArgumentException);
+
+    systems::TransientSystem start_stage(sys, integration.sample_integrators[0]);
+    systems::TransientSystem end_stage(sys, integration.sample_integrators[1]);
+    const auto at_start = residualVector(start_stage, start, n);
+    const auto at_end = residualVector(end_stage, end, n);
+    Real summed = 0.0;
+    Real start_alone = 0.0;
+    Real end_alone = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        summed = std::max(summed, std::abs(at_start[i] + at_end[i]));
+        start_alone = std::max(start_alone, std::abs(at_start[i]));
+        end_alone = std::max(end_alone, std::abs(at_end[i]));
+    }
+    EXPECT_LE(summed, 1e-12);
+    EXPECT_GT(start_alone, 1e-6);
+    EXPECT_GT(end_alone, 1e-6);
 }
 
 // ---------------------------------------------------------------------------

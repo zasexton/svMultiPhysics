@@ -160,12 +160,37 @@ public:
     CandidateStageStateView(const CandidateStageObservation& observation,
                             const TimeHistory& history,
                             systems::FESystem& system);
+    /**
+     * The view at evaluation sample @p sample_index of the observation's
+     * level, whose state is @p sample_state and whose bordered global DOFs'
+     * values are @p sample_bordered_values: the rules above at the sample's
+     * level (systems::operatorStageSampleLevel), so time is the sample's state
+     * time and effective_dt follows from it, with u and u_vector the sample's
+     * state and bordered_global_values the sample's values; every other
+     * member as above.  Throws InvalidArgumentException for an index the
+     * level does not list.  The state and the values must outlive the view.
+     */
+    CandidateStageStateView(const CandidateStageObservation& observation,
+                            std::size_t sample_index,
+                            const backends::GenericVector& sample_state,
+                            std::span<const Real> sample_bordered_values,
+                            const TimeHistory& history,
+                            systems::FESystem& system);
     CandidateStageStateView(const CandidateStageStateView&) = delete;
     CandidateStageStateView& operator=(const CandidateStageStateView&) = delete;
 
     [[nodiscard]] const systems::SystemStateView& view() const noexcept { return view_; }
 
 private:
+    /// The view at @p level with the state @p state and the bordered values @p bordered, the start rate and its
+    /// slot from @p observation.
+    void build(const CandidateStageObservation& observation,
+               const systems::OperatorStageMeasurementMetadata& level,
+               const backends::GenericVector& state,
+               std::span<const Real> bordered,
+               const TimeHistory& history,
+               systems::FESystem& system);
+
     std::vector<std::span<const Real>> history_slots_{};
     systems::SystemStateView view_{};
     std::optional<BorderedRateInSecondSlot> bordered_slot_{};

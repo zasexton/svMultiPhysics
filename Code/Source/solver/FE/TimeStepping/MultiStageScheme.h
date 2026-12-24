@@ -79,6 +79,12 @@ private:
     Real non_time_derivative_weight_{1.0};
 };
 
+/// The integrator a residual sample of a stage is assembled with: @p base itself when both @p weights are one,
+/// otherwise @p base with its time-derivative and other terms weighted by @p weights (WeightedIntegrator).  The one
+/// rule of the solve (MultiStageSolver) and of the samples of a step's integration (StepIntegration).
+[[nodiscard]] std::shared_ptr<const systems::TimeIntegrator>
+weightedStageIntegrator(std::shared_ptr<const systems::TimeIntegrator> base, const StageWeights& weights);
+
 /**
  * @brief Helper that solves a sequence of implicit stages using Newton + Systems transient assembly.
  */

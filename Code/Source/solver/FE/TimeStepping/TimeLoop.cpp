@@ -1494,6 +1494,31 @@ CandidateStageStateView::CandidateStageStateView(const CandidateStageObservation
                                                  systems::FESystem& system)
 {
     FE_CHECK_NOT_NULL(observation.state_vector, "CandidateStageStateView: observation state");
+    build(observation, observation.time_level, *observation.state_vector, observation.bordered_stage_values, history,
+          system);
+}
+
+CandidateStageStateView::CandidateStageStateView(const CandidateStageObservation& observation,
+                                                 std::size_t sample_index,
+                                                 const backends::GenericVector& sample_state,
+                                                 std::span<const Real> sample_bordered_values,
+                                                 const TimeHistory& history,
+                                                 systems::FESystem& system)
+{
+    FE_THROW_IF(sample_index >= observation.time_level.evaluation_samples.size(), InvalidArgumentException,
+                "CandidateStageStateView: the observation's level lists no evaluation sample " +
+                    std::to_string(sample_index));
+    build(observation, systems::operatorStageSampleLevel(observation.time_level, sample_index), sample_state,
+          sample_bordered_values, history, system);
+}
+
+void CandidateStageStateView::build(const CandidateStageObservation& observation,
+                                    const systems::OperatorStageMeasurementMetadata& level,
+                                    const backends::GenericVector& state,
+                                    std::span<const Real> bordered,
+                                    const TimeHistory& history,
+                                    systems::FESystem& system)
+{
     const int slot = observation.start_rate_history_slot;
     FE_THROW_IF(slot < 0 || (slot > 0 && observation.start_rate_vector == nullptr), InvalidArgumentException,
                 "CandidateStageStateView: a start-rate history slot needs the observation's start rate");
@@ -1507,21 +1532,20 @@ CandidateStageStateView::CandidateStageStateView(const CandidateStageObservation
         start_rate = observation.start_rate_vector->localSpan();
         history_slots_[static_cast<std::size_t>(slot - 1)] = start_rate;
     }
-    const auto& level = observation.time_level;
     view_.time = level.state_time;
     view_.dt = level.dt;
     const double stage_dt = level.state_time - level.step_start_time;
     view_.effective_dt = (std::isfinite(stage_dt) && stage_dt > 0.0) ? stage_dt : level.dt;
     view_.dt_prev = history.dtPrev();
-    view_.u = observation.state_vector->localSpan();
-    view_.u_vector = observation.state_vector;
+    view_.u = state.localSpan();
+    view_.u_vector = &state;
     view_.u_prev = slot == 1 ? start_rate : history.uPrevSpan();
     view_.u_prev_vector = slot == 1 ? observation.start_rate_vector : &history.uPrev();
     view_.u_prev2 = slot == 2 ? start_rate : history.uPrev2Span();
     view_.u_prev2_vector = slot == 2 ? observation.start_rate_vector : &history.uPrev2();
     view_.u_history = history_slots_;
     view_.dt_history = history.dtHistory();
-    view_.bordered_global_values = observation.bordered_stage_values;
+    view_.bordered_global_values = bordered;
     if (slot == 2) {
         bordered_slot_.emplace(system);
     }

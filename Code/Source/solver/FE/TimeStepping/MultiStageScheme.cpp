@@ -43,6 +43,18 @@ WeightedIntegrator::buildContext(int max_time_derivative_order, const systems::S
     return ctx;
 }
 
+std::shared_ptr<const systems::TimeIntegrator>
+weightedStageIntegrator(std::shared_ptr<const systems::TimeIntegrator> base, const StageWeights& weights)
+{
+    FE_CHECK_NOT_NULL(base.get(), "weightedStageIntegrator base");
+    if (weights.time_derivative == static_cast<Real>(1.0) &&
+        weights.non_time_derivative == static_cast<Real>(1.0)) {
+        return base;
+    }
+    return std::make_shared<const WeightedIntegrator>(std::move(base), weights.time_derivative,
+                                                      weights.non_time_derivative);
+}
+
 MultiStageSolver::MultiStageSolver(const NewtonSolver& newton)
     : newton_(newton)
 {
@@ -52,11 +64,7 @@ std::shared_ptr<const systems::TimeIntegrator>
 MultiStageSolver::wrapIntegrator(std::shared_ptr<const systems::TimeIntegrator> base, const StageWeights& weights) const
 {
     FE_CHECK_NOT_NULL(base.get(), "MultiStageSolver::wrapIntegrator base");
-    if (weights.time_derivative == static_cast<Real>(1.0) &&
-        weights.non_time_derivative == static_cast<Real>(1.0)) {
-        return base;
-    }
-    return std::make_shared<const WeightedIntegrator>(std::move(base), weights.time_derivative, weights.non_time_derivative);
+    return weightedStageIntegrator(std::move(base), weights);
 }
 
 NewtonReport MultiStageSolver::solveImplicitStage(systems::FESystem& system,
