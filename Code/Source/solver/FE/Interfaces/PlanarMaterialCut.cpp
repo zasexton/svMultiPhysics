@@ -1439,10 +1439,13 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
 // Only the prefix of an owned parent's exact segments is published. The
 // suffix consists of neighboring traces used for local phase evaluation.
 // Keep just the additional incidence breakpoints that divide a published edge.
+// A part whose end points round to one point has no fragment; untraced keeps
+// its negative region under the number it would have had.
 struct OwnedSurfaceParent {
     MeshIndex cell;
     std::size_t segments;
     std::map<std::size_t, std::vector<Vertex>> breaks;
+    std::map<LocalIndex, std::uint64_t> untraced;
 };
 
 void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent& parent,
@@ -1487,7 +1490,7 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     field.segments = exposedSegments(parent, wet, polygons, neighbors, images);
     const auto published = field.segments.size();
     if (parent.owned && published)
-        owned_surface.push_back({parent.local, published, {}});
+        owned_surface.push_back({parent.local, published, {}, {}});
     appendNeighborTraces(field.segments, neighbors, images);
     for (const auto& piece : wet) {
         field.material.push_back(piece.polygon);
@@ -1521,12 +1524,26 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     LocalIndex number = 0;
     for (const auto& trace : traces) {
         const auto& segment = trace.geometry;
+        const auto index = number++;
+        const auto a = referencePoint(segment.a), b = referencePoint(segment.b);
+        const Real dx = b[0] - a[0], dy = b[1] - a[1];
+        const Real measure = std::hypot(dx, dy);
+        if (!std::isfinite(measure))
+            throw std::invalid_argument("unrepresentable planar material segment");
+        // An exact trace shorter than the rounding of its end points touches
+        // the parent at one represented point: an edge touch, with no fragment,
+        // as a cut collapsed below its measure has none.
+        if (measure == 0) {
+            if (parent.owned)
+                owned_surface.back().untraced.emplace(index, trace.incidence.negative);
+            continue;
+        }
         CutInterfaceFragment fragment;
         fragment.volume_incidence = trace.incidence;
         fragment.parent_cell = parent.local;
         fragment.parent_cell_global_id = parent.global;
         fragment.owner_rank = parent.owner;
-        fragment.local_fragment_index = number++;
+        fragment.local_fragment_index = index;
         fragment.parent_corner_topology_key = topology;
         fragment.branch_id = "material-edge-" + std::to_string(segment.source_edge);
         fragment.topology_id = fragment.branch_id + "-parent-" + std::to_string(parent.global) + "-part-" +
@@ -1541,11 +1558,7 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
             req.isovalue;
         fragment.degeneracy =
             wet_fraction == 1 ? CutInterfaceDegeneracy::EdgeTouch : CutInterfaceDegeneracy::None;
-        const auto a = referencePoint(segment.a), b = referencePoint(segment.b);
-        const Real dx = b[0] - a[0], dy = b[1] - a[1];
-        fragment.measure = std::hypot(dx, dy);
-        if (!(fragment.measure > 0))
-            throw std::invalid_argument("unrepresentable planar material segment");
+        fragment.measure = measure;
         fragment.normal = {dy / fragment.measure, -dx / fragment.measure, 0};
         fragment.stable_id = cutInterfaceStableId(req.interface_marker, parent.global,
                                                   fragment.local_fragment_index, req.source.value_revision);
@@ -3337,13 +3350,19 @@ RegionTriangles registeredSourceTriangles(const LevelSetInterfaceDomain& domain,
 
     // appendCell numbers fragments in order of the published surface prefix,
     // splitting at the stored exact incidence breaks. Use its negative region
-    // even when independent sheets meet at the same coordinate.
+    // even when independent sheets meet at the same coordinate. An untraced
+    // part keeps its number and closes the exact boundary without a fragment.
     std::map<std::pair<MeshIndex, LocalIndex>, std::uint64_t> incidence;
     for (const auto& f : domain.fragments()) {
         if (!parents.contains(f.parent_cell)) continue;
         if (!f.volume_incidence || !f.volume_incidence->negative) return {};
         const auto key = std::pair{f.parent_cell, f.local_fragment_index};
         if (!incidence.emplace(key, f.volume_incidence->negative).second) return {};
+    }
+    for (const auto& surface : surfaces) {
+        if (!parents.contains(surface.cell)) continue;
+        for (const auto& [part, region] : surface.untraced)
+            if (!region || !incidence.emplace(std::pair{surface.cell, part}, region).second) return {};
     }
     for (const auto& surface : surfaces) {
         if (!parents.contains(surface.cell)) continue;

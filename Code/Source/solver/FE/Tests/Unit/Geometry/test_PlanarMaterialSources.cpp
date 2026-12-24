@@ -13,7 +13,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <map>
 #include <set>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace svmp::FE::systems
 {
@@ -812,6 +818,102 @@ TEST(PlanarMaterialSources, PointTouchingRegionsKeepIndependentVertexMotion)
     EXPECT_EQ((std::set<std::uint64_t>(region_words.begin(), region_words.end())).size(), 2u);
     const auto moved = buildDistributedPlanarMaterialCut(request(2), mesh, sources, comm);
     expectSupport(moved, comm, 1./16, {31, 32, 33, 41, 42, 43});
+}
+
+// The number of fragments and their summed measure on each parent, over all ranks.
+std::map<GlobalIndex, std::pair<std::size_t, Real>> tracesByParent(const interfaces::PlanarMaterialCut& cut,
+                                                                   const CollectiveCommunicator& comm)
+{
+    std::map<GlobalIndex, std::pair<std::size_t, Real>> result;
+    for (const GlobalIndex parent : {0, 1}) {
+        std::size_t count = 0;
+        Real measure = 0;
+        for (const auto& f : cut.domain.fragments()) {
+            if (f.parent_cell_global_id != parent || f.owner_rank != comm.rank()) continue;
+            EXPECT_TRUE(f.measure > 0 && f.active()) << f.topology_id;
+            ++count;
+            measure += f.measure;
+        }
+        result[parent] = {collectiveSumSize(count, comm), collectiveSumDouble(measure, comm)};
+    }
+    return result;
+}
+
+// This rank's fragments of one parent, with their reference end points.
+std::string describeTraces(const interfaces::PlanarMaterialCut& cut, GlobalIndex parent)
+{
+    std::ostringstream os;
+    os << std::setprecision(17);
+    for (const auto& f : cut.domain.fragments()) {
+        if (f.parent_cell_global_id != parent) continue;
+        os << "\n  " << f.topology_id << ":";
+        for (const auto& x : f.vertices) os << " (" << x.parent_coordinate[0] << ", " << x.parent_coordinate[1] << ")";
+    }
+    return os.str();
+}
+
+TEST(PlanarMaterialSources, ATraceShorterThanTheRoundingOfItsEndPointsIsAnEdgeTouchWithoutAFragment)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    // A rectangle of material across the common face x + y = 1 of the two parents, with the vertex v of its
+    // top side on that face. A step that moves v by 2^-60 into parent 0 leaves there the piece of the top
+    // side from the face to v: a trace of exact length 2^-60 whose end points round to one point.
+    const Point bl{.25, .125, 0}, p{.875, .125, 0}, br{.9375, .125, 0}, tr{.9375, .25, 0}, tl{.25, .25, 0};
+    const Point v{.75, .25, 0};
+    const std::set<std::uint64_t> boundary{31, 32, 33, 34, 35, 36};
+    const Real area = 11. / 128;
+    for (const bool reverse : {false, true}) {
+        for (const Real shift : {-std::ldexp(1., -60), std::ldexp(1., -60)}) {
+            SCOPED_TRACE(::testing::Message() << "reverse " << reverse << " shift " << shift);
+            const auto native = square(comm, reverse);
+            const assembly::MeshAccess mesh(*native);
+            std::vector<Triangle> seeds;
+            mesh.forEachOwnedCell([&](GlobalIndex cell) {
+                if (mesh.getCellGlobalId(cell) == 0) {
+                    seeds.push_back(seed(0, 0, {bl, v, tl}, {0, 31, 32}));
+                    seeds.push_back(seed(0, 1, {bl, p, v}, {33, 0, 0}));
+                } else {
+                    seeds.push_back(seed(1, 0, {p, br, v}, {34, 0, 0}));
+                    seeds.push_back(seed(1, 1, {br, tr, v}, {35, 36, 0}));
+                }
+            });
+            const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, seeds, comm);
+            expectSupport(cut, comm, area, boundary);
+            const auto seeded = tracesByParent(cut, comm);
+            auto step = [&](const interfaces::PlanarMaterialCut& from, Real dx, unsigned revision) {
+                auto sources = conformingPlanarMaterialSources(from, mesh, comm);
+                std::size_t moved_vertices = 0;
+                for (auto& t : sources) {
+                    Coordinates motion{};
+                    for (std::size_t i = 0; i < 3; ++i)
+                        if (t.departure[i] == v) {
+                            motion[i] = {dx, 0, 0};
+                            ++moved_vertices;
+                        }
+                    t = t.withVertexDisplacements(motion);
+                }
+                EXPECT_GT(collectiveSumSize(moved_vertices, comm), 0u);
+                return buildDistributedPlanarMaterialCut(request(revision), mesh, sources, comm);
+            };
+            // The same step without the move is the reference: its partition already splits some sides.
+            const auto still = step(cut, 0, 2);
+            const auto moved = step(cut, shift, 2);
+            expectSupport(moved, comm, area, boundary);
+            const auto reference = tracesByParent(still, comm);
+            const auto traces = tracesByParent(moved, comm);
+            // Into parent 0 the face-to-v piece has no fragment; into parent 1 it is one, of represented length.
+            EXPECT_EQ(traces.at(0).first, reference.at(0).first)
+                << describeTraces(still, 0) << "\nmoved:" << describeTraces(moved, 0);
+            EXPECT_EQ(traces.at(1).first, reference.at(1).first + (shift > 0 ? 1u : 0u))
+                << describeTraces(still, 1) << "\nmoved:" << describeTraces(moved, 1);
+            for (const GlobalIndex parent : {0, 1})
+                EXPECT_NEAR(traces.at(parent).second, seeded.at(parent).second, 1e-15);
+            // The next step starts from that support and returns v to the face.
+            const auto back = step(moved, -shift, 3);
+            expectSupport(back, comm, area, boundary);
+        }
+    }
 }
 } // namespace
 } // namespace svmp::FE::systems
