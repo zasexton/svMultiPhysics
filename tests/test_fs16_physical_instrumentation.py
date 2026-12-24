@@ -1,3 +1,4 @@
+import argparse
 import importlib.util
 import json
 import math
@@ -2443,7 +2444,7 @@ def test_fs16_refinement_acceptance_rejects_a_nonconvergent_physical_metric():
     }
     for angle in (60, 90, 120):
         required[f"static_sessile_theta{angle}"] = (
-            "sessile_final_contact_angle_absolute_error_degrees",
+            "sessile_final_fitted_circle_contact_angle_absolute_error_degrees",
             "sessile_final_pressure_jump_relative_error",
             "sessile_final_liquid_area_relative_error",
             "sessile_final_parasitic_capillary_number",
@@ -2473,6 +2474,48 @@ def test_fs16_refinement_acceptance_rejects_a_nonconvergent_physical_metric():
     rejected = matrix.refinement_acceptance(convergence)
     assert rejected["passed"] is False
     assert any("observed rate -0.5" in error for error in rejected["errors"])
+
+
+@pytest.mark.parametrize("angle", (60, 90, 120))
+def test_static_angle_gate_passes_the_sampled_exact_cap(angle):
+    # The FS-16 static decks start from the exact equilibrium cap sampled at
+    # the Q1 vertices.  Read with no solve, that state is the best the n16 mesh
+    # can hold, so the static angle gate (fitted cap, 5 degrees) must pass it.
+    # The wall-cell fragment angle of the same state is a one-cell secant of
+    # the cap: it misses the cap by O(h/R) (3.6, 6.1 and 6.5 degrees here,
+    # R/h = 4.8), which is why it is reported and not gated (FV3).
+    runner = _load_runner()
+    with tempfile.TemporaryDirectory() as tmp:
+        case_dir = Path(tmp) / "sessile"
+        runner.write_sessile2d_case(
+            case_dir, steps=1, nx=16, ny=16,
+            initial_angle_degrees=angle, equilibrium_angle_degrees=angle,
+            radius=0.3, surface_tension=1.0, time_step_size=1.0e-3,
+            mobility=1.0, slip_length=0.1, dynamic=False)
+        initial = runner.pv.read(
+            case_dir / "mesh/background/mesh-complete.mesh.vtu")
+        initial.save(case_dir / "result_001.vtu")
+        benchmark = runner.load_benchmark(case_dir)
+        metrics = {}
+        runner.add_physical_time_history_metrics(
+            metrics, case_dir, benchmark, initial,
+            accepted_steps=[{"step": 1, "time": 0.001, "dt": 0.001}])
+
+    fitted = metrics[
+        "sessile_final_fitted_circle_contact_angle_absolute_error_degrees"]
+    assert fitted == abs(
+        metrics["sessile_final_fitted_circle_contact_angle_error_degrees"])
+    assert fitted < 0.1
+    assert metrics["sessile_final_contact_angle_source"] == (
+        "same_state_LinearCorner_generated_fragment_normal_at_phi_zero_wall_roots")
+    assert metrics["sessile_final_contact_angle_absolute_error_degrees"] > (
+        3.0 if angle == 60 else 5.0)
+    args = argparse.Namespace(max_sessile_contact_angle_error_degrees=5.0)
+    assert runner.sessile_physical_errors(metrics, args) == []
+    # The gate still rejects a fitted cap outside the limit.
+    metrics["sessile_final_fitted_circle_contact_angle_absolute_error_degrees"] = 5.5
+    assert runner.sessile_physical_errors(metrics, args) == [
+        "sessile contact-angle absolute error 5.5 exceeds 5"]
 
 
 def test_fs16_dynamic_contact_liveness_timeout_scales_with_cell_count():

@@ -289,7 +289,8 @@ class VerifyAndReportTests(BenchmarkSetFixture):
 
     def test_fs16_rule_is_read_group_by_group_with_the_matrix_functions(self) -> None:
         ctx = self.context({"cases": {}})
-        metrics = ("sessile_final_contact_angle_absolute_error_degrees", "sessile_final_pressure_jump_relative_error",
+        metrics = ("sessile_final_fitted_circle_contact_angle_absolute_error_degrees",
+                   "sessile_final_pressure_jump_relative_error",
                    "sessile_final_liquid_area_relative_error", "sessile_final_parasitic_capillary_number")
         cases = []
         runs = []

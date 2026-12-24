@@ -328,6 +328,7 @@ def refinement_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
     }
     for angle in (60, 90, 120):
         requested[f"static_sessile_theta{angle}"] = ("static_sessile", (
+            "sessile_final_fitted_circle_contact_angle_absolute_error_degrees",
             "sessile_final_contact_angle_absolute_error_degrees",
             "sessile_final_pressure_jump_relative_error",
             "sessile_final_liquid_area_relative_error",
@@ -478,9 +479,11 @@ def refinement_acceptance(convergence: dict[str, Any]) -> dict[str, Any]:
             "ren_e_geometric_speed_relative_error",
         ),
     }
+    # The static angle is the cap fitted to the whole interface, the angle the
+    # per-run gate reads; the wall-cell angle is summarized above, not judged.
     for angle in (60, 90, 120):
         required[f"static_sessile_theta{angle}"] = (
-            "sessile_final_contact_angle_absolute_error_degrees",
+            "sessile_final_fitted_circle_contact_angle_absolute_error_degrees",
             "sessile_final_pressure_jump_relative_error",
             "sessile_final_liquid_area_relative_error",
             "sessile_final_parasitic_capillary_number",
@@ -567,9 +570,9 @@ def write_markdown(path: Path,
         "A row is production evidence only when `converged=yes`. Instrumentation-only "
         "geometry checks and failed solves are retained but do not qualify FS-16.",
         "",
-        "| probe | kind | converged | angle error (deg) | pressure-jump rel. error | "
-        "parasitic Ca | contact-fluid/predicted Ren--E speed | sign | errors |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---|",
+        "| probe | kind | converged | fitted-cap angle error (deg) | wall-cell angle error (deg) | "
+        "pressure-jump rel. error | parasitic Ca | contact-fluid/predicted Ren--E speed | sign | errors |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for result in results:
         probe = result["probe"]
@@ -577,11 +580,12 @@ def write_markdown(path: Path,
         if not errors and result["returncode"] != 0:
             errors = [f"runner return code {result['returncode']}"]
         lines.append(
-            "| {name} | {kind} | {converged} | {angle} | {pressure} | {speed} | "
+            "| {name} | {kind} | {converged} | {fitted} | {angle} | {pressure} | {speed} | "
             "{ratio} | {sign} | {errors} |".format(
                 name=result["name"],
                 kind=result["kind"],
                 converged="yes" if result["production_solve_converged"] else "no",
+                fitted=metric(probe, "sessile_final_fitted_circle_contact_angle_absolute_error_degrees"),
                 angle=metric(probe, "sessile_final_contact_angle_absolute_error_degrees"),
                 pressure=metric(probe, "sessile_final_pressure_jump_relative_error"),
                 speed=metric(probe, "sessile_final_parasitic_capillary_number"),

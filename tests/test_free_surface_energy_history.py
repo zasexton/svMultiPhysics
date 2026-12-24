@@ -480,6 +480,12 @@ def test_runner_records_spatial_sessile_history_and_shape_metrics(tmp_path):
     assert abs(
         metrics["sessile_final_fitted_sphere_contact_angle_error_degrees"]
     ) < 4.0
+    assert metrics[
+        "sessile_final_fitted_sphere_contact_angle_absolute_error_degrees"
+    ] == abs(metrics["sessile_final_fitted_sphere_contact_angle_error_degrees"])
+    # In 3-D the static angle gate reads the fitted sphere.
+    assert runner.sessile_physical_errors(
+        metrics, SimpleNamespace(max_sessile_contact_angle_error_degrees=4.0)) == []
     assert "sessile_final_fitted_circle_contact_angle_degrees" not in metrics
     assert metrics["final_sessile_state"]["liquid_volume"] == pytest.approx(
         metrics["initial_sessile_state"]["liquid_volume"])

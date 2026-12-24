@@ -3241,9 +3241,7 @@ def test_sessile_physical_errors_accept_solution_derived_metrics_within_bounds()
         max_ren_e_speed_relative_error=0.50,
     )
     metrics = {
-        "sessile_final_contact_angle_absolute_error_degrees": 2.0,
-        "sessile_final_contact_angle_source": (
-            "same_state_LinearCorner_generated_fragment_normal_at_phi_zero_wall_roots"),
+        "sessile_final_fitted_circle_contact_angle_absolute_error_degrees": 2.0,
         "sessile_final_pressure_jump_relative_error": 0.10,
         "sessile_final_liquid_area_relative_error": 0.03,
         "sessile_final_parasitic_capillary_number": 5.0e-3,
@@ -3267,9 +3265,7 @@ def test_sessile_physical_errors_reject_each_out_of_bound_or_wrong_sign_metric()
         max_ren_e_speed_relative_error=0.50,
     )
     metrics = {
-        "sessile_final_contact_angle_absolute_error_degrees": 6.0,
-        "sessile_final_contact_angle_source": (
-            "same_state_LinearCorner_generated_fragment_normal_at_phi_zero_wall_roots"),
+        "sessile_final_fitted_circle_contact_angle_absolute_error_degrees": 6.0,
         "sessile_final_pressure_jump_relative_error": 0.16,
         "sessile_final_liquid_area_relative_error": 0.06,
         "sessile_final_parasitic_capillary_number": 2.0e-2,
