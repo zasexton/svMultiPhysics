@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import math
 import tempfile
 from pathlib import Path
@@ -2277,6 +2278,80 @@ def test_sessile_case_uses_monolithic_fsils_gmres_linear_budget():
     actual = diagnostics["solver_controls"]["linear_solver"]
     assert actual["method"] == "gmres"
     assert actual["preconditioner"] == "row-column-scaling"
+
+
+def test_droplet_mirror_decks_carry_the_requested_surface_tension(monkeypatch):
+    # The benchmark-set mirror of the closed droplet compares the two active
+    # sides of one capillary equilibrium.  It does so only if the deck the
+    # harness writes holds the surface tension of the case command, the value
+    # the post-processor reads from benchmark.json.
+    runner = _load_runner()
+    repo = Path(__file__).resolve().parents[1]
+    cases = json.loads((
+        repo / "tests/cases/fluid/free_surface_benchmarks"
+        / "benchmark_sets.json").read_text())["cases"]
+    written = []
+
+    class DeckWritten(Exception):
+        pass
+
+    def inspect_written_deck(command, run_dir, args):
+        written.append((
+            (run_dir / "solver.xml").read_text(),
+            runner.load_benchmark(run_dir),
+        ))
+        raise DeckWritten
+
+    monkeypatch.setattr(runner, "run_solver_command", inspect_written_deck)
+
+    for resolution in (16, 32):
+        decks = {}
+        for side in ("negative", "positive"):
+            arguments = [
+                str(value)
+                for value in cases[f"droplet_{side}_n{resolution}"]["args"]
+            ]
+            option = dict(zip(arguments[::2], arguments[1::2]))
+            assert option["--case"] == "droplet2d"
+            requested = float(option["--surface-tension"])
+            assert requested > 0.0
+
+            with pytest.raises(DeckWritten):
+                runner.main(["--solver", "/bin/true", *arguments])
+            text, benchmark = written.pop()
+            root = runner.ET.fromstring(text)
+            general = root.find("GeneralSimulationParameters")
+            free_surface = runner.free_surface_bc(root)
+            linear_solver = runner.navier_stokes_linear_solver(root)
+            linear_algebra = linear_solver.find("Linear_algebra")
+
+            assert float(free_surface.findtext("Surface_tension")) == requested
+            assert benchmark["surface_tension"] == requested
+            assert (free_surface.findtext("Active_domain") ==
+                    option["--level-set-active-domain"])
+            assert (general.findtext("Number_of_time_steps") ==
+                    option["--steps"])
+            assert (float(general.findtext("Time_step_size")) ==
+                    float(option["--time-step-size"]))
+            # The production linear budget of the static capillary cases.
+            assert linear_solver.attrib["type"] == "gmres"
+            assert linear_algebra.attrib["type"] == "fsils"
+            assert linear_algebra.findtext("Preconditioner") == "rcs"
+            assert linear_solver.findtext("Max_iterations") == "100"
+            assert linear_solver.findtext("Krylov_space_dimension") == "50"
+            assert linear_solver.findtext("Tolerance") == "1e-08"
+            assert linear_solver.findtext("Absolute_tolerance") == "1e-10"
+            assert not [
+                element for element in root.iter("Linear_algebra")
+                if element.attrib.get("type") == "eigen"
+            ]
+            decks[side] = text
+
+        # The mirrored pair differs in its declared active side alone.
+        assert decks["negative"].replace(
+            "<Active_domain>LevelSetNegative</Active_domain>",
+            "<Active_domain>LevelSetPositive</Active_domain>",
+        ) == decks["positive"]
 
 
 def test_surface_stress_sessile_deck_has_no_unused_projected_curvature_state():

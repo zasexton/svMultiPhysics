@@ -12280,10 +12280,12 @@ def run_case(case_name: str, solver: Path, args: argparse.Namespace) -> dict[str
                     args.steps,
                     static=(case_name == "static2d"),
                 )
+            # These synthetic decks take their surface tension, step controls
+            # and linear budget from the options that case_args_for_run sets.
             if (args.use_high_order_implicit_cuts or
                     case_name in {
-                        "sessile2d", "sessile3d", "dynamiccontact2d",
-                        "sphere3d", "capillaryrise2d",
+                        "droplet2d", "sessile2d", "sessile3d",
+                        "dynamiccontact2d", "sphere3d", "capillaryrise2d",
                     }):
                 configure_case_solver_xml(run_dir, args)
         else:
