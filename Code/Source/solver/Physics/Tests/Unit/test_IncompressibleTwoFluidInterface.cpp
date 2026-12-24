@@ -63,6 +63,7 @@
 #include "FE/Tests/Support/CapturedLogLines.h"
 #include "FE/Tests/Support/SnapshotSystemFixture.h"
 #include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
+#include "FE/TimeStepping/GeneralizedAlpha.h"
 #include "FE/TimeStepping/StepContext.h"
 
 #if FE_HAS_MPI
@@ -5186,7 +5187,9 @@ TEST(IncompressibleTwoFluidModule,
 // the interface state is evaluated with the step deltat_eff() takes at the
 // level (FE::systems::operatorStageEffectiveTimeStep): its rate-stencil time
 // when it carries no stencil, and the integrator's 1/|a_0| when it does,
-// which from t = 1 is not the clock difference.
+// which from t = 1 is not the clock difference, and under first-order
+// generalized-alpha at rho_inf = 0.5 and dt = 1e-3 is not the integrator's
+// own statement of the step, (gamma alpha_f dt) / alpha_m.
 TEST(IncompressibleTwoFluidModule,
      StageParticipantStagesTheIssuedLevelOfTheRunsIntegrator) {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
@@ -5245,6 +5248,27 @@ TEST(IncompressibleTwoFluidModule,
                                   .dt1;
          return level;
        }()},
+      {"generalized-alpha at dt = 1e-3 with its stencil", ts::SchemeKind::GeneralizedAlpha,
+       [] {
+         const auto params = ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
+         auto level = issuedParameterLevel(
+             params, {.step = 1u, .attempt = 1u, .start = 0.0, .end = 1.0e-3, .dt = 1.0e-3});
+         const std::vector<FE::Real> zeros(1u, FE::Real{0.0});
+         const std::array<std::span<const FE::Real>, 2> history{
+             std::span<const FE::Real>(zeros), std::span<const FE::Real>(zeros)};
+         FE::systems::SystemStateView view;
+         view.dt = level.dt;
+         view.u_history = history;
+         level.rate_stencil =
+             ts::GeneralizedAlphaFirstOrderIntegrator(
+                 ts::GeneralizedAlphaFirstOrderIntegratorOptions{.alpha_m = params.alpha_m,
+                                                                 .alpha_f = params.alpha_f,
+                                                                 .gamma = params.gamma,
+                                                                 .history_rate_order = 0})
+                 .buildContext(1, view)
+                 .dt1;
+         return level;
+       }()},
   };
   for (const auto& row : accepted) {
     SCOPED_TRACE(row.name);
@@ -5269,11 +5293,16 @@ TEST(IncompressibleTwoFluidModule,
     run.records().discardPending();
   }
   // From t = 1 the stencil's step 0.1 is not the clock difference 1.1 - 1.
-  const auto& from_one = accepted.back().level;
+  const auto& from_one = accepted[4].level;
   ASSERT_TRUE(from_one.rate_stencil.has_value());
   EXPECT_EQ(ts::test::bits(FE::systems::operatorStageEffectiveTimeStep(from_one)),
             std::uint64_t{0x3fb999999999999au});
   EXPECT_EQ(ts::test::bits(from_one.rate_stencil_time), std::uint64_t{0x3fb99999999999a0u});
+  // Under generalized-alpha at dt = 1e-3 the stencil's step is not the integrator's statement of the step.
+  const auto& small_step = accepted[5].level;
+  ASSERT_TRUE(small_step.rate_stencil.has_value());
+  EXPECT_NE(ts::test::bits(FE::systems::operatorStageEffectiveTimeStep(small_step)),
+            ts::test::bits(small_step.rate_stencil_time));
   // The generalized-alpha record carries the four issued parameters.
   ASSERT_EQ(accepted[2].level.integrator_parameters.size(), 4u);
 
