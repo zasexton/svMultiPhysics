@@ -138,6 +138,69 @@ struct OrderedCellContributions {
     }
 };
 
+// The sum of replicated values rounded once from its exact value
+// (ExactAccumulator): it does not depend on their order, so neither on the
+// DOF numbering of a partition.
+[[nodiscard]] Real exactSum(std::span<const Real> values) noexcept
+{
+    systems::ExactAccumulator sum;
+    for (const auto value : values) {
+        if (value != 0) sum.add(value);
+    }
+    return sum.value();
+}
+
+// Records of a fixed number of values, each tagged with the boundary facet
+// that produced it: its cell's global ID and its set of corners.  gatherAll()
+// returns every rank's records in the order of their facets, so that what a
+// rank reads, and in what order, does not depend on the partition; the
+// records of one facet keep their order.
+struct FacetRecords {
+    std::vector<Real> values;
+    std::vector<GlobalIndex> facets;  // (global cell ID, corner set) per record
+    std::size_t width{0};
+
+    [[nodiscard]] std::size_t size() const noexcept { return values.size(); }
+    [[nodiscard]] const Real& operator[](std::size_t i) const noexcept { return values[i]; }
+
+    void append(std::span<const Real> record, const std::array<GlobalIndex, 2>& facet)
+    {
+        width = record.size();
+        values.insert(values.end(), record.begin(), record.end());
+        facets.insert(facets.end(), facet.begin(), facet.end());
+    }
+
+    // The facet of the record that holds value @p i.
+    [[nodiscard]] std::array<GlobalIndex, 2> facetOf(std::size_t i) const noexcept
+    {
+        const auto record = 2u * (i / width);
+        return {facets[record], facets[record + 1u]};
+    }
+};
+
+[[nodiscard]] std::vector<Real> gatherAll(const Collective& context, const FacetRecords& local)
+{
+    const auto values = gatherAll(context, local.values);
+    const auto facets = gatherAll(context, local.facets);
+    const std::size_t records = facets.size() / 2u;
+    if (records == 0u) {
+        return values;
+    }
+    const std::size_t width = values.size() / records;
+    std::vector<std::size_t> order(records);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return std::pair{facets[2u * a], facets[2u * a + 1u]} < std::pair{facets[2u * b], facets[2u * b + 1u]};
+    });
+    std::vector<Real> sorted;
+    sorted.reserve(values.size());
+    for (const auto record : order) {
+        const auto first = values.begin() + static_cast<std::ptrdiff_t>(record * width);
+        sorted.insert(sorted.end(), first, first + static_cast<std::ptrdiff_t>(width));
+    }
+    return sorted;
+}
+
 [[nodiscard]] Point sub(const Point& a, const Point& b) noexcept
 {
     return {{a[0] - b[0], a[1] - b[1], a[2] - b[2]}};
@@ -781,9 +844,10 @@ struct WallTrace {
 // cells, sampled as linear pieces at the Lagrange points of the velocity
 // order, and the vertices of the facets cut by the transported level set.
 struct LocalWallTrace {
-    std::vector<Real> pieces;
-    std::vector<Real> vertices;  // dof, x, y, z per vertex of a cut facet
-    std::vector<Real> edges;     // dof, dof, length of every facet edge that changes sign
+    // Each record is tagged with its facet, so that every rank reads them in one order.
+    FacetRecords pieces;
+    FacetRecords vertices;  // dof, x, y, z per vertex of a cut facet
+    FacetRecords edges;     // dof, dof, length of every facet edge that changes sign
     Real speed{0};
     Real diameter{0};
     std::array<Real, 6> box{{std::numeric_limits<Real>::infinity(), std::numeric_limits<Real>::infinity(),
@@ -807,6 +871,9 @@ void collectWallFacet(const SimplexCell& cell, const std::vector<LocalIndex>& fa
         }
         f[static_cast<std::size_t>(k)] = static_cast<std::size_t>(local_node);
     }
+    // The facet's partition-independent tag: its cell and its set of corners.
+    std::array<GlobalIndex, 2> facet{cell.global_id, 0};
+    for (std::size_t k = 0; k < static_cast<std::size_t>(m); ++k) facet[1] |= GlobalIndex{1} << f[k];
     const auto e1 = sub(cell.x[f[1]], cell.x[f[0]]);
     Point normal = m == 2 ? Point{{-e1[1], e1[0], Real{0}}} : cross(e1, sub(cell.x[f[2]], cell.x[f[0]]));
     const Real normal_length = norm(normal);
@@ -900,7 +967,7 @@ void collectWallFacet(const SimplexCell& cell, const std::vector<LocalIndex>& fa
     for (const auto& piece : pieces) {
         for (int k = 0; k < m; ++k) {
             const auto& sample = samples[piece[static_cast<std::size_t>(k)]];
-            local.pieces.insert(local.pieces.end(), sample.begin(), sample.end());
+            local.pieces.append(sample, facet);
         }
     }
     bool negative = false;
@@ -918,8 +985,8 @@ void collectWallFacet(const SimplexCell& cell, const std::vector<LocalIndex>& fa
     for (int k = 0; k < m; ++k) {
         const auto corner = f[static_cast<std::size_t>(k)];
         const auto& x = cell.x[corner];
-        local.vertices.insert(local.vertices.end(),
-                              {static_cast<Real>(cell.dof[corner]), x[0], x[1], x[2]});
+        const std::array<Real, 4> vertex{static_cast<Real>(cell.dof[corner]), x[0], x[1], x[2]};
+        local.vertices.append(vertex, facet);
         for (std::size_t d = 0; d < 3u; ++d) {
             local.box[d] = std::min(local.box[d], x[d]);
             local.box[d + 3u] = std::max(local.box[d + 3u], x[d]);
@@ -928,9 +995,9 @@ void collectWallFacet(const SimplexCell& cell, const std::vector<LocalIndex>& fa
             const auto other = f[static_cast<std::size_t>(l)];
             if ((transported[cell.dof[corner]] - isovalue < Real{0}) !=
                 (transported[cell.dof[other]] - isovalue < Real{0})) {
-                local.edges.insert(local.edges.end(), {static_cast<Real>(cell.dof[corner]),
-                                                       static_cast<Real>(cell.dof[other]),
-                                                       norm(sub(x, cell.x[other]))});
+                const std::array<Real, 3> edge{static_cast<Real>(cell.dof[corner]), static_cast<Real>(cell.dof[other]),
+                                               norm(sub(x, cell.x[other]))};
+                local.edges.append(edge, facet);
             }
         }
     }
@@ -978,7 +1045,7 @@ struct DofSets {
             }
         }
     };
-    std::vector<Real> near_pieces;
+    FacetRecords near_pieces;
     for (std::size_t p = 0; p + stride <= local.pieces.size(); p += stride) {
         std::array<Real, 6> box{};
         bounds(&local.pieces[p], box);
@@ -986,7 +1053,7 @@ struct DofSets {
         for (std::size_t d = 0; d < 3u; ++d) {
             meets = meets && box[d] <= extremes[d + 5u] + radius && box[d + 3u] >= -extremes[d + 2u] - radius;
         }
-        if (meets) near_pieces.insert(near_pieces.end(), &local.pieces[p], &local.pieces[p] + stride);
+        if (meets) near_pieces.append(std::span<const Real>(&local.pieces[p], stride), local.pieces.facetOf(p));
     }
     const WallPieces wall{corners, gatherAll(context, near_pieces)};
     const auto vertices = gatherAll(context, local.vertices);
@@ -1126,7 +1193,10 @@ struct DofSets {
     for (std::size_t e = 0; e + 3u <= edges.size(); e += 3u) {
         auto a = static_cast<std::size_t>(edges[e]);
         auto b = static_cast<std::size_t>(edges[e + 1u]);
-        if (a > b) std::swap(a, b);
+        // An edge runs from its lexicographically smaller vertex, so that its
+        // zero t, found from either end, does not depend on the DOF numbering.
+        const auto pa = position.find(a), pb = position.find(b), none = position.end();
+        if (pa != none && pb != none && std::pair{pb->second, b} < std::pair{pa->second, a}) std::swap(a, b);
         if (!has_wall_value(a) || !has_wall_value(b) || !seen_edges.insert({a, b}).second) continue;
         const Real va = transported[a] - isovalue + trace.delta[a];
         const Real vb = transported[b] - isovalue + trace.delta[b];
@@ -1153,6 +1223,18 @@ struct InterfaceComponents {
     std::vector<long long> cell;   // component of each owned cell, -1 without a cut edge
     std::map<std::pair<std::size_t, long long>, std::size_t> splits;  // (shared DOF, component) -> index
     std::size_t count{0};
+    // The labels follow the smallest global ID among each component's cells
+    // (that ID per label), and a node's key is the smallest (global cell ID,
+    // corner) among the cells with a cut edge that hold it (the largest key
+    // elsewhere).  Neither depends on the partition or its DOF numbering.
+    std::vector<GlobalIndex> smallest_cell;
+    std::vector<std::array<GlobalIndex, 2>> node_key;
+
+    // The order of nodes by key, ties by DOF index.
+    [[nodiscard]] bool before(std::size_t a, std::size_t b) const
+    {
+        return std::pair{node_key[a], a} < std::pair{node_key[b], b};
+    }
 };
 
 [[nodiscard]] InterfaceComponents interfaceComponents(const Collective& context,
@@ -1218,6 +1300,27 @@ struct InterfaceComponents {
     std::map<std::size_t, long long> dense;
     for (const auto& [key, id] : edge_id) dense.emplace(find(id), 0);
     for (auto& [root, label] : dense) label = static_cast<long long>(components.count++);
+    // The roots follow the gathered edge order, which depends on the partition:
+    // number the components by the smallest global ID of their cells instead.
+    std::vector<long long> cell_label(cells.size(), -1);
+    std::vector<GlobalIndex> smallest(components.count, std::numeric_limits<GlobalIndex>::max());
+    for (std::size_t c = 0; c < cells.size(); ++c) {
+        if (!(first_edge[c].first < n)) continue;
+        cell_label[c] = dense[find(edge_id.at(first_edge[c]))];
+        auto& id = smallest[static_cast<std::size_t>(cell_label[c])];
+        id = std::min(id, cells[c].global_id);
+    }
+    minCellIdsInPlace(context, smallest);
+    std::vector<std::size_t> by_cell(components.count);
+    std::iota(by_cell.begin(), by_cell.end(), std::size_t{0});
+    std::sort(by_cell.begin(), by_cell.end(), [&](std::size_t a, std::size_t b) { return smallest[a] < smallest[b]; });
+    std::vector<long long> canonical(components.count);
+    components.smallest_cell.resize(components.count);
+    for (std::size_t r = 0; r < by_cell.size(); ++r) {
+        canonical[by_cell[r]] = static_cast<long long>(r);
+        components.smallest_cell[r] = smallest[by_cell[r]];
+    }
+    for (auto& [root, label] : dense) label = canonical[static_cast<std::size_t>(label)];
     components.node.assign(n, -1);
     components.shared.assign(n, 0);
     std::set<std::pair<std::size_t, long long>> memberships;
@@ -1236,8 +1339,20 @@ struct InterfaceComponents {
         }
     }
     components.cell.assign(cells.size(), -1);
+    std::vector<GlobalIndex> local_keys;
     for (std::size_t c = 0; c < cells.size(); ++c) {
-        if (first_edge[c].first < n) components.cell[c] = dense[find(edge_id.at(first_edge[c]))];
+        if (cell_label[c] < 0) continue;
+        components.cell[c] = canonical[static_cast<std::size_t>(cell_label[c])];
+        for (std::size_t a = 0; a < static_cast<std::size_t>(cells[c].corners); ++a) {
+            local_keys.insert(local_keys.end(), {static_cast<GlobalIndex>(cells[c].dof[a]), cells[c].global_id,
+                                                 static_cast<GlobalIndex>(a)});
+        }
+    }
+    const auto keys = gatherAll(context, local_keys);
+    components.node_key.assign(n, {std::numeric_limits<GlobalIndex>::max(), std::numeric_limits<GlobalIndex>::max()});
+    for (std::size_t r = 0; r + 2u < keys.size(); r += 3u) {
+        auto& key = components.node_key[static_cast<std::size_t>(keys[r])];
+        key = std::min(key, std::array<GlobalIndex, 2>{keys[r + 1u], keys[r + 2u]});
     }
     return components;
 }
@@ -1503,9 +1618,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         result.success = volume.success;
         result.diagnostic = volume.diagnostic;
         result.previous_negative_volume = volume.negative_volume;
-        for (const auto flux : previous.f) {
-            result.previous_interface_flux += flux;
-        }
+        result.previous_interface_flux = exactSum(previous.f);
         return result;
     }
 
@@ -1684,14 +1797,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             maxInPlace(context, extent);
             // A canonical identity of each component for ties: the smallest
             // global id among its cells, which does not depend on the partition.
-            std::vector<GlobalIndex> canonical(count, std::numeric_limits<GlobalIndex>::max());
-            for (std::size_t c = 0; c < cells.size(); ++c) {
-                const auto label = component.cell[c];
-                if (label < 0) continue;
-                auto& id = canonical[static_cast<std::size_t>(label)];
-                id = std::min(id, mesh.getCellGlobalId(cells[c].id));
-            }
-            minCellIdsInPlace(context, canonical);
+            const auto& canonical = component.smallest_cell;
             const auto points = gatherAll(context, local_points);
             std::vector<std::vector<Point>> region(count);
             for (std::size_t r = 0; r + 3u < points.size(); r += 4u) {
@@ -1793,6 +1899,14 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     std::vector<bool> supported_cell(cells.size());
     Real temporal_volume_remainder = 0;
     const std::size_t splits = component.splits.size();
+    // The splits in the order of their nodes' keys, then of their components:
+    // the sequential passes over splits below take them in this order.
+    std::vector<std::pair<std::pair<std::size_t, long long>, std::size_t>> split_order(component.splits.begin(),
+                                                                                        component.splits.end());
+    std::sort(split_order.begin(), split_order.end(), [&](const auto& a, const auto& b) {
+        return a.first.first != b.first.first ? component.before(a.first.first, b.first.first)
+                                              : a.first.second < b.first.second;
+    });
     std::vector<Real> split_g(splits, 0), split_r(splits, 0);
     // Per component: volume change, previous and current flux, exact remainder, volume scale.
     constexpr std::size_t kBudgetTerms = 5u;
@@ -1892,10 +2006,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         }
         current.reduce(context);
         current_cut_cells = systems::collectiveSumSize(static_cast<std::size_t>(local_cut_cells), context);
-        current_flux = 0.0;
-        for (const auto value : current.f) {
-            current_flux += value;
-        }
+        current_flux = exactSum(current.f);
 
         return true;
     };
@@ -1992,10 +2103,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     }
     const auto previous_volume = computeLevelSetCutCellVolume(
         mesh, level_set_dofs, volume_options, previous_level_set);
-    Real previous_flux = 0.0;
-    for (const auto value : previous.f) {
-        previous_flux += value;
-    }
+    const Real previous_flux = exactSum(previous.f);
     // The roundoff and correction terms of the attainable volume tolerance.
     const auto roundoff_tolerance = [&](Real reconciled_volume, Real correction_volume) {
         const Real volume_scale = std::abs(previous_volume.negative_volume) + std::abs(reconciled_volume)
@@ -2156,12 +2264,14 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         // extra flux, in proportion to their weights.
         std::vector<Real> source(any_donor ? n : 0u, 0);
         if (any_donor) {
-            std::vector<Real> weight(component.count, 0);
+            std::vector<systems::ExactAccumulator> weight_sums(component.count);
             for (std::size_t i = 0; i < n; ++i) {
                 const Real g = Real{0.5} * (previous.g[i] + current.g[i]);
                 const auto label = component.node[i];
-                if (label >= 0 && !component.shared[i] && g > 0) weight[static_cast<std::size_t>(label)] += g;
+                if (label >= 0 && !component.shared[i] && g > 0) weight_sums[static_cast<std::size_t>(label)].add(g);
             }
+            std::vector<Real> weight(component.count);
+            for (std::size_t s = 0; s < component.count; ++s) weight[s] = weight_sums[s].value();
             for (std::size_t i = 0; i < n; ++i) {
                 const Real g = Real{0.5} * (previous.g[i] + current.g[i]);
                 const auto label = component.node[i];
@@ -2287,16 +2397,15 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 // transported trace stays exact; a group once projected stays
                 // projected, so the set cannot cycle.
                 if (!projected_groups.count(root)) {
-                    Real share = 0;
-                    Real magnitude = 0;
-                    Real scale = 0;
+                    // Exact sums: they do not depend on the DOF numbering.
+                    systems::ExactAccumulator share, magnitude, scale;
                     for (const auto i : nodes) {
-                        share += gbar[i] * r(i);
-                        magnitude += gbar[i] * std::abs(r(i));
-                        scale += gbar[i] * std::abs(transported_level_set[i] - isovalue);
+                        share.add(gbar[i] * r(i));
+                        magnitude.add(gbar[i] * std::abs(r(i)));
+                        scale.add(gbar[i] * std::abs(transported_level_set[i] - isovalue));
                     }
-                    if (!moved && !(std::abs(share) > kGeometryRelativeTolerance * magnitude +
-                                                Real{128} * std::numeric_limits<Real>::epsilon() * scale)) {
+                    if (!moved && !(std::abs(share.value()) > kGeometryRelativeTolerance * magnitude.value() +
+                                                Real{128} * std::numeric_limits<Real>::epsilon() * scale.value())) {
                         continue;
                     }
                 }
@@ -2579,27 +2688,33 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 maxInPlace(context, next);
                 if (std::none_of(next.begin(), next.end(), [](Real value) { return value != 0; })) break;
                 front.swap(next);
-                Real weight = 0;
                 std::vector<std::size_t> receivers;
                 for (std::size_t i = 0; i < n; ++i) {
                     if (!front[i]) continue;
                     seen[i] = 1;
                     if (eligible[i] && !frozen_flag[i]) {
                         receivers.push_back(i);
-                        weight += gbar[i];
                     }
                 }
+                // The ring's sums are exact, so they do not depend on the DOF numbering.
+                const auto ring_weight = [&] {
+                    systems::ExactAccumulator sum;
+                    for (const auto i : receivers) sum.add(gbar[i]);
+                    return sum.value();
+                };
+                Real weight = ring_weight();
                 while (weight > 0 && remaining != 0) {
                     const Real share = remaining / weight;
                     std::vector<Real> added(n, 0);
-                    remaining = 0;
+                    systems::ExactAccumulator left;
                     for (const auto i : receivers) {
                         const Real proposed = delta[i] + share;
                         const Real accepted = bounded(i, proposed);
                         added[i] = accepted == proposed ? share : accepted - delta[i];
-                        remaining += gbar[i] * (share - added[i]);
+                        left.add(gbar[i] * (share - added[i]));
                     }
-                    protect_cut_classes(delta, added, [&](auto, Real rejected) { remaining += rejected; });
+                    protect_cut_classes(delta, added, [&](auto, Real rejected) { left.add(rejected); });
+                    remaining = left.value();
                     for (const auto i : receivers) delta[i] += added[i];
                     if (remaining == 0) break;
 
@@ -2610,8 +2725,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                     if (blocked == 0 || receivers.empty()) break;
                     partly_saturated_ring = true;
                     if (!refill_ring) break;
-                    weight = 0;
-                    for (const auto i : receivers) weight += gbar[i];
+                    weight = ring_weight();
                 }
             }
             if (remaining != 0 && partly_saturated_ring) ring_left_capacity = true;
@@ -2620,13 +2734,18 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             else ++skipped;
             return remaining;
         };
+        // The ring searches change the correction one after another, so they
+        // run in the order of their sources' keys.
+        std::vector<std::size_t> sources;
         for (std::size_t i = 0; i < n; ++i) {
-            if (unplaced[i] != 0) {
-                const auto label = component.node[i] >= 0 ? component.node[i] : -1 - static_cast<long long>(i);
-                distribute_remaining(i, label, unplaced[i]);
-            }
+            if (unplaced[i] != 0) sources.push_back(i);
         }
-        for (const auto& [origin, k] : component.splits) {
+        std::sort(sources.begin(), sources.end(), [&](std::size_t a, std::size_t b) { return component.before(a, b); });
+        for (const auto i : sources) {
+            const auto label = component.node[i] >= 0 ? component.node[i] : -1 - static_cast<long long>(i);
+            distribute_remaining(i, label, unplaced[i]);
+        }
+        for (const auto& [origin, k] : split_order) {
             const auto share = split_unplaced[k];
             if (share == 0) {
                 continue;
@@ -2645,12 +2764,12 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             // shared traces. At a common node average the requested changes
             // with each component's fraction of the nodal interface weight.
             std::vector<Real> shared_weight(component.count, 0);
-            for (const auto& [origin, k] : component.splits) {
+            for (const auto& [origin, k] : split_order) {
                 const auto [i, label] = origin;
                 if (movable_shared_trace(i) && !frozen_flag[i]) shared_weight[label] += split_g[k];
             }
             std::vector<Real> extra(n, 0);
-            for (const auto& [origin, k] : component.splits) {
+            for (const auto& [origin, k] : split_order) {
                 const auto [i, label] = origin;
                 const auto residual = unplaced_by_interface.find(label);
                 if (residual != unplaced_by_interface.end() && movable_shared_trace(i) && !frozen_flag[i] &&
@@ -2670,13 +2789,17 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             }
             // Even a component with zero requested change sees the motion of
             // a shared node. Debit every incident component by its actual share.
-            for (const auto& [origin, k] : component.splits) {
+            for (const auto& [origin, k] : split_order) {
                 const auto [i, label] = origin;
                 if (extra[i] != 0) unplaced_by_interface[label] -= split_g[k] * extra[i];
             }
             for (std::size_t i = 0; i < n; ++i) delta[i] += extra[i];
         }
-        for (const auto& [label, remaining] : unplaced_by_interface) unplaced_volume += std::abs(remaining);
+        {
+            systems::ExactAccumulator sum;
+            for (const auto& [label, remaining] : unplaced_by_interface) sum.add(std::abs(remaining));
+            unplaced_volume += sum.value();
+        }
         result.degeneracy_frozen_dof_indices.clear();
         for (std::size_t i = 0; i < n; ++i) {
             if (frozen_flag[i] > Real{0.0}) {
@@ -2696,12 +2819,14 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             const Real value = transported_level_set[i] + delta[i];
             candidate[i] = value;
             const Real node_change = std::abs(value - iterate[i]);
-            if (node_change > change) {
+            // Ties go to the node of the smaller key, which does not depend on the partition.
+            if (node_change > change || (node_change == change && node_change > 0 && component.before(i, largest_dof))) {
                 largest_dof = i;
             }
             change = std::max(change, node_change);
             if (node_change > rate[i].transported_roundoff) {
-                if (node_change > change_above_roundoff) {
+                if (node_change > change_above_roundoff ||
+                    (node_change == change_above_roundoff && component.before(i, largest_above_dof))) {
                     largest_above_dof = i;
                 }
                 change_above_roundoff = std::max(change_above_roundoff, node_change);
@@ -2709,9 +2834,12 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             }
             correction = std::max(correction, std::abs(delta[i]));
         }
-        correction_volume = 0;
-        for (std::size_t i = 0; i < n; ++i) {
-            correction_volume += gbar[i] * std::abs(delta[i]);
+        {
+            systems::ExactAccumulator sum;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (delta[i] != 0) sum.add(gbar[i] * std::abs(delta[i]));
+            }
+            correction_volume = sum.value();
         }
         smallest_correction_volume = std::min(smallest_correction_volume, correction_volume);
         // If the Picard map is no longer contracting, damp its update only
@@ -2756,9 +2884,11 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             row.damping = damping;
             row.correction_volume = correction_volume;
             row.unplaced_volume = unplaced_volume;
+            systems::ExactAccumulator roundoff_volume;
             for (std::size_t i = 0; i < n; ++i) {
-                row.nodal_roundoff_volume += gbar[i] * rate[i].transported_roundoff;
+                if (gbar[i] != 0) roundoff_volume.add(gbar[i] * rate[i].transported_roundoff);
             }
+            row.nodal_roundoff_volume = roundoff_volume.value();
             pending_row = row;
         }
         const bool nodal_convergence = change_above_roundoff <= kGeometryRelativeTolerance * correction;

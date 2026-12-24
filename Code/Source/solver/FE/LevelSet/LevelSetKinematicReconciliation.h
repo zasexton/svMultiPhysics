@@ -208,7 +208,9 @@ struct LevelSetKinematicEndpoint {
  * that the change touched, of |grad after| / |grad before|; 1 where no such
  * cell has a nonzero gradient.  A plane rescaled by s has slope s
  * everywhere, a redistanced field 1 / |grad before| near its interface.
- * Collective on the level-set DOF communicator; identical on every rank.
+ * Collective on the level-set DOF communicator; identical on every rank and
+ * for every partition (the cells' parts are summed per DOF in global cell
+ * order).
  */
 [[nodiscard]] std::vector<Real> levelSetRepresentationSlope(
     const assembly::IMeshAccess& mesh,
@@ -314,6 +316,17 @@ struct LevelSetKinematicEndpoint {
  *                    if it reconciles with at least one component handed off;
  *                    otherwise the transported candidate is reconciled as is
  */
+// Partition independence.  Every nodal sum is formed from each owned cell's
+// own part and added per node in increasing global cell ID, scalar sums are
+// exact (ExactAccumulator), over ranks and over replicated values alike, and
+// components, nodes, splits and boundary facets are taken in orders keyed by
+// global cell IDs.  So the reconciled field and the reported interface sums
+// do not depend on the partition or its DOF numbering.  The sharp volumes
+// come from computeLevelSetCutCellVolume, summed as that service sums them:
+// the reported volumes, and an acceptance test decided within their
+// round-off, can still depend on the partition.  The mesh provides global
+// cell IDs (IMeshAccess::getCellGlobalId).
+//
 // Stopping and acceptance.  The fixed point stops when the largest nodal
 // change above the node's roundoff is at most the relative solver tolerance
 // times the largest correction, and is accepted when the returned endpoint
