@@ -14,6 +14,7 @@
 #include "Forms/IntegrationDomain.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Spaces/H1Space.h"
+#include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Systems/FunctionalForms.h"
@@ -999,4 +1000,75 @@ TEST(FunctionalFormEvaluator, OnePassOfCutRulesRefusesWhatItCannotIntegrateToget
     EXPECT_FALSE(cut.assembler.getLastResult().success);
     EXPECT_EQ(cut.assembler.getLastResult().error_message, "Kernel does not support boundary face integration");
     EXPECT_EQ(values, (std::vector<Real>{Real{0.0}, Real{0.0}}));
+}
+
+TEST(FunctionalFormEvaluator, EachValueIsTheExactSumOfTheTermsOfItsFormEachIntegratedAlone)
+{
+    PlanarCut cut;
+    const auto u = cut.u();
+    const auto x = coordinateX();
+    const auto n = FormExpr::normal().component(0);
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    const auto positive = svmp::FE::geometry::CutIntegrationSide::Positive;
+    using M = fixture::Measure;
+    struct Term {
+        Real sign;
+        M measure;
+        int marker;
+        svmp::FE::geometry::CutIntegrationSide side;
+        FormExpr integrand;
+    };
+    const int interface = fixture::kInterfaceMarker;
+    // The cut terms of one measure, marker and side spread over several forms
+    // and mixed with dx and ds terms; one and two traces on one marker.
+    const std::vector<std::vector<Term>> forms{
+        {{1.0, M::CutVolume, interface, negative, x}},
+        {{1.0, M::Cell, -1, negative, x - FormExpr::constant(2.0)},
+         {-1.0, M::Interface, interface, negative, u},
+         {1.0, M::Boundary, fixture::kWallMarker, negative, u * coordinateY() + x},
+         {-1.0, M::CutVolume, interface, negative, u}},
+        {{1.0, M::CutVolume, interface, positive, inner(grad(u), grad(u))},
+         {1.0, M::CutVolume, interface, negative, inner(grad(u), grad(u))}},
+        {{1.0, M::Interface, interface, negative, u.minus() + Real{2.0} * u.plus()},
+         {-1.0, M::Interface, interface, negative, n}},
+        {{1.0, M::Interface, fixture::kContactMarker, negative, u * x},
+         {1.0, M::Interface, interface, negative, n.minus() - n.plus()},
+         {1.0, M::Interface, fixture::kWettedWallMarker, negative, u - FormExpr::constant(0.5)}},
+        {{-1.0, M::Interface, interface, negative, one()},
+         {1.0, M::CutVolume, interface, positive, one()}},
+    };
+    std::vector<FormExpr> measured;
+    for (const auto& terms : forms) {
+        FormExpr sum{};
+        for (const auto& term : terms) {
+            const auto integral = fixture::integralOver(term.measure, term.marker, term.side, term.integrand);
+            if (!sum.isValid()) {
+                sum = term.sign < Real{0.0} ? -integral : integral;
+            } else {
+                sum = term.sign < Real{0.0} ? sum - integral : sum + integral;
+            }
+        }
+        measured.push_back(sum);
+    }
+    const auto values = cut.evaluate(measured);
+    ASSERT_EQ(values.size(), forms.size());
+    for (std::size_t f = 0; f < forms.size(); ++f) {
+        SCOPED_TRACE("form " + std::to_string(f));
+        systems::ExactAccumulator value;
+        systems::ExactAccumulator absolute_mass;
+        for (const auto& term : forms[f]) {
+            const auto points = fixture::recordQuadraturePoints(cut.assembler, cut.cut_context.get(), term.measure,
+                                                                term.marker, term.side, term.integrand);
+            EXPECT_FALSE(points.empty());
+            for (const auto& point : points) {
+                const Real weighted = point.value * point.weight;
+                value.add(term.sign < Real{0.0} ? -weighted : weighted);
+                absolute_mass.add(std::abs(weighted));
+            }
+        }
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(values[f].value), std::bit_cast<std::uint64_t>(value.value()))
+            << values[f].value << " vs " << value.value();
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(values[f].absolute_mass),
+                  std::bit_cast<std::uint64_t>(absolute_mass.value()));
+    }
 }

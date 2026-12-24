@@ -366,41 +366,88 @@ private:
     return forms::compileBoundaryFunctionalKernel(term.integrand, term.marker, options);
 }
 
-void evaluateTermLocally(assembly::FunctionalAssembler& assembler,
-                         const IntegralTerm& term,
-                         const assembly::CutIntegrationContext* cut_context,
-                         ExactAccumulator& value,
-                         ExactAccumulator& absolute_mass)
+/// Whether a term's cut rules are integrated in a pass of cut rules: a cut
+/// measure whose rules are generated, that is its volume rules, or the
+/// generated rules of a dI, dL or generated ds term.
+[[nodiscard]] bool hasCutPass(const IntegralTerm& term) noexcept
 {
-    ExactTermKernel kernel(interpretedIntegrand(term), term.negated, assembler.getOptions().num_threads);
-    const auto check = [&](Real) {
+    return isCutMeasure(term.measure) && (term.measure == Measure::CutVolume || term.generated_interface);
+}
+
+/**
+ * Integrates every term on this rank, each into the exact partials of its own
+ * kernel (one per term, compiled in term order).  dx and ds terms, and the
+ * fitted part of a dI term, take one pass per term.  The cut terms of one
+ * measure, marker and side whose kernels all read one trace or all read
+ * both take one pass of their rules together
+ * (FunctionalAssembler::assembleCutVolumeMultiple,
+ * assembleGeneratedInterfaceMultiple), run when the first of them is
+ * reached.  Exact sums do not depend on the order of their terms, so every
+ * partial is the one of a pass per term.
+ */
+void evaluateTermsLocally(assembly::FunctionalAssembler& assembler,
+                          std::span<const IntegralTerm> terms,
+                          const assembly::CutIntegrationContext* cut_context,
+                          std::vector<std::unique_ptr<ExactTermKernel>>& kernels)
+{
+    const int workers = assembler.getOptions().num_threads;
+    const auto kernel = [&](std::size_t t) -> ExactTermKernel& {
+        if (!kernels[t]) {
+            kernels[t] = std::make_unique<ExactTermKernel>(interpretedIntegrand(terms[t]), terms[t].negated, workers);
+        }
+        return *kernels[t];
+    };
+    const auto check = [&](const IntegralTerm& term) {
         const auto& result = assembler.getLastResult();
         FE_THROW_IF(!result.success, InvalidStateException,
                     std::string(kWhere) + formLabel(term.form) + result.error_message);
     };
     constexpr auto local = assembly::FunctionalReduction::LocalRaw;
-    switch (term.measure) {
-    case Measure::Cell:
-        check(assembler.assembleScalar(kernel, local));
-        break;
-    case Measure::Boundary:
-        check(assembler.assembleBoundaryScalar(kernel, term.marker, local));
-        break;
-    case Measure::CutVolume:
-        check(assembler.assembleCutVolumeScalar(kernel, *cut_context, term.marker, term.side, local));
-        break;
-    case Measure::Interface:
+    std::vector<bool> cut_pass_done(terms.size(), false);
+    for (std::size_t t = 0; t < terms.size(); ++t) {
+        const auto& term = terms[t];
+        auto& own = kernel(t);
+        switch (term.measure) {
+        case Measure::Cell:
+            (void)assembler.assembleScalar(own, local);
+            check(term);
+            break;
+        case Measure::Boundary:
+            (void)assembler.assembleBoundaryScalar(own, term.marker, local);
+            check(term);
+            break;
+        case Measure::CutVolume:
+        case Measure::Interface:
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
-        if (term.fitted_interface) {
-            check(assembler.assembleFittedInterfaceScalar(kernel, *term.fitted_interface, term.marker, local));
-        }
+            if (term.fitted_interface) {
+                (void)assembler.assembleFittedInterfaceScalar(own, *term.fitted_interface, term.marker, local);
+                check(term);
+            }
 #endif
-        if (term.generated_interface) {
-            check(assembler.assembleGeneratedInterfaceScalar(kernel, *cut_context, term.marker, local));
+            if (hasCutPass(term) && !cut_pass_done[t]) {
+                const bool both = own.requiresTwoSidedInterfaceFace();
+                std::vector<assembly::FunctionalKernel*> pass;
+                for (std::size_t u = t; u < terms.size(); ++u) {
+                    const auto& other = terms[u];
+                    if (cut_pass_done[u] || !hasCutPass(other) || other.measure != term.measure ||
+                        other.marker != term.marker ||
+                        (term.measure == Measure::CutVolume && other.side != term.side) ||
+                        (term.measure == Measure::Interface && kernel(u).requiresTwoSidedInterfaceFace() != both)) {
+                        continue;
+                    }
+                    pass.push_back(&kernel(u));
+                    cut_pass_done[u] = true;
+                }
+                if (term.measure == Measure::CutVolume) {
+                    (void)assembler.assembleCutVolumeMultiple(pass, *cut_context, term.marker, term.side, local);
+                } else {
+                    (void)assembler.assembleGeneratedInterfaceMultiple(pass, *cut_context, term.marker, local);
+                }
+                check(term);
+            }
+            break;
         }
-        break;
     }
-    kernel.mergeInto(value, absolute_mass);
 }
 
 std::vector<FunctionalFormValue> evaluateMeasures(
@@ -438,12 +485,10 @@ std::vector<FunctionalFormValue> evaluateMeasures(
     std::vector<ExactAccumulator> sums(2u * forms.size());
     std::exception_ptr local_failure;
     try {
-        for (const auto& term : terms) {
-            evaluateTermLocally(assembler,
-                                term,
-                                cut_context,
-                                sums[term.form],
-                                sums[forms.size() + term.form]);
+        std::vector<std::unique_ptr<ExactTermKernel>> kernels(terms.size());
+        evaluateTermsLocally(assembler, terms, cut_context, kernels);
+        for (std::size_t t = 0; t < terms.size(); ++t) {
+            kernels[t]->mergeInto(sums[terms[t].form], sums[forms.size() + terms[t].form]);
         }
     } catch (...) {
         local_failure = std::current_exception();

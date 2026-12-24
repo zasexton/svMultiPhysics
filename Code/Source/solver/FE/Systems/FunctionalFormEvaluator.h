@@ -86,6 +86,12 @@ struct FunctionalFormValue {
  * be null when no form has one.  Throws InvalidArgumentException, on every
  * rank alike, for a form that is not a measured 0-form, for an unsupported
  * measure and for a cut measure whose marker no rank's cut context knows.
+ *
+ * The cut integrals of one measure, marker and side, over all the forms,
+ * take one pass of their rules (FunctionalAssembler::assembleCutVolumeMultiple,
+ * assembleGeneratedInterfaceMultiple; on interface rules one pass for the
+ * integrands of one trace and one for those of two); every other integral
+ * takes a pass of its own.  The values are those of one pass per integral.
  */
 [[nodiscard]] std::vector<FunctionalFormValue> evaluateFunctionalForms(
     assembly::FunctionalAssembler& assembler,
