@@ -1754,7 +1754,8 @@ FieldId addStageFieldAndFunctional(systems::FESystem& system, ElementType type)
 // installed through the transaction before the point is evaluated (the
 // system starts without a context): two refreshes with the two states in
 // order, and two blocks in the group's list, each at its own level.  The
-// group without a stage boundary has an empty list.
+// group without a stage boundary has an empty list.  A local failure of the
+// group's sample is refused with the agreed text of its interface.
 TEST(AcceptedInterfaceRecords, TheStageEvaluationReducesStampsAndReplacesItsFunctionalsAtEachPoint)
 {
     constexpr Real step_length = 0.25;
@@ -1776,6 +1777,7 @@ TEST(AcceptedInterfaceRecords, TheStageEvaluationReducesStampsAndReplacesItsFunc
                                .revision_differs = "snapshot revisions differ",
                                .storage_incomplete = "snapshot not stored",
                                .stale = "snapshot stale"};
+        data.texts.evaluation_failed = "stage failed {}";
         group.stage_evaluation = std::make_shared<const InterfaceStageData>(std::move(data));
         auto unstaged = group;
         unstaged.interface.interface_marker = s.interface_marker + 1;
@@ -1926,6 +1928,21 @@ TEST(AcceptedInterfaceRecords, TheStageEvaluationReducesStampsAndReplacesItsFunc
                          &transaction, step_length, previous, endpoint),
                      std::runtime_error)
             << "a start sample's level without its samples";
+
+        // A local failure of the group's sample (its constrained boundary without its rate: the local step refuses
+        // the boundary's coefficients) is refused on every rank with the agreed text of the interface.
+        auto failing = group;
+        failing.boundaries[0].coefficients[1] = std::nullopt;
+        const std::array<FunctionalGroupDeclaration, 1> refused{failing};
+        std::string refusal = "accepted";
+        try {
+            (void)evaluateAcceptedInterfaceStages(system, refused,
+                                                  std::span<const timestepping::AttemptStageState>(points.data(), 1u),
+                                                  &transaction, step_length, previous, endpoint);
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        EXPECT_EQ(refusal, "stage failed " + std::to_string(s.interface_marker));
     };
     {
         SCOPED_TRACE("Quad4");
