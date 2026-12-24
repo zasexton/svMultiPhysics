@@ -783,3 +783,220 @@ TEST(FunctionalFormEvaluator, RejectsFormsItCannotEvaluate)
                 kExtent,
                 Real{1.0e-12});
 }
+
+namespace {
+
+/// The cut measures of the planar cut and integrands of each: one pass of
+/// rules per entry.
+struct CutPass {
+    const char* name;
+    fixture::Measure measure;
+    int marker;
+    svmp::FE::geometry::CutIntegrationSide side;
+    std::vector<FormExpr> integrands;
+};
+
+[[nodiscard]] std::vector<CutPass> planarCutPasses(const PlanarCut& cut)
+{
+    const auto u = cut.u();
+    const auto x = coordinateX();
+    const auto y = coordinateY();
+    const auto n = FormExpr::normal().component(0);
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    const auto positive = svmp::FE::geometry::CutIntegrationSide::Positive;
+    const std::vector<FormExpr> volume{one(), x, u, u * u, inner(grad(u), grad(u)), Real{9.81} * y,
+                                       FormExpr::time() * u + FormExpr::timeStep()};
+    return {
+        {"negative side", fixture::Measure::CutVolume, fixture::kInterfaceMarker, negative, volume},
+        {"positive side", fixture::Measure::CutVolume, fixture::kInterfaceMarker, positive, volume},
+        {"interface, one trace", fixture::Measure::Interface, fixture::kInterfaceMarker, negative,
+         {one(), u, x * u, FormExpr::constant(0.072), n, inner(grad(u), FormExpr::normal())}},
+        {"interface, two traces", fixture::Measure::Interface, fixture::kInterfaceMarker, negative,
+         {u.minus() + Real{2.0} * u.plus(), n.minus() - n.plus(), u.minus() * u.plus(),
+          inner(grad(u).minus() - grad(u).plus(), FormExpr::normal().minus())}},
+        {"interface-boundary intersection", fixture::Measure::Interface, fixture::kContactMarker, negative,
+         {one(), x, u * x}},
+        {"active boundary subset", fixture::Measure::Interface, fixture::kWettedWallMarker, negative,
+         {one(), x, u - FormExpr::constant(0.5)}},
+    };
+}
+
+void expectSamePoints(const std::vector<fixture::QuadraturePointValue>& alone,
+                      const std::vector<fixture::QuadraturePointValue>& together)
+{
+    ASSERT_EQ(alone.size(), together.size());
+    for (std::size_t q = 0; q < alone.size(); ++q) {
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(alone[q].value), std::bit_cast<std::uint64_t>(together[q].value))
+            << "point " << q << ": " << alone[q].value << " vs " << together[q].value;
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(alone[q].weight), std::bit_cast<std::uint64_t>(together[q].weight))
+            << "point " << q;
+    }
+}
+
+} // namespace
+
+TEST(FunctionalFormEvaluator, OnePassOfCutRulesGivesEachKernelTheValuesOfItsOwnPass)
+{
+    PlanarCut cut;
+    cut.assembler.setTime(Real{1.5});
+    cut.assembler.setTimeStep(Real{0.25});
+    for (const auto& pass : planarCutPasses(cut)) {
+        SCOPED_TRACE(pass.name);
+        const auto together = fixture::recordQuadraturePointsInOnePass(
+            cut.assembler, *cut.cut_context, pass.measure, pass.marker, pass.side, pass.integrands);
+        ASSERT_TRUE(cut.assembler.getLastResult().success) << cut.assembler.getLastResult().error_message;
+        ASSERT_EQ(together.size(), pass.integrands.size());
+        for (std::size_t i = 0; i < pass.integrands.size(); ++i) {
+            SCOPED_TRACE("integrand " + std::to_string(i));
+            const auto alone = fixture::recordQuadraturePoints(cut.assembler, cut.cut_context.get(), pass.measure,
+                                                               pass.marker, pass.side, pass.integrands[i]);
+            EXPECT_FALSE(alone.empty());
+            expectSamePoints(alone, together[i]);
+        }
+        // Each integrand in a pass with only itself is its one-kernel pass too.
+        const auto single = fixture::recordQuadraturePointsInOnePass(
+            cut.assembler, *cut.cut_context, pass.measure, pass.marker, pass.side,
+            std::span<const FormExpr>(pass.integrands).first(1));
+        ASSERT_EQ(single.size(), 1u);
+        expectSamePoints(together.front(), single.front());
+    }
+}
+
+TEST(FunctionalFormEvaluator, OnePassOfCutRulesGivesTheValueOfEachOneKernelEntry)
+{
+    namespace assembly = svmp::FE::assembly;
+    PlanarCut cut;
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    // The totals the assembler returns, with the kernels' own post-processing
+    // (a square root for the norm) and compensated sums.
+    assembly::L2NormKernel norm;
+    assembly::VolumeKernel volume;
+    auto u_kernel = fixture::interpretedKernel(fixture::Measure::CutVolume, fixture::kInterfaceMarker, cut.u());
+    auto length = fixture::interpretedKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, one());
+    auto u_trace = fixture::interpretedKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, cut.u());
+    std::array<assembly::FunctionalKernel*, 3> volume_kernels{&norm, &volume, u_kernel.get()};
+    std::array<assembly::FunctionalKernel*, 2> interface_kernels{length.get(), u_trace.get()};
+    const auto bits = [](Real value) { return std::bit_cast<std::uint64_t>(value); };
+    for (const auto reduction : {assembly::FunctionalReduction::Global, assembly::FunctionalReduction::LocalRaw}) {
+        const auto together = cut.assembler.assembleCutVolumeMultiple(volume_kernels, *cut.cut_context,
+                                                                      fixture::kInterfaceMarker, negative, reduction);
+        ASSERT_TRUE(cut.assembler.getLastResult().success);
+        ASSERT_EQ(together.size(), volume_kernels.size());
+        for (std::size_t k = 0; k < volume_kernels.size(); ++k) {
+            const Real alone = cut.assembler.assembleCutVolumeScalar(*volume_kernels[k], *cut.cut_context,
+                                                                     fixture::kInterfaceMarker, negative, reduction);
+            EXPECT_EQ(bits(together[k]), bits(alone)) << k;
+            EXPECT_EQ(bits(cut.assembler.getLastResult().value), bits(alone)) << k;
+            const auto one_kernel = cut.assembler.assembleCutVolumeMultiple(
+                std::span(volume_kernels).subspan(k, 1), *cut.cut_context, fixture::kInterfaceMarker, negative,
+                reduction);
+            ASSERT_EQ(one_kernel.size(), 1u);
+            EXPECT_EQ(bits(one_kernel.front()), bits(alone)) << k;
+            EXPECT_EQ(bits(cut.assembler.getLastResult().value), bits(alone)) << k;
+        }
+        const auto traces = cut.assembler.assembleGeneratedInterfaceMultiple(interface_kernels, *cut.cut_context,
+                                                                             fixture::kInterfaceMarker, reduction);
+        ASSERT_EQ(traces.size(), interface_kernels.size());
+        for (std::size_t k = 0; k < interface_kernels.size(); ++k) {
+            const Real alone = cut.assembler.assembleGeneratedInterfaceScalar(*interface_kernels[k], *cut.cut_context,
+                                                                              fixture::kInterfaceMarker, reduction);
+            EXPECT_EQ(bits(traces[k]), bits(alone)) << k;
+        }
+    }
+    EXPECT_NEAR(cut.assembler.assembleCutVolumeMultiple(volume_kernels, *cut.cut_context, fixture::kInterfaceMarker,
+                                                        negative)[1],
+                kInterfaceX, Real{1.0e-12});
+    // No kernel: no value, and nothing fails.
+    EXPECT_TRUE(cut.assembler
+                    .assembleCutVolumeMultiple(std::span<assembly::FunctionalKernel* const>{}, *cut.cut_context,
+                                               fixture::kInterfaceMarker, negative)
+                    .empty());
+    EXPECT_TRUE(cut.assembler.getLastResult().success);
+}
+
+TEST(FunctionalFormEvaluator, OnePassOfCutRulesGivesAKernelOfMovingDomainDataAPassOfItsOwn)
+{
+    namespace assembly = svmp::FE::assembly;
+    // Each kernel writes its name into one log at every rule it integrates.
+    class PassLog final : public assembly::FunctionalKernel {
+    public:
+        PassLog(char name, assembly::RequiredData data, std::string& log) : name_(name), data_(data), log_(log) {}
+        [[nodiscard]] assembly::RequiredData getRequiredData() const noexcept override { return data_; }
+        [[nodiscard]] Real evaluateCell(const assembly::AssemblyContext&, svmp::FE::LocalIndex) override
+        {
+            return Real{1.0};
+        }
+        [[nodiscard]] Real evaluateCellTotal(const assembly::AssemblyContext& ctx) override
+        {
+            log_.push_back(name_);
+            return FunctionalKernel::evaluateCellTotal(ctx);
+        }
+
+    private:
+        char name_;
+        assembly::RequiredData data_;
+        std::string& log_;
+    };
+    PlanarCut cut;
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    std::string log;
+    const auto weights = assembly::RequiredData::IntegrationWeights;
+    PassLog a('a', weights, log);
+    PassLog moving('m', weights | assembly::RequiredData::SurfaceJacobians, log);
+    PassLog b('b', weights | assembly::RequiredData::PhysicalPoints, log);
+    ASSERT_TRUE(assembly::requiresMovingDomainData(moving.getRequiredData()));
+    std::array<assembly::FunctionalKernel*, 3> kernels{&a, &moving, &b};
+    const auto values = cut.assembler.assembleCutVolumeMultiple(kernels, *cut.cut_context, fixture::kInterfaceMarker,
+                                                                negative);
+    ASSERT_TRUE(cut.assembler.getLastResult().success) << cut.assembler.getLastResult().error_message;
+    const auto rules = static_cast<std::size_t>(std::count(log.begin(), log.end(), 'a'));
+    ASSERT_GT(rules, 0u);
+    // a and b share one pass, rule by rule; the moving-domain kernel follows in its own.
+    std::string expected;
+    for (std::size_t r = 0; r < rules; ++r) expected += "ab";
+    expected += std::string(rules, 'm');
+    EXPECT_EQ(log, expected);
+    ASSERT_EQ(values.size(), 3u);
+    for (const auto value : values) {
+        EXPECT_NEAR(value, kInterfaceX, Real{1.0e-12});
+    }
+}
+
+TEST(FunctionalFormEvaluator, OnePassOfCutRulesRefusesWhatItCannotIntegrateTogether)
+{
+    namespace assembly = svmp::FE::assembly;
+    PlanarCut cut;
+    const auto u = cut.u();
+    auto one_trace = fixture::interpretedKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, u);
+    auto two_traces =
+        fixture::interpretedKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, u.minus() + u.plus());
+    ASSERT_FALSE(one_trace->requiresTwoSidedInterfaceFace());
+    ASSERT_TRUE(two_traces->requiresTwoSidedInterfaceFace());
+    const auto refuses = [&](const std::function<void()>& call, const std::string& reason) {
+        try {
+            call();
+            ADD_FAILURE() << "expected a refusal: " << reason;
+        } catch (const svmp::FE::InvalidArgumentException& error) {
+            EXPECT_NE(std::string(error.what()).find(reason), std::string::npos) << error.what();
+        }
+    };
+    std::array<assembly::FunctionalKernel*, 2> mixed{one_trace.get(), two_traces.get()};
+    refuses([&] {
+        (void)cut.assembler.assembleGeneratedInterfaceMultiple(mixed, *cut.cut_context, fixture::kInterfaceMarker);
+    }, "must all read one trace or all read both");
+    refuses([&] {
+        (void)cut.assembler.assembleCutVolumeMultiple(mixed, *cut.cut_context, fixture::kInterfaceMarker,
+                                                      svmp::FE::geometry::CutIntegrationSide::Interface);
+    }, "assembleCutVolumeMultiple: the side must be Negative or Positive");
+    refuses([&] {
+        (void)cut.assembler.assembleGeneratedInterfaceMultiple(mixed, *cut.cut_context, -1);
+    }, "assembleGeneratedInterfaceMultiple: the marker must be nonnegative");
+    // A kernel without the integrand of the rules: the pass fails, and no value is taken.
+    auto cells = fixture::interpretedKernel(fixture::Measure::CutVolume, fixture::kInterfaceMarker, u);
+    std::array<assembly::FunctionalKernel*, 2> faces_and_cells{one_trace.get(), cells.get()};
+    const auto values = cut.assembler.assembleGeneratedInterfaceMultiple(faces_and_cells, *cut.cut_context,
+                                                                         fixture::kInterfaceMarker);
+    EXPECT_FALSE(cut.assembler.getLastResult().success);
+    EXPECT_EQ(cut.assembler.getLastResult().error_message, "Kernel does not support boundary face integration");
+    EXPECT_EQ(values, (std::vector<Real>{Real{0.0}, Real{0.0}}));
+}

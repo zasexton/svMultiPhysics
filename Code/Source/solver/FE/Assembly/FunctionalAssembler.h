@@ -862,6 +862,42 @@ public:
         int interface_marker,
         FunctionalReduction reduction = FunctionalReduction::Global);
 
+    /**
+     * @brief assembleCutVolumeScalar of each of @p kernels in one pass over
+     * the volume rules of (@p interface_marker, @p side).
+     *
+     * Every kernel is evaluated, in order, on the one context prepared for
+     * the union of their required data and field requirements, as
+     * assembleMultiple does for cells.  A kernel that reads moving-domain
+     * data (requiresMovingDomainData) has a pass of its own, since the frame
+     * of such data follows the union.  For a global result, all
+     * communicator ranks provide the same number of kernels.
+     *
+     * @return One value per kernel, in the order of @p kernels
+     */
+    [[nodiscard]] std::vector<Real> assembleCutVolumeMultiple(
+        std::span<FunctionalKernel* const> kernels,
+        const CutIntegrationContext& cut_context,
+        int interface_marker,
+        geometry::CutIntegrationSide side,
+        FunctionalReduction reduction = FunctionalReduction::Global);
+
+    /**
+     * @brief assembleGeneratedInterfaceScalar of each of @p kernels in one
+     * pass over the generated rules of @p interface_marker.
+     *
+     * As assembleCutVolumeMultiple; every kernel reads one trace, or every
+     * kernel reads both (requiresTwoSidedInterfaceFace), and kernels that
+     * differ in this are refused (InvalidArgumentException).
+     *
+     * @return One value per kernel, in the order of @p kernels
+     */
+    [[nodiscard]] std::vector<Real> assembleGeneratedInterfaceMultiple(
+        std::span<FunctionalKernel* const> kernels,
+        const CutIntegrationContext& cut_context,
+        int interface_marker,
+        FunctionalReduction reduction = FunctionalReduction::Global);
+
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
     /// Integrate a scalar quantity on both aligned volume traces of a fitted interface.
     [[nodiscard]] Real assembleFittedInterfaceScalar(FunctionalKernel& kernel,
@@ -973,6 +1009,27 @@ public:
      */
     [[nodiscard]] const FunctionalResult& getLastResult() const noexcept;
 
+    /**
+     * @brief Kahan summation accumulator
+     *
+     * The compensated sum of this assembler's passes.  A pass of several
+     * kernels, the rule adapter of the cut passes among them, holds one per
+     * kernel.
+     */
+    struct KahanAccumulator {
+        Real sum{0.0};
+        Real compensation{0.0};
+
+        void add(Real value) {
+            Real y = value - compensation;
+            Real t = sum + y;
+            compensation = (t - sum) - y;
+            sum = t;
+        }
+
+        Real get() const { return sum; }
+    };
+
 private:
     // =========================================================================
     // Internal Implementation
@@ -1002,6 +1059,11 @@ private:
                          std::span<Real> values, const std::function<void()>& integrate);
     Real localCutIntegral(FunctionalKernel& kernel, const CutIntegrationContext& cut_context, int marker,
                           geometry::CutIntegrationSide side, FunctionalResult& result);
+    /// The unreduced value of each of @p kernels on this rank's cut rules of
+    /// (@p marker, @p side), all in one pass: the body of every cut entry.
+    void localCutIntegrals(std::span<FunctionalKernel* const> kernels, const CutIntegrationContext& cut_context,
+                           int marker, geometry::CutIntegrationSide side, FunctionalResult& result,
+                           std::span<Real> values);
 
     /**
      * @brief Core assembly loop for cells
@@ -1031,23 +1093,6 @@ private:
     AssemblyResult runRuleBridge(
         const CutIntegrationContext* cut_context,
         const std::function<AssemblyResult(StandardAssembler&)>& loop);
-
-    /**
-     * @brief Kahan summation accumulator
-     */
-    struct KahanAccumulator {
-        Real sum{0.0};
-        Real compensation{0.0};
-
-        void add(Real value) {
-            Real y = value - compensation;
-            Real t = sum + y;
-            compensation = (t - sum) - y;
-            sum = t;
-        }
-
-        Real get() const { return sum; }
-    };
 
     /**
      * @brief Parallel reduction with deterministic order

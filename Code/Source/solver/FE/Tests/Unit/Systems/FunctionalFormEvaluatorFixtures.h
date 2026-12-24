@@ -20,7 +20,8 @@
  * cell; cell c is owned by rank c % size.  The functional assembler reads one
  * Q1 field with the given nodal values.  A recording kernel lists the
  * integrand value and the weight at every quadrature point of a measure, as
- * the evaluator's interpreted kernel sees them.
+ * the evaluator's interpreted kernel sees them, in a pass of its own or in
+ * one pass with other kernels over the same cut rules.
  */
 
 #include "Assembly/Assembler.h"
@@ -430,7 +431,7 @@ struct QuadraturePointValue {
 };
 
 /// Records f_q and w_q at every quadrature point of an integrand on cells
-/// and one-sided faces; the totals it returns are zero.
+/// and faces, on one trace or on two; the totals it returns are zero.
 class RecordingKernel final : public assembly::FunctionalKernel {
 public:
     RecordingKernel(std::shared_ptr<assembly::FunctionalKernel> integrand, std::vector<QuadraturePointValue>& points)
@@ -472,6 +473,29 @@ public:
         }
         return Real{0.0};
     }
+    [[nodiscard]] bool requiresTwoSidedInterfaceFace() const noexcept override
+    {
+        return integrand_->requiresTwoSidedInterfaceFace();
+    }
+    [[nodiscard]] Real evaluateInterfaceFace(const assembly::AssemblyContext& minus,
+                                             const assembly::AssemblyContext& plus,
+                                             LocalIndex q,
+                                             int marker) override
+    {
+        return integrand_->evaluateInterfaceFace(minus, plus, q, marker);
+    }
+    [[nodiscard]] Real evaluateInterfaceFaceTotal(const assembly::AssemblyContext& minus,
+                                                  const assembly::AssemblyContext& plus,
+                                                  int marker) override
+    {
+        if (!requiresTwoSidedInterfaceFace()) {
+            return evaluateBoundaryFaceTotal(minus, marker);
+        }
+        for (LocalIndex q = 0; q < minus.numQuadraturePoints(); ++q) {
+            points_.push_back({integrand_->evaluateInterfaceFace(minus, plus, q, marker), minus.integrationWeight(q)});
+        }
+        return Real{0.0};
+    }
 
 private:
     std::shared_ptr<assembly::FunctionalKernel> integrand_;
@@ -504,12 +528,29 @@ enum class Measure : std::uint8_t { Cell, Boundary, CutVolume, Interface };
     return integrand.dI(marker);
 }
 
+/// The interpreted kernel of the evaluator (the JIT is off) for @p integrand
+/// over @p measure (with @p marker where it has one).
+[[nodiscard]] inline std::shared_ptr<assembly::FunctionalKernel> interpretedKernel(Measure measure,
+                                                                                   int marker,
+                                                                                   const forms::FormExpr& integrand)
+{
+    forms::SymbolicOptions options;
+    options.jit.enable = false;
+    if (measure == Measure::Cell || measure == Measure::CutVolume) {
+        forms::BoundaryFunctional functional;
+        functional.integrand = integrand;
+        functional.is_domain_functional = true;
+        return forms::compileBoundaryFunctionalKernel(functional, options);
+    }
+    return forms::compileBoundaryFunctionalKernel(integrand, marker, options);
+}
+
 /**
  * The quadrature points of the integral of @p integrand over @p measure (with
  * @p marker and @p side where it has them) on @p assembler, through the
  * interpreted kernel of the evaluator (the JIT is off) and its unreduced
- * passes (LocalRaw): the points of this rank.  A one-sided interface
- * integrand only.
+ * passes (LocalRaw): the points of this rank.  An interface integrand may
+ * read one trace or two.
  */
 [[nodiscard]] inline std::vector<QuadraturePointValue> recordQuadraturePoints(
     assembly::FunctionalAssembler& assembler,
@@ -519,19 +560,8 @@ enum class Measure : std::uint8_t { Cell, Boundary, CutVolume, Interface };
     geometry::CutIntegrationSide side,
     const forms::FormExpr& integrand)
 {
-    forms::SymbolicOptions options;
-    options.jit.enable = false;
-    std::shared_ptr<assembly::FunctionalKernel> compiled;
-    if (measure == Measure::Cell || measure == Measure::CutVolume) {
-        forms::BoundaryFunctional functional;
-        functional.integrand = integrand;
-        functional.is_domain_functional = true;
-        compiled = forms::compileBoundaryFunctionalKernel(functional, options);
-    } else {
-        compiled = forms::compileBoundaryFunctionalKernel(integrand, marker, options);
-    }
     std::vector<QuadraturePointValue> points;
-    RecordingKernel kernel(compiled, points);
+    RecordingKernel kernel(interpretedKernel(measure, marker, integrand), points);
     constexpr auto local = assembly::FunctionalReduction::LocalRaw;
     switch (measure) {
     case Measure::Cell:
@@ -546,6 +576,36 @@ enum class Measure : std::uint8_t { Cell, Boundary, CutVolume, Interface };
     case Measure::Interface:
         (void)assembler.assembleGeneratedInterfaceScalar(kernel, *cut_context, marker, local);
         break;
+    }
+    return points;
+}
+
+/**
+ * recordQuadraturePoints of each of @p integrands over one cut measure
+ * (CutVolume or Interface, with @p marker and @p side), all in one pass of
+ * the rules (FunctionalAssembler::assembleCutVolumeMultiple or
+ * assembleGeneratedInterfaceMultiple): one list per integrand, in order.
+ */
+[[nodiscard]] inline std::vector<std::vector<QuadraturePointValue>> recordQuadraturePointsInOnePass(
+    assembly::FunctionalAssembler& assembler,
+    const assembly::CutIntegrationContext& cut_context,
+    Measure measure,
+    int marker,
+    geometry::CutIntegrationSide side,
+    std::span<const forms::FormExpr> integrands)
+{
+    std::vector<std::vector<QuadraturePointValue>> points(integrands.size());
+    std::vector<std::unique_ptr<RecordingKernel>> kernels;
+    std::vector<assembly::FunctionalKernel*> pass;
+    for (std::size_t i = 0; i < integrands.size(); ++i) {
+        kernels.push_back(std::make_unique<RecordingKernel>(interpretedKernel(measure, marker, integrands[i]), points[i]));
+        pass.push_back(kernels.back().get());
+    }
+    constexpr auto local = assembly::FunctionalReduction::LocalRaw;
+    if (measure == Measure::CutVolume) {
+        (void)assembler.assembleCutVolumeMultiple(pass, cut_context, marker, side, local);
+    } else {
+        (void)assembler.assembleGeneratedInterfaceMultiple(pass, cut_context, marker, local);
     }
     return points;
 }

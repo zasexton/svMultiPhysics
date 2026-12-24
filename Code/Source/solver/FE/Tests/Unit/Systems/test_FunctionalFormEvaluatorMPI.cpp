@@ -901,3 +901,123 @@ TEST(ScalarHistoryMPI, TheFileIsTheSameAtEveryRankCount)
         std::filesystem::remove(path);
     }
 }
+
+TEST(FunctionalFormEvaluatorMPI, OnePassOfCutRulesGivesEachKernelTheValuesOfItsOwnPassAtEveryRankCount)
+{
+    namespace assembly = svmp::FE::assembly;
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    CapView parallel(rank, size, worldCollective(rank, size));
+    parallel.assembler.setCommunicator(MPI_COMM_WORLD);
+
+    // The cut integrands of ValuesAreTheSameAtEveryRankCount, each pass with
+    // more than one kernel, on this rank's parent cells.
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    const auto positive = svmp::FE::geometry::CutIntegrationSide::Positive;
+    const auto x = FormExpr::coordinate().component(0);
+    const auto y = FormExpr::coordinate().component(1);
+    const auto u = parallel.u();
+    struct Pass {
+        Measure measure;
+        int marker;
+        svmp::FE::geometry::CutIntegrationSide side;
+        std::vector<FormExpr> integrands;
+    };
+    const std::vector<Pass> passes{
+        {Measure::CutVolume, fixture::kInterfaceMarker, negative, {Real{9.81} * y, u, Real{0.5} * u * u}},
+        {Measure::CutVolume, fixture::kInterfaceMarker, positive, {inner(grad(u), grad(u)), u, FormExpr::constant(1.0)}},
+        {Measure::Interface, fixture::kInterfaceMarker, negative, {FormExpr::constant(0.072), u, x}},
+        {Measure::Interface, fixture::kInterfaceMarker, negative, {u.minus() - u.plus(), Real{2.0} * u.plus()}},
+        {Measure::Interface, fixture::kContactMarker, negative, {u * x, FormExpr::constant(1.0)}},
+        {Measure::Interface, fixture::kWettedWallMarker, negative, {u - FormExpr::constant(0.5), y}},
+    };
+    long local_points = 0;
+    for (std::size_t p = 0; p < passes.size(); ++p) {
+        SCOPED_TRACE("pass " + std::to_string(p));
+        const auto& pass = passes[p];
+        const auto together = fixture::recordQuadraturePointsInOnePass(
+            parallel.assembler, *parallel.cut_context, pass.measure, pass.marker, pass.side, pass.integrands);
+        ASSERT_TRUE(parallel.assembler.getLastResult().success);
+        ASSERT_EQ(together.size(), pass.integrands.size());
+        for (std::size_t i = 0; i < pass.integrands.size(); ++i) {
+            const auto alone = fixture::recordQuadraturePoints(parallel.assembler, parallel.cut_context.get(),
+                                                               pass.measure, pass.marker, pass.side,
+                                                               pass.integrands[i]);
+            ASSERT_EQ(alone.size(), together[i].size()) << "integrand " << i;
+            local_points += static_cast<long>(alone.size());
+            for (std::size_t q = 0; q < alone.size(); ++q) {
+                EXPECT_EQ(std::bit_cast<std::uint64_t>(alone[q].value),
+                          std::bit_cast<std::uint64_t>(together[i][q].value)) << "integrand " << i << " point " << q;
+                EXPECT_EQ(std::bit_cast<std::uint64_t>(alone[q].weight),
+                          std::bit_cast<std::uint64_t>(together[i][q].weight)) << "integrand " << i << " point " << q;
+            }
+        }
+    }
+    long points = local_points;
+    MPI_Allreduce(MPI_IN_PLACE, &points, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
+    EXPECT_GT(points, 0L);
+
+    // Global values: one reduction of the pass, each kernel's own value and
+    // post-processing once, as from its one-kernel entry.
+    class Moment final : public assembly::FunctionalKernel {
+    public:
+        explicit Moment(Real offset) : offset_(offset) {}
+        assembly::RequiredData getRequiredData() const noexcept override {
+            return assembly::RequiredData::IntegrationWeights;
+        }
+        bool hasBoundaryFace() const noexcept override { return true; }
+        Real evaluateCell(const assembly::AssemblyContext&, svmp::FE::LocalIndex) override { return 1.; }
+        Real evaluateBoundaryFace(const assembly::AssemblyContext&, svmp::FE::LocalIndex, int) override { return 1.; }
+        Real postProcess(Real raw) const noexcept override {
+            ++calls;
+            return offset_ + raw * raw;
+        }
+        mutable int calls = 0;
+
+    private:
+        Real offset_;
+    };
+    Moment first(7.0);
+    Moment second(-3.0);
+    std::array<assembly::FunctionalKernel*, 2> kernels{&first, &second};
+    const auto volumes = parallel.assembler.assembleCutVolumeMultiple(kernels, *parallel.cut_context,
+                                                                      fixture::kInterfaceMarker, negative);
+    const auto lengths = parallel.assembler.assembleGeneratedInterfaceMultiple(kernels, *parallel.cut_context,
+                                                                               fixture::kInterfaceMarker);
+    EXPECT_EQ(first.calls, 2);
+    EXPECT_EQ(second.calls, 2);
+    Moment single(7.0);
+    const auto bits = [](Real value) { return std::bit_cast<std::uint64_t>(value); };
+    EXPECT_EQ(bits(volumes[0]), bits(parallel.assembler.assembleCutVolumeScalar(single, *parallel.cut_context,
+                                                                                fixture::kInterfaceMarker, negative)));
+    EXPECT_EQ(bits(lengths[0]), bits(parallel.assembler.assembleGeneratedInterfaceScalar(
+                                    single, *parallel.cut_context, fixture::kInterfaceMarker)));
+    EXPECT_EQ(single.calls, 2);
+    Moment other(-3.0);
+    EXPECT_EQ(bits(volumes[1]), bits(parallel.assembler.assembleCutVolumeScalar(other, *parallel.cut_context,
+                                                                                fixture::kInterfaceMarker, negative)));
+    EXPECT_EQ(bits(lengths[1]), bits(parallel.assembler.assembleGeneratedInterfaceScalar(
+                                    other, *parallel.cut_context, fixture::kInterfaceMarker)));
+    EXPECT_GT(volumes[0], Real{7.0});
+    EXPECT_GT(lengths[0], Real{7.0});
+    // Every rank holds the same values.
+    for (const auto value : {volumes[0], lengths[0]}) {
+        double low = value;
+        double high = value;
+        MPI_Allreduce(MPI_IN_PLACE, &low, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &high, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        EXPECT_EQ(low, high);
+    }
+    if (size > 1) {
+        // One rank passing fewer kernels must not strand its peers.
+        const auto n = rank == 0 ? 1u : kernels.size();
+        EXPECT_THROW((void)parallel.assembler.assembleCutVolumeMultiple(
+                         std::span(kernels).first(n), *parallel.cut_context, fixture::kInterfaceMarker, negative),
+                     svmp::FE::FEException);
+        EXPECT_THROW((void)parallel.assembler.assembleGeneratedInterfaceMultiple(
+                         std::span(kernels).first(n), *parallel.cut_context, fixture::kInterfaceMarker),
+                     svmp::FE::FEException);
+    }
+}

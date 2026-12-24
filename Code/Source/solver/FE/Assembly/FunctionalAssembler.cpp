@@ -809,9 +809,48 @@ void prepareBoundaryFaceContext(AssemblyContext& context,
     }
 }
 
+/// What several functional kernels read on one prepared context.
+struct KernelRequirements {
+    RequiredData data{RequiredData::None};
+    std::vector<FieldRequirement> fields{};
+};
+
 /**
- * Accumulates cell or facet quadrature on the same contexts as an assembled form.
- * Interface kernels can read both traces. No algebraic entries are emitted.
+ * The union of the requirements of @p kernels: their required data, and one
+ * field requirement per field, in the order the fields first appear, with
+ * the union of its data.  A field that the kernels request on different
+ * traces is requested on both.
+ */
+[[nodiscard]] KernelRequirements requirementsOf(std::span<FunctionalKernel* const> kernels, const char* where)
+{
+    KernelRequirements out;
+    for (auto* kernel : kernels) {
+        FE_CHECK_NOT_NULL(kernel, where);
+        out.data |= kernel->getRequiredData();
+        for (const auto& fr : kernel->fieldRequirements()) {
+            auto it = std::find_if(out.fields.begin(), out.fields.end(),
+                                   [&](const FieldRequirement& existing) {
+                                       return existing.field == fr.field;
+                                   });
+            if (it == out.fields.end()) {
+                out.fields.push_back(fr);
+            } else {
+                it->required |= fr.required;
+                if (it->interface_side != fr.interface_side) {
+                    it->interface_side = FieldEvaluationSide::Both;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/**
+ * Accumulates cell or facet quadrature of several functional kernels on the
+ * same contexts as an assembled form: every kernel, in order, on the one
+ * context prepared for the union of their requirements, each into its own
+ * compensated total.  On interface rules every kernel reads one trace or
+ * every kernel reads both.  No algebraic entries are emitted.
  */
 class RuleFunctionalAdapter final : public AssemblyKernel {
 public:
@@ -821,22 +860,24 @@ public:
         FittedInterface
     };
 
-    RuleFunctionalAdapter(FunctionalKernel& kernel, Rules rules)
-        : kernel_(kernel)
+    RuleFunctionalAdapter(std::span<FunctionalKernel* const> kernels, Rules rules)
+        : kernels_(kernels)
         , rules_(rules)
-        , reads_plus_(rules != Rules::Volume && kernel.requiresTwoSidedInterfaceFace())
+        , requirements_(requirementsOf(kernels, "FunctionalAssembler: kernel of a rule pass"))
+        , reads_plus_(readsBothTraces(kernels, rules))
+        , totals_(kernels.size())
     {
     }
 
     [[nodiscard]] RequiredData getRequiredData() const noexcept override
     {
-        return kernel_.getRequiredData();
+        return requirements_.data;
     }
 
     [[nodiscard]] std::vector<FieldRequirement>
     fieldRequirements() const override
     {
-        return kernel_.fieldRequirements();
+        return requirements_.fields;
     }
 
     [[nodiscard]] bool hasCell() const noexcept override
@@ -865,7 +906,9 @@ public:
             output.reserve(0, 0, false, false);
             return;
         }
-        add(kernel_.evaluateCellTotal(context));
+        for (std::size_t k = 0; k < kernels_.size(); ++k) {
+            totals_[k].add(kernels_[k]->evaluateCellTotal(context));
+        }
         output.reserve(context.numTestDofs(),
                        context.numTrialDofs(),
                        false,
@@ -876,7 +919,9 @@ public:
                              int marker,
                              KernelOutput& output) override
     {
-        add(kernel_.evaluateBoundaryFaceTotal(context, marker));
+        for (std::size_t k = 0; k < kernels_.size(); ++k) {
+            totals_[k].add(kernels_[k]->evaluateBoundaryFaceTotal(context, marker));
+        }
         output.reserve(context.numTestDofs(),
                        context.numTrialDofs(),
                        false,
@@ -886,26 +931,37 @@ public:
     void computeInterfaceFace(const AssemblyContext& minus, const AssemblyContext& plus, int marker,
                               KernelOutput& mm, KernelOutput& pp, KernelOutput& mp, KernelOutput& pm) override
     {
-        add(kernel_.evaluateInterfaceFaceTotal(minus, plus, marker));
+        for (std::size_t k = 0; k < kernels_.size(); ++k) {
+            totals_[k].add(kernels_[k]->evaluateInterfaceFaceTotal(minus, plus, marker));
+        }
         for (auto* output : {&mm, &pp, &mp, &pm}) output->reserve(0, 0, false, false);
     }
 
-    [[nodiscard]] Real value() const noexcept { return sum_; }
+    /// The total of kernel @p k.
+    [[nodiscard]] Real value(std::size_t k) const noexcept { return totals_[k].get(); }
 
-private:
-    void add(Real contribution) noexcept
+    /// Whether @p kernels read both traces of interface rules; kernels that
+    /// differ in this are refused (the caller passes them apart).
+    [[nodiscard]] static bool readsBothTraces(std::span<FunctionalKernel* const> kernels, Rules rules)
     {
-        const Real adjusted = contribution - compensation_;
-        const Real next = sum_ + adjusted;
-        compensation_ = (next - sum_) - adjusted;
-        sum_ = next;
+        if (rules == Rules::Volume || kernels.empty()) {
+            return false;
+        }
+        const bool both = kernels.front()->requiresTwoSidedInterfaceFace();
+        for (const auto* kernel : kernels) {
+            FE_THROW_IF(kernel->requiresTwoSidedInterfaceFace() != both, InvalidArgumentException,
+                        "FunctionalAssembler: the kernels of one pass of interface rules must all read one trace or "
+                        "all read both");
+        }
+        return both;
     }
 
-    FunctionalKernel& kernel_;
+private:
+    std::span<FunctionalKernel* const> kernels_;
     Rules rules_;
+    KernelRequirements requirements_;
     bool reads_plus_;
-    Real sum_{0.0};
-    Real compensation_{0.0};
+    std::vector<FunctionalAssembler::KahanAccumulator> totals_;
 };
 
 } // namespace
@@ -1720,6 +1776,36 @@ Real FunctionalAssembler::assembleGeneratedInterfaceScalar(FunctionalKernel& ker
     });
 }
 
+std::vector<Real> FunctionalAssembler::assembleCutVolumeMultiple(std::span<FunctionalKernel* const> kernels,
+                                                                 const CutIntegrationContext& cut_context,
+                                                                 int interface_marker,
+                                                                 geometry::CutIntegrationSide side,
+                                                                 FunctionalReduction reduction)
+{
+    std::vector<Real> values(kernels.size(), Real{0.0});
+    finishIntegrals(reduction, kernels, values, [&] {
+        FE_THROW_IF(side == geometry::CutIntegrationSide::Interface, InvalidArgumentException,
+                    "FunctionalAssembler::assembleCutVolumeMultiple: the side must be Negative or Positive");
+        localCutIntegrals(kernels, cut_context, interface_marker, side, last_result_, values);
+    });
+    return values;
+}
+
+std::vector<Real> FunctionalAssembler::assembleGeneratedInterfaceMultiple(std::span<FunctionalKernel* const> kernels,
+                                                                          const CutIntegrationContext& cut_context,
+                                                                          int interface_marker,
+                                                                          FunctionalReduction reduction)
+{
+    std::vector<Real> values(kernels.size(), Real{0.0});
+    finishIntegrals(reduction, kernels, values, [&] {
+        FE_THROW_IF(interface_marker < 0, InvalidArgumentException,
+                    "FunctionalAssembler::assembleGeneratedInterfaceMultiple: the marker must be nonnegative");
+        localCutIntegrals(kernels, cut_context, interface_marker, geometry::CutIntegrationSide::Interface,
+                          last_result_, values);
+    });
+    return values;
+}
+
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 Real FunctionalAssembler::assembleFittedInterfaceScalar(FunctionalKernel& kernel, const svmp::InterfaceMesh& mesh,
                                                        int marker, FunctionalReduction reduction)
@@ -1728,7 +1814,8 @@ Real FunctionalAssembler::assembleFittedInterfaceScalar(FunctionalKernel& kernel
         FE_CHECK_ARG(marker >= 0, "FunctionalAssembler: a fitted interface requires a nonnegative marker");
         FE_CHECK_ARG(isConfigured() && kernel.hasBoundaryFace(),
                      "FunctionalAssembler: fitted interface integration requires a configured boundary integrand");
-        RuleFunctionalAdapter adapter(kernel, RuleFunctionalAdapter::Rules::FittedInterface);
+        FunctionalKernel* const pointer = &kernel;
+        RuleFunctionalAdapter adapter({&pointer, 1}, RuleFunctionalAdapter::Rules::FittedInterface);
         const auto assembly = runRuleBridge(nullptr, [&](StandardAssembler& bridge) {
             // The functional adapter emits no matrix or vector entries.
             DenseMatrixView unused(0);
@@ -1738,7 +1825,7 @@ Real FunctionalAssembler::assembleFittedInterfaceScalar(FunctionalKernel& kernel
         result.error_message = assembly.error_message;
         result.faces_processed = assembly.interface_faces_assembled;
         result.elapsed_seconds = assembly.elapsed_time_seconds;
-        return adapter.value();
+        return adapter.value(0);
     });
 }
 #endif
@@ -1746,34 +1833,83 @@ Real FunctionalAssembler::assembleFittedInterfaceScalar(FunctionalKernel& kernel
 Real FunctionalAssembler::localCutIntegral(FunctionalKernel& kernel, const CutIntegrationContext& cut_context,
                                           int marker, geometry::CutIntegrationSide side, FunctionalResult& result)
 {
+    FunctionalKernel* const pointer = &kernel;
+    Real value = 0.;
+    localCutIntegrals({&pointer, 1}, cut_context, marker, side, result, {&value, 1});
+    return value;
+}
+
+void FunctionalAssembler::localCutIntegrals(std::span<FunctionalKernel* const> kernels,
+                                            const CutIntegrationContext& cut_context, int marker,
+                                            geometry::CutIntegrationSide side, FunctionalResult& result,
+                                            std::span<Real> values)
+{
     if (!isConfigured()) {
         result.success = false;
         result.error_message = "FunctionalAssembler not configured";
-        return 0.;
+        return;
     }
     const bool surface = side == geometry::CutIntegrationSide::Interface;
-    if (surface ? !kernel.hasBoundaryFace() : !kernel.hasCell()) {
-        result.success = false;
-        result.error_message = surface ? "Kernel does not support boundary face integration"
-                                       : "Kernel does not support cell integration";
-        return 0.;
+    for (const auto* kernel : kernels) {
+        FE_CHECK_NOT_NULL(kernel, "FunctionalAssembler: kernel of a cut pass");
+        if (surface ? !kernel->hasBoundaryFace() : !kernel->hasCell()) {
+            result.success = false;
+            result.error_message = surface ? "Kernel does not support boundary face integration"
+                                           : "Kernel does not support cell integration";
+            return;
+        }
     }
     using Rules = RuleFunctionalAdapter::Rules;
-    RuleFunctionalAdapter adapter(kernel, surface ? Rules::GeneratedInterface : Rules::Volume);
-    const auto assembly = runRuleBridge(&cut_context, [&](StandardAssembler& bridge) {
-        if (surface) {
-            return bridge.assembleCutInterfaces(*mesh_, cut_context, marker, *space_, *space_, adapter,
-                                                nullptr, nullptr, false, false);
+    const auto rules = surface ? Rules::GeneratedInterface : Rules::Volume;
+    (void)RuleFunctionalAdapter::readsBothTraces(kernels, rules);
+
+    // A kernel that reads moving-domain data takes the configuration frame
+    // that the union of a pass selects, so each such kernel has a pass of its
+    // own, as the fused cell paths of StandardAssembler assemble them one term
+    // at a time; the other kernels share one pass.
+    std::vector<FunctionalKernel*> shared;
+    std::vector<std::size_t> shared_index;
+    std::vector<std::size_t> alone;
+    for (std::size_t k = 0; k < kernels.size(); ++k) {
+        if (requiresMovingDomainData(kernels[k]->getRequiredData())) {
+            alone.push_back(k);
+        } else {
+            shared.push_back(kernels[k]);
+            shared_index.push_back(k);
         }
-        return bridge.assembleCutVolumes(*mesh_, cut_context, marker, side, *space_, *space_, adapter,
-                                        nullptr, nullptr, false, false);
-    });
-    result.success = assembly.success;
-    result.error_message = assembly.error_message;
-    result.elapsed_seconds = assembly.elapsed_time_seconds;
-    if (surface) result.faces_processed = assembly.interface_faces_assembled;
-    else result.elements_processed = assembly.elements_assembled;
-    return adapter.value();
+    }
+    double elapsed = 0.0;
+    const auto pass = [&](std::span<FunctionalKernel* const> pass_kernels, std::span<const std::size_t> index) {
+        RuleFunctionalAdapter adapter(pass_kernels, rules);
+        const auto assembly = runRuleBridge(&cut_context, [&](StandardAssembler& bridge) {
+            if (surface) {
+                return bridge.assembleCutInterfaces(*mesh_, cut_context, marker, *space_, *space_, adapter,
+                                                    nullptr, nullptr, false, false);
+            }
+            return bridge.assembleCutVolumes(*mesh_, cut_context, marker, side, *space_, *space_, adapter,
+                                            nullptr, nullptr, false, false);
+        });
+        elapsed += assembly.elapsed_time_seconds;
+        result.success = assembly.success;
+        result.error_message = assembly.error_message;
+        // The times of the passes add up.  Every pass visits the same rules, so
+        // the count of the last pass is the count of each.
+        result.elapsed_seconds = elapsed;
+        if (surface) result.faces_processed = assembly.interface_faces_assembled;
+        else result.elements_processed = assembly.elements_assembled;
+        for (std::size_t k = 0; k < pass_kernels.size(); ++k) {
+            values[index[k]] = adapter.value(k);
+        }
+        return assembly.success;
+    };
+    if (!shared.empty() && !pass(shared, shared_index)) {
+        return;
+    }
+    for (const auto k : alone) {
+        if (!pass(kernels.subspan(k, 1), std::span<const std::size_t>(&k, 1))) {
+            return;
+        }
+    }
 }
 
 AssemblyResult FunctionalAssembler::runRuleBridge(
@@ -1891,23 +2027,9 @@ void FunctionalAssembler::evaluateCellFunctionals(std::span<FunctionalKernel* co
 
     auto start_time = std::chrono::steady_clock::now();
 
-    RequiredData required = RequiredData::None;
-    std::vector<FieldRequirement> field_reqs;
-    for (auto* kernel : kernels) {
-        FE_CHECK_NOT_NULL(kernel, "FunctionalAssembler::evaluateCellFunctionals: kernel");
-        required |= kernel->getRequiredData();
-        for (const auto& fr : kernel->fieldRequirements()) {
-            auto it = std::find_if(field_reqs.begin(), field_reqs.end(),
-                                   [&](const FieldRequirement& existing) {
-                                       return existing.field == fr.field;
-                                   });
-            if (it == field_reqs.end()) {
-                field_reqs.push_back(fr);
-            } else {
-                it->required |= fr.required;
-            }
-        }
-    }
+    const auto requirements = requirementsOf(kernels, "FunctionalAssembler::evaluateCellFunctionals: kernel");
+    const RequiredData required = requirements.data;
+    const std::vector<FieldRequirement>& field_reqs = requirements.fields;
 
     RequiredData context_required = required;
     if (!field_reqs.empty()) {
