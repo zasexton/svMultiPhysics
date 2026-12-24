@@ -501,18 +501,6 @@ struct SnapshotMarkerTexts {
     std::span<const int> declared,
     const SnapshotMarkerTexts& texts);
 
-/**
- * The normal length h_n = 2 |K| / |G| of the rule @p record in its parent
- * cell K of measure @p parent_measure, where |G| is the rule's physical
- * measure (for an interface rule, the measure of the interface in K).
- */
-[[nodiscard]] inline Real interfaceNormalLength(
-    Real parent_measure,
-    const LevelSetGeometryRuleRecord& record) noexcept
-{
-    return Real{2.0} * parent_measure / record.physical_rule.physical_measure;
-}
-
 [[nodiscard]] std::shared_ptr<const LevelSetGeometrySnapshot>
 buildLevelSetGeometrySnapshot(
     LevelSetInterfaceDomain interface_domain,

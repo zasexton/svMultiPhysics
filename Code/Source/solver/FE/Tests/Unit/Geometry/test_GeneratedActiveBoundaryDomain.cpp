@@ -8434,30 +8434,6 @@ TEST(SnapshotRuleTraversal, ListsTheBoundaryMarkersOfTheActiveSide)
     });
 }
 
-TEST(SnapshotRuleTraversal, InterfaceNormalLengthIsTwiceTheCellOverTheInterfaceMeasure)
-{
-    // The unit square cut by x = 1/2 (|K| = 1, |G| = 1) and the reference
-    // triangle cut by y = 1/2 (|K| = 1/2, |G| = 1/2): h_n = 2 |K| / |G| = 2.
-    forSimplexAndQuadSnapshots(/*wall_marker=*/25, [](const auto& build) {
-        const auto snapshot = build(175);
-        ASSERT_NE(snapshot, nullptr);
-        // One cell: its measure is the sum of its two phase volumes.
-        const FE::Real cell_measure = snapshot->ledger().unpruned_negative_physical_volume +
-                                      snapshot->ledger().unpruned_positive_physical_volume;
-        std::size_t interface_rules = 0u;
-        interfaces::forEachOwnedRetainedRule(*snapshot, [&](const auto& record) {
-            if (record.role != Role::Interface) {
-                return;
-            }
-            ++interface_rules;
-            const FE::Real length = interfaces::interfaceNormalLength(cell_measure, record);
-            EXPECT_EQ(length, FE::Real{2.0} * cell_measure / record.physical_rule.physical_measure);
-            EXPECT_NEAR(length, 2.0, 1.0e-14);
-        });
-        EXPECT_EQ(interface_rules, 1u);
-    });
-}
-
 namespace {
 
 // The test law: at a BoundarySubset point coefficient 0 times the conormal
