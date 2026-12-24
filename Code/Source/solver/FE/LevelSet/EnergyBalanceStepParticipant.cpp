@@ -351,6 +351,8 @@ EnergyBalanceStepParticipant::EnergyBalanceStepParticipant(const timestepping::S
                                                                                scheme.integration_source, true))
                  .law_samples;
         energy_law_evaluated = law_issued && sample_geometry_installable;
+        // Why a run with residual work evaluates none: its geometry, or the integrator's law or observation.
+        unevaluated_run_reason_ = law_issued && !sample_geometry_installable ? "sample_geometry" : "law_or_observation";
     }
     interface_stage_need_ = interfaceStageCaptureNeed(
         declarations,
@@ -420,7 +422,8 @@ EnergyBalanceStepParticipant::EnergyBalanceStepParticipant(const timestepping::S
     } else if (residual_work_count != 0u) {
         RecordValues values;
         values.set("scheme", context_.transient_scheme.canonical_name)
-            .set("temporal_order", context_.sim.fe_system->temporalOrder());
+            .set("temporal_order", context_.sim.fe_system->temporalOrder())
+            .set("unevaluated_run", std::string(unevaluated_run_reason_));
         logRecord(renderRecord(*sources_.layouts.residual_work_not_evaluated, values, true));
     }
     initial_baseline_recorded = !has_functional;

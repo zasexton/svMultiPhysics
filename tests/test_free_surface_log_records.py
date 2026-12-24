@@ -237,3 +237,46 @@ def test_work_row_interfaces_are_child_lines():
     (legacy,) = L.legacy_view(new)
     assert legacy.endswith("interface_marker=9 before_snapshot_revision=13 after_snapshot_revision=14 "
                            "before_liquid_volume=1 after_liquid_volume=1.5")
+
+
+def test_energy_law_records_read_under_their_keys():
+    # An attempt the integrator issues no energy law for: a status of the residual-work stage record.
+    head = "[R0] [INFO] LevelSetEnergyParticipant: residual work stage "
+    (stage,) = L.records([head + "diagnostic=free_surface_residual_work_stage status=not_evaluated_attempt step=618 "
+                                 "attempt=0 reason=energy_law_step_change"], "free_surface_residual_work_stage")
+    assert stage.as_dict() == {"status": "not_evaluated_attempt", "step": "618", "attempt": "0",
+                               "reason": "energy_law_step_change"}
+    # A generalized-alpha step's kinetic group, with the law's terms on the sample domain.
+    history = "[R0] [INFO] FunctionalRecords: accepted free-surface functionals "
+    new = (history + "diagnostic=free_surface_discrete_functional_history accepted_step=2 interface_marker=7 "
+           "energy_law_previous_velocity_revision=11 energy_law_endpoint_velocity_revision=12 energy_law_qpoints=6 "
+           "energy_law_kinetic_before_on_sample_domain=0.25 energy_law_kinetic_after=1.25 "
+           "energy_law_step_integrated_inertia_work=1.5 energy_law_time_discretization_loss=0.5 "
+           "energy_law_kinetic_after_on_sample_domain=1.2 energy_law_energy_after=1.25 energy_law_remainder=0.5 "
+           "energy_law_sample_qpoints=6")
+    (record,) = L.records([new], "free_surface_discrete_functional_history")
+    assert record.get("energy_law_kinetic_before_on_sample_domain") == "0.25"
+    assert record.get("energy_law_kinetic_after_on_sample_domain") == "1.2"
+    assert record.get("energy_law_sample_qpoints") == "6"
+    # A line printed before the keys were renamed reads under the new keys.
+    old = (history + "diagnostic=free_surface_discrete_functional_history accepted_step=2 interface_marker=7 "
+           "backward_euler_previous_velocity_revision=11 backward_euler_endpoint_velocity_revision=12 "
+           "endpoint_difference_qpoints=6 endpoint_difference_liquid_measure=0.25 "
+           "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=1.25 "
+           "backward_euler_kinetic_change_on_endpoint_domain=1 backward_euler_step_integrated_inertia_work=1.5 "
+           "backward_euler_time_discretization_loss=0.5 backward_euler_kinetic_identity_residual=0")
+    (renamed,) = L.records([old], "free_surface_discrete_functional_history")
+    assert [k for k, _ in renamed.fields] == [
+        "accepted_step", "interface_marker", "energy_law_previous_velocity_revision",
+        "energy_law_endpoint_velocity_revision", "energy_law_qpoints", "energy_law_liquid_measure",
+        "energy_law_kinetic_before_on_sample_domain", "energy_law_kinetic_after",
+        "energy_law_kinetic_change_on_sample_domain", "energy_law_step_integrated_inertia_work",
+        "energy_law_time_discretization_loss", "energy_law_kinetic_identity_residual"]
+    # The kinetic-work binding line reads under its old and new words.
+    binding = "[R0] [INFO] AcceptedFunctionalRecorder: "
+    (a,) = L.records([binding + "backward-Euler kinetic work binding diagnostic=backward_euler_kinetic_work_binding "
+                      "status=unavailable step=3"])
+    (b,) = L.records([binding + "energy-law kinetic work binding diagnostic=energy_law_kinetic_work_binding "
+                      "status=unavailable step=3"])
+    assert a.diagnostic == b.diagnostic == "energy_law_kinetic_work_binding"
+    assert a.fields == b.fields

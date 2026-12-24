@@ -5916,13 +5916,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           "active_volume_qpoints=48 active_volume_liquid_measure=4 kinetic_energy=2.0000000000000004 "
           "gravitational_energy=2.0000000000000004 gravitational_potential_power=4 "
           "active_volume_total_energy=4.000000000000001 "
-          "backward_euler_previous_velocity_revision=13546781538408915314 "
-          "backward_euler_endpoint_velocity_revision=16956503235468756594 "
-          "backward_euler_kinetic_before_on_endpoint_domain=0.5000000000000001 "
-          "backward_euler_kinetic_after=2.0000000000000004 "
-          "backward_euler_kinetic_change_on_endpoint_domain=1.5000000000000004 "
-          "backward_euler_step_integrated_inertia_work=2.0000000000000004 "
-          "backward_euler_time_discretization_loss=0.5 backward_euler_kinetic_identity_residual=-3.3306690738754696e-16 "
+          "energy_law_previous_velocity_revision=13546781538408915314 "
+          "energy_law_endpoint_velocity_revision=16956503235468756594 "
+          "energy_law_kinetic_before_on_sample_domain=0.5000000000000001 "
+          "energy_law_kinetic_after=2.0000000000000004 "
+          "energy_law_kinetic_change_on_sample_domain=1.5000000000000004 "
+          "energy_law_step_integrated_inertia_work=2.0000000000000004 "
+          "energy_law_time_discretization_loss=0.5 energy_law_kinetic_identity_residual=-3.3306690738754696e-16 "
           "energy_law_kinetic_after_on_sample_domain=2.0000000000000004 energy_law_energy_after=2.000000000000001 "
           "energy_law_energy_before=0.5000000000000002 energy_law_remainder=0.5000000000000001 "
           "energy_law_pairing_sum_square=2.2500000000000004 energy_law_pairing_difference_square=0.25000000000000006 "
@@ -5936,7 +5936,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           "diagnostic=functional_absolute_mass accepted_step=1 interface_marker=731 liquid_volume=4 "
           "liquid_gas_area=8 liquid_gas_surface_energy=5.2 kinetic_energy=2.0000000000000004 "
           "gravitational_energy=2.0000000000000004 gravitational_potential_power=4 "
-          "kinetic_energy_before_on_endpoint_domain=0.5000000000000001 "
+          "kinetic_energy_before_on_sample_domain=0.5000000000000001 "
           "time_discretization_loss=0.5000000000000001",
       "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
           "diagnostic=functional_absolute_mass_wall accepted_step=1 interface_marker=731 wall_marker=4242 "
@@ -5946,8 +5946,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const bool printing_rank = svmp::FE::rank_log::oopShouldLog();
   if (printing_rank) {
     expected.emplace_back(
-        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-        "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=1 "
+        "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+        "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=1 "
         "reason=no_previously_accepted_endpoint action=record_unbound_and_continue");
   }
   expected.insert(
@@ -6038,8 +6038,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
     if (!printing_rank) {
       // The endpoint-difference work group, absent.
       using Channel = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceFunctionalChannel;
-      for (std::size_t k = Channel::endpoint_difference_previous_velocity_revision;
-           k <= Channel::endpoint_difference_kinetic_identity_residual; ++k) {
+      for (std::size_t k = Channel::energy_law_previous_velocity_revision;
+           k <= Channel::energy_law_kinetic_identity_residual; ++k) {
         history.back().values[k] = svmp::FE::RecordValue{};
       }
     }
@@ -6067,23 +6067,23 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   std::vector<std::string> expected;
   if (printing_rank) {
     expected = {
-        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=0 "
+        "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+            "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=0 "
             "reason=zero_duration_baseline_with_distinct_velocity_endpoints action=record_unbound_and_continue",
-        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=1 "
+        "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+            "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=1 "
             "reason=no_previously_accepted_endpoint action=record_unbound_and_continue",
-        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=2 "
+        "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+            "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=2 "
             "reason=previous_velocity_differs_from_recorded_endpoint action=record_unbound_and_continue",
-        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=5 "
+        "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+            "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=5 "
             "reason=previous_endpoint_without_kinetic_work action=record_unbound_and_continue",
-        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=6 "
+        "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+            "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=6 "
             "reason=failure_on_another_rank action=record_unbound_and_continue",
-        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=7 "
+        "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+            "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=7 "
             "reason=latest_accepted_group_not_declaration_aligned action=record_unbound_and_continue",
         svmp::FE::test::kConsoleLineAfterPrecisionChange,
     };
@@ -6230,7 +6230,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
     expected = {
         "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
             "status=not_evaluated scheme=generalized_alpha temporal_order=0 "
-            "reason=backward_euler_temporal_order_one_required",
+            "reason=energy_law_or_observation_unavailable",
         "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
             "status=discarded step=3 attempt_index=1 accepted_state_convection_work=0 "
             "accepted_state_pressure_continuity_work=0 accepted_state_nonconservative_body_force_work=0 "

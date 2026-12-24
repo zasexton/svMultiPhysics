@@ -779,8 +779,7 @@ TEST(DiscreteEnergyIdentity, ThePolarizedPairingKeepsItsRoundOffAtTheEnergyScale
 }
 
 // ---------------------------------------------------------------------------
-// The one loop over a law's samples (analysis::lawSampleSum) and the
-// endpoint-difference form (energyLawIsEndpointDifference)
+// The one loop over a law's samples (analysis::lawSampleSum)
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -901,48 +900,6 @@ TEST(LawSampleSum, SignedZerosEmptyLawsOtherLawsAndRefusals)
         }
         EXPECT_NO_THROW((void)analysis::lawSampleSum(law, 0.0, analysis::LawSampleWeighting::StepSum, minus_zero));
     }
-}
-
-// The endpoint-difference form holds for backward Euler's law over steps and step ratios, and for no other issued
-// law nor for any of six edits of backward Euler's.
-TEST(EnergyLaw, TheEndpointDifferenceFormIsBackwardEulersLaw)
-{
-    for (const double step : {1e-3, 0.05, 0.1, 1.0 / 3.0, 7.0}) {
-        for (const double ratio : {1.0, 0.5, 2.0}) {
-            for (const int index : {0, 1, 2}) {
-                EXPECT_TRUE(energyLawIsEndpointDifference(
-                    energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), index, step, ratio * step)))
-                    << step << " " << ratio << " " << index;
-            }
-        }
-        EXPECT_FALSE(energyLawIsEndpointDifference(
-            energyLawForStep(schemeOptions(SchemeKind::BDF2), 0, step, step)));
-        EXPECT_FALSE(energyLawIsEndpointDifference(
-            energyLawForStep(schemeOptions(SchemeKind::BDF2), 1, step, step)));
-        EXPECT_FALSE(energyLawIsEndpointDifference(
-            energyLawForStep(schemeOptions(SchemeKind::GeneralizedAlpha, 0.5), 1, step, step)));
-    }
-
-    const auto law = energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), 0, 0.1, 0.1);
-    ASSERT_TRUE(energyLawIsEndpointDifference(law));
-    const auto edited = [&](auto edit) {
-        auto copy = law;
-        edit(copy);
-        return energyLawIsEndpointDifference(copy);
-    };
-    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) {
-        l.pairing.front().weight = std::nextafter(l.pairing.front().weight, 1.0);
-    }));
-    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) {
-        l.pairing.front().time_fraction = 1.0 - std::numeric_limits<double>::epsilon();
-    }));
-    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) { l.pairing.front().state.front().level.lag = 1; }));
-    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) { l.pairing.push_back(l.pairing.front()); }));
-    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) { l.pairing.front().rate.front().level.kind = EnergyLevelKind::Rate; }));
-    EXPECT_FALSE(edited([](DiscreteEnergyLaw& l) {
-        auto& remainder = l.remainder.front().combination;
-        remainder[1].coefficient = -remainder[0].coefficient * (1.0 + std::numeric_limits<double>::epsilon());
-    }));
 }
 
 } // namespace svmp::FE::timestepping::test

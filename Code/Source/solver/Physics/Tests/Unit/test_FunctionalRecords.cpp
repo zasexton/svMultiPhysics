@@ -565,16 +565,16 @@ std::vector<svmp::FE::level_set::FunctionalGroupRecord> goldenStates(
         const Real kinetic_change = kinetic_after - kinetic_before;
         const Real inertia_work = kinetic_change + time_discretization_loss;
         owner.group("endpoint_difference")
-            .set("backward_euler_previous_velocity_revision", 501u)
-            .set("backward_euler_endpoint_velocity_revision", 502u)
-            .set("endpoint_difference_qpoints", 4u)
-            .set("endpoint_difference_liquid_measure", 0.25)
-            .set("backward_euler_kinetic_before_on_endpoint_domain", kinetic_before)
-            .set("backward_euler_kinetic_after", kinetic_after)
-            .set("backward_euler_kinetic_change_on_endpoint_domain", kinetic_change)
-            .set("backward_euler_step_integrated_inertia_work", inertia_work)
-            .set("backward_euler_time_discretization_loss", time_discretization_loss)
-            .set("backward_euler_kinetic_identity_residual", inertia_work - kinetic_change - time_discretization_loss)
+            .set("energy_law_previous_velocity_revision", 501u)
+            .set("energy_law_endpoint_velocity_revision", 502u)
+            .set("energy_law_qpoints", 4u)
+            .set("energy_law_liquid_measure", 0.25)
+            .set("energy_law_kinetic_before_on_sample_domain", kinetic_before)
+            .set("energy_law_kinetic_after", kinetic_after)
+            .set("energy_law_kinetic_change_on_sample_domain", kinetic_change)
+            .set("energy_law_step_integrated_inertia_work", inertia_work)
+            .set("energy_law_time_discretization_loss", time_discretization_loss)
+            .set("energy_law_kinetic_identity_residual", inertia_work - kinetic_change - time_discretization_loss)
             .set("energy_law_kinetic_after_on_sample_domain", kinetic_after)
             .set("energy_law_energy_after", kinetic_after)
             .set("energy_law_energy_before", kinetic_before)
@@ -775,11 +775,11 @@ std::vector<std::string> historyStepTwoGoldenLines()
             "active_volume_dissipation_liquid_measure=0.25 bulk_viscous_dissipation_rate=0.04 "
             "exterior_pressure_surface_qpoints=2 exterior_pressure_surface_area=0.4 "
             "exterior_pressure_outward_liquid_flux_rate=0.1 exterior_pressure=2.5 exterior_pressure_power=-0.25 "
-            "backward_euler_previous_velocity_revision=501 backward_euler_endpoint_velocity_revision=502 "
-            "backward_euler_kinetic_before_on_endpoint_domain=0.3 backward_euler_kinetic_after=0.5 "
-            "backward_euler_kinetic_change_on_endpoint_domain=0.2 "
-            "backward_euler_step_integrated_inertia_work=0.25 backward_euler_time_discretization_loss=0.05 "
-            "backward_euler_kinetic_identity_residual=-1.3877787807814457e-17 "
+            "energy_law_previous_velocity_revision=501 energy_law_endpoint_velocity_revision=502 "
+            "energy_law_kinetic_before_on_sample_domain=0.3 energy_law_kinetic_after=0.5 "
+            "energy_law_kinetic_change_on_sample_domain=0.2 "
+            "energy_law_step_integrated_inertia_work=0.25 energy_law_time_discretization_loss=0.05 "
+            "energy_law_kinetic_identity_residual=-1.3877787807814457e-17 "
             "energy_law_kinetic_after_on_sample_domain=0.5 energy_law_energy_after=0.5 energy_law_energy_before=0.3 "
             "energy_law_remainder=0.05 energy_law_pairing_sum_square=0.3125 "
             "energy_law_pairing_difference_square=0.0625 energy_law_identity_left=0.6125 "
@@ -964,7 +964,7 @@ TEST(FunctionalRecords, MaintenanceRecordSourceDerivesNameNoRecordedValue)
     ASSERT_TRUE(rowHolds(owner, Group::active_volume_qpoints) && rowHolds(owner, Group::endpoint_liquid_volume_power) &&
                 rowHolds(owner, Group::active_volume_dissipation_qpoints) &&
                 rowHolds(owner, Group::exterior_pressure_surface_qpoints) &&
-                rowHolds(owner, Group::endpoint_difference_previous_velocity_revision));
+                rowHolds(owner, Group::energy_law_previous_velocity_revision));
 
     const auto& schema = *post::maintenanceLedgerSchema();
     auto named = svmp::FE::level_set::functionalGroupRecordValues(record, declaration, *declaration.catalogue);
@@ -1162,18 +1162,18 @@ TEST(FunctionalRecords, PositionsNameTheirCatalogueEntries)
                 {C::exterior_pressure_surface_area, "exterior_pressure_surface_area"},
                 {C::exterior_pressure_outward_liquid_flux_rate, "exterior_pressure_outward_liquid_flux_rate"},
                 {C::exterior_pressure_power, "exterior_pressure_power"},
-                {C::endpoint_difference_previous_velocity_revision, "backward_euler_previous_velocity_revision"},
-                {C::endpoint_difference_endpoint_velocity_revision, "backward_euler_endpoint_velocity_revision"},
-                {C::endpoint_difference_qpoints, "endpoint_difference_qpoints"},
-                {C::endpoint_difference_liquid_measure, "endpoint_difference_liquid_measure"},
-                {C::endpoint_difference_kinetic_before_on_endpoint_domain,
-                 "backward_euler_kinetic_before_on_endpoint_domain"},
-                {C::endpoint_difference_kinetic_after, "backward_euler_kinetic_after"},
-                {C::endpoint_difference_kinetic_change_on_endpoint_domain,
-                 "backward_euler_kinetic_change_on_endpoint_domain"},
-                {C::endpoint_difference_step_integrated_inertia_work, "backward_euler_step_integrated_inertia_work"},
-                {C::endpoint_difference_time_discretization_loss, "backward_euler_time_discretization_loss"},
-                {C::endpoint_difference_kinetic_identity_residual, "backward_euler_kinetic_identity_residual"},
+                {C::energy_law_previous_velocity_revision, "energy_law_previous_velocity_revision"},
+                {C::energy_law_endpoint_velocity_revision, "energy_law_endpoint_velocity_revision"},
+                {C::energy_law_qpoints, "energy_law_qpoints"},
+                {C::energy_law_liquid_measure, "energy_law_liquid_measure"},
+                {C::energy_law_kinetic_before_on_sample_domain,
+                 "energy_law_kinetic_before_on_sample_domain"},
+                {C::energy_law_kinetic_after, "energy_law_kinetic_after"},
+                {C::energy_law_kinetic_change_on_sample_domain,
+                 "energy_law_kinetic_change_on_sample_domain"},
+                {C::energy_law_step_integrated_inertia_work, "energy_law_step_integrated_inertia_work"},
+                {C::energy_law_time_discretization_loss, "energy_law_time_discretization_loss"},
+                {C::energy_law_kinetic_identity_residual, "energy_law_kinetic_identity_residual"},
                 {C::energy_law_kinetic_after_on_sample_domain, "energy_law_kinetic_after_on_sample_domain"},
                 {C::energy_law_energy_after, "energy_law_energy_after"},
                 {C::energy_law_energy_before, "energy_law_energy_before"},
@@ -1499,9 +1499,9 @@ TEST(FunctionalRecords, EachGroupCheckRowRaisesItsText)
     const Real d = straddle(L, 4u);
     // The second step's endpoint-difference work with equal endpoint revisions and kinetic energies (dt = 0).
     const auto zero_duration_baseline = [](Records& r) {
-        owner(r)[Group::endpoint_difference_endpoint_velocity_revision] = RecordValue{std::uint64_t{501u}};
-        owner(r)[Group::endpoint_difference_kinetic_before_on_endpoint_domain] = RecordValue{Real{0.5}};
-        owner(r)[Group::endpoint_difference_kinetic_change_on_endpoint_domain] = RecordValue{Real{0.0}};
+        owner(r)[Group::energy_law_endpoint_velocity_revision] = RecordValue{std::uint64_t{501u}};
+        owner(r)[Group::energy_law_kinetic_before_on_sample_domain] = RecordValue{Real{0.5}};
+        owner(r)[Group::energy_law_kinetic_change_on_sample_domain] = RecordValue{Real{0.0}};
     };
     std::vector<RowCase> cases{
         // S1: the record's values.
@@ -1564,47 +1564,47 @@ TEST(FunctionalRecords, EachGroupCheckRowRaisesItsText)
          inconsistent("exterior-pressure power identity")},
         {"S12 work without energy", false,
          [](Records& r) {
-             r[1].values[Group::endpoint_difference_previous_velocity_revision] = RecordValue{std::uint64_t{1u}};
+             r[1].values[Group::energy_law_previous_velocity_revision] = RecordValue{std::uint64_t{1u}};
          },
-         text("backward-Euler kinetic work requires a declared active-volume energy")},
+         text("energy-law kinetic work requires a declared active-volume energy")},
         // S13: the endpoint-difference work.
         {"S13 work points", true,
-         [](Records& r) { owner(r)[Group::endpoint_difference_qpoints] = RecordValue{std::uint64_t{5u}}; },
-         text("backward-Euler kinetic work does not match its declaration or contains an invalid value")},
+         [](Records& r) { owner(r)[Group::energy_law_qpoints] = RecordValue{std::uint64_t{5u}}; },
+         text("energy-law kinetic work does not match its declaration or contains an invalid value")},
         // S14: its identities and, at dt = 0, its baseline.
-        {"S14 work liquid measure", true, bump(Group::endpoint_difference_liquid_measure),
-         inconsistent("backward-Euler kinetic-work liquid measure")},
+        {"S14 work liquid measure", true, bump(Group::energy_law_liquid_measure),
+         inconsistent("energy-law kinetic-work liquid measure")},
         {"S14 work and energy measures", true,
          [=](Records& r) {
              owner(r)[Group::active_volume_liquid_measure] = RecordValue{L + d};
-             owner(r)[Group::endpoint_difference_liquid_measure] = RecordValue{L - d};
+             owner(r)[Group::energy_law_liquid_measure] = RecordValue{L - d};
          },
-         inconsistent("backward-Euler and stored-energy liquid measures")},
-        {"S14 endpoint kinetic energy", true, bump(Group::endpoint_difference_kinetic_after),
-         inconsistent("backward-Euler endpoint kinetic energy")},
-        {"S14 kinetic-energy change", true, bump(Group::endpoint_difference_kinetic_change_on_endpoint_domain),
-         inconsistent("backward-Euler endpoint-domain kinetic-energy change")},
-        {"S14 identity", true, bump(Group::energy_law_identity_left), inconsistent("backward-Euler kinetic identity")},
+         inconsistent("energy-law and stored-energy liquid measures")},
+        {"S14 endpoint kinetic energy", true, bump(Group::energy_law_kinetic_after),
+         inconsistent("energy-law endpoint kinetic energy")},
+        {"S14 kinetic-energy change", true, bump(Group::energy_law_kinetic_change_on_sample_domain),
+         inconsistent("energy-law sample-domain kinetic-energy change")},
+        {"S14 identity", true, bump(Group::energy_law_identity_left), inconsistent("energy-law kinetic identity")},
         {"S14 zero-duration revisions", true, keep, text("zero-duration kinetic baseline endpoint revisions differ"),
          0.0},
         {"S14 zero-duration baseline", true,
          [](Records& r) {
-             owner(r)[Group::endpoint_difference_endpoint_velocity_revision] = RecordValue{std::uint64_t{501u}};
+             owner(r)[Group::energy_law_endpoint_velocity_revision] = RecordValue{std::uint64_t{501u}};
          },
          inconsistent("zero-duration kinetic baseline"), 0.0},
         {"S14 zero-duration inertia work", true,
          [=](Records& r) {
              zero_duration_baseline(r);
-             owner(r)[Group::endpoint_difference_step_integrated_inertia_work] = RecordValue{Real{0.05}};
-             owner(r)[Group::endpoint_difference_kinetic_identity_residual] = RecordValue{Real{0.0}};
+             owner(r)[Group::energy_law_step_integrated_inertia_work] = RecordValue{Real{0.05}};
+             owner(r)[Group::energy_law_kinetic_identity_residual] = RecordValue{Real{0.0}};
          },
          inconsistent("zero-duration inertia work"), 0.0},
         {"S14 zero-duration loss", true,
          [=](Records& r) {
              zero_duration_baseline(r);
-             owner(r)[Group::endpoint_difference_step_integrated_inertia_work] = RecordValue{Real{1.0e-13}};
-             owner(r)[Group::endpoint_difference_time_discretization_loss] = RecordValue{Real{2.0e-13}};
-             owner(r)[Group::endpoint_difference_kinetic_identity_residual] = RecordValue{Real{-1.0e-13}};
+             owner(r)[Group::energy_law_step_integrated_inertia_work] = RecordValue{Real{1.0e-13}};
+             owner(r)[Group::energy_law_time_discretization_loss] = RecordValue{Real{2.0e-13}};
+             owner(r)[Group::energy_law_kinetic_identity_residual] = RecordValue{Real{-1.0e-13}};
          },
          inconsistent("zero-duration time-discretization loss"), 0.0},
     };
@@ -1638,17 +1638,17 @@ TEST(FunctionalRecords, EachGroupCheckRowRaisesItsText)
                  Group::exterior_pressure_power},
                 "exterior-pressure power does not match its declaration or geometry revision");
     all_or_none("S13", true,
-                {Group::endpoint_difference_endpoint_velocity_revision, Group::endpoint_difference_qpoints,
-                 Group::endpoint_difference_liquid_measure, Group::endpoint_difference_kinetic_before_on_endpoint_domain,
-                 Group::endpoint_difference_kinetic_after, Group::endpoint_difference_kinetic_change_on_endpoint_domain,
-                 Group::endpoint_difference_step_integrated_inertia_work,
-                 Group::endpoint_difference_time_discretization_loss,
-                 Group::endpoint_difference_kinetic_identity_residual, Group::energy_law_kinetic_after_on_sample_domain,
+                {Group::energy_law_endpoint_velocity_revision, Group::energy_law_qpoints,
+                 Group::energy_law_liquid_measure, Group::energy_law_kinetic_before_on_sample_domain,
+                 Group::energy_law_kinetic_after, Group::energy_law_kinetic_change_on_sample_domain,
+                 Group::energy_law_step_integrated_inertia_work,
+                 Group::energy_law_time_discretization_loss,
+                 Group::energy_law_kinetic_identity_residual, Group::energy_law_kinetic_after_on_sample_domain,
                  Group::energy_law_energy_after, Group::energy_law_energy_before, Group::energy_law_remainder,
                  Group::energy_law_pairing_sum_square, Group::energy_law_pairing_difference_square,
                  Group::energy_law_identity_left, Group::energy_law_kinetic_transport_input,
                  Group::energy_law_sample_qpoints},
-                "backward-Euler kinetic work does not match its declaration or contains an invalid value");
+                "energy-law kinetic work does not match its declaration or contains an invalid value");
     expectEachRow(cases);
 }
 
@@ -2175,7 +2175,7 @@ std::array<PinContactWall, 2> pinContactWalls(bool second_step)
 /// present; the walls are the two configured Young walls and wall 17, which
 /// has no Young coefficient.  The active-volume, dissipation and
 /// exterior-pressure measures lie one or two ulps from the record's, and the
-/// backward-Euler endpoint kinetic energy one ulp from the energy's.
+/// energy-law endpoint kinetic energy one ulp from the energy's.
 svmp::FE::level_set::FunctionalGroupRecord pinHistoryState(
     const DistinctValueFunctionalSystem& pin,
     bool second_step,
@@ -2275,16 +2275,16 @@ svmp::FE::level_set::FunctionalGroupRecord pinHistoryState(
         const Real kinetic_change = kinetic_after - kinetic_before;
         const Real inertia_work = kinetic_change + time_discretization_loss;
         accepted.group("endpoint_difference")
-            .set("backward_euler_previous_velocity_revision", 91u)
-            .set("backward_euler_endpoint_velocity_revision", 92u)
-            .set("endpoint_difference_qpoints", 6u)
-            .set("endpoint_difference_liquid_measure", 0.3125)
-            .set("backward_euler_kinetic_before_on_endpoint_domain", kinetic_before)
-            .set("backward_euler_kinetic_after", kinetic_after)
-            .set("backward_euler_kinetic_change_on_endpoint_domain", kinetic_change)
-            .set("backward_euler_step_integrated_inertia_work", inertia_work)
-            .set("backward_euler_time_discretization_loss", time_discretization_loss)
-            .set("backward_euler_kinetic_identity_residual", inertia_work - kinetic_change - time_discretization_loss)
+            .set("energy_law_previous_velocity_revision", 91u)
+            .set("energy_law_endpoint_velocity_revision", 92u)
+            .set("energy_law_qpoints", 6u)
+            .set("energy_law_liquid_measure", 0.3125)
+            .set("energy_law_kinetic_before_on_sample_domain", kinetic_before)
+            .set("energy_law_kinetic_after", kinetic_after)
+            .set("energy_law_kinetic_change_on_sample_domain", kinetic_change)
+            .set("energy_law_step_integrated_inertia_work", inertia_work)
+            .set("energy_law_time_discretization_loss", time_discretization_loss)
+            .set("energy_law_kinetic_identity_residual", inertia_work - kinetic_change - time_discretization_loss)
             .set("energy_law_kinetic_after_on_sample_domain", kinetic_after)
             .set("energy_law_energy_after", kinetic_after)
             .set("energy_law_energy_before", kinetic_before)
@@ -2557,12 +2557,12 @@ TEST(FunctionalRecords, HistoryRecordPrintsEachFieldFromItsOwnValue)
             "bulk_viscous_dissipation_rate=0.0517578125 exterior_pressure_surface_qpoints=12 "
             "exterior_pressure_surface_area=0.43750000000000006 exterior_pressure_outward_liquid_flux_rate=0.09375 "
             "exterior_pressure=1.625 exterior_pressure_power=-0.15234375 "
-            "backward_euler_previous_velocity_revision=91 backward_euler_endpoint_velocity_revision=92 "
-            "backward_euler_kinetic_before_on_endpoint_domain=0.21875 "
-            "backward_euler_kinetic_after=0.40625000000000006 "
-            "backward_euler_kinetic_change_on_endpoint_domain=0.18750000000000006 "
-            "backward_euler_step_integrated_inertia_work=0.21484375000000006 "
-            "backward_euler_time_discretization_loss=0.02734375 backward_euler_kinetic_identity_residual=0 "
+            "energy_law_previous_velocity_revision=91 energy_law_endpoint_velocity_revision=92 "
+            "energy_law_kinetic_before_on_sample_domain=0.21875 "
+            "energy_law_kinetic_after=0.40625000000000006 "
+            "energy_law_kinetic_change_on_sample_domain=0.18750000000000006 "
+            "energy_law_step_integrated_inertia_work=0.21484375000000006 "
+            "energy_law_time_discretization_loss=0.02734375 energy_law_kinetic_identity_residual=0 "
             "energy_law_kinetic_after_on_sample_domain=0.40625000000000006 energy_law_energy_after=0.40625000000000006 "
             "energy_law_energy_before=0.21875 energy_law_remainder=0.02734375 "
             "energy_law_pairing_sum_square=0.27734375000000006 energy_law_pairing_difference_square=0.0625 "

@@ -1215,8 +1215,12 @@ TEST(AcceptedInterfaceRecords, TheLawSampleNeedFollowsTheIssuedLevelsAndTheStepM
     auto neither = declaration(s, 50);
     neither.boundaries[0].tags = 0u;
     ASSERT_FALSE(hasStageBoundary(with_means));
+    int exact_capture_rows = 0;
+    int listed_sample_rows = 0;
     for (const auto scheme : ts_test::kSchemeKinds) {
         const auto row = ts_test::issuedRow(scheme);
+        exact_capture_rows += row.capabilities.exact_capture_required ? 1 : 0;
+        listed_sample_rows += !row.capabilities.exact_capture_required && row.integration_source.mayListSamples() ? 1 : 0;
         SCOPED_TRACE(std::string(row.record_name));
         for (const bool evaluated : {false, true}) {
             const auto sampling = interfaceStageLawSampling(row.capabilities, row.integration_source, evaluated);
@@ -1224,8 +1228,8 @@ TEST(AcceptedInterfaceRecords, TheLawSampleNeedFollowsTheIssuedLevelsAndTheStepM
                 evaluated && timestepping::issuedLevelsMaySampleOffTheEndState(row.capabilities, row.integration_source);
             EXPECT_EQ(sampling.off_end, off_end);
             EXPECT_EQ(sampling.exact_capture, off_end && row.capabilities.exact_capture_required);
-            EXPECT_EQ(off_end, evaluated && (scheme == timestepping::SchemeKind::GeneralizedAlpha ||
-                                             scheme == timestepping::SchemeKind::BDF2));
+            EXPECT_EQ(off_end, evaluated && (row.capabilities.exact_capture_required ||
+                                             row.integration_source.mayListSamples()));
             for (const auto* one : std::array<const FunctionalGroupDeclaration*, 4>{&with_stage, &with_means, &both, &neither}) {
                 const auto need = interfaceStageCaptureNeed(*one, sampling);
                 const bool means = one == &with_means || one == &both;
@@ -1238,7 +1242,7 @@ TEST(AcceptedInterfaceRecords, TheLawSampleNeedFollowsTheIssuedLevelsAndTheStepM
                     EXPECT_EQ(interfaceStageEvaluatedAtStep(need, row.capabilities, row.integration_source, step),
                               need.stage_boundaries ||
                                   (need.law_samples && (row.capabilities.exact_capture_required ||
-                                                        (scheme == timestepping::SchemeKind::BDF2 && step == 0))))
+                                                        row.integration_source.listsSamples(step))))
                         << "step " << step;
                 }
             }
@@ -1248,6 +1252,9 @@ TEST(AcceptedInterfaceRecords, TheLawSampleNeedFollowsTheIssuedLevelsAndTheStepM
             EXPECT_FALSE(over.stage_boundaries);
         }
     }
+    // Both ways of sampling off the end state occur among the rows.
+    EXPECT_GE(exact_capture_rows, 1);
+    EXPECT_GE(listed_sample_rows, 1);
     // Under exact capture the law samples of a declaration without a stage boundary capture every slot it needs and
     // fingerprint every declared boundary; without exact capture they capture nothing.
     const InterfaceStageLawSampling captured{.off_end = true, .exact_capture = true};
@@ -2587,9 +2594,9 @@ TEST(AcceptedInterfaceRecords, TheEndpointDifferenceGateFollowsTheAttemptsEnergy
     const ts_test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 1.0, .end = 1.25, .dt = 0.25};
     const auto endpoint_level = ts_test::issuedEndpointLevel(timestepping::SchemeKind::BackwardEuler, attempt);
     const auto parameter_level = ts_test::issuedParameterLevel(0.5, attempt);
-    const auto alpha_law = timestepping::energyLawForStep(
+    const auto interior_law = timestepping::energyLawForStep(
         ts_test::schemeOptions(timestepping::SchemeKind::GeneralizedAlpha, 0.5), 1, 0.25, 0.25);
-    ASSERT_TRUE(timestepping::energyLawMatchesTimeLevel(alpha_law, parameter_level));
+    ASSERT_TRUE(timestepping::energyLawMatchesTimeLevel(interior_law, parameter_level));
     const timestepping::AttemptTimeLevel unresolved{};
     auto off = law;
     off.step = std::nextafter(off.step, 1.0);
@@ -2605,7 +2612,7 @@ TEST(AcceptedInterfaceRecords, TheEndpointDifferenceGateFollowsTheAttemptsEnergy
         {"the law at its endpoint level", &endpoint_level, &law, true, true},
         {"a level without a law", &endpoint_level, nullptr, true, false},
         {"the law at a parameter level", &parameter_level, &law, true, false},
-        {"the parameter law at its level without its samples' blocks", &parameter_level, &alpha_law, true, false,
+        {"the parameter law at its level without its samples' blocks", &parameter_level, &interior_law, true, false,
          true},
         {"the law at the default level", &unresolved.level, &law, true, false},
         {"the law one ulp off the step", &endpoint_level, &off, true, false},

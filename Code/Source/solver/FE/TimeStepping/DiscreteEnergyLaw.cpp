@@ -68,42 +68,6 @@ int DiscreteEnergyLaw::deepestLag(EnergyLevelKind kind) const noexcept
 
 namespace {
 
-[[nodiscard]] bool endStateAlone(const EnergyLevelCombination& combination) noexcept
-{
-    return combination.size() == 1u && combination.front().level.kind == EnergyLevelKind::State &&
-           combination.front().level.lag == 0 && combination.front().coefficient == Real{1.0};
-}
-
-[[nodiscard]] bool statesOnly(const EnergyLevelCombination& combination) noexcept
-{
-    return std::all_of(combination.begin(), combination.end(),
-                       [](const EnergyLevelTerm& term) { return term.level.kind == EnergyLevelKind::State; });
-}
-
-} // namespace
-
-bool energyLawIsEndpointDifference(const DiscreteEnergyLaw& law) noexcept
-{
-    if (!(std::isfinite(law.step) && law.step > 0.0) || law.pairing.size() != 1u || law.energy.size() != 1u ||
-        law.remainder.size() != 1u) {
-        return false;
-    }
-    const auto& pairing = law.pairing.front();
-    if (!(pairing.weight == static_cast<Real>(law.step)) || !endStateAlone(pairing.state) ||
-        !(pairing.time_fraction == Real{1.0}) || !statesOnly(pairing.rate)) {
-        return false;
-    }
-    if (!endStateAlone(law.energy.front().combination)) {
-        return false;
-    }
-    const auto& remainder = law.remainder.front().combination;
-    return remainder.size() == 2u && statesOnly(remainder) && remainder[0].level.lag == 0 &&
-           remainder[1].level.lag == 1 && remainder[0].coefficient != Real{0.0} &&
-           remainder[1].coefficient == -remainder[0].coefficient;
-}
-
-namespace {
-
 /// The step-scaled weights b_j = step * a_j of a first-derivative stencil of at most two history levels, and the
 /// tolerance of its identities, 64 eps (|b0| + |b1| + |b2|).
 struct OneLegWeights {

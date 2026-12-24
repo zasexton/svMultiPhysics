@@ -6579,29 +6579,29 @@ TEST(ApplicationDriverLevelSetWorkflows,
       -svmp::FE::Real{2.5} *
           rowValue<svmp::FE::Real>(baseline.values, GroupChannel::exterior_pressure_outward_liquid_flux_rate),
       1.0e-13);
-  ASSERT_TRUE(rowHolds(baseline.values, GroupChannel::endpoint_difference_previous_velocity_revision));
+  ASSERT_TRUE(rowHolds(baseline.values, GroupChannel::energy_law_previous_velocity_revision));
   EXPECT_EQ(
-      rowValue<std::uint64_t>(baseline.values, GroupChannel::endpoint_difference_previous_velocity_revision),
+      rowValue<std::uint64_t>(baseline.values, GroupChannel::energy_law_previous_velocity_revision),
       previous_velocity_revision);
   EXPECT_EQ(
-      rowValue<std::uint64_t>(baseline.values, GroupChannel::endpoint_difference_endpoint_velocity_revision),
+      rowValue<std::uint64_t>(baseline.values, GroupChannel::energy_law_endpoint_velocity_revision),
       previous_velocity_revision);
   EXPECT_NEAR(
-      rowValue<svmp::FE::Real>(baseline.values, GroupChannel::endpoint_difference_kinetic_before_on_endpoint_domain),
+      rowValue<svmp::FE::Real>(baseline.values, GroupChannel::energy_law_kinetic_before_on_sample_domain),
       rowValue<svmp::FE::Real>(baseline.values, GroupChannel::kinetic_energy),
       1.0e-13);
   EXPECT_NEAR(
-      rowValue<svmp::FE::Real>(baseline.values, GroupChannel::endpoint_difference_kinetic_after),
+      rowValue<svmp::FE::Real>(baseline.values, GroupChannel::energy_law_kinetic_after),
       rowValue<svmp::FE::Real>(baseline.values, GroupChannel::kinetic_energy),
       1.0e-13);
   EXPECT_DOUBLE_EQ(
-      rowValue<svmp::FE::Real>(baseline.values, GroupChannel::endpoint_difference_step_integrated_inertia_work),
+      rowValue<svmp::FE::Real>(baseline.values, GroupChannel::energy_law_step_integrated_inertia_work),
       svmp::FE::Real{0.0});
   EXPECT_DOUBLE_EQ(
-      rowValue<svmp::FE::Real>(baseline.values, GroupChannel::endpoint_difference_time_discretization_loss),
+      rowValue<svmp::FE::Real>(baseline.values, GroupChannel::energy_law_time_discretization_loss),
       svmp::FE::Real{0.0});
   EXPECT_DOUBLE_EQ(
-      rowValue<svmp::FE::Real>(baseline.values, GroupChannel::endpoint_difference_kinetic_identity_residual),
+      rowValue<svmp::FE::Real>(baseline.values, GroupChannel::energy_law_kinetic_identity_residual),
       svmp::FE::Real{0.0});
   bool backward_euler_kinetic_work_bound = false;
   const auto attempt_law = recordedAttemptLaw(3u, 0.15, 0.05);
@@ -6687,35 +6687,35 @@ TEST(ApplicationDriverLevelSetWorkflows,
       rowValue<svmp::FE::Real>(record.values, GroupChannel::kinetic_energy) +
           rowValue<svmp::FE::Real>(record.values, GroupChannel::gravitational_energy),
       1.0e-13);
-  ASSERT_TRUE(rowHolds(record.values, GroupChannel::endpoint_difference_previous_velocity_revision));
+  ASSERT_TRUE(rowHolds(record.values, GroupChannel::energy_law_previous_velocity_revision));
   EXPECT_EQ(
-      rowValue<std::uint64_t>(record.values, GroupChannel::endpoint_difference_previous_velocity_revision),
+      rowValue<std::uint64_t>(record.values, GroupChannel::energy_law_previous_velocity_revision),
       previous_velocity_revision);
   EXPECT_EQ(
-      rowValue<std::uint64_t>(record.values, GroupChannel::endpoint_difference_endpoint_velocity_revision),
+      rowValue<std::uint64_t>(record.values, GroupChannel::energy_law_endpoint_velocity_revision),
       endpoint_velocity_revision);
   EXPECT_NEAR(
-      rowValue<svmp::FE::Real>(record.values, GroupChannel::endpoint_difference_kinetic_before_on_endpoint_domain),
+      rowValue<svmp::FE::Real>(record.values, GroupChannel::energy_law_kinetic_before_on_sample_domain),
       rowValue<svmp::FE::Real>(record.values, GroupChannel::liquid_volume),
       1.0e-13);
   EXPECT_NEAR(
-      rowValue<svmp::FE::Real>(record.values, GroupChannel::endpoint_difference_kinetic_after),
+      rowValue<svmp::FE::Real>(record.values, GroupChannel::energy_law_kinetic_after),
       svmp::FE::Real{5.0} * rowValue<svmp::FE::Real>(record.values, GroupChannel::liquid_volume),
       1.0e-13);
   EXPECT_NEAR(
-      rowValue<svmp::FE::Real>(record.values, GroupChannel::endpoint_difference_kinetic_change_on_endpoint_domain),
+      rowValue<svmp::FE::Real>(record.values, GroupChannel::energy_law_kinetic_change_on_sample_domain),
       svmp::FE::Real{4.0} * rowValue<svmp::FE::Real>(record.values, GroupChannel::liquid_volume),
       1.0e-13);
   EXPECT_NEAR(
-      rowValue<svmp::FE::Real>(record.values, GroupChannel::endpoint_difference_step_integrated_inertia_work),
+      rowValue<svmp::FE::Real>(record.values, GroupChannel::energy_law_step_integrated_inertia_work),
       svmp::FE::Real{6.0} * rowValue<svmp::FE::Real>(record.values, GroupChannel::liquid_volume),
       1.0e-13);
   EXPECT_NEAR(
-      rowValue<svmp::FE::Real>(record.values, GroupChannel::endpoint_difference_time_discretization_loss),
+      rowValue<svmp::FE::Real>(record.values, GroupChannel::energy_law_time_discretization_loss),
       svmp::FE::Real{2.0} * rowValue<svmp::FE::Real>(record.values, GroupChannel::liquid_volume),
       1.0e-13);
   EXPECT_NEAR(
-      rowValue<svmp::FE::Real>(record.values, GroupChannel::endpoint_difference_kinetic_identity_residual),
+      rowValue<svmp::FE::Real>(record.values, GroupChannel::energy_law_kinetic_identity_residual),
       svmp::FE::Real{0.0},
       1.0e-13);
   // The logged copies are the declared forms on the accepted state, bit for
@@ -6781,22 +6781,22 @@ TEST(ApplicationDriverLevelSetWorkflows,
               rowValue<svmp::FE::Real>(record.values, GroupChannel::liquid_volume));
     EXPECT_EQ(rowValue<svmp::FE::Real>(record.values, GroupChannel::exterior_pressure_surface_area),
               rowValue<svmp::FE::Real>(record.values, GroupChannel::liquid_gas_area));
-    EXPECT_EQ(rowValue<svmp::FE::Real>(record.values, GroupChannel::endpoint_difference_kinetic_after),
+    EXPECT_EQ(rowValue<svmp::FE::Real>(record.values, GroupChannel::energy_law_kinetic_after),
               rowValue<svmp::FE::Real>(record.values, GroupChannel::kinetic_energy));
     EXPECT_EQ(rowValue<svmp::FE::Real>(record.values,
-                                       GroupChannel::endpoint_difference_kinetic_before_on_endpoint_domain),
+                                       GroupChannel::energy_law_kinetic_before_on_sample_domain),
               declared_value("kinetic_energy",
                              std::span<const svmp::FE::Real>(
                                  previous_solution.data(),
                                  previous_solution.size())));
-    EXPECT_EQ(rowValue<svmp::FE::Real>(record.values, GroupChannel::endpoint_difference_time_discretization_loss),
+    EXPECT_EQ(rowValue<svmp::FE::Real>(record.values, GroupChannel::energy_law_time_discretization_loss),
               declared_value("kinetic_energy",
                              std::span<const svmp::FE::Real>(
                                  change.data(), change.size())));
-    EXPECT_EQ(rowValue<svmp::FE::Real>(record.values, GroupChannel::endpoint_difference_step_integrated_inertia_work),
+    EXPECT_EQ(rowValue<svmp::FE::Real>(record.values, GroupChannel::energy_law_step_integrated_inertia_work),
               rowValue<svmp::FE::Real>(record.values,
-                                       GroupChannel::endpoint_difference_kinetic_change_on_endpoint_domain) +
-                  rowValue<svmp::FE::Real>(record.values, GroupChannel::endpoint_difference_time_discretization_loss));
+                                       GroupChannel::energy_law_kinetic_change_on_sample_domain) +
+                  rowValue<svmp::FE::Real>(record.values, GroupChannel::energy_law_time_discretization_loss));
   }
   ASSERT_NO_THROW(svmp::FE::level_set::recordAcceptedFunctionalGroups(
       *sim.fe_system,
@@ -6838,14 +6838,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history();
   ASSERT_EQ(unbound_history.size(), 3u);
   EXPECT_EQ(unbound_history.back().stamp.step, 4u);
-  ASSERT_TRUE(rowHolds(unbound_history.back().values, GroupChannel::endpoint_difference_previous_velocity_revision));
+  ASSERT_TRUE(rowHolds(unbound_history.back().values, GroupChannel::energy_law_previous_velocity_revision));
   EXPECT_EQ(
       rowValue<std::uint64_t>(unbound_history.back().values,
-                              GroupChannel::endpoint_difference_previous_velocity_revision),
+                              GroupChannel::energy_law_previous_velocity_revision),
       previous_velocity_revision);
   EXPECT_NE(
       rowValue<std::uint64_t>(unbound_history.back().values,
-                              GroupChannel::endpoint_difference_previous_velocity_revision),
+                              GroupChannel::energy_law_previous_velocity_revision),
       endpoint_velocity_revision);
 #endif
 }
@@ -11006,7 +11006,7 @@ struct RecorderGoldenFixture {
 } // namespace
 #endif
 
-// Byte goldens of map entries R2.113 (backward-Euler kinetic work binding,
+// Byte goldens of map entries R2.113 (energy-law kinetic work binding,
 // printed by the root) and R2.12 (declared functional absolute masses), with
 // the R2.6 history lines they interleave with, whole lines as the recorder
 // prints them (F0.4).  The recorder prints the binding record first, then the
@@ -11059,11 +11059,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
                     .size(),
             5u);
   const std::vector<std::string> expected{
-      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=0 "
+      "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+          "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=0 "
           "reason=zero_duration_baseline_with_distinct_velocity_endpoints action=record_unbound_and_continue",
-      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=1 "
+      "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+          "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=1 "
           "reason=no_previously_accepted_endpoint action=record_unbound_and_continue",
       "[INFO] FunctionalRecords: accepted free-surface functionals "
           "diagnostic=free_surface_discrete_functional_history accepted_step=1 accepted_time=0.05 dt=0.05 "
@@ -11081,11 +11081,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.RecorderGolden' "
           "active_volume_qpoints=6 active_volume_liquid_measure=0.25 kinetic_energy=1.25 "
           "gravitational_energy=0.25 gravitational_potential_power=-0.5 active_volume_total_energy=1.5 "
-          "backward_euler_previous_velocity_revision=1346415707148826007 "
-          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
-          "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=1.25 "
-          "backward_euler_kinetic_change_on_endpoint_domain=1 backward_euler_step_integrated_inertia_work=1.5 "
-          "backward_euler_time_discretization_loss=0.5 backward_euler_kinetic_identity_residual=-2.7755575615628914e-16 "
+          "energy_law_previous_velocity_revision=1346415707148826007 "
+          "energy_law_endpoint_velocity_revision=5546723351392402615 "
+          "energy_law_kinetic_before_on_sample_domain=0.25 energy_law_kinetic_after=1.25 "
+          "energy_law_kinetic_change_on_sample_domain=1 energy_law_step_integrated_inertia_work=1.5 "
+          "energy_law_time_discretization_loss=0.5 energy_law_kinetic_identity_residual=-2.7755575615628914e-16 "
           "energy_law_kinetic_after_on_sample_domain=1.25 energy_law_energy_after=1.2500000000000002 "
           "energy_law_energy_before=0.25000000000000006 energy_law_remainder=0.5000000000000001 "
           "energy_law_pairing_sum_square=1.625 energy_law_pairing_difference_square=0.125 "
@@ -11093,10 +11093,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
       "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
           "diagnostic=functional_absolute_mass accepted_step=1 interface_marker=707 liquid_volume=0.25 "
           "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
-          "gravitational_potential_power=0.5 kinetic_energy_before_on_endpoint_domain=0.25 "
+          "gravitational_potential_power=0.5 kinetic_energy_before_on_sample_domain=0.25 "
           "time_discretization_loss=0.5000000000000001",
-      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=2 "
+      "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+          "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=2 "
           "reason=previous_velocity_differs_from_recorded_endpoint action=record_unbound_and_continue",
       "[INFO] FunctionalRecords: accepted free-surface functionals "
           "diagnostic=free_surface_discrete_functional_history accepted_step=2 accepted_time=0.1 dt=0.05 "
@@ -11114,11 +11114,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.RecorderGolden' "
           "active_volume_qpoints=6 active_volume_liquid_measure=0.25 kinetic_energy=1.25 "
           "gravitational_energy=0.25 gravitational_potential_power=-0.5 active_volume_total_energy=1.5 "
-          "backward_euler_previous_velocity_revision=1346415707148826007 "
-          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
-          "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=1.25 "
-          "backward_euler_kinetic_change_on_endpoint_domain=1 backward_euler_step_integrated_inertia_work=1.5 "
-          "backward_euler_time_discretization_loss=0.5 backward_euler_kinetic_identity_residual=-2.7755575615628914e-16 "
+          "energy_law_previous_velocity_revision=1346415707148826007 "
+          "energy_law_endpoint_velocity_revision=5546723351392402615 "
+          "energy_law_kinetic_before_on_sample_domain=0.25 energy_law_kinetic_after=1.25 "
+          "energy_law_kinetic_change_on_sample_domain=1 energy_law_step_integrated_inertia_work=1.5 "
+          "energy_law_time_discretization_loss=0.5 energy_law_kinetic_identity_residual=-2.7755575615628914e-16 "
           "energy_law_kinetic_after_on_sample_domain=1.25 energy_law_energy_after=1.2500000000000002 "
           "energy_law_energy_before=0.25000000000000006 energy_law_remainder=0.5000000000000001 "
           "energy_law_pairing_sum_square=1.625 energy_law_pairing_difference_square=0.125 "
@@ -11126,7 +11126,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
           "diagnostic=functional_absolute_mass accepted_step=2 interface_marker=707 liquid_volume=0.25 "
           "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
-          "gravitational_potential_power=0.5 kinetic_energy_before_on_endpoint_domain=0.25 "
+          "gravitational_potential_power=0.5 kinetic_energy_before_on_sample_domain=0.25 "
           "time_discretization_loss=0.5000000000000001",
       "[INFO] FunctionalRecords: accepted free-surface functionals "
           "diagnostic=free_surface_discrete_functional_history accepted_step=3 accepted_time=0.15 dt=0.05 "
@@ -11144,11 +11144,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.RecorderGolden' "
           "active_volume_qpoints=6 active_volume_liquid_measure=0.25 kinetic_energy=1.25 "
           "gravitational_energy=0.25 gravitational_potential_power=-0.5 active_volume_total_energy=1.5 "
-          "backward_euler_previous_velocity_revision=5546723351392402615 "
-          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
-          "backward_euler_kinetic_before_on_endpoint_domain=1.25 backward_euler_kinetic_after=1.25 "
-          "backward_euler_kinetic_change_on_endpoint_domain=0 backward_euler_step_integrated_inertia_work=0 "
-          "backward_euler_time_discretization_loss=0 backward_euler_kinetic_identity_residual=0 "
+          "energy_law_previous_velocity_revision=5546723351392402615 "
+          "energy_law_endpoint_velocity_revision=5546723351392402615 "
+          "energy_law_kinetic_before_on_sample_domain=1.25 energy_law_kinetic_after=1.25 "
+          "energy_law_kinetic_change_on_sample_domain=0 energy_law_step_integrated_inertia_work=0 "
+          "energy_law_time_discretization_loss=0 energy_law_kinetic_identity_residual=0 "
           "energy_law_kinetic_after_on_sample_domain=1.25 energy_law_energy_after=1.2500000000000002 "
           "energy_law_energy_before=1.2500000000000002 energy_law_remainder=0 energy_law_pairing_sum_square=0.625 "
           "energy_law_pairing_difference_square=0.625 energy_law_identity_left=1.8750000000000002 "
@@ -11156,12 +11156,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
       "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
           "diagnostic=functional_absolute_mass accepted_step=3 interface_marker=707 liquid_volume=0.25 "
           "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
-          "gravitational_potential_power=0.5 kinetic_energy_before_on_endpoint_domain=1.25 "
+          "gravitational_potential_power=0.5 kinetic_energy_before_on_sample_domain=1.25 "
           "time_discretization_loss=0",
       "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
           "diagnostic=functional_absolute_mass accepted_step=3 interface_marker=707 liquid_volume=0.25 "
           "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
-          "gravitational_potential_power=0.5 kinetic_energy_before_on_endpoint_domain=1.25 "
+          "gravitational_potential_power=0.5 kinetic_energy_before_on_sample_domain=1.25 "
           "time_discretization_loss=0",
       "[INFO] FunctionalRecords: accepted free-surface functionals "
           "diagnostic=free_surface_discrete_functional_history accepted_step=4 accepted_time=0.2 dt=0.05 "
@@ -11183,8 +11183,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "diagnostic=functional_absolute_mass accepted_step=4 interface_marker=707 liquid_volume=0.25 "
           "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
           "gravitational_potential_power=0.5",
-      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=5 "
+      "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+          "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=5 "
           "reason=previous_endpoint_without_kinetic_work action=record_unbound_and_continue",
       "[INFO] FunctionalRecords: accepted free-surface functionals "
           "diagnostic=free_surface_discrete_functional_history accepted_step=5 accepted_time=0.25 dt=0.05 "
@@ -11202,11 +11202,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.RecorderGolden' "
           "active_volume_qpoints=6 active_volume_liquid_measure=0.25 kinetic_energy=1.25 "
           "gravitational_energy=0.25 gravitational_potential_power=-0.5 active_volume_total_energy=1.5 "
-          "backward_euler_previous_velocity_revision=5546723351392402615 "
-          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
-          "backward_euler_kinetic_before_on_endpoint_domain=1.25 backward_euler_kinetic_after=1.25 "
-          "backward_euler_kinetic_change_on_endpoint_domain=0 backward_euler_step_integrated_inertia_work=0 "
-          "backward_euler_time_discretization_loss=0 backward_euler_kinetic_identity_residual=0 "
+          "energy_law_previous_velocity_revision=5546723351392402615 "
+          "energy_law_endpoint_velocity_revision=5546723351392402615 "
+          "energy_law_kinetic_before_on_sample_domain=1.25 energy_law_kinetic_after=1.25 "
+          "energy_law_kinetic_change_on_sample_domain=0 energy_law_step_integrated_inertia_work=0 "
+          "energy_law_time_discretization_loss=0 energy_law_kinetic_identity_residual=0 "
           "energy_law_kinetic_after_on_sample_domain=1.25 energy_law_energy_after=1.2500000000000002 "
           "energy_law_energy_before=1.2500000000000002 energy_law_remainder=0 energy_law_pairing_sum_square=0.625 "
           "energy_law_pairing_difference_square=0.625 energy_law_identity_left=1.8750000000000002 "
@@ -11214,7 +11214,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
           "diagnostic=functional_absolute_mass accepted_step=5 interface_marker=707 liquid_volume=0.25 "
           "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
-          "gravitational_potential_power=0.5 kinetic_energy_before_on_endpoint_domain=1.25 "
+          "gravitational_potential_power=0.5 kinetic_energy_before_on_sample_domain=1.25 "
           "time_discretization_loss=0",
       svmp::FE::test::kConsoleLineAfterPrecisionChange,
   };
@@ -11272,8 +11272,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
             "not one complete declaration-aligned provenance group on every rank.");
   EXPECT_EQ(history.size(), 1u);
   const std::vector<std::string> expected{
-      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=2 "
+      "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+          "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=2 "
           "reason=latest_accepted_group_not_declaration_aligned action=record_unbound_and_continue",
       svmp::FE::test::kConsoleLineAfterPrecisionChange,
   };
@@ -14122,7 +14122,7 @@ makeCompleteEnergyEndpoint(bool endpoint)
   group.energy[CompleteEnergyChannel::external_pressure_power] = 0.6;
   group.energy[CompleteEnergyChannel::navier_slip_dissipation_rate] = 0.0;
   group.energy[CompleteEnergyChannel::line_friction_dissipation_rate] = 0.0;
-  group.kinetic_work[CompleteKineticWorkChannel::kinetic_energy_before_on_endpoint_domain] =
+  group.kinetic_work[CompleteKineticWorkChannel::kinetic_energy_transport_input] =
       endpoint ? 2.2 : 2.0;
   group.kinetic_work[CompleteKineticWorkChannel::time_discretization_loss] =
       endpoint ? 0.03 : 0.0;
@@ -14327,7 +14327,7 @@ inlineCompleteEnergyCandidate(
       .require(attempt != 0u, "attempt_index")
       .require(preceding_history_complete, "preceding_complete_energy_history")
       .require(after.accepted_step == before.accepted_step + 1u, "consecutive_accepted_steps")
-      .require(std::isfinite(after.dt) && after.dt > 0.0, "positive_backward_euler_duration")
+      .require(std::isfinite(after.dt) && after.dt > 0.0, "positive_step_duration")
       .require(std::abs(before.accepted_time - expected_time_before) <=
                    64.0 * std::numeric_limits<double>::epsilon() * time_scale,
                "consecutive_endpoint_times")
@@ -14349,7 +14349,7 @@ inlineCompleteEnergyCandidate(
       .require(after.energy[E::bulk_viscous_dissipation_rate].has_value(), "bulk_viscous_endpoint_dissipation")
       .require(after.energy[E::external_pressure_power].has_value(), "prescribed_exterior_pressure_power")
       .require(after.kinetic_work[0].has_value() && after.kinetic_work[1].has_value(),
-               "backward_euler_kinetic_identity")
+               "energy_law_kinetic_identity")
       .require(after.energy[E::navier_slip_dissipation_rate].has_value(), "navier_slip_dissipation_classification")
       .require(after.energy[E::line_friction_dissipation_rate].has_value(),
                "line_friction_dissipation_classification")
@@ -14426,9 +14426,9 @@ inlineCompleteEnergyCandidate(
       .set(ExternalWork, "body_force", residual_source(Channel::NonconservativeBodyForce))
       .set(ExternalWork, "imposed_traction", inapplicable(boundary_energy->owner + ".imposed_traction"), 0.0)
       .set(ExternalWork, "open_boundary_flux", inapplicable(boundary_energy->owner + ".open_boundary_flux"), 0.0)
-      .set(NumericalWork, "time_discretization", produced("FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work"))
+      .set(NumericalWork, "time_discretization", produced("FreeSurfaceGeometrySnapshot.energy_law_kinetic_work"))
       .set(NumericalWork, "kinetic_domain_transport",
-           produced("FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work"))
+           produced("FreeSurfaceGeometrySnapshot.energy_law_kinetic_work"))
       .set(NumericalWork, "gravitational_transport_coupling",
            produced("FreeSurfaceGeometrySnapshot.active_volume_energy"))
       .set(NumericalWork, "convection", residual_source(Channel::Convection))
@@ -14772,7 +14772,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_EQ(inputs,
             (std::vector<std::pair<std::string, std::uint64_t>>{
                 {"external_pressure_power", std::bit_cast<std::uint64_t>(0.6)},
-                {"kinetic_energy_before_on_endpoint_domain",
+                {"kinetic_energy_transport_input",
                  std::bit_cast<std::uint64_t>(2.2)},
                 {"gravitational_potential_power",
                  std::bit_cast<std::uint64_t>(1.2)},
@@ -14803,8 +14803,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
                 "produced energy.body_force",
                 "not_applicable energy.closed_boundary.imposed_traction",
                 "not_applicable energy.closed_boundary.open_boundary_flux",
-                "produced FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work",
-                "produced FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work",
+                "produced FreeSurfaceGeometrySnapshot.energy_law_kinetic_work",
+                "produced FreeSurfaceGeometrySnapshot.energy_law_kinetic_work",
                 "produced FreeSurfaceGeometrySnapshot.active_volume_energy",
                 "produced energy.convection",
                 "produced energy.pressure_continuity",
@@ -14939,9 +14939,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
 // The complete-energy ledger rows take the issued time level.  The staged
 // row of an accepted step carries the capability row and the stage fraction
 // of the residual-work stage's level, and keeps the times of the accepted
-// groups; with the level of an integrator that issues no energy law (DG0)
-// the candidate is built, states no evaluation samples, and the ledger
-// refuses to stage it.  The
+// groups; with the endpoint level of an observed integrator that issues no
+// energy law the candidate is built, states no evaluation samples, and the
+// ledger refuses to stage it.  The
 // unstaged row of a rejected attempt carries the step, the interval and the
 // capability row of the attempt's level, its end bit for bit (here not
 // start + dt in floating point).
@@ -14990,7 +14990,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_TRUE(refused.has_value());
   EXPECT_EQ(refused->metadata.stage_capabilities,
             observed_only.capabilities);
-  // DG0 issues no law, so its participant states no samples.
+  // That integrator issues no law, so its participant states no samples.
   ASSERT_FALSE(ts::issuedEnergyLaw(ts::test::schemeOptions(ts::SchemeKind::DG0), 1,
                                    after.dt, after.dt)
                    .law.has_value());
@@ -15587,17 +15587,17 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "active_volume_dissipation_liquid_measure=0.25 bulk_viscous_dissipation_rate=4.6607504654171113e-32 "
           "exterior_pressure_surface_qpoints=2 exterior_pressure_surface_area=1 "
           "exterior_pressure_outward_liquid_flux_rate=1 exterior_pressure=2.5 exterior_pressure_power=-2.5 "
-          "backward_euler_previous_velocity_revision=1346415707148826007 "
-          "backward_euler_endpoint_velocity_revision=1346415707148826007 "
-          "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=0.25 "
-          "backward_euler_kinetic_change_on_endpoint_domain=0 backward_euler_step_integrated_inertia_work=0 "
-          "backward_euler_time_discretization_loss=0 backward_euler_kinetic_identity_residual=0",
+          "energy_law_previous_velocity_revision=1346415707148826007 "
+          "energy_law_endpoint_velocity_revision=1346415707148826007 "
+          "energy_law_kinetic_before_on_sample_domain=0.25 energy_law_kinetic_after=0.25 "
+          "energy_law_kinetic_change_on_sample_domain=0 energy_law_step_integrated_inertia_work=0 "
+          "energy_law_time_discretization_loss=0 energy_law_kinetic_identity_residual=0",
       "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
           "diagnostic=functional_absolute_mass accepted_step=0 interface_marker=707 liquid_volume=0.25 "
           "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=0.25 gravitational_energy=0.25 "
           "gravitational_potential_power=0 bulk_viscous_dissipation_rate=4.6607504654171113e-32 "
           "external_pressure_power=2.5 liquid_volume_flux=1 liquid_gas_area_rate=0 liquid_volume_rate=1 "
-          "kinetic_energy_before_on_endpoint_domain=0.25 time_discretization_loss=0",
+          "kinetic_energy_before_on_sample_domain=0.25 time_discretization_loss=0",
       svmp::FE::test::kConsoleLineAtDefaultPrecision,
   };
   const std::vector<std::string> expected_staged{
@@ -15760,12 +15760,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "active_volume_dissipation_qpoints=6 active_volume_dissipation_liquid_measure=0.25 "
           "bulk_viscous_dissipation_rate=2.3547703453374605e-31 exterior_pressure_surface_qpoints=2 "
           "exterior_pressure_surface_area=1 exterior_pressure_outward_liquid_flux_rate=2 exterior_pressure=2.5 "
-          "exterior_pressure_power=-5 backward_euler_previous_velocity_revision=1346415707148826007 "
-          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
-          "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=1.25 "
-          "backward_euler_kinetic_change_on_endpoint_domain=1 backward_euler_step_integrated_inertia_work=1.5 "
-          "backward_euler_time_discretization_loss=0.5 "
-          "backward_euler_kinetic_identity_residual=-2.7755575615628914e-16 "
+          "exterior_pressure_power=-5 energy_law_previous_velocity_revision=1346415707148826007 "
+          "energy_law_endpoint_velocity_revision=5546723351392402615 "
+          "energy_law_kinetic_before_on_sample_domain=0.25 energy_law_kinetic_after=1.25 "
+          "energy_law_kinetic_change_on_sample_domain=1 energy_law_step_integrated_inertia_work=1.5 "
+          "energy_law_time_discretization_loss=0.5 "
+          "energy_law_kinetic_identity_residual=-2.7755575615628914e-16 "
           "energy_law_kinetic_after_on_sample_domain=1.25 energy_law_energy_after=1.2500000000000002 "
           "energy_law_energy_before=0.25000000000000006 energy_law_remainder=0.5000000000000001 "
           "energy_law_pairing_sum_square=1.625 energy_law_pairing_difference_square=0.125 "
@@ -15775,7 +15775,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
           "gravitational_potential_power=0.5 bulk_viscous_dissipation_rate=2.3547703453374605e-31 "
           "external_pressure_power=5 liquid_volume_flux=2 liquid_gas_area_rate=2.220446049250313e-16 "
-          "liquid_volume_rate=2 kinetic_energy_before_on_endpoint_domain=0.25 "
+          "liquid_volume_rate=2 kinetic_energy_before_on_sample_domain=0.25 "
           "time_discretization_loss=0.5000000000000001",
       "[INFO] LevelSetEnergyParticipant: maintenance-to-current functional endpoint "
           "diagnostic=level_set_maintenance_current_functional_endpoint step=1 attempt=2 "
@@ -15861,9 +15861,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "external_open_boundary_flux_applicability=not_applicable "
           "external_open_boundary_flux_owner=\"energy.closed_boundary.open_boundary_flux\" "
           "numerical_time_discretization_applicability=produced "
-          "numerical_time_discretization_owner=\"FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work\" "
+          "numerical_time_discretization_owner=\"FreeSurfaceGeometrySnapshot.energy_law_kinetic_work\" "
           "numerical_kinetic_domain_transport_applicability=produced "
-          "numerical_kinetic_domain_transport_owner=\"FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work\" "
+          "numerical_kinetic_domain_transport_owner=\"FreeSurfaceGeometrySnapshot.energy_law_kinetic_work\" "
           "numerical_gravitational_transport_coupling_applicability=produced "
           "numerical_gravitational_transport_coupling_owner=\"FreeSurfaceGeometrySnapshot.active_volume_energy\" "
           "numerical_convection_applicability=produced numerical_convection_owner=\"energy.convection\" "
@@ -16075,10 +16075,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
 }
 
 // Byte goldens of the energy participant's records without a complete
-// record (F0.5): a participant of a DG0 run, whose integrator issues no
-// energy law, does not evaluate residual work (map entry R2.133, status
-// not_evaluated; a generalized-alpha run's participant evaluates it and prints
-// nothing at construction); a step published
+// record (F0.5): a participant of a run whose observed integrator issues no
+// energy law does not evaluate residual work (map entry R2.133, status
+// not_evaluated; the participant of a run whose integrator issues laws at an
+// interior stage evaluates it and prints nothing at construction); a step published
 // without a preceding accepted group prints the complete energy record as
 // not published (R2.132), after the functional records the recorder prints;
 // a rejected attempt after it is not published either.  Each call starts
@@ -16096,14 +16096,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
   energy_golden::CompleteEnergyGoldenRun run;
   auto& h = run.history();
   const auto evaluated = linesFromDefaultPrecision([&] {
-    const energy_golden::EnergyParticipant generalized_alpha(
+    const energy_golden::EnergyParticipant interior_stage(
         run.context(ts::SchemeKind::GeneralizedAlpha, "generalized_alpha"), energy_golden::energySources());
-    EXPECT_TRUE(generalized_alpha.evaluate_residual_work);
+    EXPECT_TRUE(interior_stage.evaluate_residual_work);
   });
   const auto not_evaluated = linesFromDefaultPrecision([&] {
-    const energy_golden::EnergyParticipant dg0(run.context(ts::SchemeKind::DG0, "dg0"),
-                                               energy_golden::energySources());
-    EXPECT_FALSE(dg0.evaluate_residual_work);
+    const energy_golden::EnergyParticipant without_law(run.context(ts::SchemeKind::DG0, "dg0"),
+                                                       energy_golden::energySources());
+    EXPECT_FALSE(without_law.evaluate_residual_work);
   });
   energy_golden::EnergyParticipant energy(
       run.context(ts::SchemeKind::BackwardEuler, "backward_euler"), energy_golden::energySources());
@@ -16125,12 +16125,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const std::vector<std::string> expected_not_evaluated{
       "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
           "status=not_evaluated scheme=dg0 temporal_order=1 "
-          "reason=backward_euler_temporal_order_one_required",
+          "reason=energy_law_or_observation_unavailable",
       svmp::FE::test::kConsoleLineAtDefaultPrecision,
   };
   const std::vector<std::string> expected_published{
-      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=1 "
+      "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+          "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=1 "
           "reason=no_previously_accepted_endpoint action=record_unbound_and_continue",
       "[INFO] FunctionalRecords: accepted free-surface functionals "
           "diagnostic=free_surface_discrete_functional_history accepted_step=1 accepted_time=0.05 dt=0.05 "
@@ -16154,12 +16154,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "active_volume_dissipation_qpoints=6 active_volume_dissipation_liquid_measure=0.25 "
           "bulk_viscous_dissipation_rate=2.3547703453374605e-31 exterior_pressure_surface_qpoints=2 "
           "exterior_pressure_surface_area=1 exterior_pressure_outward_liquid_flux_rate=2 exterior_pressure=2.5 "
-          "exterior_pressure_power=-5 backward_euler_previous_velocity_revision=1346415707148826007 "
-          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
-          "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=1.25 "
-          "backward_euler_kinetic_change_on_endpoint_domain=1 backward_euler_step_integrated_inertia_work=1.5 "
-          "backward_euler_time_discretization_loss=0.5 "
-          "backward_euler_kinetic_identity_residual=-2.7755575615628914e-16 "
+          "exterior_pressure_power=-5 energy_law_previous_velocity_revision=1346415707148826007 "
+          "energy_law_endpoint_velocity_revision=5546723351392402615 "
+          "energy_law_kinetic_before_on_sample_domain=0.25 energy_law_kinetic_after=1.25 "
+          "energy_law_kinetic_change_on_sample_domain=1 energy_law_step_integrated_inertia_work=1.5 "
+          "energy_law_time_discretization_loss=0.5 "
+          "energy_law_kinetic_identity_residual=-2.7755575615628914e-16 "
           "energy_law_kinetic_after_on_sample_domain=1.25 energy_law_energy_after=1.2500000000000002 "
           "energy_law_energy_before=0.25000000000000006 energy_law_remainder=0.5000000000000001 "
           "energy_law_pairing_sum_square=1.625 energy_law_pairing_difference_square=0.125 "
@@ -16169,7 +16169,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
           "gravitational_potential_power=0.5 bulk_viscous_dissipation_rate=2.3547703453374605e-31 "
           "external_pressure_power=5 liquid_volume_flux=2 liquid_gas_area_rate=2.220446049250313e-16 "
-          "liquid_volume_rate=2 kinetic_energy_before_on_endpoint_domain=0.25 "
+          "liquid_volume_rate=2 kinetic_energy_before_on_sample_domain=0.25 "
           "time_discretization_loss=0.5000000000000001",
       "[INFO] LevelSetEnergyParticipant: complete energy record "
           "diagnostic=free_surface_complete_energy_record status=not_published step=1 attempt=1 "
@@ -16254,11 +16254,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
 }
 
 // The energy participant evaluates residual work in a run whose integrator
-// hands every converged attempt to the candidate stage and issues energy
-// laws: of the runs below, backward Euler and generalized-alpha hook the
-// candidate stage.  DG0, whose attempts the time loop observes but which
-// issues no law, and BDF2, VSVO-BDF and the theta method, whose attempts it
-// does not observe, evaluate none.
+// hands every converged attempt to the candidate stage (its row's
+// observation_available) and issues energy laws, and in no other run: of
+// the runs below, the observed runs whose integrator issues a law hook the
+// candidate stage; an observed run whose integrator issues none, and the
+// runs whose attempts the time loop does not observe, evaluate none.  Both
+// kinds occur among the runs.
 TEST(ApplicationDriverLevelSetWorkflows,
      EnergyParticipantEvaluatesResidualWorkForAnObservedIntegratorThatIssuesLaws)
 {
@@ -16268,25 +16269,32 @@ TEST(ApplicationDriverLevelSetWorkflows,
   namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
   namespace ts = svmp::FE::timestepping;
   energy_golden::ResidualWorkGoldenRun run;
+  int evaluated_runs = 0;
+  int other_runs = 0;
   for (const auto scheme :
        {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0,
         ts::SchemeKind::GeneralizedAlpha, ts::SchemeKind::BDF2,
         ts::SchemeKind::VSVO_BDF, ts::SchemeKind::ThetaMethod}) {
-    const auto name = ts::test::issuedRow(scheme).record_name;
+    const auto row = ts::test::issuedRow(scheme);
+    const auto name = row.record_name;
     const energy_golden::EnergyParticipant energy(run.context(scheme, name), energy_golden::energySources());
     const bool evaluated =
-        scheme == ts::SchemeKind::BackwardEuler || scheme == ts::SchemeKind::GeneralizedAlpha;
+        row.capabilities.observation_available &&
+        ts::issuedEnergyLaw(ts::test::schemeOptions(scheme), 1, 0.05, 0.05).law.has_value();
+    (evaluated ? evaluated_runs : other_runs) += 1;
     EXPECT_EQ(energy.evaluate_residual_work, evaluated) << name;
     EXPECT_TRUE(energy.hooks() ==
                 (evaluated ? ts::StepHook::CandidateStage | ts::StepHook::SupportInstalled
                            : ts::StepHook::None))
         << name;
   }
+  EXPECT_GE(evaluated_runs, 2);
+  EXPECT_GE(other_runs, 2);
 #endif
 }
 
-// The energy participant stages residual work only on a ready level that
-// certifies endpoint work.  The backward-Euler level of the attempt is
+// The energy participant stages residual work only on a ready level of the
+// attempt's energy law.  The backward-Euler level of the attempt is
 // staged with its time and step, and the stage keeps the level.  Every observation below is refused with
 // the readiness text before any assembly: the levels of other integrators
 // (DG0, generalized-alpha, BDF2), a backward-Euler row carrying integrator
@@ -16332,8 +16340,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
   };
   const std::string not_ready =
       "[svMultiPhysics::Application] Free-surface residual work requires one "
-      "fresh backward-Euler operator-stage state with matching live mesh "
-      "revisions.";
+      "fresh observed operator stage of the attempt's energy law with matching "
+      "live mesh revisions.";
   const auto backward_euler = [&](auto edit) {
     auto level = endpoint(ts::SchemeKind::BackwardEuler);
     edit(level);
@@ -16478,11 +16486,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
 }
 
 // The energy participant records the step's kinetic work only in a run
-// whose energy laws it evaluates: with backward Euler the initial baseline
-// and the published accepted functional record carry the kinetic work, with
-// DG0, which issues no law, neither does.  A generalized-alpha run's
-// baseline carries it too; its attempt, whose observed stage and law
-// samples this test never evaluates, is refused when its endpoint is bound.
+// whose energy laws it evaluates: in a run whose integrator issues laws at
+// its endpoint stage the initial baseline and the published accepted
+// functional record carry the kinetic work; in an observed run whose
+// integrator issues no law neither does.  The baseline of a run whose
+// integrator issues laws at an interior stage carries it too; its attempt,
+// whose observed stage and law samples this test never evaluates, is
+// refused when its endpoint is bound.
 TEST(ApplicationDriverLevelSetWorkflows,
      EnergyParticipantRecordsKineticWorkOnlyForARunWhoseLawsItEvaluates)
 {
@@ -16494,7 +16504,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   using energy_golden::linesFromDefaultPrecision;
   const auto kinetic_lines = [](const std::vector<std::string>& lines) {
     return std::count_if(lines.begin(), lines.end(), [](const auto& line) {
-      return line.find(" backward_euler_kinetic_after=") != std::string::npos;
+      return line.find(" energy_law_kinetic_after=") != std::string::npos;
     });
   };
   for (const auto scheme :
@@ -16509,9 +16519,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
     energy.beginAttempt(h);
     scatterFeOrderedSolution(h.u(), run.solution);
     h.acceptStep(h.dt());
-    const long expected = scheme == ts::SchemeKind::DG0 ? 0 : 1;
+    const bool issues_laws =
+        ts::issuedEnergyLaw(ts::test::schemeOptions(scheme), 1, h.dt(), h.dt()).law.has_value();
+    const long expected = issues_laws ? 1 : 0;
     EXPECT_EQ(kinetic_lines(baseline), expected) << name;
-    if (scheme == ts::SchemeKind::GeneralizedAlpha) {
+    if (issues_laws && !ts::test::issuedRow(scheme).capabilities.endpoint_stage) {
       EXPECT_THROW(energy.bindAcceptedEndpoint(h), std::runtime_error) << name;
       continue;
     }

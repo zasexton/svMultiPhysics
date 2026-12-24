@@ -240,11 +240,11 @@ TEST(EnergyBalanceLedger, StagingRequiresTheEvaluationSamplesOfTheAttempt)
     }
     {
         // An interior sample of the fixture's attempt [0.75, 1.0], with its own evaluation fields.
-        const double alpha = 2.0 / 3.0;
+        const double fraction = 2.0 / 3.0;
         auto row = metadata(1u);
-        row.evaluation_samples = {{.state_time = row.time_before + 0.25 * alpha, .stage_fraction = alpha, .weight = 1.0}};
+        row.evaluation_samples = {{.state_time = row.time_before + 0.25 * fraction, .stage_fraction = fraction, .weight = 1.0}};
         row.physical_evaluation_time = row.evaluation_samples.back().state_time;
-        row.physical_evaluation_stage_fraction = alpha;
+        row.physical_evaluation_stage_fraction = fraction;
         EXPECT_EQ(stage(row), "staged") << "an interior sample";
     }
 
@@ -588,6 +588,7 @@ TEST(EnergyBalanceLedger, RecordValuesNameEveryValueOfAnAttempt)
     row.extension_map_revision_before = 31u;
     row.physical_endpoint_extension_map_revision = 32u;
     row.extension_map_revision_after = 33u;
+    row.level_record_name = "BackwardEuler";
     ledger.beginAttempt(row);
     ledger.stageBalance(values({1.0, 2.0}, {1.5, 2.25}), produced(ledger.catalogue()), inputs());
     ledger.commitAttempt();
@@ -648,6 +649,8 @@ TEST(EnergyBalanceLedger, RecordValuesNameEveryValueOfAnAttempt)
     EXPECT_NE(attempt.accepted_balance_residual, 0.0);
     EXPECT_EQ(namedValue<std::string>(named, "rejection_reason"), "none");
     EXPECT_TRUE(namedValue<bool>(named, "balance_staged"));
+    // The record name of the level the residual work was evaluated at, as the attempt holds it.
+    EXPECT_EQ(namedValue<std::string>(named, "level_record_name"), "BackwardEuler");
 
     for (const auto kind : systems::kEnergyChannelKinds) {
         const auto channels = ledger.catalogue().channels(kind);

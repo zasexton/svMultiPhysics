@@ -1919,6 +1919,7 @@ EnergyBalanceAttemptMetadata unstagedAttemptMetadata(const EnergyBalanceCatalogu
         .time_after = time_after,
         .dt = dt,
         .stage_capabilities = level.capabilities,
+        .level_record_name = level.scheme_name,
         .algebraic_state_revision_before = before.state_revision,
         .snapshot_set_revision_before = before.snapshot_set_revision,
         .mesh_topology_set_revision_before = before.mesh_topology_set_revision,
@@ -2489,6 +2490,7 @@ RecordValues energyBalanceRecordValues(const EnergyBalanceCatalogue& catalogue,
         .set("time_before", metadata.time_before)
         .set("time_after", metadata.time_after)
         .set("dt", metadata.dt)
+        .set("level_record_name", metadata.level_record_name)
         .set("physical_evaluation_time", metadata.physical_evaluation_time)
         .set("physical_evaluation_stage_fraction", metadata.physical_evaluation_stage_fraction)
         .set("algebraic_state_revision_before", metadata.algebraic_state_revision_before)

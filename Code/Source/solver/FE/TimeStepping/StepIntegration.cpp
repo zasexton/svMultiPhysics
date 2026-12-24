@@ -352,12 +352,6 @@ bool issuedLevelsMaySampleOffTheEndState(const systems::OperatorStageCapabilitie
     return row.exact_capture_required || source.mayListSamples();
 }
 
-bool energyLawSampledAtObservedEnd(const DiscreteEnergyLaw& law,
-                                   const systems::OperatorStageMeasurementMetadata& level) noexcept
-{
-    return energyLawIsEndpointDifference(law) && law.step == level.dt && timeLevelObservesAttemptEnd(level);
-}
-
 namespace {
 
 /// Whether @p combination is the blend of @p kind levels at @p f: 1 - f on lag 1 and f on lag 0, a lag it does not

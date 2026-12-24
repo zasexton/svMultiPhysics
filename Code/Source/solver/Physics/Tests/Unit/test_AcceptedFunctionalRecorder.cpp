@@ -63,8 +63,8 @@ FunctionalGroupRecord acceptedState(
     svmp::Physics::test::FunctionalGroupRecordBuilder result(declaration(), {});
     if (work.has_value()) {
         result.group("endpoint_difference")
-            .set("backward_euler_previous_velocity_revision", work->first)
-            .set("backward_euler_endpoint_velocity_revision", work->second);
+            .set("energy_law_previous_velocity_revision", work->first)
+            .set("energy_law_endpoint_velocity_revision", work->second);
     }
     return result.build();
 }
@@ -77,8 +77,8 @@ FunctionalGroupRecord historyRecord(
     svmp::Physics::test::FunctionalGroupRecordBuilder states(std::move(declared), {});
     if (endpoint_revision.has_value()) {
         states.group("endpoint_difference")
-            .set("backward_euler_previous_velocity_revision", *endpoint_revision)
-            .set("backward_euler_endpoint_velocity_revision", *endpoint_revision);
+            .set("energy_law_previous_velocity_revision", *endpoint_revision)
+            .set("energy_law_endpoint_velocity_revision", *endpoint_revision);
     }
     auto result = states.build();
     result.stamp = {.step = step, .time = 0.05 * static_cast<double>(step), .dt = 0.05};
@@ -186,26 +186,26 @@ TEST(AcceptedFunctionalRecorderMPI, KineticWorkBindingRecordPrintsEachReasonOnTh
     std::vector<std::string> expected;
     if (printing_rank) {
         expected = {
-            "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-                "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=0 "
+            "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+                "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=0 "
                 "reason=zero_duration_baseline_with_distinct_velocity_endpoints action=record_unbound_and_continue",
-            "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-                "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=1 "
+            "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+                "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=1 "
                 "reason=no_previously_accepted_endpoint action=record_unbound_and_continue",
-            "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-                "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=2 "
+            "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+                "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=2 "
                 "reason=previous_velocity_differs_from_recorded_endpoint action=record_unbound_and_continue",
-            "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-                "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=5 "
+            "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+                "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=5 "
                 "reason=previous_endpoint_without_kinetic_work action=record_unbound_and_continue",
-            "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-                "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=6 "
+            "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+                "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=6 "
                 "reason=failure_on_another_rank action=record_unbound_and_continue",
-            "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-                "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=7 "
+            "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+                "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=7 "
                 "reason=latest_accepted_group_not_declaration_aligned action=record_unbound_and_continue",
-            "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
-                "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=8 "
+            "[INFO] AcceptedFunctionalRecorder: energy-law kinetic work binding "
+                "diagnostic=energy_law_kinetic_work_binding status=unavailable accepted_step=8 "
                 "reason=incomplete_accepted_functional_history action=record_unbound_and_continue",
             svmp::FE::test::kConsoleLineAfterPrecisionChange,
         };

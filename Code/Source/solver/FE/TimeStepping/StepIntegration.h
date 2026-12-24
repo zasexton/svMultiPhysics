@@ -315,12 +315,6 @@ struct StagePath {
 [[nodiscard]] bool issuedLevelsMaySampleOffTheEndState(const systems::OperatorStageCapabilities& row,
                                                        const StepIntegrationSource& source) noexcept;
 
-/// Whether @p law, the energy law of an attempt, is sampled at that attempt's observed end @p level: the law has the
-/// endpoint-difference form (energyLawIsEndpointDifference), its step is the level's step (law.step == level.dt)
-/// and the level observes its attempt's end state (timeLevelObservesAttemptEnd).
-[[nodiscard]] bool energyLawSampledAtObservedEnd(const DiscreteEnergyLaw& law,
-                                                 const systems::OperatorStageMeasurementMetadata& level) noexcept;
-
 /**
  * @brief Whether @p law, the energy law of an attempt, is sampled where @p level states the attempt's operator
  *        evaluated its residual and sampled its rate

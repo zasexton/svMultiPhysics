@@ -386,7 +386,7 @@ void stage(
   const std::vector<svmp::FE::systems::EnergyBalanceInput> inputs{
       {.name = "external_pressure_power",
        .value = external_work.pressure / dt},
-      {.name = "kinetic_energy_before_on_endpoint_domain",
+      {.name = "kinetic_energy_transport_input",
        .value = n.kinetic_domain_transport + before.kinetic},
       {.name = "gravitational_potential_power",
        .value = ((physical_endpoint.gravitational - before.gravitational) -
@@ -672,11 +672,11 @@ TEST(FreeSurfaceEnergyLedger,
 
   // An interior sample with its own evaluation fields, and the two samples of
   // a starting step whose last sample is the endpoint.
-  const double alpha = 2.0 / 3.0;
+  const double fraction = 2.0 / 3.0;
   auto interior = metadata(1u);
-  interior.evaluation_samples = {{0.75 + 0.25 * alpha, alpha, 1.0}};
-  interior.physical_evaluation_time = 0.75 + 0.25 * alpha;
-  interior.physical_evaluation_stage_fraction = alpha;
+  interior.evaluation_samples = {{0.75 + 0.25 * fraction, fraction, 1.0}};
+  interior.physical_evaluation_time = 0.75 + 0.25 * fraction;
+  interior.physical_evaluation_stage_fraction = fraction;
   expect_staged(interior);
   auto starter = metadata(1u);
   starter.evaluation_samples = {{0.75, 0.0, 0.5}, {1.0, 1.0, 0.5}};

@@ -1109,6 +1109,16 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
 // FE::systems::energyBalanceRecordValues and the participant's own values
 // ---------------------------------------------------------------------------
 
+/// R2.132's temporal_scheme: the record name of the level the attempt's residual work was evaluated at.
+[[nodiscard]] inline FE::RecordEntry temporalSchemeLabel()
+{
+    return FE::recordLabel("temporal_scheme",
+                           {{"BackwardEuler", "backward_euler"},
+                            {"GeneralizedAlphaFirstOrder", "generalized_alpha_first_order"},
+                            {"BDF2", "bdf2"}},
+                           "unlabelled_integrator", "level_record_name");
+}
+
 /// R2.132 of an accepted balance.
 [[nodiscard]] inline const FE::RecordLayout& energyBalanceAcceptedRecordLayout()
 {
@@ -1119,7 +1129,7 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
         .entries = {
             FE::recordLiteral("status", "accepted"), FE::recordField("transaction_id"), FE::recordField("step"),
             FE::recordField("attempt"), FE::recordField("time_before"), FE::recordField("time_after"),
-            FE::recordField("dt"), FE::recordLiteral("temporal_scheme", "backward_euler"),
+            FE::recordField("dt"), temporalSchemeLabel(),
             FE::recordField("physical_evaluation_time"), FE::recordField("physical_evaluation_stage_fraction"),
             FE::recordField("algebraic_state_revision_before"),
             FE::recordField("physical_endpoint_algebraic_state_revision"),
@@ -1204,7 +1214,7 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
         .entries = {
             FE::recordLiteral("status", "rejected"), FE::recordField("transaction_id"), FE::recordField("step"),
             FE::recordField("attempt"), FE::recordField("time_before"), FE::recordField("time_after"),
-            FE::recordField("dt"), FE::recordLiteral("temporal_scheme", "backward_euler"),
+            FE::recordField("dt"), temporalSchemeLabel(),
             FE::recordField("time_loop_rejection_reason"),
             FE::recordField("ledger_rejection_reason", FE::RecordFormat::ByType, "rejection_reason"),
             FE::recordField("algebraic_state_revision_before"), FE::recordField("snapshot_set_revision_before"),
@@ -1269,7 +1279,8 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
         .diagnostic = "free_surface_residual_work_stage",
         .entries = {FE::recordLiteral("status", "not_evaluated"), FE::recordField("scheme"),
                     FE::recordField("temporal_order"),
-                    FE::recordLiteral("reason", "backward_euler_temporal_order_one_required")}};
+                    FE::recordLabel("reason", {{"sample_geometry", "energy_law_sample_geometry_unavailable"}},
+                                    "energy_law_or_observation_unavailable", "unevaluated_run")}};
     return layout;
 }
 
@@ -2276,15 +2287,15 @@ inline constexpr std::array<std::string_view, 7> residualWorkChannelNames{
                              FE::recordField("exterior_pressure", FE::RecordFormat::ByType,
                                              "declared.external_pressure"),
                              FE::recordField("exterior_pressure_power")}),
-            FE::recordGroup(FE::recordPresent("backward_euler_previous_velocity_revision"),
-                            {FE::recordField("backward_euler_previous_velocity_revision"),
-                             FE::recordField("backward_euler_endpoint_velocity_revision"),
-                             FE::recordField("backward_euler_kinetic_before_on_endpoint_domain"),
-                             FE::recordField("backward_euler_kinetic_after"),
-                             FE::recordField("backward_euler_kinetic_change_on_endpoint_domain"),
-                             FE::recordField("backward_euler_step_integrated_inertia_work"),
-                             FE::recordField("backward_euler_time_discretization_loss"),
-                             FE::recordField("backward_euler_kinetic_identity_residual"),
+            FE::recordGroup(FE::recordPresent("energy_law_previous_velocity_revision"),
+                            {FE::recordField("energy_law_previous_velocity_revision"),
+                             FE::recordField("energy_law_endpoint_velocity_revision"),
+                             FE::recordField("energy_law_kinetic_before_on_sample_domain"),
+                             FE::recordField("energy_law_kinetic_after"),
+                             FE::recordField("energy_law_kinetic_change_on_sample_domain"),
+                             FE::recordField("energy_law_step_integrated_inertia_work"),
+                             FE::recordField("energy_law_time_discretization_loss"),
+                             FE::recordField("energy_law_kinetic_identity_residual"),
                              FE::recordGroup(FE::recordPresent("energy_law_sample_qpoints"),
                                              {FE::recordField("energy_law_kinetic_after_on_sample_domain"),
                                               FE::recordField("energy_law_energy_after"),
@@ -2341,8 +2352,8 @@ inline constexpr std::array<std::string_view, 7> residualWorkChannelNames{
 {
     static const FE::RecordLayout layout{
         .owner = "AcceptedFunctionalRecorder",
-        .message = "backward-Euler kinetic work binding",
-        .diagnostic = "backward_euler_kinetic_work_binding",
+        .message = "energy-law kinetic work binding",
+        .diagnostic = "energy_law_kinetic_work_binding",
         .entries = {FE::recordLiteral("status", "unavailable"), FE::recordField("accepted_step"),
                     FE::recordFieldOrText("reason", "failure_on_another_rank"),
                     FE::recordLiteral("action", "record_unbound_and_continue")}};
@@ -3200,20 +3211,20 @@ inline constexpr FE::level_set::InterfaceStageEvaluationTexts contactStageEvalua
         .endpoint_difference = {
             .group = 1u,
             .field_slot = "velocity_field",
-            .previous_revision = "backward_euler_previous_velocity_revision",
-            .endpoint_revision = "backward_euler_endpoint_velocity_revision",
-            .point_count = "endpoint_difference_qpoints",
-            .channels = {"endpoint_difference_liquid_measure", "backward_euler_kinetic_before_on_endpoint_domain",
-                         "backward_euler_kinetic_after", "backward_euler_kinetic_change_on_endpoint_domain",
-                         "backward_euler_step_integrated_inertia_work", "backward_euler_time_discretization_loss",
-                         "backward_euler_kinetic_identity_residual", "energy_law_kinetic_after_on_sample_domain",
+            .previous_revision = "energy_law_previous_velocity_revision",
+            .endpoint_revision = "energy_law_endpoint_velocity_revision",
+            .point_count = "energy_law_qpoints",
+            .channels = {"energy_law_liquid_measure", "energy_law_kinetic_before_on_sample_domain",
+                         "energy_law_kinetic_after", "energy_law_kinetic_change_on_sample_domain",
+                         "energy_law_step_integrated_inertia_work", "energy_law_time_discretization_loss",
+                         "energy_law_kinetic_identity_residual", "energy_law_kinetic_after_on_sample_domain",
                          "energy_law_energy_after", "energy_law_energy_before", "energy_law_remainder",
                          "energy_law_pairing_sum_square", "energy_law_pairing_difference_square",
                          "energy_law_identity_left", "energy_law_kinetic_transport_input"},
             .quantity = "kinetic_energy",
-            .previous_value = "backward_euler_kinetic_before_on_endpoint_domain",
-            .difference_value = "backward_euler_time_discretization_loss",
-            .previous_mass = "kinetic_energy_before_on_endpoint_domain",
+            .previous_value = "energy_law_kinetic_before_on_sample_domain",
+            .difference_value = "energy_law_time_discretization_loss",
+            .previous_mass = "kinetic_energy_before_on_sample_domain",
             .difference_mass = "time_discretization_loss",
             .after_value = "energy_law_kinetic_after_on_sample_domain",
             .energy_after = "energy_law_energy_after",
@@ -3225,27 +3236,27 @@ inline constexpr FE::level_set::InterfaceStageEvaluationTexts contactStageEvalua
             // On a step of nonzero length; zeros on a zero-duration baseline.
             .derives = {
                 ChannelDeclaration{
-                    .name = "backward_euler_kinetic_change_on_endpoint_domain",
+                    .name = "energy_law_kinetic_change_on_sample_domain",
                     .identity = {.rule = Rule::LinearCombination,
                                  .terms = {{.factors = {{"energy_law_kinetic_after_on_sample_domain"}}},
-                                           {.factors = {{"backward_euler_kinetic_before_on_endpoint_domain"}}}},
+                                           {.factors = {{"energy_law_kinetic_before_on_sample_domain"}}}},
                                  .signs = {1, -1}, .when = "step_length", .replaces = true}},
                 ChannelDeclaration{
-                    .name = "backward_euler_step_integrated_inertia_work",
+                    .name = "energy_law_step_integrated_inertia_work",
                     .identity = {.rule = Rule::LinearCombination,
                                  .terms = {{.factors = {{"energy_law_pairing_sum_square"}}},
                                            {.factors = {{"energy_law_pairing_difference_square"}}}},
                                  .signs = {1, -1}, .when = "step_length", .replaces = true}},
                 ChannelDeclaration{
-                    .name = "backward_euler_time_discretization_loss",
+                    .name = "energy_law_time_discretization_loss",
                     .identity = {.rule = Rule::LinearCombination,
-                                 .terms = {{.factors = {{"backward_euler_step_integrated_inertia_work"}}},
-                                           {.factors = {{"backward_euler_kinetic_change_on_endpoint_domain"}}}},
+                                 .terms = {{.factors = {{"energy_law_step_integrated_inertia_work"}}},
+                                           {.factors = {{"energy_law_kinetic_change_on_sample_domain"}}}},
                                  .signs = {1, -1}, .when = "step_length", .replaces = true}},
                 ChannelDeclaration{
-                    .name = "backward_euler_kinetic_identity_residual",
+                    .name = "energy_law_kinetic_identity_residual",
                     .identity = {.rule = Rule::LinearCombination,
-                                 .terms = {{.factors = {{"backward_euler_step_integrated_inertia_work"}}},
+                                 .terms = {{.factors = {{"energy_law_step_integrated_inertia_work"}}},
                                            {.factors = {{"energy_law_energy_after"}}},
                                            {.factors = {{"energy_law_energy_before"}}},
                                            {.factors = {{"energy_law_remainder"}}}},
@@ -3259,38 +3270,38 @@ inline constexpr FE::level_set::InterfaceStageEvaluationTexts contactStageEvalua
                 ChannelDeclaration{
                     .name = "energy_law_kinetic_transport_input",
                     .identity = {.rule = Rule::LinearCombination,
-                                 .terms = {{.factors = {{"backward_euler_kinetic_after"}}},
+                                 .terms = {{.factors = {{"energy_law_kinetic_after"}}},
                                            {.factors = {{"energy_law_kinetic_after_on_sample_domain"}}},
-                                           {.factors = {{"backward_euler_kinetic_before_on_endpoint_domain"}}}},
+                                           {.factors = {{"energy_law_kinetic_before_on_sample_domain"}}}},
                                  .signs = {1, -1, 1}, .when = "step_length", .replaces = true}}},
-            .texts = {.previous_presence_differs = "[svMultiPhysics::Application] Backward-Euler kinetic-work endpoint "
+            .texts = {.previous_presence_differs = "[svMultiPhysics::Application] Energy-law kinetic-work endpoint "
                                                    "coverage differs across the FE communicator.",
-                      .state_incomplete = "[svMultiPhysics::Application] Backward-Euler kinetic work requires "
+                      .state_incomplete = "[svMultiPhysics::Application] Energy-law kinetic work requires "
                                           "communicator-consistent previous and endpoint solutions with complete "
                                           "accepted-state coverage.",
-                      .context_missing = "[svMultiPhysics::Application] Backward-Euler kinetic work requires an "
+                      .context_missing = "[svMultiPhysics::Application] Energy-law kinetic work requires an "
                                          "authoritative endpoint geometry snapshot on every rank.",
-                      .previous_revision = {.slice_outside_state = "[svMultiPhysics::Application] Backward-Euler "
+                      .previous_revision = {.slice_outside_state = "[svMultiPhysics::Application] Energy-law "
                                                                    "previous velocity revision field slice is outside "
                                                                    "the FE-ordered solution.",
                                             .divergence = FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText},
-                      .endpoint_revision = {.slice_outside_state = "[svMultiPhysics::Application] Backward-Euler "
+                      .endpoint_revision = {.slice_outside_state = "[svMultiPhysics::Application] Energy-law "
                                                                    "endpoint velocity revision field slice is outside "
                                                                    "the FE-ordered solution.",
                                             .divergence = FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText},
-                      .snapshot_storage = "[svMultiPhysics::Application] Backward-Euler kinetic-work endpoint snapshot "
+                      .snapshot_storage = "[svMultiPhysics::Application] Energy-law kinetic-work endpoint snapshot "
                                           "storage is incomplete across the FE communicator for marker {}.",
-                      .evaluation_failed = "[svMultiPhysics::Application] Backward-Euler kinetic-work evaluation "
+                      .evaluation_failed = "[svMultiPhysics::Application] Energy-law kinetic-work evaluation "
                                            "failed on another FE communicator rank for marker {}.",
-                      .point_count_differs = "[svMultiPhysics::Application] Backward-Euler kinetic work and the "
+                      .point_count_differs = "[svMultiPhysics::Application] Energy-law kinetic work and the "
                                              "accepted stored energy cover different liquid quadrature for marker "
                                              "{}."}},
         .quantities = {
             {"liquid_volume", {"liquid_volume", "active_volume_liquid_measure",
-                               "active_volume_dissipation_liquid_measure", "endpoint_difference_liquid_measure"}},
+                               "active_volume_dissipation_liquid_measure", "energy_law_liquid_measure"}},
             {"liquid_gas_area", {"liquid_gas_area", "exterior_pressure_surface_area"}},
             {"liquid_gas_surface_energy", {"liquid_gas_surface_energy"}},
-            {"kinetic_energy", {"kinetic_energy", "backward_euler_kinetic_after"}},
+            {"kinetic_energy", {"kinetic_energy", "energy_law_kinetic_after"}},
             {"gravitational_energy", {"gravitational_energy"}},
             {"gravitational_potential_power", {"gravitational_potential_power"}},
             {"bulk_viscous_dissipation_rate", {"bulk_viscous_dissipation_rate"}},

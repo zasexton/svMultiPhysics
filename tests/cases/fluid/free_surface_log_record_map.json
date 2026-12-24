@@ -105,7 +105,18 @@
     "level": "INFO",
     "scope": "every"
    },
-   "renames": {},
+   "renames": {
+    "backward_euler_previous_velocity_revision": "energy_law_previous_velocity_revision",
+    "backward_euler_endpoint_velocity_revision": "energy_law_endpoint_velocity_revision",
+    "endpoint_difference_qpoints": "energy_law_qpoints",
+    "endpoint_difference_liquid_measure": "energy_law_liquid_measure",
+    "backward_euler_kinetic_before_on_endpoint_domain": "energy_law_kinetic_before_on_sample_domain",
+    "backward_euler_kinetic_after": "energy_law_kinetic_after",
+    "backward_euler_kinetic_change_on_endpoint_domain": "energy_law_kinetic_change_on_sample_domain",
+    "backward_euler_step_integrated_inertia_work": "energy_law_step_integrated_inertia_work",
+    "backward_euler_time_discretization_loss": "energy_law_time_discretization_loss",
+    "backward_euler_kinetic_identity_residual": "energy_law_kinetic_identity_residual"
+   },
    "split": [
     {
      "start": "wall_marker",
@@ -234,7 +245,9 @@
     "level": "INFO",
     "scope": "every"
    },
-   "renames": {},
+   "renames": {
+    "kinetic_energy_before_on_endpoint_domain": "kinetic_energy_before_on_sample_domain"
+   },
    "split": [],
    "identifying": [
     "accepted_step",
@@ -309,8 +322,8 @@
    },
    "after": {
     "owner": "AcceptedFunctionalRecorder",
-    "message": "backward-Euler kinetic work binding",
-    "diagnostic": "backward_euler_kinetic_work_binding",
+    "message": "energy-law kinetic work binding",
+    "diagnostic": "energy_law_kinetic_work_binding",
     "level": "INFO",
     "scope": "root"
    },

@@ -208,7 +208,7 @@ struct EnergyBalanceStepTexts {
 
 /// The record layouts of the step participant (data).
 struct EnergyBalanceStepLayouts {
-    /// The residual work of a run that evaluates none, and of an attempt for
+    /// The residual work of a run that evaluates none ("unevaluated_run": why), and of an attempt for
     /// which the run's integrator issues no energy law ("energy_law_absence":
     /// timestepping::energyLawAbsenceName of why).
     const RecordLayout* residual_work_not_evaluated{nullptr};
@@ -522,6 +522,10 @@ private:
     /// True when a support was installed after the residual scratch was
     /// created.
     bool residual_work_scratch_stale_{false};
+    /// Why the run evaluates no residual work although it declares some: "sample_geometry" (a law sample off the end
+    /// state whose geometry the host cannot install) or "law_or_observation" (the record word of
+    /// layouts.residual_work_not_evaluated's "unevaluated_run").
+    std::string_view unevaluated_run_reason_{"law_or_observation"};
     /// The start rate the current attempt's observed stage read (CandidateStageObservation::start_rate_vector),
     /// FE-ordered; empty when it read none.
     std::vector<Real> attempt_start_rate_{};

@@ -1565,8 +1565,8 @@ TEST(LevelSetMaintenanceWorkLedger, ChannelPositionsNameTheirCatalogueRows)
     using KineticWork = post::FreeSurfaceKineticWorkRecordChannel;
     const auto& kinetic_work = post::freeSurfaceKineticWorkRecord();
     EXPECT_EQ(kinetic_work.channels.size(), std::size_t{KineticWork::count});
-    expect_position(kinetic_work, KineticWork::kinetic_energy_before_on_endpoint_domain,
-                    "kinetic_energy_before_on_endpoint_domain");
+    expect_position(kinetic_work, KineticWork::kinetic_energy_transport_input,
+                    "kinetic_energy_transport_input");
     expect_position(kinetic_work, KineticWork::time_discretization_loss, "time_discretization_loss");
     namespace free_surface = svmp::Physics::formulations::navier_stokes::free_surface;
     using Residual = free_surface::FreeSurfaceResidualWorkChannel;

@@ -158,12 +158,14 @@ step. The solver treats that as a normal event (branch `dev/vertex-crossing`):
   Small-cut aggregation re-augments the constraints and rebuilds the FSILS
   layout object, so the scratch and matrix vectors held different but equal
   layouts.
-- The backward-Euler kinetic-work bookkeeping of the discrete energy ledger
+- The energy-law kinetic-work bookkeeping of the discrete energy ledger
   cannot bind to the previous endpoint after a topology change (the new
   constraints re-project the previous velocity). It now logs
-  `diagnostic=backward_euler_kinetic_work_binding status=unavailable`,
+  `diagnostic=energy_law_kinetic_work_binding status=unavailable`
+  (`backward_euler_kinetic_work_binding` in logs printed before the rename),
   records the step without that pairing and continues; the ledger is then no
-  longer contiguous. Generalized-alpha does not use this pairing.
+  longer contiguous. This holds for every integrator whose energy law the
+  ledger evaluates, generalized-alpha included.
 
 Outputs are written at the nominal times; there is no step retry.
 

@@ -138,7 +138,7 @@ inline constexpr std::array<FE::Real, 3> kGravitationalReferencePoint{{FE::Real{
 // ---------------------------------------------------------------------------
 
 /// FE::level_set::FunctionalGroupRecord::values: the table row of the functional-group catalogue, in declared order.
-/// The endpoint-difference work group's eight printed entries keep their printed (pre-rename) key names.
+/// The energy-law kinetic group's entries are named as their printed keys.
 struct FreeSurfaceFunctionalChannel {
     enum : std::size_t {
         liquid_volume, liquid_gas_area, wetted_wall_area, contact_measure, liquid_gas_surface_energy,
@@ -151,11 +151,11 @@ struct FreeSurfaceFunctionalChannel {
         active_volume_dissipation_qpoints, active_volume_dissipation_liquid_measure, bulk_viscous_dissipation_rate,
         exterior_pressure_surface_qpoints, exterior_pressure_surface_area, exterior_pressure_outward_liquid_flux_rate,
         exterior_pressure_power,
-        endpoint_difference_previous_velocity_revision, endpoint_difference_endpoint_velocity_revision,
-        endpoint_difference_qpoints, endpoint_difference_liquid_measure,
-        endpoint_difference_kinetic_before_on_endpoint_domain, endpoint_difference_kinetic_after,
-        endpoint_difference_kinetic_change_on_endpoint_domain, endpoint_difference_step_integrated_inertia_work,
-        endpoint_difference_time_discretization_loss, endpoint_difference_kinetic_identity_residual,
+        energy_law_previous_velocity_revision, energy_law_endpoint_velocity_revision,
+        energy_law_qpoints, energy_law_liquid_measure,
+        energy_law_kinetic_before_on_sample_domain, energy_law_kinetic_after,
+        energy_law_kinetic_change_on_sample_domain, energy_law_step_integrated_inertia_work,
+        energy_law_time_discretization_loss, energy_law_kinetic_identity_residual,
         energy_law_kinetic_after_on_sample_domain, energy_law_energy_after, energy_law_energy_before,
         energy_law_remainder, energy_law_pairing_sum_square, energy_law_pairing_difference_square,
         energy_law_identity_left, energy_law_kinetic_transport_input, energy_law_sample_qpoints,
@@ -277,17 +277,17 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                 {.name = "exterior_pressure_surface_area", .nonnegative = true, .presence = kOptional},
                 {.name = "exterior_pressure_outward_liquid_flux_rate", .presence = kOptional, .step_mean = true},
                 {.name = "exterior_pressure_power", .presence = kOptional, .step_mean = true},
-                {.name = "backward_euler_previous_velocity_revision", .positive = true, .presence = kOptional},
-                {.name = "backward_euler_endpoint_velocity_revision", .positive = true, .presence = kOptional},
-                {.name = "endpoint_difference_qpoints", .presence = kOptional},
-                {.name = "endpoint_difference_liquid_measure", .nonnegative = true, .presence = kOptional},
-                {.name = "backward_euler_kinetic_before_on_endpoint_domain", .nonnegative = true,
+                {.name = "energy_law_previous_velocity_revision", .positive = true, .presence = kOptional},
+                {.name = "energy_law_endpoint_velocity_revision", .positive = true, .presence = kOptional},
+                {.name = "energy_law_qpoints", .presence = kOptional},
+                {.name = "energy_law_liquid_measure", .nonnegative = true, .presence = kOptional},
+                {.name = "energy_law_kinetic_before_on_sample_domain", .nonnegative = true,
                  .presence = kOptional},
-                {.name = "backward_euler_kinetic_after", .nonnegative = true, .presence = kOptional},
-                {.name = "backward_euler_kinetic_change_on_endpoint_domain", .presence = kOptional},
-                {.name = "backward_euler_step_integrated_inertia_work", .presence = kOptional},
-                {.name = "backward_euler_time_discretization_loss", .presence = kOptional},
-                {.name = "backward_euler_kinetic_identity_residual", .presence = kOptional},
+                {.name = "energy_law_kinetic_after", .nonnegative = true, .presence = kOptional},
+                {.name = "energy_law_kinetic_change_on_sample_domain", .presence = kOptional},
+                {.name = "energy_law_step_integrated_inertia_work", .presence = kOptional},
+                {.name = "energy_law_time_discretization_loss", .presence = kOptional},
+                {.name = "energy_law_kinetic_identity_residual", .presence = kOptional},
                 {.name = "energy_law_kinetic_after_on_sample_domain", .nonnegative = true, .presence = kOptional},
                 {.name = "energy_law_energy_after", .nonnegative = true, .presence = kOptional},
                 {.name = "energy_law_energy_before", .nonnegative = true, .presence = kOptional},
@@ -467,87 +467,87 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
                             "exterior-pressure power identity is inconsistent"},
                 {.rule = Rule::PresentIff,
-                 .operands = {"backward_euler_previous_velocity_revision", "declared.active_volume_energy"},
+                 .operands = {"energy_law_previous_velocity_revision", "declared.active_volume_energy"},
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
-                            "backward-Euler kinetic work requires a declared active-volume energy",
+                            "energy-law kinetic work requires a declared active-volume energy",
                  .when_not = "declared.active_volume_energy"},
                 // S13 (10 rows): the endpoint-difference work's coverage, then all or none.
-                {.rule = Rule::IntegerSum, .operands = {"endpoint_difference_qpoints", "active_volume_qpoints"}},
+                {.rule = Rule::IntegerSum, .operands = {"energy_law_qpoints", "active_volume_qpoints"}},
                 {.rule = Rule::PresentIff,
-                 .operands = {"backward_euler_endpoint_velocity_revision",
-                              "backward_euler_previous_velocity_revision"}},
+                 .operands = {"energy_law_endpoint_velocity_revision",
+                              "energy_law_previous_velocity_revision"}},
                 {.rule = Rule::PresentIff,
-                 .operands = {"endpoint_difference_qpoints", "backward_euler_previous_velocity_revision"}},
+                 .operands = {"energy_law_qpoints", "energy_law_previous_velocity_revision"}},
                 {.rule = Rule::PresentIff,
-                 .operands = {"endpoint_difference_liquid_measure", "backward_euler_previous_velocity_revision"}},
+                 .operands = {"energy_law_liquid_measure", "energy_law_previous_velocity_revision"}},
                 {.rule = Rule::PresentIff,
-                 .operands = {"backward_euler_kinetic_before_on_endpoint_domain",
-                              "backward_euler_previous_velocity_revision"}},
+                 .operands = {"energy_law_kinetic_before_on_sample_domain",
+                              "energy_law_previous_velocity_revision"}},
                 {.rule = Rule::PresentIff,
-                 .operands = {"backward_euler_kinetic_after", "backward_euler_previous_velocity_revision"}},
+                 .operands = {"energy_law_kinetic_after", "energy_law_previous_velocity_revision"}},
                 {.rule = Rule::PresentIff,
-                 .operands = {"backward_euler_kinetic_change_on_endpoint_domain",
-                              "backward_euler_previous_velocity_revision"}},
+                 .operands = {"energy_law_kinetic_change_on_sample_domain",
+                              "energy_law_previous_velocity_revision"}},
                 {.rule = Rule::PresentIff,
-                 .operands = {"backward_euler_step_integrated_inertia_work",
-                              "backward_euler_previous_velocity_revision"}},
+                 .operands = {"energy_law_step_integrated_inertia_work",
+                              "energy_law_previous_velocity_revision"}},
                 {.rule = Rule::PresentIff,
-                 .operands = {"backward_euler_time_discretization_loss", "backward_euler_previous_velocity_revision"}},
+                 .operands = {"energy_law_time_discretization_loss", "energy_law_previous_velocity_revision"}},
                 {.rule = Rule::PresentIff,
-                 .operands = {"backward_euler_kinetic_identity_residual", "backward_euler_previous_velocity_revision"}},
+                 .operands = {"energy_law_kinetic_identity_residual", "energy_law_previous_velocity_revision"}},
                 // The energy law's kinetic terms, on a step of nonzero length.
                 {.rule = Rule::PresentIff,
-                 .operands = {"energy_law_kinetic_after_on_sample_domain", "backward_euler_previous_velocity_revision"},
+                 .operands = {"energy_law_kinetic_after_on_sample_domain", "energy_law_previous_velocity_revision"},
                  .when = "step_length"},
                 {.rule = Rule::PresentIff,
-                 .operands = {"energy_law_energy_after", "backward_euler_previous_velocity_revision"},
+                 .operands = {"energy_law_energy_after", "energy_law_previous_velocity_revision"},
                  .when = "step_length"},
                 {.rule = Rule::PresentIff,
-                 .operands = {"energy_law_energy_before", "backward_euler_previous_velocity_revision"},
+                 .operands = {"energy_law_energy_before", "energy_law_previous_velocity_revision"},
                  .when = "step_length"},
                 {.rule = Rule::PresentIff,
-                 .operands = {"energy_law_remainder", "backward_euler_previous_velocity_revision"},
+                 .operands = {"energy_law_remainder", "energy_law_previous_velocity_revision"},
                  .when = "step_length"},
                 {.rule = Rule::PresentIff,
-                 .operands = {"energy_law_pairing_sum_square", "backward_euler_previous_velocity_revision"},
+                 .operands = {"energy_law_pairing_sum_square", "energy_law_previous_velocity_revision"},
                  .when = "step_length"},
                 {.rule = Rule::PresentIff,
-                 .operands = {"energy_law_pairing_difference_square", "backward_euler_previous_velocity_revision"},
+                 .operands = {"energy_law_pairing_difference_square", "energy_law_previous_velocity_revision"},
                  .when = "step_length"},
                 {.rule = Rule::PresentIff,
-                 .operands = {"energy_law_identity_left", "backward_euler_previous_velocity_revision"},
+                 .operands = {"energy_law_identity_left", "energy_law_previous_velocity_revision"},
                  .when = "step_length"},
                 {.rule = Rule::PresentIff,
-                 .operands = {"energy_law_kinetic_transport_input", "backward_euler_previous_velocity_revision"},
+                 .operands = {"energy_law_kinetic_transport_input", "energy_law_previous_velocity_revision"},
                  .when = "step_length"},
                 {.rule = Rule::PresentIff,
-                 .operands = {"energy_law_sample_qpoints", "backward_euler_previous_velocity_revision"},
+                 .operands = {"energy_law_sample_qpoints", "energy_law_previous_velocity_revision"},
                  .when = "step_length"},
                 // S14 (9 rows): its identities, and on a zero-duration step its baseline.
-                {.rule = Rule::LinearCombination, .operands = {"endpoint_difference_liquid_measure"},
+                {.rule = Rule::LinearCombination, .operands = {"energy_law_liquid_measure"},
                  .terms = {{.factors = {{"liquid_volume"}}}},
                  .tolerance = {.kind = Tolerance::Summation,
-                               .term_counts = {"endpoint_difference_qpoints", "endpoint_difference_qpoints"}},
+                               .term_counts = {"energy_law_qpoints", "energy_law_qpoints"}},
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
-                            "backward-Euler kinetic-work liquid measure is inconsistent"},
-                {.rule = Rule::LinearCombination, .operands = {"endpoint_difference_liquid_measure"},
+                            "energy-law kinetic-work liquid measure is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"energy_law_liquid_measure"},
                  .terms = {{.factors = {{"active_volume_liquid_measure"}}}},
                  .tolerance = {.kind = Tolerance::Summation,
-                               .term_counts = {"endpoint_difference_qpoints", "active_volume_qpoints"}},
+                               .term_counts = {"energy_law_qpoints", "active_volume_qpoints"}},
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
-                            "backward-Euler and stored-energy liquid measures is inconsistent"},
-                {.rule = Rule::LinearCombination, .operands = {"backward_euler_kinetic_after"},
+                            "energy-law and stored-energy liquid measures is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"energy_law_kinetic_after"},
                  .terms = {{.factors = {{"kinetic_energy"}}}},
                  .tolerance = {.kind = Tolerance::Summation,
-                               .term_counts = {"endpoint_difference_qpoints", "active_volume_qpoints"}},
+                               .term_counts = {"energy_law_qpoints", "active_volume_qpoints"}},
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
-                            "backward-Euler endpoint kinetic energy is inconsistent"},
-                {.rule = Rule::LinearCombination, .operands = {"backward_euler_kinetic_change_on_endpoint_domain"},
+                            "energy-law endpoint kinetic energy is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"energy_law_kinetic_change_on_sample_domain"},
                  .terms = {{.factors = {{"energy_law_kinetic_after_on_sample_domain"}}},
-                           {.factors = {{"backward_euler_kinetic_before_on_endpoint_domain"}}}},
+                           {.factors = {{"energy_law_kinetic_before_on_sample_domain"}}}},
                  .signs = {1, -1}, .tolerance = {Tolerance::Agree, 512.0},
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
-                            "backward-Euler endpoint-domain kinetic-energy change is inconsistent",
+                            "energy-law sample-domain kinetic-energy change is inconsistent",
                  .when = "step_length"},
                 // The law's identity: two sums of nonnegative values, P + E_before against the halves, E_after, D.
                 {.rule = Rule::LinearCombination, .operands = {"energy_law_identity_left"},
@@ -556,26 +556,26 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                  .tolerance = {.kind = Tolerance::Summation,
                                .term_counts = {"energy_law_sample_qpoints", "energy_law_sample_qpoints"}},
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
-                            "backward-Euler kinetic identity is inconsistent",
+                            "energy-law kinetic identity is inconsistent",
                  .when = "step_length"},
                 {.rule = Rule::IntegerSum,
-                 .operands = {"backward_euler_previous_velocity_revision", "backward_euler_endpoint_velocity_revision"},
+                 .operands = {"energy_law_previous_velocity_revision", "energy_law_endpoint_velocity_revision"},
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
                             "zero-duration kinetic baseline endpoint revisions differ",
                  .when_not = "step_length"},
-                {.rule = Rule::LinearCombination, .operands = {"backward_euler_kinetic_before_on_endpoint_domain"},
-                 .terms = {{.factors = {{"backward_euler_kinetic_after"}}}},
+                {.rule = Rule::LinearCombination, .operands = {"energy_law_kinetic_before_on_sample_domain"},
+                 .terms = {{.factors = {{"energy_law_kinetic_after"}}}},
                  .tolerance = {.kind = Tolerance::Summation,
-                               .term_counts = {"endpoint_difference_qpoints", "endpoint_difference_qpoints"}},
+                               .term_counts = {"energy_law_qpoints", "energy_law_qpoints"}},
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
                             "zero-duration kinetic baseline is inconsistent",
                  .when_not = "step_length"},
-                {.rule = Rule::LinearCombination, .operands = {"backward_euler_step_integrated_inertia_work"},
+                {.rule = Rule::LinearCombination, .operands = {"energy_law_step_integrated_inertia_work"},
                  .terms = {{.scale = 0.0}}, .tolerance = {Tolerance::Agree, 512.0},
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
                             "zero-duration inertia work is inconsistent",
                  .when_not = "step_length"},
-                {.rule = Rule::LinearCombination, .operands = {"backward_euler_time_discretization_loss"},
+                {.rule = Rule::LinearCombination, .operands = {"energy_law_time_discretization_loss"},
                  .terms = {{.scale = 0.0}}, .tolerance = {Tolerance::Agree, 512.0},
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
                             "zero-duration time-discretization loss is inconsistent",
@@ -720,17 +720,17 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                 // S12: its identities and the endpoint-difference work's declaration.
                 {.rows = 3u},
                 // S13: the endpoint-difference work.
-                {.flags = {"backward_euler_previous_velocity_revision", "backward_euler_endpoint_velocity_revision",
-                           "endpoint_difference_liquid_measure", "backward_euler_kinetic_before_on_endpoint_domain",
-                           "backward_euler_kinetic_after", "backward_euler_kinetic_change_on_endpoint_domain",
-                           "backward_euler_step_integrated_inertia_work", "backward_euler_time_discretization_loss",
-                           "backward_euler_kinetic_identity_residual", "energy_law_kinetic_after_on_sample_domain",
+                {.flags = {"energy_law_previous_velocity_revision", "energy_law_endpoint_velocity_revision",
+                           "energy_law_liquid_measure", "energy_law_kinetic_before_on_sample_domain",
+                           "energy_law_kinetic_after", "energy_law_kinetic_change_on_sample_domain",
+                           "energy_law_step_integrated_inertia_work", "energy_law_time_discretization_loss",
+                           "energy_law_kinetic_identity_residual", "energy_law_kinetic_after_on_sample_domain",
                            "energy_law_energy_after", "energy_law_energy_before", "energy_law_remainder",
                            "energy_law_pairing_sum_square", "energy_law_pairing_difference_square",
                            "energy_law_identity_left", "energy_law_kinetic_transport_input"},
                  .rows = 19u,
                  .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
-                            "backward-Euler kinetic work does not match its declaration or contains an invalid value"},
+                            "energy-law kinetic work does not match its declaration or contains an invalid value"},
                 // S14: its identities, and on a zero-duration step its baseline.
                 {.rows = 9u},
             },
@@ -1924,7 +1924,7 @@ inline void installDiagnosticOperators(FE::systems::FormulationBuilder& F,
 // until E4.  The record's other copies come from the same forms:
 // active_liquid_volume = active_measure, and the endpoint-difference kinetic
 // work evaluates kinetic_energy on the accepted, the previous and the difference
-// states (kinetic_energy_after, kinetic_energy_before_on_endpoint_domain,
+// states (kinetic_energy_after, kinetic_energy_transport_input,
 // time_discretization_loss).  The per-wall quantities (wetted wall area,
 // contact measure, solid-liquid wall energy) live on the generated domains
 // of the walls the interface meets, so they are integrated over the
@@ -3072,8 +3072,8 @@ inline constexpr const char* kMaintenanceLedgerValuesInvalid =
             {.name = "endpoint_volume_constraint_power", .presence = kOptional},
             {.name = "bulk_viscous_dissipation_rate", .presence = kOptional},
             {.name = "exterior_pressure_power", .presence = kOptional},
-            {.name = "backward_euler_kinetic_before_on_endpoint_domain", .presence = kOptional},
-            {.name = "backward_euler_time_discretization_loss", .presence = kOptional},
+            {.name = "energy_law_kinetic_before_on_sample_domain", .presence = kOptional},
+            {.name = "energy_law_time_discretization_loss", .presence = kOptional},
             {.name = "energy_law_kinetic_transport_input", .presence = kOptional},
             {.name = "contact_stage_line_friction_dissipation", .presence = kOptional},
             {.name = "contact_stage_wall_slip_dissipation", .presence = kOptional},
@@ -3369,11 +3369,11 @@ inline constexpr const char* kFreeSurfaceEnergyEndpointInadmissible =
                                            .failure = kFreeSurfaceEnergyEndpointOwner, .rows_with = "kinetic_energy"};
     };
     static const FE::systems::RecordCatalogue record{
-        .subject = "free-surface backward-Euler kinetic work",
-        .channels = {{.name = "kinetic_energy_before_on_endpoint_domain",
+        .subject = "free-surface energy-law kinetic work",
+        .channels = {{.name = "kinetic_energy_transport_input",
                       .readout = owner("energy_law_kinetic_transport_input")},
                      {.name = "time_discretization_loss",
-                      .readout = owner("backward_euler_time_discretization_loss")}}};
+                      .readout = owner("energy_law_time_discretization_loss")}}};
     return record;
 }
 
@@ -3387,7 +3387,7 @@ struct FreeSurfaceEnergyEndpointRecordChannel {
     };
 };
 struct FreeSurfaceKineticWorkRecordChannel {
-    enum : std::size_t { kinetic_energy_before_on_endpoint_domain, time_discretization_loss, count };
+    enum : std::size_t { kinetic_energy_transport_input, time_discretization_loss, count };
 };
 
 /// The channels in summation and log order (5 stored, 3 rates, 4 external and 17 numerical works), each read from a
@@ -3420,7 +3420,7 @@ struct FreeSurfaceKineticWorkRecordChannel {
     };
     constexpr const char* kStoredEnergy = "FreeSurfaceGeometrySnapshot.active_volume_energy";
     constexpr const char* kDiscreteFunctional = "FreeSurfaceGeometrySnapshot.discrete_functional";
-    constexpr const char* kKineticWork = "FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work";
+    constexpr const char* kKineticWork = "FreeSurfaceGeometrySnapshot.energy_law_kinetic_work";
     constexpr const char* kSlip = "FreeSurfaceGeometrySnapshot.contact_stage_navier_slip";
     constexpr const char* kFriction = "FreeSurfaceGeometrySnapshot.contact_stage_line_friction";
     const auto& endpoint = freeSurfaceEnergyEndpointRecord().subject;
@@ -3456,11 +3456,11 @@ struct FreeSurfaceKineticWorkRecordChannel {
           .readout = Readout{.record = kinetic_work, .channel = "time_discretization_loss", .negate = true},
           .source = produced(kKineticWork)},
          {.name = "kinetic_domain_transport",
-          .identity = {.rule = Rule::LinearCombination, .input = "kinetic_energy_before_on_endpoint_domain",
-                       .terms = {term({{"kinetic_energy_before_on_endpoint_domain"}}),
+          .identity = {.rule = Rule::LinearCombination, .input = "kinetic_energy_transport_input",
+                       .terms = {term({{"kinetic_energy_transport_input"}}),
                                  term({{"stored.kinetic.before"}})},
                        .signs = {1, -1}},
-          .readout = Readout{.record = kinetic_work, .channel = "kinetic_energy_before_on_endpoint_domain"},
+          .readout = Readout{.record = kinetic_work, .channel = "kinetic_energy_transport_input"},
           .source = produced(kKineticWork)},
          {.name = "gravitational_transport_coupling",
           .identity = {.rule = Rule::LinearCombination, .input = "gravitational_potential_power",
@@ -3517,7 +3517,7 @@ struct FreeSurfaceKineticWorkRecordChannel {
         .labels = {.transaction = "transaction_id", .attempt = "attempt_index",
                    .preceding_history = "preceding_complete_energy_history",
                    .consecutive_steps = "consecutive_accepted_steps",
-                   .positive_step = "positive_backward_euler_duration",
+                   .positive_step = "positive_step_duration",
                    .consecutive_times = "consecutive_endpoint_times",
                    .nonzero_revisions = "nonzero_algebraic_revisions",
                    .residual_stage = "accepted_operator_residual_work_stage",
@@ -3533,9 +3533,9 @@ struct FreeSurfaceKineticWorkRecordChannel {
         .after_channels = {{endpoint, "surface_wall_potential_power", "surface_wall_endpoint_power"},
                            {endpoint, "bulk_viscous_dissipation_rate", "bulk_viscous_endpoint_dissipation"},
                            {endpoint, "external_pressure_power", "prescribed_exterior_pressure_power"},
-                           {kinetic_work, "kinetic_energy_before_on_endpoint_domain",
-                            "backward_euler_kinetic_identity"},
-                           {kinetic_work, "time_discretization_loss", "backward_euler_kinetic_identity"},
+                           {kinetic_work, "kinetic_energy_transport_input",
+                            "energy_law_kinetic_identity"},
+                           {kinetic_work, "time_discretization_loss", "energy_law_kinetic_identity"},
                            {endpoint, "navier_slip_dissipation_rate", "navier_slip_dissipation_classification"},
                            {endpoint, "line_friction_dissipation_rate", "line_friction_dissipation_classification"}},
         .inapplicable_coverage = {{"imposed_traction", "imposed_traction_work_producer"},
@@ -3659,8 +3659,8 @@ inline constexpr const char* kCurrentGroupCoverage = "[svMultiPhysics::Applicati
                                         "active FE communicator."),
                 .scratch_allocation = app("Could not allocate the free-surface residual-work vector."),
                 .stage_scratch_phase = "create material stage residual vector",
-                .stage_not_ready = app("Free-surface residual work requires one fresh backward-Euler "
-                                       "operator-stage state with matching live mesh revisions."),
+                .stage_not_ready = app("Free-surface residual work requires one fresh observed operator stage of "
+                                       "the attempt's energy law with matching live mesh revisions."),
                 .stage_not_ready_elsewhere = app("Another active FE communicator rank rejected free-surface "
                                                  "residual-work stage readiness."),
                 .assembly_view = "Free-surface residual-work assembly could not create a vector view.",
@@ -3704,7 +3704,7 @@ inline constexpr const char* kCurrentGroupCoverage = "[svMultiPhysics::Applicati
                 .endpoint_channels_unavailable =
                     app("Physical endpoint channel logging requires a post-Transport endpoint."),
                 .previous_state_missing =
-                    app("Backward-Euler free-surface kinetic work requires two accepted-history slots."),
+                    app("Energy-law free-surface kinetic work requires the accepted-history slots of the law's levels."),
                 .current_group_incomplete = app("The accepted maintenance endpoint comparison requires a complete "
                                                 "current functional group."),
                 .current_record_unpaired = kCurrentGroupUnpaired,
