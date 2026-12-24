@@ -14894,8 +14894,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
 // The complete-energy ledger rows take the issued time level.  The staged
 // row of an accepted step carries the capability row and the stage fraction
 // of the residual-work stage's level, and keeps the times of the accepted
-// groups; with the level of an integrator that does not certify endpoint
-// work (DG0) the candidate is built and the ledger refuses to stage it.  The
+// groups; with the level of an integrator that issues no energy law (DG0)
+// the candidate is built, states no evaluation samples, and the ledger
+// refuses to stage it.  The
 // unstaged row of a rejected attempt carries the step, the interval and the
 // capability row of the attempt's level, its end bit for bit (here not
 // start + dt in floating point).
@@ -14940,10 +14941,15 @@ TEST(ApplicationDriverLevelSetWorkflows,
       {.step = after.accepted_step, .attempt = 0u,
        .start = before.accepted_time, .end = after.accepted_time,
        .dt = after.dt});
-  const auto refused = build(observed_only);
+  auto refused = build(observed_only);
   ASSERT_TRUE(refused.has_value());
   EXPECT_EQ(refused->metadata.stage_capabilities,
             observed_only.capabilities);
+  // DG0 issues no law, so its participant states no samples.
+  ASSERT_FALSE(ts::issuedEnergyLaw(ts::test::schemeOptions(ts::SchemeKind::DG0), 1,
+                                   after.dt, after.dt)
+                   .law.has_value());
+  refused->metadata.evaluation_samples.clear();
   {
     svmp::FE::systems::EnergyBalanceLedger ledger(
         application::core::freeSurfaceEnergyBalanceCatalogue());

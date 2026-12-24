@@ -938,8 +938,8 @@ struct EnergyBalanceAttemptMetadata {
     double time_after{std::numeric_limits<double>::quiet_NaN()};
     double dt{std::numeric_limits<double>::quiet_NaN()};
     // What the integrator that issued the attempt's time level certifies
-    // (all false when unknown); a balance is staged only on a row that
-    // certifies endpoint work.
+    // (all false when unknown).  Recorded; the staging reads the evaluation
+    // samples, not the row.
     OperatorStageCapabilities stage_capabilities{};
     // The record name of the level at which the attempt's residual work was
     // evaluated (the issuing integrator's); empty when unknown.
@@ -948,8 +948,9 @@ struct EnergyBalanceAttemptMetadata {
     // evaluated (its own stage, the last evaluation sample).  May remain
     // unavailable only for an unstaged rejected attempt.
     double physical_evaluation_time{std::numeric_limits<double>::quiet_NaN()};
-    // The stage fraction of that level.  One is the accepted endpoint; other
-    // stages are not supported here.
+    // The stage fraction of that level: one at the accepted endpoint, the
+    // fraction of a stage inside the attempt otherwise; the physical endpoint
+    // revisions below stay the attempt's pre-maintenance end state either way.
     double physical_evaluation_stage_fraction{std::numeric_limits<double>::quiet_NaN()};
     // The evaluation samples of the energy law the integrator issued for the
     // attempt, at the level of its residual work: one per pairing term, with
@@ -1313,10 +1314,10 @@ struct EnergyBalanceAttempt {
  * exact-zero values.  Every attempt distinguishes the preceding
  * post-maintenance accepted endpoint, the physical pre-maintenance endpoint
  * and the resulting post-maintenance accepted endpoint.  Physical rates and
- * works are evaluated at the middle state; a staged record must carry a
- * capability row that certifies endpoint work and identify the middle state
- * as the accepted endpoint at time_after and stage fraction one (any other
- * row and non-endpoint data fail closed).  Consecutive
+ * works are those of the attempt's energy law: a staged record must carry
+ * the evaluation samples of that law, at the attempt's times, with the
+ * physical evaluation fields of its last sample (anything else fails
+ * closed).  Consecutive
  * accepted records form one exact provenance chain from the final state of
  * one attempt to the initial state of the next: time, algebraic state,
  * snapshot, topology, extension map and stored values must all agree.

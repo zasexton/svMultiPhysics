@@ -607,7 +607,7 @@ TEST(FreeSurfaceEnergyLedger,
                 {"rejected_attempt_count", "0"},
             })},
             {"unsupported_route_contract", lifecycle_capture::jsonObject({
-                {"generalized_alpha_complete_balance", lifecycle_capture::jsonString("rejected by StageBalanceRequiresExplicitBackwardEulerAcceptedEndpointIdentity")},
+                {"generalized_alpha_complete_balance", lifecycle_capture::jsonString("staged on the evaluation samples of the attempt's energy law (StageBalanceRequiresTheEvaluationSamplesOfTheAttempt)")},
                 {"qualification_scope", lifecycle_capture::jsonString("synthetic ledger only")},
             })},
         }));
@@ -615,7 +615,7 @@ TEST(FreeSurfaceEnergyLedger,
 }
 
 TEST(FreeSurfaceEnergyLedger,
-     StageBalanceRequiresExplicitBackwardEulerAcceptedEndpointIdentity)
+     StageBalanceRequiresTheEvaluationSamplesOfTheAttempt)
 {
   const auto expect_stage_rejection = [](
       const FreeSurfaceEnergyAttemptMetadata& invalid_metadata) {
@@ -641,15 +641,46 @@ TEST(FreeSurfaceEnergyLedger,
         invalid_metadata.stage_capabilities);
   };
 
+  // The samples decide, not the capability row.
+  const auto expect_staged = [](
+      const FreeSurfaceEnergyAttemptMetadata& valid_metadata) {
+    FreeSurfaceEnergyLedger ledger;
+    ledger.beginAttempt(valid_metadata);
+    stageWithoutMaintenance(ledger,
+        storedEnergy(2.0, 3.0, 4.0, -1.0),
+        storedEnergy(2.5, 3.2, 3.8, -0.8),
+        dissipation(),
+        externalWork(),
+        numericalWork(),
+        channelSources());
+    EXPECT_NE(ledger.trialBalance(), nullptr);
+    ledger.rejectAttempt(
+        FreeSurfaceEnergyRejectionReason::StepControllerRejection);
+    ASSERT_EQ(ledger.rejectedAttempts().size(), 1u);
+    EXPECT_TRUE(ledger.rejectedAttempts().front().balance_staged);
+  };
+
   auto unidentified = metadata(1u);
   unidentified.stage_capabilities =
       FreeSurfaceEnergyStageCapabilities{};
-  expect_stage_rejection(unidentified);
+  expect_staged(unidentified);
 
   auto generalized_alpha = metadata(1u);
   generalized_alpha.stage_capabilities =
       issuedRow(SchemeKind::GeneralizedAlpha).capabilities;
-  expect_stage_rejection(generalized_alpha);
+  expect_staged(generalized_alpha);
+
+  // An interior sample with its own evaluation fields, and the two samples of
+  // a starting step whose last sample is the endpoint.
+  const double alpha = 2.0 / 3.0;
+  auto interior = metadata(1u);
+  interior.evaluation_samples = {{0.75 + 0.25 * alpha, alpha, 1.0}};
+  interior.physical_evaluation_time = 0.75 + 0.25 * alpha;
+  interior.physical_evaluation_stage_fraction = alpha;
+  expect_staged(interior);
+  auto starter = metadata(1u);
+  starter.evaluation_samples = {{0.75, 0.0, 0.5}, {1.0, 1.0, 0.5}};
+  expect_staged(starter);
 
   auto nonendpoint_backward_euler = metadata(1u);
   nonendpoint_backward_euler.physical_evaluation_stage_fraction = 0.5;
@@ -808,7 +839,7 @@ TEST(FreeSurfaceEnergyLedger,
 }
 
 TEST(FreeSurfaceEnergyLedger,
-     RejectedRetryMayChangeDurationButMustRestageBackwardEulerEndpoint)
+     RejectedRetryMayChangeDurationButMustRestageItsEvaluationSamples)
 {
   FreeSurfaceEnergyLedger ledger;
   ledger.beginAttempt(metadata(1u));
@@ -831,17 +862,15 @@ TEST(FreeSurfaceEnergyLedger,
   generalized_alpha_retry.physical_evaluation_stage_fraction = 1.0;
   generalized_alpha_retry.evaluation_samples = {{0.875, 1.0, 1.0}};
   ledger.beginAttempt(generalized_alpha_retry);
-  EXPECT_THROW(
-      stageWithoutMaintenance(ledger,
-          storedEnergy(2.0, 3.0, 4.0, -1.0),
-          storedEnergy(2.5, 3.2, 3.8, -0.8),
-          dissipation(),
-          externalWork(),
-          numericalWork(),
-          channelSources()),
-      std::invalid_argument);
-  ledger.rejectUnstagedAttempt(
-      FreeSurfaceEnergyRejectionReason::PreacceptRejection);
+  stageWithoutMaintenance(ledger,
+      storedEnergy(2.0, 3.0, 4.0, -1.0),
+      storedEnergy(2.5, 3.2, 3.8, -0.8),
+      dissipation(),
+      externalWork(),
+      numericalWork(),
+      channelSources());
+  ledger.rejectAttempt(
+      FreeSurfaceEnergyRejectionReason::StepControllerRejection);
 
   auto backward_euler_retry = metadataForAttempt(3u, 3u);
   backward_euler_retry.time_after = 0.8125;
@@ -862,7 +891,7 @@ TEST(FreeSurfaceEnergyLedger,
   EXPECT_EQ(
       ledger.rejectedAttempts().back().metadata.stage_capabilities,
       issuedRow(SchemeKind::GeneralizedAlpha).capabilities);
-  EXPECT_FALSE(ledger.rejectedAttempts().back().balance_staged);
+  EXPECT_TRUE(ledger.rejectedAttempts().back().balance_staged);
   ASSERT_EQ(ledger.acceptedAttempts().size(), 1u);
   const auto& accepted = ledger.acceptedAttempts().front().metadata;
   EXPECT_EQ(accepted.attempt, 3u);
@@ -959,7 +988,7 @@ TEST(FreeSurfaceEnergyLedger,
                 {"rejected_attempt_count", lifecycle_capture::jsonInteger(ledger.rejectedAttempts().size())},
             })},
             {"unsupported_route_contract", lifecycle_capture::jsonObject({
-                {"generalized_alpha_complete_balance", lifecycle_capture::jsonString("rejected by StageBalanceRequiresExplicitBackwardEulerAcceptedEndpointIdentity")},
+                {"generalized_alpha_complete_balance", lifecycle_capture::jsonString("staged on the evaluation samples of the attempt's energy law (StageBalanceRequiresTheEvaluationSamplesOfTheAttempt)")},
                 {"qualification_scope", lifecycle_capture::jsonString("synthetic ledger only")},
             })},
         }));

@@ -206,13 +206,14 @@ TEST(EnergyBalanceLedger, EvaluatesDeclaredIdentitiesAndSumsEachKindInDeclaratio
                          (energy_after - energy_before) + dt * 0.5 - external - numerical));
 }
 
-// A balance is staged only at the endpoint evaluation of the attempt: the
-// row of an integrator that certifies endpoint work (backward Euler), with
-// evaluation time time_after and stage fraction one, is staged; the row of
-// every other integrator and the row without capabilities, a stage fraction
-// other than one, an evaluation time other than time_after, and NaN in
-// either are refused with one text.
-TEST(EnergyBalanceLedger, StagingRequiresTheEndpointEvaluationOfTheAttempt)
+// A balance is staged on the evaluation samples of the attempt: the samples
+// decide, not the capability row, so the row of every integrator and the row
+// without capabilities are staged on the fixture's sample, and so is an
+// interior sample whose evaluation fields are its own; evaluation fields that
+// are not the last sample's (a stage fraction other than the sample's, an
+// evaluation time other than the sample's, NaN in either) are refused with
+// one text.
+TEST(EnergyBalanceLedger, StagingRequiresTheEvaluationSamplesOfTheAttempt)
 {
     const auto stage = [](const EnergyBalanceAttemptMetadata& attempt) {
         EnergyBalanceLedger ledger(catalogue());
@@ -224,26 +225,30 @@ TEST(EnergyBalanceLedger, StagingRequiresTheEndpointEvaluationOfTheAttempt)
         }
         return std::string("staged");
     };
-    const std::string refused =
-        "A staged test energy balance requires explicit backward-Euler physical evaluation at the accepted "
-        "endpoint.";
+    const std::string refused = "A staged test energy balance requires the evaluation samples of the attempt's energy law.";
     EXPECT_EQ(stage(metadata(1u)), "staged");
-
-    std::vector<std::pair<std::string, EnergyBalanceAttemptMetadata>> rows;
     {
         auto row = metadata(1u);
         row.stage_capabilities = {};
-        rows.emplace_back("no capabilities", row);
+        EXPECT_EQ(stage(row), "staged") << "a row without capabilities is staged on its samples";
     }
     for (const auto scheme : ts::test::kSchemeKinds) {
-        if (scheme == ts::SchemeKind::BackwardEuler) {
-            continue;
-        }
         auto row = metadata(1u);
         const auto run_row = ts::test::issuedRow(scheme);
         row.stage_capabilities = run_row.capabilities;
-        rows.emplace_back(std::string(run_row.record_name), row);
+        EXPECT_EQ(stage(row), "staged") << run_row.record_name;
     }
+    {
+        // An interior sample of the fixture's attempt [0.75, 1.0], with its own evaluation fields.
+        const double alpha = 2.0 / 3.0;
+        auto row = metadata(1u);
+        row.evaluation_samples = {{.state_time = row.time_before + 0.25 * alpha, .stage_fraction = alpha, .weight = 1.0}};
+        row.physical_evaluation_time = row.evaluation_samples.back().state_time;
+        row.physical_evaluation_stage_fraction = alpha;
+        EXPECT_EQ(stage(row), "staged") << "an interior sample";
+    }
+
+    std::vector<std::pair<std::string, EnergyBalanceAttemptMetadata>> rows;
     for (const double fraction : {0.5, std::nextafter(1.0, 0.0), kNaN}) {
         auto row = metadata(1u);
         row.physical_evaluation_stage_fraction = fraction;
@@ -278,9 +283,7 @@ TEST(EnergyBalanceLedger, StagingRequiresTheEvaluationSamplesOfAnIssuedLaw)
         }
         return std::string("staged");
     };
-    const std::string refused =
-        "A staged test energy balance requires explicit backward-Euler physical evaluation at the accepted "
-        "endpoint.";
+    const std::string refused = "A staged test energy balance requires the evaluation samples of the attempt's energy law.";
     using Sample = systems::OperatorStageSample;
     const auto with = [](std::vector<Sample> samples) {
         auto row = metadata(1u);

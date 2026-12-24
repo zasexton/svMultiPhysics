@@ -208,12 +208,11 @@ bool evaluationSamplesHold(const EnergyBalanceAttemptMetadata& metadata) noexcep
            metadata.physical_evaluation_stage_fraction == last.stage_fraction;
 }
 
-// A balance is staged only for an attempt whose capability row certifies
-// endpoint work, evaluated at the accepted endpoint: time_after and stage
-// fraction one, on the evaluation samples of the energy law issued for it
-// (evaluationSamplesHold).
-void requireStageableEndpointBalance(const std::string& subject,
-                                     const EnergyBalanceAttemptMetadata& metadata)
+// A balance is staged only for an attempt evaluated on the evaluation samples
+// of the energy law issued for it, at the times the level states
+// (evaluationSamplesHold): the samples are data the level carried, so no
+// capability row and no stage arithmetic is read here.
+void requireStageableBalance(const std::string& subject, const EnergyBalanceAttemptMetadata& metadata)
 {
     if (!endpointMetadataComplete(metadata)) {
         throw std::invalid_argument(
@@ -224,14 +223,9 @@ void requireStageableEndpointBalance(const std::string& subject,
         throw std::invalid_argument("A " + subject +
                                     " balance cannot be staged across a mesh or cut topology change.");
     }
-    if (!metadata.stage_capabilities.endpoint_work_eligible ||
-        !finite(metadata.physical_evaluation_time) ||
-        !finite(metadata.physical_evaluation_stage_fraction) ||
-        metadata.physical_evaluation_time != metadata.time_after ||
-        metadata.physical_evaluation_stage_fraction != 1.0 || !evaluationSamplesHold(metadata)) {
-        throw std::invalid_argument(
-            "A staged " + subject +
-            " balance requires explicit backward-Euler physical evaluation at the accepted endpoint.");
+    if (!evaluationSamplesHold(metadata)) {
+        throw std::invalid_argument("A staged " + subject +
+                                    " balance requires the evaluation samples of the attempt's energy law.");
     }
 }
 
@@ -2667,7 +2661,7 @@ void EnergyBalanceLedger::stageBalance(EnergyBalanceValues values,
     if (trial_balance_.has_value()) {
         throw std::logic_error("A " + subject + " attempt accepts exactly one complete balance.");
     }
-    requireStageableEndpointBalance(subject, *active_attempt_);
+    requireStageableBalance(subject, *active_attempt_);
 
     const auto stored_count = catalogue_.count(EnergyChannelKind::Stored);
     const bool sizes_match =
