@@ -2194,26 +2194,18 @@ struct PrecomputedGeneratedCell {
     return geometryThreadCount(system.assemblyThreadCount());
 }
 
-[[nodiscard]] bool sameBits(Real a, Real b) noexcept
-{
-    return std::memcmp(&a, &b, sizeof(Real)) == 0;
-}
-
-template <std::size_t N>
-[[nodiscard]] bool sameBits(const std::array<Real, N>& a,
-                            const std::array<Real, N>& b) noexcept
-{
-    return std::memcmp(a.data(), b.data(), N * sizeof(Real)) == 0;
-}
+// Bitwise comparisons of the generated cell output, for the geometry-thread
+// self-check (the volume-region comparison and the helpers are the domain's).
+using interfaces::domain_bits::sameRange;
+constexpr auto sameBits = [](const auto& a, const auto& b) noexcept {
+    return interfaces::domain_bits::same(a, b);
+};
 
 // The comparisons name every field; these sizes make a new field fail to
 // compile until it is compared too.
 static_assert(sizeof(interfaces::CutInterfaceVertex) == 72u);
 static_assert(sizeof(interfaces::CutInterfaceQuadraturePoint) == 104u);
-static_assert(sizeof(interfaces::CutInterfaceReferenceSimplex) == 176u);
-static_assert(sizeof(geometry::CutQuadraturePoint) == 152u);
 static_assert(sizeof(interfaces::CutInterfaceFragment) == 456u);
-static_assert(sizeof(interfaces::CutInterfaceVolumeRegion) == 304u);
 static_assert(sizeof(GeneratedInterfaceCellDiagnostics) == 144u);
 
 [[nodiscard]] bool sameVertex(const interfaces::CutInterfaceVertex& a,
@@ -2236,55 +2228,6 @@ static_assert(sizeof(GeneratedInterfaceCellDiagnostics) == 144u);
            sameBits(a.reference_measure_factor, b.reference_measure_factor) &&
            sameBits(a.level_set_residual, b.level_set_residual) &&
            sameBits(a.gradient_norm, b.gradient_norm);
-}
-
-[[nodiscard]] bool sameCutPoint(const geometry::CutQuadraturePoint& a,
-                                const geometry::CutQuadraturePoint& b) noexcept
-{
-    return sameBits(a.point, b.point) && sameBits(a.normal, b.normal) &&
-           sameBits(a.boundary_normal, b.boundary_normal) &&
-           sameBits(a.tangent, b.tangent) && sameBits(a.weight, b.weight) &&
-           sameBits(a.parent_coordinate, b.parent_coordinate) &&
-           sameBits(a.reference_measure_factor, b.reference_measure_factor) &&
-           sameBits(a.level_set_residual, b.level_set_residual) &&
-           sameBits(a.gradient_norm, b.gradient_norm);
-}
-
-[[nodiscard]] bool sameSimplex(
-    const interfaces::CutInterfaceReferenceSimplex& a,
-    const interfaces::CutInterfaceReferenceSimplex& b) noexcept
-{
-    if (a.vertex_count != b.vertex_count ||
-        a.parent_facet_masks != b.parent_facet_masks ||
-        a.reference_jacobian.has_value() != b.reference_jacobian.has_value() ||
-        (a.reference_jacobian && !sameBits(*a.reference_jacobian, *b.reference_jacobian)) ||
-        a.has_represented_signed_values != b.has_represented_signed_values ||
-        !sameBits(a.represented_signed_values, b.represented_signed_values) ||
-        !sameBits(a.measure_scale, b.measure_scale)) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.vertices.size(); ++i) {
-        if (!sameBits(a.vertices[i], b.vertices[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-template <typename T, typename Same>
-[[nodiscard]] bool sameRange(const T& a, const T& b, Same same)
-{
-    if (a.size() != b.size()) {
-        return false;
-    }
-    auto ia = a.begin();
-    auto ib = b.begin();
-    for (; ia != a.end(); ++ia, ++ib) {
-        if (!same(*ia, *ib)) {
-            return false;
-        }
-    }
-    return true;
 }
 
 [[nodiscard]] bool sameFragment(const interfaces::CutInterfaceFragment& a,
@@ -2325,35 +2268,6 @@ template <typename T, typename Same>
                      sameInterfacePoint);
 }
 
-[[nodiscard]] bool sameRegion(const interfaces::CutInterfaceVolumeRegion& a,
-                              const interfaces::CutInterfaceVolumeRegion& b)
-{
-    return a.construction_observation == b.construction_observation &&
-           a.interface_marker == b.interface_marker &&
-           a.parent_cell == b.parent_cell &&
-           a.parent_cell_global_id == b.parent_cell_global_id &&
-           a.owner_rank == b.owner_rank &&
-           a.local_region_index == b.local_region_index &&
-           a.stable_id == b.stable_id && a.side == b.side &&
-           sameBits(a.centroid, b.centroid) && sameBits(a.normal, b.normal) &&
-           sameBits(a.parent_measure, b.parent_measure) &&
-           sameBits(a.measure, b.measure) &&
-           sameBits(a.volume_fraction, b.volume_fraction) &&
-           sameBits(a.min_level_set_value, b.min_level_set_value) &&
-           sameBits(a.max_level_set_value, b.max_level_set_value) &&
-           a.topology_id == b.topology_id &&
-           a.parent_corner_topology_key == b.parent_corner_topology_key &&
-           a.implicit_quadrature_backend == b.implicit_quadrature_backend &&
-           a.implicit_fallback_status == b.implicit_fallback_status &&
-           a.full_cell_equivalent == b.full_cell_equivalent &&
-           a.achieved_quadrature_order == b.achieved_quadrature_order &&
-           sameRange(a.reference_subcells, b.reference_subcells, sameSimplex) &&
-           sameRange(a.boundary_moments, b.boundary_moments, [](const auto& lhs, const auto& rhs) {
-               return lhs.exponents == rhs.exponents && sameBits(lhs.value, rhs.value);
-           }) &&
-           sameRange(a.quadrature_points, b.quadrature_points, sameCutPoint);
-}
-
 // Everything but the measured backend time.
 [[nodiscard]] bool sameDiagnostics(const GeneratedInterfaceCellDiagnostics& a,
                                    const GeneratedInterfaceCellDiagnostics& b)
@@ -2381,7 +2295,11 @@ template <typename T, typename Same>
 {
     return sameDiagnostics(a.diagnostics, b.diagnostics) &&
            sameRange(a.fragments, b.fragments, sameFragment) &&
-           sameRange(a.volume_regions, b.volume_regions, sameRegion);
+           sameRange(a.volume_regions, b.volume_regions,
+                     [](const auto& lhs, const auto& rhs) {
+                         return interfaces::sameCutInterfaceVolumeRegionBits(
+                             lhs, rhs);
+                     });
 }
 
 // Computes the given cells concurrently into their slots (participant p

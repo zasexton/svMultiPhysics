@@ -33,6 +33,24 @@ Every other record is built as before.  The rule content digest covers the
 identity-free content followed by the identities, so the kept digest state
 completes the digest of a copied record.
 
+**Carried regions.**  A cell the lifecycle carries unchanged into a new
+build gets a new stable id (it holds the source value revision) and the
+current level-set extrema; every other field of its region stays bit for bit.
+`sameCutInterfaceVolumeRegionBits(a, b, VolumeRegionBits::ExceptCarriedStamps)`
+(`LevelSetInterfaceDomain.h`) compares two regions this way.  The rule of such
+a region equals the earlier one's under the same request except for the
+revision stamps, so the snapshot build does not materialize it: the reuse
+cache keeps, for every record, the index of the region it was built from or
+matched (`FullCellRecordReplay::source_region`), and a full-cell region that
+equals that region of the previous snapshot's domain, under the same request
+but for the source value revision, takes the record that
+`findReusableFullCellRecord` would take, re-stamped from the region's stable
+id and the request.  The volume rules are then materialized one region at a
+time, in the order `LevelSetInterfaceDomain::volumeRuleRegionOrder()` gives
+them, and only for regions that are not carried.
+`LevelSetGeometrySnapshotReuseCache::Statistics::full_cell_records_carried`
+counts them.
+
 **Context and measures.**  A classification-only full-cell rule is imported
 into the cut integration context without its points (it released them right
 after import before), and its physical measure is taken from the positions

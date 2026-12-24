@@ -22,6 +22,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -729,6 +730,149 @@ struct CutInterfaceVolumeRegion {
     }
 };
 
+/**
+ * Bitwise equality of generated-domain content: Real values compare by their
+ * bits.  The comparisons name every field; the size checks make a new field
+ * fail to compile until it is compared.  Copies that share one copy-on-write
+ * element array compare equal without reading it.
+ */
+namespace domain_bits {
+
+[[nodiscard]] inline bool same(Real a, Real b) noexcept
+{
+    return std::memcmp(&a, &b, sizeof(Real)) == 0;
+}
+
+template <std::size_t N>
+[[nodiscard]] inline bool same(const std::array<Real, N>& a,
+                               const std::array<Real, N>& b) noexcept
+{
+    return std::memcmp(a.data(), b.data(), N * sizeof(Real)) == 0;
+}
+
+template <typename Range, typename Same>
+[[nodiscard]] bool sameRange(const Range& a, const Range& b, Same&& same)
+{
+    if (a.size() != b.size()) {
+        return false;
+    }
+    auto ia = a.begin();
+    auto ib = b.begin();
+    for (; ia != a.end(); ++ia, ++ib) {
+        if (!same(*ia, *ib)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename T, typename Same>
+[[nodiscard]] bool sameRange(const CopyOnWriteVector<T>& a,
+                             const CopyOnWriteVector<T>& b,
+                             Same&& same)
+{
+    if (a.size() == b.size() && a.data() == b.data()) {
+        return true;
+    }
+    return sameRange(a.values(), b.values(), std::forward<Same>(same));
+}
+
+static_assert(sizeof(geometry::CutQuadraturePoint) == 152u);
+static_assert(sizeof(CutInterfaceReferenceSimplex) == 176u);
+static_assert(sizeof(LevelSetGeometryMonomialMoment) == 24u);
+static_assert(sizeof(CutInterfaceVolumeRegion) == 304u);
+
+[[nodiscard]] inline bool sameCutPoint(
+    const geometry::CutQuadraturePoint& a,
+    const geometry::CutQuadraturePoint& b) noexcept
+{
+    return same(a.point, b.point) && same(a.normal, b.normal) &&
+           same(a.boundary_normal, b.boundary_normal) &&
+           same(a.tangent, b.tangent) && same(a.weight, b.weight) &&
+           same(a.parent_coordinate, b.parent_coordinate) &&
+           same(a.reference_measure_factor, b.reference_measure_factor) &&
+           same(a.level_set_residual, b.level_set_residual) &&
+           same(a.gradient_norm, b.gradient_norm);
+}
+
+[[nodiscard]] inline bool sameSimplex(
+    const CutInterfaceReferenceSimplex& a,
+    const CutInterfaceReferenceSimplex& b) noexcept
+{
+    if (a.vertex_count != b.vertex_count ||
+        a.parent_facet_masks != b.parent_facet_masks ||
+        a.reference_jacobian.has_value() != b.reference_jacobian.has_value() ||
+        (a.reference_jacobian &&
+         !same(*a.reference_jacobian, *b.reference_jacobian)) ||
+        a.has_represented_signed_values != b.has_represented_signed_values ||
+        !same(a.represented_signed_values, b.represented_signed_values) ||
+        !same(a.measure_scale, b.measure_scale)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.vertices.size(); ++i) {
+        if (!same(a.vertices[i], b.vertices[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace domain_bits
+
+/// The fields sameCutInterfaceVolumeRegionBits compares.
+enum class VolumeRegionBits : std::uint8_t {
+    /// Every field.
+    All,
+    /// Every field but those a build re-stamps on a region it carries
+    /// unchanged from an earlier build of the same cell: the stable id (it
+    /// holds the source value revision) and the level-set extrema (taken from
+    /// the current values).  The rule of such a region equals the earlier
+    /// one's under the same request except for the stamps the stable id and
+    /// the source value revision give it (toCutQuadratureRuleWithoutPoints()
+    /// reads no extremum).
+    ExceptCarriedStamps
+};
+
+/// Bitwise equality of two volume regions (see domain_bits).
+[[nodiscard]] inline bool sameCutInterfaceVolumeRegionBits(
+    const CutInterfaceVolumeRegion& a,
+    const CutInterfaceVolumeRegion& b,
+    VolumeRegionBits fields = VolumeRegionBits::All)
+{
+    using domain_bits::same;
+    const bool stamps = fields == VolumeRegionBits::All;
+    return a.construction_observation == b.construction_observation &&
+           a.interface_marker == b.interface_marker &&
+           a.parent_cell == b.parent_cell &&
+           a.parent_cell_global_id == b.parent_cell_global_id &&
+           a.owner_rank == b.owner_rank &&
+           a.local_region_index == b.local_region_index &&
+           (!stamps || a.stable_id == b.stable_id) &&
+           a.side == b.side && same(a.centroid, b.centroid) &&
+           same(a.normal, b.normal) &&
+           same(a.parent_measure, b.parent_measure) &&
+           same(a.measure, b.measure) &&
+           same(a.volume_fraction, b.volume_fraction) &&
+           (!stamps || (same(a.min_level_set_value, b.min_level_set_value) &&
+                        same(a.max_level_set_value, b.max_level_set_value))) &&
+           a.topology_id == b.topology_id &&
+           a.parent_corner_topology_key == b.parent_corner_topology_key &&
+           a.implicit_quadrature_backend == b.implicit_quadrature_backend &&
+           a.implicit_fallback_status == b.implicit_fallback_status &&
+           a.full_cell_equivalent == b.full_cell_equivalent &&
+           a.achieved_quadrature_order == b.achieved_quadrature_order &&
+           domain_bits::sameRange(a.reference_subcells, b.reference_subcells,
+                                  domain_bits::sameSimplex) &&
+           domain_bits::sameRange(
+               a.boundary_moments, b.boundary_moments,
+               [](const auto& lhs, const auto& rhs) {
+                   return lhs.exponents == rhs.exponents &&
+                          same(lhs.value, rhs.value);
+               }) &&
+           domain_bits::sameRange(a.quadrature_points, b.quadrature_points,
+                                  domain_bits::sameCutPoint);
+}
+
 /// Exact same-parent incidence of an oriented surface fragment. A zero id
 /// denotes a side outside this parent, as on a background-aligned interface.
 struct CutInterfaceVolumeIncidence {
@@ -1421,12 +1565,10 @@ public:
      * which skip_points(region) is true has an empty point list
      * (toCutQuadratureRuleWithoutPoints()).
      *
-     * The active regions are ordered by the key cutQuadratureRuleDeterministicLess
-     * reads from their rules (parent cell, side, marker, topology id, stable
-     * id; a volume rule has no boundary parent) and only then materialized,
-     * so no rule is moved while sorting.  When two regions have equal keys,
-     * the rules are materialized in region order and sorted as rules, as
-     * before, so the result is the same in every case.
+     * The active regions are ordered by volumeRuleRegionOrder() and only
+     * then materialized, so no rule is moved while sorting.  When two regions
+     * have equal keys, the rules are materialized in region order and sorted
+     * as rules, as before, so the result is the same in every case.
      */
     template <typename SkipPoints>
     [[nodiscard]] std::vector<geometry::CutQuadratureRule> volumeQuadratureRules(
@@ -1437,6 +1579,35 @@ public:
                        ? region.toCutQuadratureRuleWithoutPoints(request_)
                        : region.toCutQuadratureRule(request_);
         };
+        std::vector<geometry::CutQuadratureRule> rules;
+        if (const auto order = volumeRuleRegionOrder()) {
+            rules.reserve(order->size());
+            for (const auto index : *order) {
+                rules.push_back(materialize(regions[index]));
+            }
+            return rules;
+        }
+        for (const auto& region : regions) {
+            if (region.active()) {
+                rules.push_back(materialize(region));
+            }
+        }
+        std::sort(rules.begin(), rules.end(), cutQuadratureRuleDeterministicLess);
+        return rules;
+    }
+
+    /**
+     * The indices in volumeRegions() of the active regions, in the order of
+     * the rules volumeQuadratureRules() returns, when no two of them have
+     * equal keys; otherwise nullopt.  The key is the one
+     * cutQuadratureRuleDeterministicLess reads from their rules (parent cell,
+     * side, marker, topology id, stable id; a volume rule has no boundary
+     * parent), so a consumer can visit the regions in rule order and
+     * materialize only the rules it needs.
+     */
+    [[nodiscard]] std::optional<std::vector<std::size_t>>
+    volumeRuleRegionOrder() const {
+        const auto& regions = volume_regions_.values();
         std::vector<std::size_t> order;
         order.reserve(regions.size());
         for (std::size_t i = 0; i < regions.size(); ++i) {
@@ -1477,21 +1648,10 @@ public:
                                [&region_less](std::size_t a, std::size_t b) {
                                    return !region_less(a, b);
                                }) == order.end();
-        std::vector<geometry::CutQuadratureRule> rules;
-        rules.reserve(order.size());
-        if (distinct_keys) {
-            for (const auto index : order) {
-                rules.push_back(materialize(regions[index]));
-            }
-            return rules;
+        if (!distinct_keys) {
+            return std::nullopt;
         }
-        for (const auto& region : regions) {
-            if (region.active()) {
-                rules.push_back(materialize(region));
-            }
-        }
-        std::sort(rules.begin(), rules.end(), cutQuadratureRuleDeterministicLess);
-        return rules;
+        return order;
     }
 
     [[nodiscard]] std::vector<GeneratedInterfaceTwoSidedBinding>

@@ -182,6 +182,7 @@ struct ReuseFixture {
     int dimension{3};
     level_set::LevelSetGeneratedInterfaceLifecycle lifecycle{};
     std::vector<FE::Real> solution{};
+    int volume_order{2};
 
     explicit ReuseFixture(int dim, int assembly_threads = 1)
         : mesh(dim == 3 ? buildShearedTetraMesh(6)
@@ -241,7 +242,7 @@ struct ReuseFixture {
         options.requested_interface_marker = 4712;
         options.quadrature_order = 1;
         options.interface_quadrature_order = 2;
-        options.volume_quadrature_order = 2;
+        options.volume_quadrature_order = volume_order;
         const auto generated =
             lifecycle.build(system, options, solution);
         EXPECT_TRUE(generated.success) << generated.diagnostic;
@@ -325,9 +326,15 @@ void expectIdenticalSnapshots(
                   statistics.full_cell_records_built,
               full_cells)
         << label;
+    EXPECT_LE(statistics.full_cell_records_carried,
+              statistics.full_cell_records_reused)
+        << label;
     if (expect_reuse) {
         EXPECT_TRUE(statistics.context_matched) << label;
         EXPECT_GT(statistics.full_cell_records_reused, 0u) << label;
+        // Cells the lifecycle carried unchanged reuse their records without
+        // their rules.
+        EXPECT_GT(statistics.full_cell_records_carried, 0u) << label;
     } else {
         EXPECT_EQ(statistics.full_cell_records_reused, 0u) << label;
     }
@@ -433,6 +440,34 @@ TEST(LevelSetSnapshotReuse, PolicyChangeStartsAFreshContext)
     fixture.setLevelSet({{0.5313, 0.487, 0.462}}, FE::Real{0.29});
     auto fourth = fixture.build(cache, compact);
     expectIdenticalSnapshots(fourth, cache, false, "after clear");
+}
+
+// A request whose volume rules differ (another volume order) carries no
+// region and reuses no record; the next build under it carries again.  Every
+// build is identical to one without the cache.
+TEST(LevelSetSnapshotReuse, ARequestChangeCarriesNoRegion)
+{
+    ReuseFixture fixture(2);
+    interfaces::LevelSetGeometrySnapshotReuseCache cache;
+    interfaces::LevelSetGeometrySnapshotPolicy policy;
+    policy.require_complete_exterior_boundary_partition = false;
+    policy.classification_only_full_cell_side =
+        geometry::CutIntegrationSide::Positive;
+    fixture.setLevelSet({{0.531, 0.487, 0.0}}, FE::Real{0.29});
+    auto first = fixture.build(cache, policy);
+    expectIdenticalSnapshots(first, cache, false, "first build");
+    fixture.setLevelSet({{0.5311, 0.4871, 0.0}}, FE::Real{0.29});
+    auto second = fixture.build(cache, policy);
+    expectIdenticalSnapshots(second, cache, true, "same request");
+    fixture.volume_order = 3;
+    fixture.setLevelSet({{0.5312, 0.4872, 0.0}}, FE::Real{0.29});
+    auto third = fixture.build(cache, policy);
+    expectIdenticalSnapshots(third, cache, false, "volume order changed");
+    EXPECT_TRUE(cache.lastBuild().context_matched);
+    EXPECT_EQ(cache.lastBuild().full_cell_records_carried, 0u);
+    fixture.setLevelSet({{0.5313, 0.4873, 0.0}}, FE::Real{0.29});
+    auto fourth = fixture.build(cache, policy);
+    expectIdenticalSnapshots(fourth, cache, true, "same request again");
 }
 
 // The cache does not keep the previous snapshot alive: once it is released,

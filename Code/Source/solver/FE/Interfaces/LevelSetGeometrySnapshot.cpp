@@ -58,6 +58,9 @@ struct FullCellRecordReplay {
     std::size_t point_count{0};
     std::uint64_t identity_free_digest_state{0};
     FullCellValidationContribution contribution{};
+    // Index in the snapshot domain's volumeRegions() of the region the record
+    // was built from or matched (volume records only).
+    std::size_t source_region{std::numeric_limits<std::size_t>::max()};
 };
 
 } // namespace snapshot_reuse_detail
@@ -4176,17 +4179,93 @@ namespace {
     return none;
 }
 
+// The record findReusableFullCellRecord() selects for the full-cell volume
+// region `region`, found without its rule, or none.  The scan stops at the
+// first record that passes every test of findReusableFullCellRecord() but the
+// rule test, and returns it when `region` equals the region that record was
+// built from or matched in the previous build (template_regions, the previous
+// snapshot's domain) except for the stamps a carried region receives
+// (VolumeRegionBits::ExceptCarriedStamps), under the same request except for
+// the source value revision (the caller checks it).  Then the rule of
+// `region` equals the rule of that region except for the revision stamps, so
+// it passes the rule test as the region's rule does: a built record by
+// construction, a reused one because the test selected it.  Otherwise
+// findReusableFullCellRecord() decides.
+[[nodiscard]] std::size_t findCarriedFullCellRecord(
+    const LevelSetGeometrySnapshotReuseCache::State& state,
+    const std::vector<LevelSetGeometryRuleRecord>& templates,
+    const std::vector<CutInterfaceVolumeRegion>& template_regions,
+    const CutInterfaceVolumeRegion& region,
+    bool classification_only)
+{
+    constexpr auto none = std::numeric_limits<std::size_t>::max();
+    const auto cell = region.parent_cell;
+    if (cell < 0 ||
+        static_cast<std::size_t>(cell) >=
+            state.first_volume_record_by_cell.size()) {
+        return none;
+    }
+    const auto first = state.first_volume_record_by_cell[
+        static_cast<std::size_t>(cell)];
+    if (first == 0u) {
+        return none;
+    }
+    const auto source_topology_key = volumeSourceTopologyKey(region);
+    for (std::size_t index = first - 1u; index < templates.size(); ++index) {
+        const auto& candidate = templates[index];
+        if (!volumeRole(candidate.role) ||
+            candidate.reference_rule.provenance.parent_entity != cell) {
+            break;
+        }
+        const auto& replay = state.replay[index];
+        if (replay.reusable && isFullCellVolumeRecord(candidate) &&
+            candidate.classification_only == classification_only &&
+            candidate.retention == LevelSetGeometryRetention::Retained &&
+            candidate.construction_observation ==
+                region.construction_observation &&
+            candidate.source_topology_key == source_topology_key) {
+            return replay.source_region < template_regions.size() &&
+                           sameCutInterfaceVolumeRegionBits(
+                               region,
+                               template_regions[replay.source_region],
+                               VolumeRegionBits::ExceptCarriedStamps)
+                       ? index
+                       : none;
+        }
+    }
+    return none;
+}
+
+// The domain requests of two builds agree in everything a volume rule reads
+// except the source value revision (Real values by their bits).
+[[nodiscard]] bool sameRequestExceptSourceValueRevision(
+    const CutInterfaceDomainRequest& a,
+    const CutInterfaceDomainRequest& b)
+{
+    auto a_at_b_revision = a;
+    a_at_b_revision.source.value_revision = b.source.value_revision;
+    return a_at_b_revision == b && sameRealBits(a.isovalue, b.isovalue) &&
+           sameRealBits(a.tolerance, b.tolerance) &&
+           sameRealBits(a.implicit_cut_root_tolerance,
+                        b.implicit_cut_root_tolerance) &&
+           sameRealBits(a.implicit_cut_root_coordinate_tolerance,
+                        b.implicit_cut_root_coordinate_tolerance);
+}
+
 // Gives a copied full-cell record the revision-dependent identities that
-// addRule() derives from `rule`.
+// addRule() derives from a rule with these revision stamps.
 void restampReusedFullCellRecord(LevelSetGeometryRuleRecord& record,
-                                 const geometry::CutQuadratureRule& rule)
+                                 std::uint64_t cut_topology_revision,
+                                 std::uint64_t source_stable_id,
+                                 std::uint64_t source_value_revision,
+                                 std::uint64_t level_set_snapshot_revision_key)
 {
     auto& provenance = record.reference_rule.provenance;
-    provenance.cut_topology_revision = rule.provenance.cut_topology_revision;
-    provenance.source_stable_id = rule.provenance.source_stable_id;
-    provenance.source_value_revision = rule.provenance.source_value_revision;
+    provenance.cut_topology_revision = cut_topology_revision;
+    provenance.source_stable_id = source_stable_id;
+    provenance.source_value_revision = source_value_revision;
     provenance.level_set_snapshot_revision_key =
-        rule.provenance.level_set_snapshot_revision_key;
+        level_set_snapshot_revision_key;
     auto& physical = record.physical_rule;
     physical.source_stable_id = provenance.source_stable_id;
     physical.cut_topology_revision = provenance.cut_topology_revision;
@@ -4200,6 +4279,33 @@ void restampReusedFullCellRecord(LevelSetGeometryRuleRecord& record,
     }
     record.component_id = stableComponentId(
         record.source_fragment_stable_ids, provenance.cut_topology_revision);
+}
+
+// The same, with the stamps of `rule`.
+void restampReusedFullCellRecord(LevelSetGeometryRuleRecord& record,
+                                 const geometry::CutQuadratureRule& rule)
+{
+    restampReusedFullCellRecord(
+        record,
+        rule.provenance.cut_topology_revision,
+        rule.provenance.source_stable_id,
+        rule.provenance.source_value_revision,
+        rule.provenance.level_set_snapshot_revision_key);
+}
+
+// The same, with the stamps toCutQuadratureRuleWithoutPoints() gives the
+// rule of `region` under `request` (the region's stable id as the
+// cut-topology revision and the source stable id, the request's source value
+// revision, no snapshot key yet).
+void restampReusedFullCellRecord(LevelSetGeometryRuleRecord& record,
+                                 const CutInterfaceVolumeRegion& region,
+                                 const CutInterfaceDomainRequest& request)
+{
+    restampReusedFullCellRecord(record,
+                                region.stable_id,
+                                region.stable_id,
+                                request.source.value_revision,
+                                /*level_set_snapshot_revision_key=*/0u);
 }
 
 // interface_domain.volumeQuadratureRules() without the points of
@@ -4677,8 +4783,53 @@ buildLevelSetGeometrySnapshot(
         return pruned_phases.contains({parent, side})
             ? LevelSetGeometryRetention::PrunedSmallVolume : LevelSetGeometryRetention::Retained;
     };
-    auto volume_rules = reuse ? snapshotVolumeRules(interface_domain)
-                              : interface_domain.volumeQuadratureRules();
+    // When the reuse context matches, the volume rules are materialized one
+    // at a time, as their records need them, in the order
+    // volumeQuadratureRules() gives them (volume_rule_regions), so that a
+    // region carried unchanged from the previous domain reuses its record
+    // without its rule (findCarriedFullCellRecord()).  Every other build
+    // materializes them up front, as before; so does a build whose volume
+    // order makes materialization throw, so that it throws where it did.
+    std::vector<const CutInterfaceVolumeRegion*> volume_rule_regions;
+    bool lazy_volume_rules = false;
+    if (reuse_context_matches &&
+        interface_domain.request().resolvedVolumeQuadratureOrder() >= 0) {
+        if (auto order = interface_domain.volumeRuleRegionOrder()) {
+            const auto& regions = interface_domain.volumeRegions();
+            volume_rule_regions.reserve(order->size());
+            for (const auto index : *order) {
+                volume_rule_regions.push_back(&regions[index]);
+            }
+            lazy_volume_rules = true;
+        }
+    }
+    const bool carry_regions =
+        lazy_volume_rules &&
+        sameRequestExceptSourceValueRevision(
+            reuse_templates->interfaceDomain().request(),
+            interface_domain.request());
+    std::vector<geometry::CutQuadratureRule> volume_rules;
+    if (lazy_volume_rules) {
+        volume_rules.resize(volume_rule_regions.size());
+    } else {
+        volume_rules = reuse ? snapshotVolumeRules(interface_domain)
+                             : interface_domain.volumeQuadratureRules();
+    }
+    // The parent cell, side and full-cell flag of volume rule `index`, which
+    // its rule copies from its region.
+    const auto volume_rule_parent = [&](std::size_t index) {
+        return lazy_volume_rules ? volume_rule_regions[index]->parent_cell
+                                 : volume_rules[index].provenance.parent_entity;
+    };
+    const auto volume_rule_side = [&](std::size_t index) {
+        return lazy_volume_rules ? volume_rule_regions[index]->side
+                                 : volume_rules[index].side;
+    };
+    const auto volume_rule_full_cell = [&](std::size_t index) {
+        return lazy_volume_rules
+                   ? volume_rule_regions[index]->full_cell_equivalent
+                   : volume_rules[index].full_cell_equivalent;
+    };
     auto interface_rules = interface_domain.interfaceQuadratureRules();
     // Reserve every record up front (contact and exterior-boundary domains
     // yield at most one rule per fragment), so the record array carries no
@@ -4708,8 +4859,8 @@ buildLevelSetGeometrySnapshot(
     if (policy.classification_only_full_cell_side.has_value() ||
         policy.classification_only_full_cells_on_both_sides) {
         volume_rules_per_parent.reserve(volume_rules.size());
-        for (const auto& rule : volume_rules) {
-            ++volume_rules_per_parent[rule.provenance.parent_entity];
+        for (std::size_t index = 0; index < volume_rules.size(); ++index) {
+            ++volume_rules_per_parent[volume_rule_parent(index)];
         }
     }
     const auto region_by_stable_id =
@@ -4737,11 +4888,10 @@ buildLevelSetGeometrySnapshot(
     std::vector<unsigned char> rule_classification_only(volume_rules.size(),
                                                         0u);
     for (std::size_t index = 0; index < volume_rules.size(); ++index) {
-        const auto& rule = volume_rules[index];
         rule_classification_only[index] =
-            rule.full_cell_equivalent && classification_only_side(rule.side) &&
-                    volume_rules_per_parent[rule.provenance.parent_entity] ==
-                        1u
+            volume_rule_full_cell(index) &&
+                    classification_only_side(volume_rule_side(index)) &&
+                    volume_rules_per_parent[volume_rule_parent(index)] == 1u
                 ? 1u
                 : 0u;
     }
@@ -4750,6 +4900,7 @@ buildLevelSetGeometrySnapshot(
     struct VolumeRuleOutcome {
         std::exception_ptr error{};
         bool reused{false};
+        bool carried{false};
         bool full_cell{false};
         std::vector<LevelSetGeometryRuleRecord> record{};
         LevelSetGeometryValidationLedger counts{};
@@ -4764,18 +4915,93 @@ buildLevelSetGeometrySnapshot(
             participant_scalars[static_cast<std::size_t>(participant)];
         auto& reference_points = participant_reference_points[
             static_cast<std::size_t>(participant)];
-        const auto* const region = findSourceByStableId(
-            region_by_stable_id, rule.provenance.cut_topology_revision);
-        if (region == nullptr) {
-            throw std::invalid_argument(
-                "level-set volume rule has no authoritative source region");
+        const CutInterfaceVolumeRegion* region = nullptr;
+        if (lazy_volume_rules) {
+            region = volume_rule_regions[rule_index];
+        } else {
+            region = findSourceByStableId(
+                region_by_stable_id, rule.provenance.cut_topology_revision);
+            if (region == nullptr) {
+                throw std::invalid_argument(
+                    "level-set volume rule has no authoritative source region");
+            }
         }
+        const auto source_region = static_cast<std::size_t>(
+            region - interface_domain.volumeRegions().data());
         const bool classification_only =
             rule_classification_only[rule_index] != 0u;
         const bool full_cell_volume_rule =
-            rule.kind == geometry::CutQuadratureKind::Volume &&
-            rule.full_cell_equivalent;
+            lazy_volume_rules
+                ? region->full_cell_equivalent
+                : rule.kind == geometry::CutQuadratureKind::Volume &&
+                      rule.full_cell_equivalent;
         outcome.full_cell = full_cell_volume_rule;
+        // Copies the previous build's record `template_index`, re-stamps its
+        // identities and adds what addRule() and the record's content-only
+        // validation would add.
+        const auto reuse_template = [&](std::size_t template_index,
+                                        const auto& restamp) {
+            const auto& replay = reuse_cache->state().replay[template_index];
+            const auto& template_record =
+                reuse_templates->rules()[template_index];
+            outcome.record.push_back(template_record);
+            auto& record = outcome.record.back();
+            restamp(record);
+            // addRule()'s ledger counts.
+            ++counts.rule_count;
+            counts.quadrature_point_count += replay.point_count;
+            if (record.locally_owned) {
+                ++counts.owned_rule_count;
+            }
+            ++counts.retained_rule_count;
+            outcome.replay = replay;
+            outcome.replay.source_region = source_region;
+            outcome.reused = true;
+            if (!classification_only) {
+                // Validated in the record loop below.
+                return;
+            }
+            if (!record.moment_certificate.phase_sign_certified &&
+                !participant_scalar.canEvaluateValue()) {
+                throw std::invalid_argument(
+                    "level-set snapshot volume validation requires a scalar value evaluator when source geometry does not certify the represented phase");
+            }
+            replayFullCellValidationContribution(counts, replay.contribution);
+            validateVolumeRecordPhase(
+                record,
+                reference_points.get(mesh, record.reference_rule),
+                revision,
+                policy,
+                participant_scalar,
+                counts);
+            record.classification_only_content_digest =
+                finishRuleContentDigest(replay.identity_free_digest_state,
+                                        record);
+        };
+        constexpr auto none = std::numeric_limits<std::size_t>::max();
+        if (carry_regions && full_cell_volume_rule) {
+            const auto template_index = findCarriedFullCellRecord(
+                reuse_cache->state(),
+                reuse_templates->rules(),
+                reuse_templates->interfaceDomain().volumeRegions(),
+                *region,
+                classification_only);
+            if (template_index != none) {
+                reuse_template(template_index, [&](auto& record) {
+                    restampReusedFullCellRecord(
+                        record, *region, interface_domain.request());
+                });
+                outcome.carried = true;
+                return;
+            }
+        }
+        if (lazy_volume_rules) {
+            rule = region->full_cell_equivalent
+                       ? region->toCutQuadratureRuleWithoutPoints(
+                             interface_domain.request())
+                       : region->toCutQuadratureRule(
+                             interface_domain.request());
+        }
         if (reuse_context_matches && full_cell_volume_rule) {
             // addRule() completes the identity before it reads it; the
             // previous records carry completed identities.
@@ -4786,45 +5012,15 @@ buildLevelSetGeometrySnapshot(
                 rule,
                 *region,
                 classification_only);
-            if (template_index != std::numeric_limits<std::size_t>::max()) {
-                const auto& replay =
-                    reuse_cache->state().replay[template_index];
-                outcome.record.push_back(
-                    reuse_templates->rules()[template_index]);
-                auto& record = outcome.record.back();
-                restampReusedFullCellRecord(record, rule);
-                // addRule()'s ledger counts.
-                ++counts.rule_count;
-                counts.quadrature_point_count += replay.point_count;
-                if (record.locally_owned) {
-                    ++counts.owned_rule_count;
-                }
-                ++counts.retained_rule_count;
-                outcome.replay = replay;
-                outcome.reused = true;
-                if (!classification_only) {
-                    // Validated in the record loop below.
-                    return;
-                }
-                if (!record.moment_certificate.phase_sign_certified &&
-                    !participant_scalar.canEvaluateValue()) {
-                    throw std::invalid_argument(
-                        "level-set snapshot volume validation requires a scalar value evaluator when source geometry does not certify the represented phase");
-                }
-                replayFullCellValidationContribution(counts,
-                                                     replay.contribution);
-                validateVolumeRecordPhase(
-                    record,
-                    reference_points.get(mesh, record.reference_rule),
-                    revision,
-                    policy,
-                    participant_scalar,
-                    counts);
-                record.classification_only_content_digest =
-                    finishRuleContentDigest(
-                        replay.identity_free_digest_state, record);
+            if (template_index != none) {
+                reuse_template(template_index, [&](auto& record) {
+                    restampReusedFullCellRecord(record, rule);
+                });
                 return;
             }
+        }
+        if (reuse) {
+            outcome.replay.source_region = source_region;
         }
         auto moment_certificate =
             rule.full_cell_equivalent
@@ -4948,6 +5144,9 @@ buildLevelSetGeometrySnapshot(
             record_reused.push_back(outcome.reused ? 1u : 0u);
             if (outcome.reused) {
                 ++reuse_statistics.full_cell_records_reused;
+                if (outcome.carried) {
+                    ++reuse_statistics.full_cell_records_carried;
+                }
             } else if (outcome.full_cell) {
                 ++reuse_statistics.full_cell_records_built;
             } else {

@@ -334,7 +334,13 @@ struct SnapshotVectorEvaluator {
  * equal bit for bit (every rule field except the revision-dependent
  * identities, plus the source topology key and construction observation of
  * its region), re-stamps the identities, replays the content-only ledger
- * contributions and re-evaluates the level-set dependent checks.  Every
+ * contributions and re-evaluates the level-set dependent checks.  A
+ * full-cell region that equals the region of the previous domain that a
+ * record was built from or matched, except for the stamps a region carried
+ * into a new build receives (VolumeRegionBits::ExceptCarriedStamps), under
+ * the same domain request but for the source value revision, has that
+ * record's rule except for the revision stamps; its record is copied and
+ * re-stamped without materializing or comparing its rule.  Every
  * other record is built as before, so the snapshot is bitwise identical to
  * one built without the cache (compareLevelSetGeometrySnapshots()).
  */
@@ -343,6 +349,9 @@ public:
     struct Statistics {
         bool context_matched{false};
         std::size_t full_cell_records_reused{0};
+        // Of the reused records, those of regions carried unchanged from the
+        // previous domain, reused without materializing their rules.
+        std::size_t full_cell_records_carried{0};
         std::size_t full_cell_records_built{0};
         std::size_t other_records_built{0};
     };

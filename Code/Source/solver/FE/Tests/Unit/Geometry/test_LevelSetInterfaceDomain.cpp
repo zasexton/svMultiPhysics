@@ -604,6 +604,124 @@ TEST(LevelSetInterfaceDomain, CutVolumeMetadataIsDeterministicForOwnedAndGhostRe
     }
 }
 
+// volumeRuleRegionOrder() lists the active regions in the order of the rules
+// volumeQuadratureRules() returns, and declines when two keys are equal.
+TEST(LevelSetInterfaceDomain, VolumeRuleRegionOrderFollowsTheRuleOrder)
+{
+    CutInterfaceDomainRequest request;
+    request.source = LevelSetInterfaceSource::fromEvaluator("ordered-volume-source",
+                                                            /*layout_revision=*/3,
+                                                            /*value_revision=*/17);
+    request.interface_marker = 87;
+    const auto make_region = [](MeshIndex parent_cell,
+                                LocalIndex local_region_index,
+                                CutIntegrationSide side,
+                                Real measure) {
+        CutInterfaceVolumeRegion region;
+        region.parent_cell = parent_cell;
+        region.local_region_index = local_region_index;
+        region.side = side;
+        region.parent_measure = 1.0;
+        region.volume_fraction = measure;
+        region.measure = measure;
+        region.centroid = {{measure, 0.25, 0.0}};
+        return region;
+    };
+    LevelSetInterfaceDomain domain(request);
+    domain.addVolumeRegion(make_region(7, 0, CutIntegrationSide::Negative, 0.25));
+    domain.addVolumeRegion(make_region(4, 1, CutIntegrationSide::Positive, 0.75));
+    auto inactive = make_region(5, 0, CutIntegrationSide::Negative, 0.0);
+    domain.addVolumeRegion(inactive);
+    domain.addVolumeRegion(make_region(4, 0, CutIntegrationSide::Negative, 0.25));
+
+    const auto order = domain.volumeRuleRegionOrder();
+    ASSERT_TRUE(order.has_value());
+    const auto rules = domain.volumeQuadratureRules();
+    ASSERT_EQ(order->size(), rules.size());
+    ASSERT_EQ(rules.size(), 3u);
+    EXPECT_EQ(*order, (std::vector<std::size_t>{3u, 1u, 0u}));
+    for (std::size_t i = 0; i < rules.size(); ++i) {
+        const auto& region = domain.volumeRegions()[(*order)[i]];
+        EXPECT_EQ(rules[i].provenance.cut_topology_revision, region.stable_id);
+        EXPECT_EQ(rules[i].provenance.parent_entity, region.parent_cell);
+        EXPECT_EQ(rules[i].side, region.side);
+    }
+
+    // Two regions with one key: no order, and the rules are still sorted.
+    LevelSetInterfaceDomain tied(request);
+    auto region = make_region(4, 0, CutIntegrationSide::Negative, 0.25);
+    region.stable_id = 99u;
+    tied.addVolumeRegion(region);
+    region.measure = 0.5;
+    tied.addVolumeRegion(region);
+    EXPECT_FALSE(tied.volumeRuleRegionOrder().has_value());
+    EXPECT_EQ(tied.volumeQuadratureRules().size(), 2u);
+}
+
+// sameCutInterfaceVolumeRegionBits compares every field by its bits, the
+// stable id and the level-set extrema only when asked, and copies sharing
+// their points without reading them.
+TEST(LevelSetInterfaceDomain, VolumeRegionBitsCompareEveryFieldAndOptionallyTheCarriedStamps)
+{
+    constexpr auto except_stamps = VolumeRegionBits::ExceptCarriedStamps;
+    CutInterfaceVolumeRegion a;
+    a.parent_cell = 3;
+    a.stable_id = 11u;
+    a.side = CutIntegrationSide::Positive;
+    a.parent_measure = 0.5;
+    a.measure = 0.5;
+    a.volume_fraction = 1.0;
+    a.min_level_set_value = 0.125;
+    a.max_level_set_value = 0.375;
+    a.full_cell_equivalent = true;
+    a.topology_id = "cell-3-positive";
+    geometry::CutQuadraturePoint point;
+    point.point = {{0.25, 0.25, 0.0}};
+    point.weight = 0.5;
+    a.quadrature_points = std::vector<geometry::CutQuadraturePoint>{point};
+    CutInterfaceReferenceSimplex simplex;
+    simplex.vertex_count = 3u;
+    simplex.vertices[1] = {{1.0, 0.0, 0.0}};
+    simplex.vertices[2] = {{0.0, 1.0, 0.0}};
+    a.reference_subcells.push_back(simplex);
+
+    auto b = a;
+    EXPECT_EQ(b.quadrature_points.data(), a.quadrature_points.data());
+    EXPECT_TRUE(sameCutInterfaceVolumeRegionBits(a, b));
+    b.stable_id = 12u;
+    b.min_level_set_value = 0.25;
+    b.max_level_set_value = 0.5;
+    EXPECT_FALSE(sameCutInterfaceVolumeRegionBits(a, b));
+    EXPECT_TRUE(sameCutInterfaceVolumeRegionBits(a, b, except_stamps));
+    auto c = a;
+    c.max_level_set_value = 0.5;
+    EXPECT_FALSE(sameCutInterfaceVolumeRegionBits(a, c));
+
+    c = b;
+    c.measure = std::nextafter(c.measure, Real{1.0});
+    EXPECT_FALSE(sameCutInterfaceVolumeRegionBits(a, c, except_stamps));
+    c = b;
+    c.centroid[0] = Real{-0.0};  // a.centroid[0] is +0.0: equal values, other bits
+    EXPECT_FALSE(sameCutInterfaceVolumeRegionBits(a, c, except_stamps));
+    c = b;
+    c.reference_subcells.front().vertices[2][1] = Real{0.5};
+    EXPECT_FALSE(sameCutInterfaceVolumeRegionBits(a, c, except_stamps));
+    c = b;
+    c.topology_id = "cell-3-negative";
+    EXPECT_FALSE(sameCutInterfaceVolumeRegionBits(a, c, except_stamps));
+    c = b;
+    c.full_cell_equivalent = false;
+    EXPECT_FALSE(sameCutInterfaceVolumeRegionBits(a, c, except_stamps));
+
+    // A separate array with the same points is equal; a different point is not.
+    c = b;
+    c.quadrature_points = std::vector<geometry::CutQuadraturePoint>{point};
+    EXPECT_NE(c.quadrature_points.data(), a.quadrature_points.data());
+    EXPECT_TRUE(sameCutInterfaceVolumeRegionBits(a, c, except_stamps));
+    c.quadrature_points.mutate().front().weight = 0.25;
+    EXPECT_FALSE(sameCutInterfaceVolumeRegionBits(a, c, except_stamps));
+}
+
 TEST(LevelSetInterfaceDomain, InterfaceRulesUseDeterministicMetadataOrdering)
 {
     const auto make_domain = [](bool reverse_order) {
