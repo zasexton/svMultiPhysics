@@ -78,7 +78,7 @@ The physical benchmark table was reviewed on 2026-10-22. Later entries cite the 
 | Lobovský dry bed and Vosoughi wet bed | Unfitted | **Partial experimental comparisons.** The corrected order-invariant metric sharply reduced the Lobovský pressure spread. P1 stayed dry at every measured stage. Transport first wetted the wall above P1 and reconciliation reversed much of the floor advance. The Vosoughi lifting-gate front gained on both measured fronts in the first pair of matched frames. | [Impact replays and wetting stages](#813-simplex-metric-and-wall-wetting-2026-11-25) · [Fronts and heights](#independent-dam-break-comparisons-2026-11-24-campaign) | Resolve tetrahedral pressure stability and repeat the impact interval with local refinement at the floor–wall corner. [Manufactured tests](#814-manufactured-traction-and-corner-transport-2026-11-25). |
 | SPHERIC 10 sloshing and 02 dam break | Unfitted | **Open.** June Test 10 hit a moving-cut failure near 0.9 s. Both November Test 02 meshes stopped on the aggregation path guard before the measured H2 arrival. The coarse pinning diagnostic reached H2 18 ms late and recorded zero P1 impulse during the measured impact window. | [MARIN comparison](#independent-dam-break-comparisons-2026-11-24-campaign), §8.2, D58, D59, D64 item 13 | Carry the production solver through wetting and measured impact, then check the M1/M6 horizons. |
 | Static drop / Laplace pressure, 2D and 3D | Unfitted | **PASS** (`static_drop_2d` and `static_sphere_3d` tolerances: error ≤ 1% at the finest level with order ≥ 1, Ca_sp decreasing, no growth, volume ≤ 1e-4, D19 Δt criterion). 2D, D19 (binary `3bc60e4e`, x86): pressure-jump error 3.29e-5 (La 12) and 3.00e-5 (La 120) at R/h = 32, orders 2.18 and 2.08. 3D sphere, D25 (x86): 1.77e-4 at R/h = 16, order 2.09. | D19, D25; §5 M2 | — |
-| Capillary wave; oscillating drop | Unfitted | **PASS** (`capillary_wave_2d` tolerances: frequency ≤ 2%, damping ≤ 5% at λ/h = 64 (D20), order ≥ 1, volume ≤ 1e-4, D19 Δt). Capillary wave, D19/D20 (job `46704019`, x86): frequency 3.94e-3 at λ/h = 32 (order 1.75), damping 3.95e-3 at 64 (order 2.90). Oscillating drop (job `46903541`, x86): frequency −1.37e-4 and damping 9.09e-4 at R/h = 32 (orders 2.15, 2.40). | D19, D20; §5 M3 | — |
+| Capillary wave; oscillating drop | Unfitted | **FAIL → FV5** (owner decision 2026-12-23; back to PASS when FV5 lands). Criteria: the `capillary_wave_2d` tolerances (frequency ≤ 2%, damping ≤ 5% at λ/h = 64 (D20), order ≥ 1, volume ≤ 1e-4, D19 Δt). In the campaign at `fb088bad4` (§8.15, x86), the capillary wave fails the D19 Δt criterion at λ/h = 64: its damping error is 0.32% at dt and 5.47% at dt/2, and from dt to dt/2 the frequency changes by 0.23% (> 0.2%) and the damping by 5.4% (> 1%). The oscillating drop fails its damping order: 0.93 < 1, with errors 0.40% at R/h = 16 and 0.61% at 32. With the kinematic reconciliation off, both pass. Last PASS, D19/D20: capillary wave (job `46704019`, x86), frequency 3.94e-3 at λ/h = 32 (order 1.75), damping 3.95e-3 at 64 (order 2.90); oscillating drop (job `46903541`, x86), frequency −1.37e-4 and damping 9.09e-4 at R/h = 32 (orders 2.15, 2.40). | D19, D20; §5 M3; §8.15 | FV5, merged into the FD6b rewrite of the kinematic reconciliation (owner OD-FD6-1 (b)): the accepted-step correction removes energy from the capillary mode at every step |
 | Static contact angle (sessile), 2D and 3D | Unfitted | **PASS** (`sessile_drop_2d` and `sessile_drop_3d` tolerances: angle ≤ 2° and decreasing, base and apex ≤ 2%, D11 volume, Δt criterion). 2D 60°/120° at R/h = 16/32/64, D39 protocol (`62df122c`, x86): angle error 0.003° at 64 for both; rerun at 16/32 on arm64, D44. 3D 90° quarter domain on arm64 (D43, jobs 51 and 74): largest sector error 0.099° at R/h = 16. | D39, D43, D44; §5 M4 | — (3D at 60°/90°/120° PASS, D38/D43/D48; the 3D Young line term is tested at 60° and 120°). 2D 90° is pre-registered but not run. |
 | Dynamic contact line (Ren–E) | Unfitted | **PASS** under D39 (strong law), on x86 and arm64: geometric RMS ≤ 2.8%, mean signed within ±1.1% | `ren_e_2d/README.md`; §5 M4 | — |
 | Capillary rise | Unfitted | **PASS** on the frozen history envelope (`gruending_2020_omega1_intercode_envelope_v1`, the acceptance): L10/L20/L40 on arm64, 0/691 points outside, RMS 0.043 mm against the 0.214 mm half-width, order 1.93 (D44). Features reported, not gated (D48 item 2): peak 23.20 mm at 0.208 s and h(0.69 s) 19.43 mm, 0.02–0.03 mm above the primary range; log decrement 1.157 against 1.191–1.281. | D44, D48; §5 M4 | — |
@@ -2400,6 +2400,44 @@ Commit `07e419349` gives resolved parameter names their own numerical range whil
 **Next experimental run.** Repeat the Lobovský window with local refinement around the floor, wall and P1 footprint. Hold the release history, time step and physics settings fixed. Evaluate the floor gap and lowest wet-wall height after transport and after reconciliation, then integrate pressure over the wetted sensor footprint on the experimental clock. This tests whether the mesh sensitivity measured in the manufactured corner is present in the impact. For the separate 3D stability issue, use the measured divergence-versus-field-error tradeoff when testing a fluid-formulation change against the original FS14 criteria.
 
 ---
+
+### 8.15 Benchmark campaign at `fb088bad4` (2026-12-23)
+
+The full benchmark set and the gate set G1–G15 of the validation plan were run on `amarsden` (x86, `x86-64-v3` JIT) with
+the binaries of `fb088bad4`. The driver is the benchmark-set mode of
+`tests/cases/fluid/open_vessel_free_surface/unfitted_level_set/run_validation_matrix.py`, with the sets in
+`tests/cases/fluid/free_surface_benchmarks/benchmark_sets.json`. Raw outputs are on Sherlock scratch until the results
+are accepted.
+
+- **Reproduced the October records.** These are tank at rest, linear sloshing (2.4e-5 at L/h = 64) and the static drop
+  (3.29e-5 and 2.99e-5 at R/h = 32, orders 2.18 and 2.08). Also:
+  - the sessile drop at 60° (0.0043° at R/h = 32, 0.0040° at 64: R/h = 64 shows a floor near 0.004°, not further
+    convergence) and at 120° (0.017° at R/h = 32);
+  - Ren–E (RMS ≤ 2.5%), under generalized-α and backward Euler;
+  - the fitted ALE trio and the impermeable-wall advection (rate 2.1);
+  - capillary rise L10 + L20 (0/691 outside, RMS 0.039 mm; two levels, not qualifying).
+  - KEPT.
+- **The phase-transport release matrix.** 17 of 18 points pass. The 32³ and 64³ Enright errors at CFL 0.125 equal those
+  of the August campaign (job `53893584`, `0840e4d4e`) to every printed digit. The 3D-128 point at CFL 0.125 needs
+  about 35 h, more than its 24 h envelope. The envelope is re-frozen at 72 h (owner decision FV8 (b): it caps hardware
+  time, not accuracy), and the 18 points are rerun under the re-frozen matrix. If the 128³ error again equals
+  August's 0.00644763, the 64³-to-128³ order is 0.785 < 0.8 and the release fails on the Enright spatial study, as
+  in August. OPEN (FV8; pending the rerun).
+- **Capillary wave and oscillating drop.**
+  - The capillary wave fails its Δt criterion at λ/h = 64: damping 0.32% at dt and 5.47% at dt/2.
+  - The oscillating drop fails its damping order (0.40% at R/h = 16, 0.61% at 32).
+  - With the kinematic reconciliation off, the wave's damping is 0.16% and 0.14%, and the Δt criterion passes. The
+    accepted-step reconciliation adds damping per step. FAIL → FV5, merged into the FD6b reconciliation rewrite (§2.1).
+- **The 120° sessile drop at R/h = 64** (8 ranks) stops at step 34 on a kinematic candidate rejection (defect 8.1e-10,
+  tolerance 1.4e-13), the 3D failure mode, now seen in 2D. OPEN (FD6b).
+- **The carried material interface.** It stops on the tank deck in step 1 ("unrepresentable planar material segment")
+  and hangs on the sloshing decks after 2–5 steps. OPEN (FV2).
+- **Quad4.** The 2 × 2 flat deck is refused at setup, because no rooted cell is left for small-cut aggregation. The tilt
+  settling misses its intercept (0.035 > 0.02). The sloshing errors grow from 32 to 64 cells at the generator's step.
+  FS-16 static wetting at n16 still misses 5° at 90° and 120° (6.10°, 6.50°). OPEN (FV1 flat deck, FV6 tilt settling,
+  FV7 sloshing, FV3 FS-16 n16).
+- **Harness and coverage.** G14's droplet mirror is vacuous, because the deck has no surface tension (FV4). The physical
+  two-fluid benchmarks have no deck (FV9). OPEN.
 
 ## 9. State inventory
 
