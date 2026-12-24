@@ -4328,7 +4328,8 @@ buildAcceptedFreeSurfaceContactStageCandidate(
             *sim.fe_system, declarations, contact_stage.evidence.stage_states,
             active_transaction, step_length, previous_state_revision,
             endpoint_state_revision, law_sampling, law_levels),
-        law_sampling);
+        law_sampling,
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).evaluation());
     contact_stage.evidence.boundary_constraints =
         svmp::FE::level_set::captureAcceptedStageBoundaryConstraints(
             *sim.fe_system, declarations, contact_stage.records);
@@ -7953,7 +7954,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           energy.energy_law_evaluated);
   const auto interface_stage_need =
       svmp::FE::level_set::interfaceStageCaptureNeed(
-          free_surface_declarations, interface_stage_sampling);
+          free_surface_declarations, interface_stage_sampling,
+          svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).evaluation());
   const bool& evaluate_free_surface_residual_work =
       energy.evaluate_residual_work;
   const std::optional<svmp::FE::timestepping::DiscreteEnergyLaw>& attempt_energy_law =

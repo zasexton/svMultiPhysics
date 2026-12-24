@@ -332,6 +332,7 @@ EnergyBalanceStepParticipant::EnergyBalanceStepParticipant(const timestepping::S
         residual_work_names_.push_back(channel.name);
     }
     declarations = functionalGroupHistory(std::as_const(*context_.sim.fe_system)).declarations();
+    const auto* const evaluation = functionalGroupHistory(std::as_const(*context_.sim.fe_system)).evaluation();
     {
         // The run fact: the row part first, then the history, then the source, then the geometry of the points off
         // an attempt's end state that the declarations would evaluate.
@@ -347,8 +348,10 @@ EnergyBalanceStepParticipant::EnergyBalanceStepParticipant(const timestepping::S
         // point's state; a host that stages the cut context regenerates no such geometry.
         const bool sample_geometry_installable =
             !context_.cut_context_staged_externally ||
-            !interfaceStageCaptureNeed(declarations, interfaceStageLawSampling(scheme.stage_capabilities,
-                                                                               scheme.integration_source, true))
+            !interfaceStageCaptureNeed(declarations,
+                                       interfaceStageLawSampling(scheme.stage_capabilities, scheme.integration_source,
+                                                                 true),
+                                       evaluation)
                  .law_samples;
         energy_law_evaluated = law_issued && sample_geometry_installable;
         // Why a run with residual work evaluates none: its geometry, or the integrator's law or observation.
@@ -357,7 +360,8 @@ EnergyBalanceStepParticipant::EnergyBalanceStepParticipant(const timestepping::S
     interface_stage_need_ = interfaceStageCaptureNeed(
         declarations,
         interfaceStageLawSampling(context_.transient_scheme.stage_capabilities,
-                                  context_.transient_scheme.integration_source, energy_law_evaluated));
+                                  context_.transient_scheme.integration_source, energy_law_evaluated),
+        evaluation);
     coverage = requireFunctionalGroupCoverage(declarations, comm, *sources_.coverage_texts);
     has_functional = coverage.has_group;
     has_stage_evaluated_group = coverage.has_stage_group;

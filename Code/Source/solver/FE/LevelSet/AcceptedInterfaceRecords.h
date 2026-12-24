@@ -1016,6 +1016,9 @@ public:
     [[nodiscard]] std::span<const FunctionalGroupRecord> history() const noexcept;
     /// The pending stage-only records of the current attempt (empty when none is staged).
     [[nodiscard]] std::span<const FunctionalGroupRecord> pendingStages() const noexcept;
+    /// How the owner evaluates the groups' records (FunctionalGroupTexts::evaluation of the owner's data, set by the
+    /// first declaration); null for a system without declarations.
+    [[nodiscard]] const FunctionalGroupEvaluation* evaluation() const noexcept;
 
 private:
     const FunctionalGroupStore* store_{nullptr};
@@ -1052,15 +1055,16 @@ struct InterfaceStageLawSampling;
  * @p blocks holds the blocks of each declaration, in declaration order
  * (evaluateAcceptedInterfaceStages): a declaration with a boundary evaluated
  * at a stage (hasStageBoundary) has at least one stage block and every other
- * declaration none, and only a declaration whose need under @p sampling has
- * law_samples (interfaceStageCaptureNeed) may have law-sample blocks.  Each
- * record takes its declaration's lists.  Another shape is a defect
- * (std::invalid_argument).
+ * declaration none, and only a declaration whose need under @p sampling and
+ * the owner's @p evaluation has law_samples (interfaceStageCaptureNeed) may
+ * have law-sample blocks.  Each record takes its declaration's lists.  Another
+ * shape is a defect (std::invalid_argument).
  */
 [[nodiscard]] std::vector<FunctionalGroupRecord> stageOnlyRecords(
     std::span<const FunctionalGroupDeclaration> declarations,
     std::vector<InterfaceStageBlocks> blocks,
-    const InterfaceStageLawSampling& sampling);
+    const InterfaceStageLawSampling& sampling,
+    const FunctionalGroupEvaluation* evaluation = nullptr);
 
 /**
  * @brief The rank-local stage block of @p declaration on @p snapshot, sampled
@@ -1135,12 +1139,16 @@ struct InterfaceStageLawLevels {
  *        capture of the converged operator stage is needed.
  *
  * stage_boundaries: a boundary evaluated at a stage (hasStageBoundary).
- * law_samples: the sampling's off_end, and the record catalogue flags a
- * step-mean channel (systems::ChannelDeclaration::step_mean), whose step mean
- * reads a law sample off the end state at its block.  law_sample_capture:
- * law_samples and the sampling's exact_capture.  evaluates(): blocks are
- * evaluated at the stage points of an attempt; captures(): a capture of the
- * converged operator stage is needed.  Reads only its arguments.
+ * law_samples: the sampling's off_end, and either the record catalogue flags
+ * a step-mean channel (systems::ChannelDeclaration::step_mean), whose step
+ * mean reads a law sample off the end state at its block, or the
+ * declaration's records hold the endpoint-difference group of the owner's
+ * evaluation (the switch of its channel group is set: the law's terms on the
+ * declared quadratic quantity, which a record off the end state reads at the
+ * block of the law's own stage).  law_sample_capture: law_samples and the
+ * sampling's exact_capture.  evaluates(): blocks are evaluated at the stage
+ * points of an attempt; captures(): a capture of the converged operator stage
+ * is needed.  Reads only its arguments.
  */
 struct InterfaceStageCaptureNeed {
     bool stage_boundaries{false};
@@ -1150,13 +1158,17 @@ struct InterfaceStageCaptureNeed {
     [[nodiscard]] bool captures() const noexcept { return stage_boundaries || law_sample_capture; }
 };
 
-/// What @p declaration needs at the stage points of each attempt under @p sampling.
-[[nodiscard]] InterfaceStageCaptureNeed interfaceStageCaptureNeed(const FunctionalGroupDeclaration& declaration,
-                                                                  const InterfaceStageLawSampling& sampling);
+/// What @p declaration needs at the stage points of each attempt under @p sampling, with @p evaluation how its owner
+/// evaluates its records (ConstFunctionalGroupHistory::evaluation of the declaration's system).  The evaluation is
+/// read only under a sampling off the end state, where a need without it is a defect (std::invalid_argument).
+[[nodiscard]] InterfaceStageCaptureNeed interfaceStageCaptureNeed(
+    const FunctionalGroupDeclaration& declaration, const InterfaceStageLawSampling& sampling,
+    const FunctionalGroupEvaluation* evaluation = nullptr);
 
 /// The same over @p declarations: each member is true when it is true for one of them.
 [[nodiscard]] InterfaceStageCaptureNeed interfaceStageCaptureNeed(
-    std::span<const FunctionalGroupDeclaration> declarations, const InterfaceStageLawSampling& sampling);
+    std::span<const FunctionalGroupDeclaration> declarations, const InterfaceStageLawSampling& sampling,
+    const FunctionalGroupEvaluation* evaluation = nullptr);
 
 /// Whether the attempt of the step with index @p step_index (timestepping::TimeHistory::stepIndex() of the attempt)
 /// is evaluated at its stage points under @p need: need.stage_boundaries, or need.law_samples and that step's level
@@ -1225,8 +1237,8 @@ struct InterfaceStageCaptureNeed {
 
 /**
  * @brief The fields whose operator-stage slices a capture keeps: per
- *        declaration whose need under @p sampling captures
- *        (interfaceStageCaptureNeed), in declaration order, its level-set field
+ *        declaration whose need under @p sampling and the owner's
+ *        @p evaluation captures (interfaceStageCaptureNeed), in declaration order, its level-set field
  *        and the field of each slot its catalogue needs for one of its
  *        boundaries evaluated at a stage (FieldSlotNeed::boundary_tags, all
  *        carried by the boundary) or, when the need has law_sample_capture, for
@@ -1237,13 +1249,15 @@ struct InterfaceStageCaptureNeed {
  * install refuses one.
  */
 [[nodiscard]] std::vector<FieldId> interfaceStageCapturedFields(
-    std::span<const FunctionalGroupDeclaration> declarations, const InterfaceStageLawSampling& sampling);
+    std::span<const FunctionalGroupDeclaration> declarations, const InterfaceStageLawSampling& sampling,
+    const FunctionalGroupEvaluation* evaluation = nullptr);
 
 /// Rank-local incidence fingerprint of the boundaries a capture under
-/// @p sampling covers: per declaration of @p declarations whose need captures
-/// (interfaceStageCaptureNeed), in declaration order, its boundaries evaluated
-/// at a stage and, when the need has law_sample_capture, its other declared
-/// boundaries when its catalogue's boundary row flags a step-mean channel
+/// @p sampling and the owner's @p evaluation covers: per declaration of
+/// @p declarations whose need captures (interfaceStageCaptureNeed), in
+/// declaration order, its boundaries evaluated at a stage and, when the need
+/// has law_sample_capture, its other declared boundaries when its catalogue's
+/// boundary row flags a step-mean channel
 /// (systems::record_support::boundaryFaceIncidenceFingerprint with
 /// data.boundary_fingerprint_tag and data.boundary_fingerprint_texts).  A list
 /// that law samples alone leave empty, a capture that reads no boundary, has
@@ -1254,7 +1268,8 @@ struct InterfaceStageCaptureNeed {
     const assembly::IMeshAccess& mesh,
     std::span<const FunctionalGroupDeclaration> declarations,
     const InterfaceStageCaptureData& data,
-    const InterfaceStageLawSampling& sampling);
+    const InterfaceStageLawSampling& sampling,
+    const FunctionalGroupEvaluation* evaluation = nullptr);
 
 /**
  * @brief The context of the attempt-stage participant that captures the

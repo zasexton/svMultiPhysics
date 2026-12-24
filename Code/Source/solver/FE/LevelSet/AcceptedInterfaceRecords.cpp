@@ -1347,7 +1347,8 @@ void FunctionalGroupHistory::bindPendingStagesToEndpoint(std::span<const Real> e
 
 std::vector<FunctionalGroupRecord> stageOnlyRecords(std::span<const FunctionalGroupDeclaration> declarations,
                                                     std::vector<InterfaceStageBlocks> blocks,
-                                                    const InterfaceStageLawSampling& sampling)
+                                                    const InterfaceStageLawSampling& sampling,
+                                                    const FunctionalGroupEvaluation* evaluation)
 {
     bool shaped = blocks.size() == declarations.size();
     for (std::size_t i = 0; shaped && i < declarations.size(); ++i) {
@@ -1358,7 +1359,8 @@ std::vector<FunctionalGroupRecord> stageOnlyRecords(std::span<const FunctionalGr
                                     "and every other declaration none.");
     }
     for (std::size_t i = 0; i < declarations.size(); ++i) {
-        if (!blocks[i].law_samples.empty() && !interfaceStageCaptureNeed(declarations[i], sampling).law_samples) {
+        if (!blocks[i].law_samples.empty() &&
+            !interfaceStageCaptureNeed(declarations[i], sampling, evaluation).law_samples) {
             throw std::invalid_argument("stageOnlyRecords: only a declaration whose step means read law samples has "
                                         "law-sample blocks.");
         }
@@ -1859,6 +1861,19 @@ bool catalogueRowFlagsStepMean(const RecordCatalogue& catalogue, bool instance_r
                        [&](std::size_t position) { return catalogue.channels[position].step_mean; });
 }
 
+/// Whether the switch named @p name is set in @p declaration (defined with the evaluation of the records).
+bool switchSet(const FunctionalGroupDeclaration& declaration, std::string_view name);
+
+/// Whether the records of @p declaration hold the endpoint-difference group of @p evaluation
+/// (EndpointDifferenceGroup): the switch of the channel group it names is set.  An evaluation whose group names no
+/// channel group holds it in no record.
+bool recordsHoldLawTerms(const FunctionalGroupDeclaration& declaration, const FunctionalGroupEvaluation& evaluation)
+{
+    const auto group = evaluation.endpoint_difference.group;
+    return group < evaluation.channel_groups.size() &&
+           switchSet(declaration, evaluation.channel_groups[group].switch_name);
+}
+
 } // namespace
 
 AcceptedInterfaceStage sampleInterfaceStage(const interfaces::LevelSetGeometrySnapshot& snapshot,
@@ -1949,7 +1964,8 @@ std::vector<InterfaceStageBlocks> evaluateAcceptedInterfaceStages(
     std::vector<InterfaceStageBlocks> blocks(declarations.size());
     const bool stage_blocks = std::any_of(declarations.begin(), declarations.end(),
                                           [](const FunctionalGroupDeclaration& d) { return hasStageBoundary(d); });
-    const bool law_sample_blocks = interfaceStageCaptureNeed(declarations, sampling).law_samples;
+    const bool law_sample_blocks =
+        interfaceStageCaptureNeed(declarations, sampling, functionalGroupHistory(system).evaluation()).law_samples;
     for (const auto& point : points) {
         // A point's geometry is installed only where a block is evaluated.
         const bool off_end = law_sample_blocks && !timestepping::timeLevelStateIsAttemptEnd(point.level);
@@ -1979,20 +1995,31 @@ InterfaceStageLawSampling interfaceStageLawSampling(const systems::OperatorStage
 }
 
 InterfaceStageCaptureNeed interfaceStageCaptureNeed(const FunctionalGroupDeclaration& declaration,
-                                                    const InterfaceStageLawSampling& sampling)
+                                                    const InterfaceStageLawSampling& sampling,
+                                                    const FunctionalGroupEvaluation* evaluation)
 {
     InterfaceStageCaptureNeed need{.stage_boundaries = hasStageBoundary(declaration)};
-    need.law_samples = sampling.off_end && catalogueRowFlagsStepMean(catalogueOf(declaration), false);
+    if (sampling.off_end) {
+        if (evaluation == nullptr) {
+            throw std::invalid_argument("interfaceStageCaptureNeed: a need off the attempt's end state reads how the "
+                                        "owner evaluates the declaration's records.");
+        }
+        // A step mean reads the law's samples at their blocks, and the law's terms on the declared quadratic
+        // quantity are read at the block of its own stage.
+        need.law_samples = catalogueRowFlagsStepMean(catalogueOf(declaration), false) ||
+                           recordsHoldLawTerms(declaration, *evaluation);
+    }
     need.law_sample_capture = need.law_samples && sampling.exact_capture;
     return need;
 }
 
 InterfaceStageCaptureNeed interfaceStageCaptureNeed(std::span<const FunctionalGroupDeclaration> declarations,
-                                                    const InterfaceStageLawSampling& sampling)
+                                                    const InterfaceStageLawSampling& sampling,
+                                                    const FunctionalGroupEvaluation* evaluation)
 {
     InterfaceStageCaptureNeed need;
     for (const auto& declaration : declarations) {
-        const auto one = interfaceStageCaptureNeed(declaration, sampling);
+        const auto one = interfaceStageCaptureNeed(declaration, sampling, evaluation);
         need.stage_boundaries = need.stage_boundaries || one.stage_boundaries;
         need.law_samples = need.law_samples || one.law_samples;
         need.law_sample_capture = need.law_sample_capture || one.law_sample_capture;
@@ -2008,11 +2035,12 @@ bool interfaceStageEvaluatedAtStep(const InterfaceStageCaptureNeed& need, const 
 }
 
 std::vector<FieldId> interfaceStageCapturedFields(std::span<const FunctionalGroupDeclaration> declarations,
-                                                  const InterfaceStageLawSampling& sampling)
+                                                  const InterfaceStageLawSampling& sampling,
+                                                  const FunctionalGroupEvaluation* evaluation)
 {
     std::vector<FieldId> fields;
     for (const auto& declaration : declarations) {
-        const auto declaration_need = interfaceStageCaptureNeed(declaration, sampling);
+        const auto declaration_need = interfaceStageCaptureNeed(declaration, sampling, evaluation);
         if (!declaration_need.captures()) {
             continue;
         }
@@ -2045,12 +2073,13 @@ std::vector<FieldId> interfaceStageCapturedFields(std::span<const FunctionalGrou
 std::uint64_t interfaceStageBoundaryFingerprint(const assembly::IMeshAccess& mesh,
                                                 std::span<const FunctionalGroupDeclaration> declarations,
                                                 const InterfaceStageCaptureData& data,
-                                                const InterfaceStageLawSampling& sampling)
+                                                const InterfaceStageLawSampling& sampling,
+                                                const FunctionalGroupEvaluation* evaluation)
 {
     std::vector<int> markers;
     bool captured = false;
     for (const auto& declaration : declarations) {
-        const auto need = interfaceStageCaptureNeed(declaration, sampling);
+        const auto need = interfaceStageCaptureNeed(declaration, sampling, evaluation);
         if (!need.captures()) {
             continue;
         }
@@ -2083,9 +2112,10 @@ timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& s
 {
     const auto sampling = interfaceStageLawSampling(run.transient_scheme.stage_capabilities,
                                                     run.transient_scheme.integration_source, energy_laws_evaluated);
-    const bool declared = interfaceStageCaptureNeed(declarations, sampling).captures();
     const auto* store = system.findAttachment<FunctionalGroupStore>();
     const bool owner_data = store != nullptr && store->texts.has_value();
+    const FunctionalGroupEvaluation* evaluation = owner_data ? &store->texts->evaluation : nullptr;
+    const bool declared = interfaceStageCaptureNeed(declarations, sampling, evaluation).captures();
     if (declared && !owner_data) {
         throw std::invalid_argument("stageCaptureContext: a declared capture needs the owner's data of the system's "
                                     "functional groups.");
@@ -2096,10 +2126,10 @@ timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& s
         .run = run,
         .declared = declared,
         .state_size = state_size,
-        .captured_fields = interfaceStageCapturedFields(declarations, sampling),
+        .captured_fields = interfaceStageCapturedFields(declarations, sampling, evaluation),
         .boundary_fingerprint =
-            [declarations, data, sampling](const assembly::IMeshAccess& mesh) {
-                return interfaceStageBoundaryFingerprint(mesh, declarations, data, sampling);
+            [declarations, data, sampling, evaluation](const assembly::IMeshAccess& mesh) {
+                return interfaceStageBoundaryFingerprint(mesh, declarations, data, sampling, evaluation);
             },
         .identity_factor = data.identity_factor,
         .texts = data.texts,
@@ -3525,6 +3555,11 @@ std::span<const FunctionalGroupRecord> ConstFunctionalGroupHistory::pendingStage
                              : std::span<const FunctionalGroupRecord>(store_->groups.pending);
 }
 
+const FunctionalGroupEvaluation* ConstFunctionalGroupHistory::evaluation() const noexcept
+{
+    return store_ == nullptr || !store_->texts.has_value() ? nullptr : &store_->texts->evaluation;
+}
+
 FunctionalGroupHistory functionalGroupHistory(systems::FESystem& system)
 {
     return FunctionalGroupHistory(system);
@@ -4624,7 +4659,7 @@ void evaluateLawSampleBlocksAtPoint(const systems::FESystem& system,
     std::vector<std::size_t> sampled;
     std::vector<FunctionalGroupRecord> sampled_records;
     for (std::size_t i = 0; i < declarations.size(); ++i) {
-        if (interfaceStageCaptureNeed(declarations[i], sampling).law_samples) {
+        if (interfaceStageCaptureNeed(declarations[i], sampling, &evaluation).law_samples) {
             sampled.push_back(i);
             sampled_records.push_back(std::move(records[i]));
         }

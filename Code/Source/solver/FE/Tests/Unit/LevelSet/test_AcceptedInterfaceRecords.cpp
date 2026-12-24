@@ -1215,6 +1215,9 @@ TEST(AcceptedInterfaceRecords, TheLawSampleNeedFollowsTheIssuedLevelsAndTheStepM
     auto neither = declaration(s, 50);
     neither.boundaries[0].tags = 0u;
     ASSERT_FALSE(hasStageBoundary(with_means));
+    // The owner evaluates these records without an endpoint-difference group.
+    const auto owner = groupTexts().evaluation;
+    ASSERT_TRUE(owner.channel_groups.empty());
     int exact_capture_rows = 0;
     int listed_sample_rows = 0;
     for (const auto scheme : ts_test::kSchemeKinds) {
@@ -1231,7 +1234,7 @@ TEST(AcceptedInterfaceRecords, TheLawSampleNeedFollowsTheIssuedLevelsAndTheStepM
             EXPECT_EQ(off_end, evaluated && (row.capabilities.exact_capture_required ||
                                              row.integration_source.mayListSamples()));
             for (const auto* one : std::array<const FunctionalGroupDeclaration*, 4>{&with_stage, &with_means, &both, &neither}) {
-                const auto need = interfaceStageCaptureNeed(*one, sampling);
+                const auto need = interfaceStageCaptureNeed(*one, sampling, &owner);
                 const bool means = one == &with_means || one == &both;
                 EXPECT_EQ(need.stage_boundaries, hasStageBoundary(*one));
                 EXPECT_EQ(need.law_samples, off_end && means);
@@ -1247,7 +1250,7 @@ TEST(AcceptedInterfaceRecords, TheLawSampleNeedFollowsTheIssuedLevelsAndTheStepM
                 }
             }
             const std::vector<FunctionalGroupDeclaration> all{with_means, neither};
-            const auto over = interfaceStageCaptureNeed(all, sampling);
+            const auto over = interfaceStageCaptureNeed(all, sampling, &owner);
             EXPECT_EQ(over.law_samples, off_end);
             EXPECT_FALSE(over.stage_boundaries);
         }
@@ -1255,16 +1258,20 @@ TEST(AcceptedInterfaceRecords, TheLawSampleNeedFollowsTheIssuedLevelsAndTheStepM
     // Both ways of sampling off the end state occur among the rows.
     EXPECT_GE(exact_capture_rows, 1);
     EXPECT_GE(listed_sample_rows, 1);
+    // Off the end state the need reads how the owner evaluates the records; without a sampling it reads nothing.
+    EXPECT_THROW((void)interfaceStageCaptureNeed(with_means, {.off_end = true, .exact_capture = false}),
+                 std::invalid_argument);
+    EXPECT_NO_THROW((void)interfaceStageCaptureNeed(with_means, {}));
     // Under exact capture the law samples of a declaration without a stage boundary capture every slot it needs and
     // fingerprint every declared boundary; without exact capture they capture nothing.
     const InterfaceStageLawSampling captured{.off_end = true, .exact_capture = true};
     const InterfaceStageLawSampling rebuilt{.off_end = true, .exact_capture = false};
     const std::array<FunctionalGroupDeclaration, 1> means_only{with_means};
-    EXPECT_EQ(interfaceStageCapturedFields(means_only, captured), (std::vector<FieldId>{s.phi, s.w}));
-    EXPECT_TRUE(interfaceStageCapturedFields(means_only, rebuilt).empty());
+    EXPECT_EQ(interfaceStageCapturedFields(means_only, captured, &owner), (std::vector<FieldId>{s.phi, s.w}));
+    EXPECT_TRUE(interfaceStageCapturedFields(means_only, rebuilt, &owner).empty());
     EXPECT_TRUE(interfaceStageCapturedFields(means_only, {}).empty());
     const std::array<FunctionalGroupDeclaration, 1> stage_only{with_stage};
-    EXPECT_EQ(interfaceStageCapturedFields(stage_only, captured), interfaceStageCapturedFields(stage_only, {}));
+    EXPECT_EQ(interfaceStageCapturedFields(stage_only, captured, &owner), interfaceStageCapturedFields(stage_only, {}));
     auto flagged_rows = catalogue;
     flagged_rows.channels[5].step_mean = true;  // {}energy
     auto rows_flagged = with_means;
@@ -1272,26 +1279,28 @@ TEST(AcceptedInterfaceRecords, TheLawSampleNeedFollowsTheIssuedLevelsAndTheStepM
     const std::array<FunctionalGroupDeclaration, 1> boundary_means{rows_flagged};
     const auto data = groupTexts().stage_capture;
     const std::array<int, 2> declared_markers{9, 5};
-    EXPECT_EQ(interfaceStageBoundaryFingerprint(*s.mesh, boundary_means, data, captured),
+    EXPECT_EQ(interfaceStageBoundaryFingerprint(*s.mesh, boundary_means, data, captured, &owner),
               systems::record_support::boundaryFaceIncidenceFingerprint(*s.mesh, declared_markers,
                                                                        data.boundary_fingerprint_tag,
                                                                        data.boundary_fingerprint_texts));
     // Rows without a step mean add no boundary: the capture reads none.
-    EXPECT_EQ(interfaceStageBoundaryFingerprint(*s.mesh, means_only, data, captured),
+    EXPECT_EQ(interfaceStageBoundaryFingerprint(*s.mesh, means_only, data, captured, &owner),
               systems::record_support::emptyBoundaryIncidenceFingerprint(data.boundary_fingerprint_tag));
     // A declaration whose need does not capture keeps the refusal of an empty set.
-    EXPECT_THROW((void)interfaceStageBoundaryFingerprint(*s.mesh, means_only, data, rebuilt), std::invalid_argument);
+    EXPECT_THROW((void)interfaceStageBoundaryFingerprint(*s.mesh, means_only, data, rebuilt, &owner),
+                 std::invalid_argument);
     // The stage boundaries keep today's list under every sampling.
     const std::array<int, 1> stage_markers{9};
-    EXPECT_EQ(interfaceStageBoundaryFingerprint(*s.mesh, stage_only, data, captured),
+    EXPECT_EQ(interfaceStageBoundaryFingerprint(*s.mesh, stage_only, data, captured, &owner),
               systems::record_support::boundaryFaceIncidenceFingerprint(*s.mesh, stage_markers,
                                                                        data.boundary_fingerprint_tag,
                                                                        data.boundary_fingerprint_texts));
     // Law-sample blocks belong only to a declaration whose step means read them.
     const std::vector<FunctionalGroupDeclaration> two{with_stage, with_means};
     const auto block = stageAt(s, 0.5, 0.2, 0.3, 7u);
-    const auto records = stageOnlyRecords(
-        two, {InterfaceStageBlocks{.stages = {block}}, InterfaceStageBlocks{.law_samples = {block}}}, captured);
+    const auto records =
+        stageOnlyRecords(two, {InterfaceStageBlocks{.stages = {block}}, InterfaceStageBlocks{.law_samples = {block}}},
+                         captured, &owner);
     ASSERT_EQ(records.size(), 2u);
     EXPECT_TRUE(records[0].law_samples.empty());
     ASSERT_EQ(records[1].law_samples.size(), 1u);
@@ -2171,8 +2180,9 @@ TEST(AcceptedInterfaceRecords, WorkDeclarationsKeepOneOwnerEach)
 /// The catalogue of the evaluated records: two evaluated table channels and their total, a channel group's rate (a
 /// step mean) and point count, the endpoint-difference group's two revisions, point count, four values and the energy
 /// law's terms on the declared quadratic quantity on the sample domain, and one instance channel per boundary row.
-/// The evaluated record's catalogue; when @p staged, its boundaries tagged "evaluated" carry a stage block.
-std::shared_ptr<const RecordCatalogue> evaluatedCatalogue(bool staged = false)
+/// The evaluated record's catalogue; when @p staged, its boundaries tagged "evaluated" carry a stage block; without
+/// @p step_means the rate is not declared a step mean, so the catalogue flags none.
+std::shared_ptr<const RecordCatalogue> evaluatedCatalogue(bool staged = false, bool step_means = true)
 {
     constexpr auto kOptional = ChannelPresence::Optional;
     RecordCatalogue catalogue{
@@ -2208,6 +2218,7 @@ std::shared_ptr<const RecordCatalogue> evaluatedCatalogue(bool staged = false)
         catalogue.tag_names = {"evaluated"};
         catalogue.stage_boundary_tags = kEvaluated;
     }
+    catalogue.channels[3].step_mean = step_means;  // rate
     return std::make_shared<const RecordCatalogue>(std::move(catalogue));
 }
 
@@ -2342,9 +2353,11 @@ struct EvaluatedSystem {
     [[nodiscard]] systems::FESystem& system() { return *s.system; }
 };
 
-/// The evaluated fixture on @p type; when @p staged, the boundary the snapshot holds is declared evaluated at a stage.
+/// The evaluated fixture on @p type; when @p staged, the boundary the snapshot holds is declared evaluated at a stage;
+/// @p step_means as evaluatedCatalogue's.
 template <class MakeSystem>
-EvaluatedSystem evaluatedSystem(ElementType type, const MakeSystem& make_system, bool staged = false)
+EvaluatedSystem evaluatedSystem(ElementType type, const MakeSystem& make_system, bool staged = false,
+                                bool step_means = true)
 {
     EvaluatedSystem e;
     e.s = make_system([&](systems::FESystem& system) {
@@ -2396,7 +2409,7 @@ EvaluatedSystem evaluatedSystem(ElementType type, const MakeSystem& make_system,
             .switches = kExtra,
             .prefix = e.prefix,
             .owner = "TestOwner",
-            .catalogue = evaluatedCatalogue(staged)};
+            .catalogue = evaluatedCatalogue(staged, step_means)};
         if (staged) {
             declaration.boundaries = {
                 GroupBoundaryDeclaration{.marker = type == ElementType::Quad4 ? 13 : 17, .tags = kEvaluated}};
@@ -2415,16 +2428,16 @@ EvaluatedSystem evaluatedSystem(ElementType type, const MakeSystem& make_system,
 }
 
 template <class Check>
-void forEvaluatedSystems(const Check& check)
+void forEvaluatedSystems(const Check& check, bool step_means = true)
 {
     {
         SCOPED_TRACE("Quad4");
-        auto e = evaluatedSystem(ElementType::Quad4, quad_cut::quadSystem);
+        auto e = evaluatedSystem(ElementType::Quad4, quad_cut::quadSystem, /*staged=*/false, step_means);
         check(e);
     }
     {
         SCOPED_TRACE("Triangle3");
-        auto e = evaluatedSystem(ElementType::Triangle3, quad_cut::triangleSystem);
+        auto e = evaluatedSystem(ElementType::Triangle3, quad_cut::triangleSystem, /*staged=*/false, step_means);
         check(e);
     }
 }
@@ -2728,7 +2741,8 @@ TEST(AcceptedInterfaceRecords, TheQuadraticTermsAreTheLawsAtItsOwnStage)
         EXPECT_TRUE(std::holds_alternative<std::monostate>(bare[0].law_samples[0].values.at(channelAt("energy_after"))));
 
         // The record reads the block of the own stage.
-        auto stage_records = stageOnlyRecords(declarations, blocks, sampling);
+        auto stage_records = stageOnlyRecords(declarations, blocks, sampling,
+                                              functionalGroupHistory(std::as_const(e.system())).evaluation());
         for (auto& block_of : stage_records[0].law_samples) {
             block_of.endpoint_state_revision = 7u;
         }
@@ -2741,6 +2755,60 @@ TEST(AcceptedInterfaceRecords, TheQuadraticTermsAreTheLawsAtItsOwnStage)
         EXPECT_EQ(off_end.front().values.at(channelAt("sample_count")), block.values.at(channelAt("sample_count")));
         EXPECT_EQ(real_at(off_end.front().values, "rate"), real_at(block.values, "rate"));
     });
+    // A declaration whose records hold the group and whose catalogue flags no step mean: off the end state it needs
+    // the law-sample block of the own stage for the law's terms alone, the per-point loop evaluates that block (no
+    // step-mean channel in it), and the record reads the terms from it.  Without the group's switch it needs none.
+    forEvaluatedSystems(
+        [&](EvaluatedSystem& e) {
+            const auto q = [&](std::span<const Real> x) {
+                return Real{2.0} * declaredValues(e, x, 1.25, 0.25, {"kinetic"})[0].value;
+            };
+            const auto declarations = functionalGroupHistory(std::as_const(e.system())).declarations();
+            const auto* owner = functionalGroupHistory(std::as_const(e.system())).evaluation();
+            ASSERT_NE(owner, nullptr);
+            const auto& catalogue = *declarations.front().catalogue;
+            ASSERT_TRUE(std::none_of(catalogue.channels.begin(), catalogue.channels.end(),
+                                     [](const ChannelDeclaration& channel) { return channel.step_mean; }));
+            const InterfaceStageLawSampling sampling{.off_end = true, .exact_capture = true};
+            EXPECT_TRUE(interfaceStageCaptureNeed(declarations, sampling, owner).law_samples);
+            EXPECT_TRUE(interfaceStageCaptureNeed(declarations, sampling, owner).captures());
+            EXPECT_FALSE(interfaceStageCaptureNeed(declarations, {}, owner).law_samples);
+            auto without_group = declarations.front();
+            without_group.switches = 0u;
+            EXPECT_FALSE(interfaceStageCaptureNeed(without_group, sampling, owner).law_samples);
+            analysis::EnergyStateSequence levels;
+            levels.states = {e.previous, e.state};
+            std::vector<Real> start_rate(e.state.size());
+            std::vector<Real> end_rate(e.state.size());
+            std::vector<Real> stage_state(e.state.size());
+            for (std::size_t i = 0; i < e.state.size(); ++i) {
+                start_rate[i] = Real{0.125} * e.previous[i];
+                end_rate[i] = Real{4.0} * (e.state[i] - e.previous[i]);
+                stage_state[i] = Real{0.5} * e.state[i] + Real{0.5} * e.previous[i];
+            }
+            levels.rates = {start_rate, end_rate};
+            const InterfaceStageLawLevels law_levels{.law = &stage_law, .levels = levels};
+            const std::vector<timestepping::AttemptStageState> points{{.level = stage_level, .state = stage_state}};
+            const auto blocks = evaluateAcceptedInterfaceStages(e.system(), declarations, points, nullptr, 0.25, 3u,
+                                                                7u, sampling, &law_levels);
+            ASSERT_EQ(blocks[0].law_samples.size(), 1u);
+            const auto& block = blocks[0].law_samples[0];
+            const auto stage_expected = analysis::evaluateEnergyIdentity(stage_law, levels, 0, q);
+            EXPECT_EQ(real_at(block.values, "energy_after"), bitsOf(stage_expected.energy_after));
+            EXPECT_EQ(real_at(block.values, "remainder"), bitsOf(stage_expected.algorithmic_remainder));
+            EXPECT_TRUE(std::holds_alternative<std::monostate>(block.values.at(channelAt("rate"))));
+            auto stage_records = stageOnlyRecords(declarations, blocks, sampling, owner);
+            for (auto& block_of : stage_records[0].law_samples) {
+                block_of.endpoint_state_revision = 7u;
+            }
+            const auto off_end = recordedAt(e, &stage_level, &stage_law, true, stage_records);
+            ASSERT_EQ(off_end.size(), 1u);
+            for (const char* name : {"energy_after", "energy_before", "remainder", "sum_square", "difference_square",
+                                     "after_on_sample", "before"}) {
+                EXPECT_EQ(real_at(off_end.front().values, name), real_at(block.values, name)) << name;
+            }
+        },
+        /*step_means=*/false);
 }
 
 // The rates keep their bits under the attempt's law: a record under an endpoint-difference law at its endpoint level
@@ -2841,7 +2909,8 @@ TEST(AcceptedInterfaceRecords, ALawSampleOffTheEndStateIsEvaluatedAtItsOwnBlock)
     const InterfaceStageLawSampling sampling{.off_end = true, .exact_capture = true};
     forEvaluatedSystems([&](EvaluatedSystem& e) {
         const auto declarations = functionalGroupHistory(std::as_const(e.system())).declarations();
-        ASSERT_TRUE(interfaceStageCaptureNeed(declarations, sampling).law_samples);
+        const auto* owner = functionalGroupHistory(std::as_const(e.system())).evaluation();
+        ASSERT_TRUE(interfaceStageCaptureNeed(declarations, sampling, owner).law_samples);
         std::vector<Real> stage_state(e.state.size());
         for (std::size_t i = 0; i < stage_state.size(); ++i) {
             stage_state[i] = Real{0.5} * e.state[i] + Real{0.5} * e.previous[i];
@@ -2888,7 +2957,7 @@ TEST(AcceptedInterfaceRecords, ALawSampleOffTheEndStateIsEvaluatedAtItsOwnBlock)
         // A maintenance-state record reads the block at the law's term off the end state.
         const systems::CollectiveCommunicator serial{};
         auto history = functionalGroupHistory(e.system());
-        history.stagePendingStages(stageOnlyRecords(declarations, blocks, sampling),
+        history.stagePendingStages(stageOnlyRecords(declarations, blocks, sampling, owner),
                                    PendingStageEvidence{.stage_states = points, .endpoint_state_revision = 5u}, serial);
         const auto own = evaluateFunctionalGroups(e.system(), e.state, 1.25, 0.25);
         const auto maintained = evaluateFunctionalGroups(e.system(), e.state, 1.25, 0.25, &law, &stage_level);
