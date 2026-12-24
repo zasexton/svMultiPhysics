@@ -4659,7 +4659,7 @@ computeAggregationReuseInputs(
         const bool active = side == active_side;
         classification.mix(active ? 0x41435456u : 0x494e4143u);
         for (const auto index :
-             cut_context.generatedVolumeRuleIndicesForMarkerAndSide(
+             cut_context.generatedVolumeRuleIndexSpanForMarkerAndSide(
                  interface_marker, side)) {
             if (index >= rules.size() || index >= metadata.size()) {
                 classification.mix(0x534b4950u);
@@ -5000,7 +5000,7 @@ refreshRetainedActiveCellMeasures(
         const auto& metadata = cut_context.metadata();
         const auto& rules = cut_context.volumeRules();
         for (const auto index :
-             cut_context.generatedVolumeRuleIndicesForMarkerAndSide(
+             cut_context.generatedVolumeRuleIndexSpanForMarkerAndSide(
                  interface_marker, active_side)) {
             if (index >= rules.size() || index >= metadata.size()) {
                 continue;
@@ -7023,7 +7023,7 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                 : geometry::CutIntegrationSide::Negative;
         const auto classify = [&](geometry::CutIntegrationSide side) {
             for (const auto index :
-                 cut_context->generatedVolumeRuleIndicesForMarkerAndSide(
+                 cut_context->generatedVolumeRuleIndexSpanForMarkerAndSide(
                      interface_marker_, side)) {
                 if (index >= rules.size() || index >= metadata.size()) {
                     continue;
@@ -9960,7 +9960,7 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                     const auto& rules = cut_context->volumeRules();
                     const auto& metadata = cut_context->metadata();
                     for (const auto index :
-                         cut_context->generatedVolumeRuleIndicesForMarkerAndSide(interface_marker_, active_side_)) {
+                         cut_context->generatedVolumeRuleIndexSpanForMarkerAndSide(interface_marker_, active_side_)) {
                         if (index >= rules.size() || index >= metadata.size()) {
                             continue;
                         }
