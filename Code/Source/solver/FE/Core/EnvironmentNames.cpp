@@ -538,7 +538,8 @@ std::span<const NameDeclaration> solverCatalogue() noexcept
         {"SVMP_RETAIN_RESTORED_CUT_CONTEXT", Performance, kLevelSetGeometry, Flag, "off", Reference,
          "keeps the attempt-entry cut context for a rollback to reinstall"},
         {"SVMP_PDE_EXTENSION_CACHE_ENTRIES", Performance, kLevelSetExtension, Integer,
-         "1, or 3 for distributed component solves and multi-rank MUMPS", Reference,
+         "the most systems one extension call has solved, at least 2 (3 for distributed component solves and "
+         "multi-rank MUMPS), at most 8", Reference,
          "cached inactive-region factorizations of the PDE velocity extension (1 to 8)"},
         {"SVMP_PDE_EXTENSION_DUMP", Diagnostic, kLevelSetExtension, Text, "off", Reference,
          "writes the extension solution of the first calls under this prefix"},

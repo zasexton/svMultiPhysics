@@ -2703,6 +2703,95 @@ TEST(LevelSetPdeVelocityExtensionCache, KeepsRecentEntriesUpToItsCapacity)
   }
 }
 
+// The default capacity is the larger of the default entries and the most
+// systems one call has solved, at most kMaxEntries; clearing the entries keeps
+// the count, and a fixed capacity (constructor or environment) is kept.
+TEST(LevelSetPdeVelocityExtensionCache, DefaultCapacityFollowsTheMostSystemsOfOneCall)
+{
+  ScopedEnvironment unset("SVMP_PDE_EXTENSION_CACHE_ENTRIES", "");
+  PdeVelocityExtensionCache cache;
+  EXPECT_EQ(cache.capacity(false), PdeVelocityExtensionCache::kDefaultEntries);
+  EXPECT_EQ(cache.capacity(true), PdeVelocityExtensionCache::kDefaultDistributedEntries);
+  cache.noteSystemsPerCall(1u);
+  EXPECT_EQ(cache.capacity(false), PdeVelocityExtensionCache::kDefaultEntries);
+  EXPECT_EQ(cache.capacity(true), PdeVelocityExtensionCache::kDefaultDistributedEntries);
+  cache.noteSystemsPerCall(3u);
+  EXPECT_EQ(cache.capacity(false), 3u);
+  EXPECT_EQ(cache.capacity(true), 3u);
+  cache.noteSystemsPerCall(5u);
+  cache.noteSystemsPerCall(2u);  // the most systems is kept
+  EXPECT_EQ(cache.capacity(false), 5u);
+  EXPECT_EQ(cache.capacity(true), 5u);
+  cache.clear();
+  EXPECT_EQ(cache.capacity(false), 5u);
+  cache.noteSystemsPerCall(100u);
+  EXPECT_EQ(cache.capacity(false), PdeVelocityExtensionCache::kMaxEntries);
+  EXPECT_EQ(cache.capacity(true), PdeVelocityExtensionCache::kMaxEntries);
+  const PdeVelocityExtensionCache moved(std::move(cache));
+  EXPECT_EQ(moved.capacity(false), PdeVelocityExtensionCache::kMaxEntries);
+
+  PdeVelocityExtensionCache fixed(2u);
+  fixed.noteSystemsPerCall(5u);
+  EXPECT_EQ(fixed.capacity(false), 2u);
+  EXPECT_EQ(fixed.capacity(true), 2u);
+  {
+    ScopedEnvironment four("SVMP_PDE_EXTENSION_CACHE_ENTRIES", "4");
+    PdeVelocityExtensionCache from_environment;
+    from_environment.noteSystemsPerCall(6u);
+    EXPECT_EQ(from_environment.capacity(false), 4u);
+    EXPECT_EQ(from_environment.capacity(true), 4u);
+  }
+}
+
+// A source that enters through both side walls (u_x > 0 at the left wall,
+// u_x < 0 at the right): the first harmonic solve holds the constrained
+// component of the dry wall vertices it finds entering, the solve with them
+// held finds more, and the third finds none, so one call solves three systems
+// (the held set grows twice).  The default cache follows that count and
+// the same call repeated reuses all three factorizations; two fixed entries
+// (the default before the capacity followed the calls) evict, on each system,
+// the entry the next one needs, so every system of every call refactorizes.
+TEST(LevelSetPdeVelocityExtensionCache, ARepeatedCallOfThreeSystemsReusesAllThree)
+{
+  ScopedEnvironment unset("SVMP_PDE_EXTENSION_CACHE_ENTRIES", "");
+  const auto mesh = makeSquareTriangleMesh(10);
+  const auto s = makeSetup(
+      *mesh, [](double, double y) { return y - 0.43; },
+      [](double x, double) {
+        return std::array<double, 2>{(1 - x) * (1 - x) - 0.2 * x + 0.1, 1.0};
+      });
+  const auto& walls = cacheTestWalls();
+  const auto op = PdeVelocityExtensionOperator::Harmonic;
+  const auto reference = runCached(*mesh, s, op, walls, nullptr);
+  EXPECT_GT(reference.report.wall_fixed[0], 0u);
+
+  PdeVelocityExtensionCache cache;
+  const auto first = runCached(*mesh, s, op, walls, &cache);
+  EXPECT_FALSE(first.report.reused_factorization);
+  EXPECT_EQ(cache.statistics().misses, 3u);
+  EXPECT_EQ(cache.statistics().hits, 0u);
+  EXPECT_EQ(first.report.cache_capacity, 3u);
+  EXPECT_EQ(first.report.cache_entries, 3u);
+  const auto second = runCached(*mesh, s, op, walls, &cache);
+  EXPECT_TRUE(second.report.reused_factorization);
+  EXPECT_EQ(cache.statistics().misses, 3u);
+  EXPECT_EQ(cache.statistics().hits, 3u);
+  EXPECT_EQ(second.report.cache_entries, 3u);
+  expectBitwiseEqual(first, reference);
+  expectBitwiseEqual(second, reference);
+
+  PdeVelocityExtensionCache two(2u);
+  for (int call = 0; call < 2; ++call) {
+    SCOPED_TRACE(call);
+    const auto fixed = runCached(*mesh, s, op, walls, &two);
+    EXPECT_FALSE(fixed.report.reused_factorization);
+    EXPECT_EQ(fixed.report.cache_capacity, 2u);
+    expectBitwiseEqual(fixed, reference);
+  }
+  EXPECT_EQ(two.statistics().misses, 6u);
+  EXPECT_EQ(two.statistics().hits, 0u);
+}
+
 TEST(LevelSetPdeVelocityExtensionCache, AFailureDropsEveryEntry)
 {
   const auto mesh = makeSquareTriangleMesh(8);

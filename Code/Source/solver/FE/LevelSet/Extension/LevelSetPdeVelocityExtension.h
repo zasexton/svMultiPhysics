@@ -68,6 +68,7 @@
 #include "Mesh/Core/MeshTypes.h"
 #include "Mesh/Mesh.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -227,18 +228,22 @@ struct PdeVelocityExtensionMeshRevisions {
 //
 // The cache keeps several entries (most recently used first): the known set
 // of successive outer passes can return to an earlier state, whose entry is
-// then reused, and a call whose homogeneous walls hold inactive vertices against
-// inflow solves twice (without and with the held components), so the
-// replicated default keeps both systems.  An entry is reused only if it matches on every rank; entries
+// then reused, and a call that holds inactive vertices of impermeable boundary
+// facets solves one system more each time the held set grows (first without
+// held components, then with each larger held set), so one call can need two,
+// three or more systems.  An entry is reused only if it matches on every rank; entries
 // are added and evicted by collective decisions, so every rank holds the
 // same entries.  With distributed component solves an entry keeps the matrix
 // and factorization of a component only on the rank that solves it, so
 // kDefaultDistributedEntries entries cost those ranks what one replicated
 // entry costs every rank.  The capacity is SVMP_PDE_EXTENSION_CACHE_ENTRIES
-// (1 to kMaxEntries) when set, otherwise kDefaultEntries for replicated and
-// kDefaultDistributedEntries for distributed solves (and for Mumps
-// factorizations on two or more ranks, whose factors are spread over the
-// ranks).
+// (1 to kMaxEntries) when set.  Otherwise it is the larger of the most systems
+// one call has solved (noteSystemsPerCall, at most kMaxEntries) and
+// kDefaultEntries for replicated or kDefaultDistributedEntries for distributed
+// solves (and for Mumps factorizations on two or more ranks, whose factors are
+// spread over the ranks).  With fewer entries than one call's systems, each
+// system of a repeated call evicts the entry its next system needs, and every
+// system is factorized again.
 class PdeVelocityExtensionCache {
 public:
   static constexpr std::size_t kMaxEntries = 8u;
@@ -273,6 +278,14 @@ public:
   // Entries kept for replicated or distributed factorizations (distributed
   // component solves, or Mumps on two or more ranks).
   [[nodiscard]] std::size_t capacity(bool distributed_solves) const noexcept;
+  // Records that one call solves `systems` distinct systems.  extendVelocityByPde
+  // calls it before each system of a call, with the same count on every rank,
+  // so the default capacity covers that system before it is looked up.  A fixed
+  // capacity (the constructor's or SVMP_PDE_EXTENSION_CACHE_ENTRIES) is kept.
+  void noteSystemsPerCall(std::size_t systems) noexcept
+  {
+    systems_per_call_ = std::max(systems_per_call_, std::min(systems, kMaxEntries));
+  }
   [[nodiscard]] const Statistics& statistics() const noexcept;
 
 private:
@@ -280,6 +293,8 @@ private:
   std::vector<std::unique_ptr<Entry>> entries_;
   // 0: the defaults.
   std::size_t capacity_{0u};
+  // The most systems one call has solved (at most kMaxEntries).
+  std::size_t systems_per_call_{0u};
   Statistics statistics_{};
 };
 

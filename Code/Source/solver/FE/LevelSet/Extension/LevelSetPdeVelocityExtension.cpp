@@ -1372,7 +1372,8 @@ std::size_t PdeVelocityExtensionCache::capacity(
   if (capacity_ != 0u) {
     return capacity_;
   }
-  return distributed_solves ? kDefaultDistributedEntries : kDefaultEntries;
+  return std::max(distributed_solves ? kDefaultDistributedEntries : kDefaultEntries,
+                  systems_per_call_);
 }
 
 const PdeVelocityExtensionCache::Statistics&
@@ -2862,7 +2863,12 @@ PdeVelocityExtensionReport extendVelocityByPde(
   const auto dim = static_cast<std::size_t>(mesh.dim());
   const auto copy_components = std::min({source_components, target_components, dim});
   bool every_pass_reused = true;
+  // The systems of this call, counted alike on every rank (the held set is).
+  std::size_t systems = 0u;
   while (true) {
+    if (cache != nullptr) {
+      cache->noteSystemsPerCall(++systems);
+    }
     auto report = pass();
     every_pass_reused = every_pass_reused && report.reused_factorization;
     const double tolerance = 64.0 * std::numeric_limits<double>::epsilon() *

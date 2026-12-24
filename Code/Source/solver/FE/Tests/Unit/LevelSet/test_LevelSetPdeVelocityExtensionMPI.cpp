@@ -108,6 +108,16 @@ std::array<double, 2> uLeavingAt(double x, double y)
   return {2.0 * (x - 0.5), uAt(x, y)[1]};
 }
 
+// A flat level set and a source that enters through both side walls (u_x > 0
+// at the left wall, u_x < 0 at the right): with the harmonic operator the
+// hold of the dry wall vertices grows twice, so one call solves three systems.
+double phiFlatAt(double, double y) { return y - 0.43; }
+
+std::array<double, 2> uEnteringBothWallsAt(double x, double)
+{
+  return {2.0 * (1.0 - x) * (1.0 - x) - 0.1, 1.0};
+}
+
 // Extension on `mesh`, returned per vertex coordinate (rounded key).
 std::map<std::pair<long long, long long>, std::array<double, 2>> extend(
     const svmp::Mesh& mesh, const svmp::MeshComm& comm,
@@ -540,14 +550,17 @@ struct PdeCachedRun {
 };
 
 // Known set as in extend(), plus the vertices at the given (i, j) lattice
-// points; source velocity uAt scaled by `scale`.
+// points; source velocity uLeavingAt (or u_at) scaled by `scale`, level set
+// phiAt (or phi_at).
 PdeCachedRun extendCached(const svmp::Mesh& mesh, const svmp::MeshComm& comm,
                           PdeVelocityExtensionOperator op, double scale,
                           const std::vector<std::pair<long long, long long>>& extra,
                           svmp::FE::level_set::PdeVelocityExtensionCache* cache,
                           svmp::FE::level_set::PdeVelocityExtensionFactorization factorization =
                               svmp::FE::level_set::PdeVelocityExtensionFactorization::LuColamd,
-                          bool all_components_on_walls = false)
+                          bool all_components_on_walls = false,
+                          double (*phi_at)(double, double) = phiAt,
+                          std::array<double, 2> (*u_at)(double, double) = uLeavingAt)
 {
   const auto n = mesh.n_vertices();
   const auto& X = mesh.X_ref();
@@ -555,8 +568,8 @@ PdeCachedRun extendCached(const svmp::Mesh& mesh, const svmp::MeshComm& comm,
   std::vector<std::uint8_t> known(n, 0u);
   for (std::size_t v = 0; v < n; ++v) {
     const double x = X[2 * v], y = X[2 * v + 1];
-    phi[v] = phiAt(x, y);
-    const auto u = uLeavingAt(x, y);
+    phi[v] = phi_at(x, y);
+    const auto u = u_at(x, y);
     source[2 * v] = scale * u[0];
     source[2 * v + 1] = scale * u[1] + (scale - 1.0);
     known[v] = phi[v] < 0.0 ? 1u : 0u;
@@ -753,6 +766,60 @@ private:
 std::pair<bool, bool> flagOverRanks(bool flag) { return reuseOverRanks(flag); }
 
 } // namespace
+
+// A call whose held set grows twice solves three systems.  The held set is
+// united over the ranks and the passes end on a reduced count, so every rank
+// counts the same systems, raises the default capacity alike (2 -> 3 for
+// replicated solves), keeps the same three entries and reuses all three on the
+// repeated call, bit for bit equal to the uncached solve.
+TEST(LevelSetPdeVelocityExtensionMPI, ThreeSystemCallsSizeTheCacheAlikeOnEveryRank)
+{
+  int size = 1;
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  if (size != 2) {
+    GTEST_SKIP() << "This test requires exactly two ranks.";
+  }
+  ScopedEnvironment unset("SVMP_PDE_EXTENSION_CACHE_ENTRIES", "");
+  const auto arrays = makePdeArrays();
+  auto distributed = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
+  distributed->build_from_arrays_global_and_partition(
+      2, arrays.x, arrays.offsets, arrays.connectivity, arrays.shapes,
+      svmp::PartitionHint::Cells, /*ghost_layers=*/3,
+      {{"partition_method", "block"}});
+  labelSideWalls(*distributed);
+  const svmp::MeshComm comm(MPI_COMM_WORLD);
+  const auto run = [&](svmp::FE::level_set::PdeVelocityExtensionCache* cache) {
+    return extendCached(*distributed, comm, PdeVelocityExtensionOperator::Harmonic, 1.0, {},
+                        cache, svmp::FE::level_set::PdeVelocityExtensionFactorization::LuColamd,
+                        /*all_components_on_walls=*/false, phiFlatAt, uEnteringBothWallsAt);
+  };
+  // The value on every rank equals `expected`.
+  const auto expectOnEveryRank = [](std::uint64_t value, std::uint64_t expected, const char* what) {
+    std::uint64_t low = 0u;
+    std::uint64_t high = 0u;
+    MPI_Allreduce(&value, &low, 1, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&value, &high, 1, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+    EXPECT_EQ(low, expected) << what;
+    EXPECT_EQ(high, expected) << what;
+  };
+
+  const auto reference = run(nullptr);
+  svmp::FE::level_set::PdeVelocityExtensionCache cache;
+  const auto first = run(&cache);
+  EXPECT_FALSE(first.distributed);
+  expectOnEveryRank(cache.statistics().misses, 3u, "misses of the first call");
+  expectOnEveryRank(cache.statistics().hits, 0u, "hits of the first call");
+  expectOnEveryRank(first.cache_capacity, 3u, "capacity after the first call");
+  expectOnEveryRank(cache.size(), 3u, "entries after the first call");
+  const auto second = run(&cache);
+  const auto [all, any] = reuseOverRanks(second.reused);
+  EXPECT_TRUE(all);
+  EXPECT_TRUE(any);
+  expectOnEveryRank(cache.statistics().misses, 3u, "misses after the repeated call");
+  expectOnEveryRank(cache.statistics().hits, 3u, "hits of the repeated call");
+  EXPECT_EQ(globalSum(bitwiseMismatches(first, reference)), 0);
+  EXPECT_EQ(globalSum(bitwiseMismatches(second, reference)), 0);
+}
 
 // Four ranks: rank c factorizes and solves component c and broadcasts the
 // solution; the result must equal the replicated uncached solve bit for bit,
