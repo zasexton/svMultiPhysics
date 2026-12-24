@@ -492,15 +492,15 @@ RigidRows rigidDisplacements(const std::vector<std::vector<GlobalIndex>>& compon
                 continue;
             }
             row[c] = active[c] ? 1.0 : 0.0;
-            for (int a = 0; a < (dim == 2 ? 1 : 3); ++a) {
-                const int b = (a + 1) % 3;
-                if (!active[3 + a] || (c != a && c != b)) continue;
-                const int j = (c == a) ? b : a;
-                const long double extent = std::max(static_cast<long double>(hi[a]) - lo[a],
-                                                      static_cast<long double>(hi[b]) - lo[b]);
-                if (extent > 0.0L) {
-                    const long double dx = static_cast<long double>(x[j]) - std::midpoint(lo[j], hi[j]);
-                    row[3 + a] = static_cast<double>((c == a ? -dx : dx) / extent);
+            const auto column = static_cast<std::size_t>(c);
+            for (std::size_t a = 0; a < (dim == 2 ? 1u : 3u); ++a) {
+                const std::size_t b = (a + 1) % 3;
+                if (!active[3 + a] || (column != a && column != b)) continue;
+                const std::size_t j = (column == a) ? b : a;
+                const double extent = std::max(hi[a] - lo[a], hi[b] - lo[b]);
+                if (extent > 0.0) {
+                    const double dx = x[j] - std::midpoint(lo[j], hi[j]);
+                    row[3 + a] = (column == a ? -dx : dx) / extent;
                 }
             }
         }
