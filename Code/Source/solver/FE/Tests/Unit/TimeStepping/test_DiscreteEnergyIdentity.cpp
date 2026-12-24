@@ -253,10 +253,29 @@ struct RecordedRun {
     return run;
 }
 
-/// Evaluate every step of @p run with @p law_for_step; returns the report.
+/// The model's mass stated by its quadratic form, q(x) = (M x, x), summed in long double.
+[[nodiscard]] analysis::SymmetricQuadraticForm massQuadraticForm(const LinearModel& model)
+{
+    return [&model](std::span<const Real> x) {
+        const auto n = model.n;
+        long double sum = 0.0L;
+        for (std::size_t i = 0; i < n; ++i) {
+            long double row = 0.0L;
+            for (std::size_t j = 0; j < n; ++j) {
+                row += static_cast<long double>(model.mass[i * n + j]) * static_cast<long double>(x[j]);
+            }
+            sum += row * static_cast<long double>(x[i]);
+        }
+        return static_cast<Real>(sum);
+    };
+}
+
+/// Evaluate every step of @p run with @p law_for_step; returns the report.  The mass is the model's operator, or
+/// @p quadratic when given (the quadratic-form statement of the same mass).
 template <class LawForStep>
 [[nodiscard]] analysis::EnergyIdentityReport evaluateRun(const LinearModel& model, const RecordedRun& run,
-                                                         LawForStep law_for_step)
+                                                         LawForStep law_for_step,
+                                                         const analysis::SymmetricQuadraticForm* quadratic = nullptr)
 {
     const auto mass = analysis::denseSymmetricOperator(model.mass, model.n);
     analysis::EnergyIdentityReport report;
@@ -268,7 +287,9 @@ template <class LawForStep>
             law, run.sequence, step, run.options.dt * step,
             [&](double time, std::span<const Real> state) { return model.work(time, state); }, &magnitude);
         analysis::appendEnergyIdentityStep(
-            report, analysis::evaluateEnergyIdentity(law, run.sequence, step, mass, work, magnitude));
+            report, quadratic != nullptr
+                        ? analysis::evaluateEnergyIdentity(law, run.sequence, step, *quadratic, work, magnitude)
+                        : analysis::evaluateEnergyIdentity(law, run.sequence, step, mass, work, magnitude));
     }
     return report;
 }
@@ -354,6 +375,28 @@ TEST(DiscreteEnergyIdentity, Bdf2WithTrapezoidalStartHoldsOnTheTimeLoopSequence)
         EXPECT_LE(wrong.max_identity_defect, 1e-12);
         EXPECT_GE(*wrong.max_balance_defect, 1e-7) << "dt=" << dt;
         std::printf("[energy] bdf2 dt=%g wrong-weight balance defect %.3e\n", dt, *wrong.max_balance_defect);
+
+        // The same steps with the mass stated by its quadratic form, the statement through which a declared
+        // quadratic quantity is evaluated: the starter's pairing, energy and remainder, and every later step's, hold
+        // the identity and the balance as well, with nonnegative pairing halves whose difference is the pairing.
+        const auto quadratic = massQuadraticForm(*model);
+        const auto by_form = evaluateRun(
+            *model, run, [&](int step) { return energyLawForStep(run.options, step, dt, dt); }, &quadratic);
+        printReport(dt < 0.5 ? "bdf2 q-form dt=0.05" : "bdf2 q-form dt=1", by_form);
+        ASSERT_EQ(by_form.steps.size(), 6u);
+        EXPECT_LE(by_form.max_identity_defect, 1e-12) << "dt=" << dt;
+        ASSERT_TRUE(by_form.max_balance_defect.has_value());
+        EXPECT_LE(*by_form.max_balance_defect, 1e-12) << "dt=" << dt;
+        for (const auto& step : by_form.steps) {
+            SCOPED_TRACE(step.step);
+            EXPECT_GE(step.pairing_sum_square, 0.0);
+            EXPECT_GE(step.pairing_difference_square, 0.0);
+            EXPECT_EQ(step.rate_pairing, step.pairing_sum_square - step.pairing_difference_square);
+        }
+        const auto& starter = by_form.steps.front();
+        EXPECT_EQ(starter.step, 0);
+        EXPECT_NEAR(starter.energy_after, report.steps.front().energy_after, 1e-14 * report.steps.front().scale);
+        EXPECT_NEAR(starter.rate_pairing, report.steps.front().rate_pairing, 1e-14 * report.steps.front().scale);
     }
 }
 
@@ -748,19 +791,8 @@ TEST(DiscreteEnergyIdentity, TheQuadraticFormStatementOfTheMassIsTheOperatorStat
     GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
 #endif
     const auto model = buildModel();
-    const auto n = model->n;
-    const auto mass = analysis::denseSymmetricOperator(model->mass, n);
-    const analysis::SymmetricQuadraticForm quadratic = [&](std::span<const Real> x) {
-        long double sum = 0.0L;
-        for (std::size_t i = 0; i < n; ++i) {
-            long double row = 0.0L;
-            for (std::size_t j = 0; j < n; ++j) {
-                row += static_cast<long double>(model->mass[i * n + j]) * static_cast<long double>(x[j]);
-            }
-            sum += row * static_cast<long double>(x[i]);
-        }
-        return static_cast<Real>(sum);
-    };
+    const auto mass = analysis::denseSymmetricOperator(model->mass, model->n);
+    const auto quadratic = massQuadraticForm(*model);
     const double dt = 0.05;
     for (const auto scheme : {SchemeKind::BackwardEuler, SchemeKind::BDF2, SchemeKind::GeneralizedAlpha}) {
         const auto run = runModel(*model, scheme, dt, 4);
@@ -896,6 +928,97 @@ namespace {
 
 } // namespace
 
+// The polarized pairing keeps its round-off at the energy scale under every law of this file, not only backward
+// Euler's: on a lumped mass of 2,000 entries in [0.5, 2] at k = 1.25e-3, each pairing term of backward Euler, the
+// BDF2 start, its one-leg step and generalized alpha (rho_inf 0.5, whose term pairs a combination of carried rates
+// with a blend of states) gives halves whose difference is the term's pairing w (M L, R), formed in long double from
+// the term's own levels, within 8 eps (K(w L) + K(R)), K = q / 2; from rest (every earlier state and rate zero), after
+// a small change and after a large one.
+TEST(DiscreteEnergyIdentity, ThePolarizedPairingOfEveryLawKeepsItsRoundOffAtTheEnergyScale)
+{
+    constexpr std::size_t n = 2000;
+    const double k = 1.25e-3;
+    std::vector<Real> lumped(n);
+    std::uint64_t word = 0x2545f4914f6cdd1dull;
+    const auto uniform = [&word] {
+        word ^= word << 13u;
+        word ^= word >> 7u;
+        word ^= word << 17u;
+        return static_cast<Real>(word >> 11u) * 0x1.0p-53;
+    };
+    for (auto& m : lumped) {
+        m = 0.5 + 1.5 * uniform();
+    }
+    const analysis::SymmetricQuadraticForm q = [&](std::span<const Real> x) {
+        long double sum = 0.0L;
+        for (std::size_t i = 0; i < n; ++i) {
+            sum += static_cast<long double>(lumped[i]) * static_cast<long double>(x[i]) * static_cast<long double>(x[i]);
+        }
+        return static_cast<Real>(sum);
+    };
+    struct Case {
+        const char* name;
+        Real start;
+        Real change;
+    };
+    std::size_t terms = 0u;
+    bool rate_levels = false;
+    for (const auto& law : fileLaws(k)) {
+        for (const auto& c : {Case{"from rest", 0.0, 1.0}, Case{"small change", 1.0, 1e-3}, Case{"large change", 1.0, 1.0}}) {
+            SCOPED_TRACE(::testing::Message() << law.name << ", " << c.name);
+            // Levels n-1, n, n+1 of the states and the rates; the step is 1, so lags 2, 1, 0 index 0, 1, 2.
+            analysis::EnergyStateSequence sequence;
+            sequence.states.assign(3u, std::vector<Real>(n));
+            sequence.rates.assign(3u, std::vector<Real>(n));
+            for (std::size_t i = 0; i < n; ++i) {
+                for (std::size_t level = 0; level < 2u; ++level) {
+                    sequence.states[level][i] = c.start * (uniform() - 0.5);
+                    sequence.rates[level][i] = c.start * (uniform() - 0.5);
+                }
+                sequence.states[2][i] = sequence.states[1][i] + c.change * (uniform() - 0.5);
+                sequence.rates[2][i] = sequence.rates[1][i] + c.change * (uniform() - 0.5) / k;
+            }
+            const int step = 1;
+            for (const auto& term : law.pairing) {
+                const auto halves = analysis::quadraticFormPairing(q, term, sequence, step);
+                EXPECT_GE(halves.sum_square, 0.0);
+                EXPECT_GE(halves.difference_square, 0.0);
+                const auto level_value = [&](const EnergyLevelTerm& level, std::size_t i) {
+                    rate_levels = rate_levels || level.level.kind == EnergyLevelKind::Rate;
+                    const auto& vectors =
+                        level.level.kind == EnergyLevelKind::Rate ? sequence.rates : sequence.states;
+                    return static_cast<long double>(level.coefficient) *
+                           static_cast<long double>(vectors[static_cast<std::size_t>(step + 1 - level.level.lag)][i]);
+                };
+                long double exact = 0.0L;
+                for (std::size_t i = 0; i < n; ++i) {
+                    long double l = 0.0L;
+                    for (const auto& level : term.rate) {
+                        l += level_value(level, i);
+                    }
+                    long double r = 0.0L;
+                    for (const auto& level : term.state) {
+                        r += level_value(level, i);
+                    }
+                    exact += static_cast<long double>(term.weight) * static_cast<long double>(lumped[i]) * l * r;
+                }
+                auto scaled_rate = analysis::combineLevels(term.rate, sequence, step);
+                for (auto& value : scaled_rate) {
+                    value *= term.weight;
+                }
+                const auto state = analysis::combineLevels(term.state, sequence, step);
+                const Real bound = 8.0 * std::numeric_limits<Real>::epsilon() * 0.5 * (q(scaled_rate) + q(state));
+                EXPECT_LE(std::abs(static_cast<long double>(halves.sum_square - halves.difference_square) - exact),
+                          bound);
+                ++terms;
+            }
+        }
+    }
+    // Backward Euler 1, the BDF2 start 2, its one-leg step 1, generalized alpha 1 term, three cases each.
+    EXPECT_EQ(terms, 15u);
+    EXPECT_TRUE(rate_levels) << "no law of this file pairs a carried rate";
+}
+
 // StepSum is the stage-work loop as it was written before lawSampleSum (a sum from 0.0 in pairing order of w_t v_t,
 // and of |w_t v_t| for the magnitude), bit for bit, on the four laws of this file.
 TEST(LawSampleSum, StepSumIsTheStageWorkLoopBitForBit)
@@ -989,6 +1112,59 @@ TEST(LawSampleSum, SignedZerosEmptyLawsOtherLawsAndRefusals)
                 << error.what();
         }
         EXPECT_NO_THROW((void)analysis::lawSampleSum(law, 0.0, analysis::LawSampleWeighting::StepSum, minus_zero));
+    }
+}
+
+// The step mean of a law sampled at its stages is the law's quadrature of the sampled rate: under generalized alpha
+// (one pairing term at the stage fraction alpha_f of weight k) the mean of a value read at the term's stage, here a
+// polynomial rate of the stage time, is that value at t_n + alpha_f k, bit for bit and read once, for every rho_inf
+// and step; the step sum is k times it.  Under the BDF2 starter (its start and end samples, weights k/2) the mean of
+// a linear rate is its exact step mean, and the sum is the trapezoidal rule of the rate.
+TEST(LawSampleSum, TheStepMeanOfALawSampledAtItsStagesIsItsQuadratureOfTheRate)
+{
+    const auto rate = [](double time) { return 3.0 * time * time - time + 0.5; };
+    std::size_t laws = 0u;
+    for (const double rho_inf : {0.0, 0.25, 0.5, 1.0}) {
+        const auto params = utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf);
+        for (const double k : {1e-3, 0.05, 1.0 / 3.0, 7.0}) {
+            SCOPED_TRACE(::testing::Message() << "rho_inf " << rho_inf << " k " << k);
+            const auto law = energyLawForStep(schemeOptions(SchemeKind::GeneralizedAlpha, rho_inf), 1, k, k);
+            ASSERT_EQ(law.pairing.size(), 1u);
+            const auto& term = law.pairing.front();
+            EXPECT_EQ(realBits(term.time_fraction), realBits(params.alpha_f));
+            const double start = 0.75;
+            const double stage_time = start + static_cast<double>(term.time_fraction) * law.step;
+            int calls = 0;
+            double read_at = std::numeric_limits<double>::quiet_NaN();
+            const auto at_stage = [&](const EnergyPairingTerm&, double time) {
+                ++calls;
+                read_at = time;
+                return rate(time);
+            };
+            const Real mean = analysis::lawSampleSum(law, start, analysis::LawSampleWeighting::StepMean, at_stage);
+            EXPECT_EQ(calls, 1);
+            EXPECT_EQ(realBits(read_at), realBits(stage_time));
+            EXPECT_EQ(realBits(mean), realBits((term.weight / static_cast<Real>(law.step)) * rate(stage_time)));
+            EXPECT_EQ(realBits(term.weight / static_cast<Real>(law.step)), realBits(1.0));
+            EXPECT_EQ(realBits(mean), realBits(rate(stage_time)));
+            const Real sum = analysis::lawSampleSum(law, start, analysis::LawSampleWeighting::StepSum, at_stage);
+            EXPECT_EQ(realBits(sum), realBits(term.weight * rate(stage_time)));
+            ++laws;
+        }
+    }
+    EXPECT_EQ(laws, 16u);
+
+    const auto linear = [](const EnergyPairingTerm&, double time) { return 2.0 * time - 0.25; };
+    for (const double k : {1e-3, 0.05, 1.0 / 3.0, 7.0}) {
+        SCOPED_TRACE(k);
+        const auto starter = energyLawForStep(schemeOptions(SchemeKind::BDF2), 0, k, k);
+        ASSERT_EQ(starter.pairing.size(), 2u);
+        const double start = 0.75;
+        const double exact_mean = 2.0 * (start + 0.5 * k) - 0.25;
+        const Real mean = analysis::lawSampleSum(starter, start, analysis::LawSampleWeighting::StepMean, linear);
+        EXPECT_NEAR(mean, exact_mean, 4.0 * std::numeric_limits<Real>::epsilon() * std::abs(exact_mean));
+        const Real sum = analysis::lawSampleSum(starter, start, analysis::LawSampleWeighting::StepSum, linear);
+        EXPECT_NEAR(sum, k * exact_mean, 8.0 * std::numeric_limits<Real>::epsilon() * std::abs(k * exact_mean));
     }
 }
 
