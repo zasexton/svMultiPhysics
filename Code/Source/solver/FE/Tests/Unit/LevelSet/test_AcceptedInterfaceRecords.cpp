@@ -2980,6 +2980,112 @@ TEST(AcceptedInterfaceRecords, ALawSampleOffTheEndStateIsEvaluatedAtItsOwnBlock)
     });
 }
 
+// The start sample of a level that lists evaluation samples, through the per-point harness (the starting step of a
+// BDF2 run, its theta step, before that integrator hands attempts to the candidate stage): under the sampling of that
+// integrator's row and source, a declaration whose catalogue flags a step mean and that has no boundary evaluated at
+// a stage needs law-sample blocks but no capture, at the starting step only.  The level's points
+// (timestepping::attemptStageStatesAtLevel, no capture: the level has no integrator parameters) are its start sample,
+// whose state is the start state, then its own stage at the end state.  The harness evaluates one law-sample block,
+// at the start point, and installs that point's geometry only; the end point evaluates none.  The record of the
+// end state, read with the starter's law at that level and the pending block, takes the step mean of the start
+// sample's value and the record's own value, each with the weight of its sample.  Under the default source, which
+// lists no samples, nothing is evaluated and nothing installed.  On a quadrilateral and on a triangle.
+TEST(AcceptedInterfaceRecords, TheStartSampleOfALevelWithSamplesIsEvaluatedAtItsOwnBlock)
+{
+    using timestepping::SchemeKind;
+    const auto row = ts_test::issuedRow(SchemeKind::BDF2);
+    const auto& source = row.integration_source;
+    const ts_test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 1.0, .end = 1.25, .dt = 0.25};
+    auto level = ts_test::issuedEndpointLevel(SchemeKind::BDF2, attempt);
+    level.evaluation_samples = source.samples(level, 0);
+    ASSERT_EQ(level.evaluation_samples.size(), 2u);
+    const auto law = timestepping::energyLawForStep(ts_test::schemeOptions(SchemeKind::BDF2), 0, 0.25, 0.25);
+    ASSERT_TRUE(timestepping::energyLawMatchesTimeLevel(law, level));
+    const auto sampling = interfaceStageLawSampling(row.capabilities, source, /*energy_laws_evaluated=*/true);
+    EXPECT_TRUE(sampling.off_end);
+    EXPECT_FALSE(sampling.exact_capture);
+    const timestepping::AttemptStageContext context{};
+    forEvaluatedSystems([&](EvaluatedSystem& e) {
+        const auto declarations = functionalGroupHistory(std::as_const(e.system())).declarations();
+        const auto* owner = functionalGroupHistory(std::as_const(e.system())).evaluation();
+        ASSERT_EQ(declarations.size(), 1u);
+        EXPECT_FALSE(hasStageBoundary(declarations[0]));
+        const auto need = interfaceStageCaptureNeed(declarations, sampling, owner);
+        EXPECT_TRUE(need.law_samples);
+        EXPECT_TRUE(need.evaluates());
+        EXPECT_FALSE(need.captures());
+        EXPECT_TRUE(interfaceStageEvaluatedAtStep(need, row.capabilities, source, 0));
+        EXPECT_FALSE(interfaceStageEvaluatedAtStep(need, row.capabilities, source, 1));
+
+        const auto points = timestepping::attemptStageStatesAtLevel(level, std::nullopt, e.previous, e.state, context);
+        ASSERT_EQ(points.size(), 2u);
+        EXPECT_EQ(points[0].sample_index, std::optional<std::uint32_t>{0u});
+        EXPECT_EQ(points[0].level, systems::operatorStageSampleLevel(level, 0u));
+        EXPECT_EQ(ts_test::bits(points[0].state), ts_test::bits(e.previous));
+        EXPECT_FALSE(timestepping::timeLevelStateIsAttemptEnd(points[0].level));
+        EXPECT_EQ(points[1].level, level);
+        EXPECT_EQ(ts_test::bits(points[1].state), ts_test::bits(e.state));
+        EXPECT_TRUE(timestepping::timeLevelStateIsAttemptEnd(points[1].level));
+
+        CountingTransaction transaction;
+        const auto blocks =
+            evaluateAcceptedInterfaceStages(e.system(), declarations, points, &transaction, 0.25, 3u, 5u, sampling);
+        EXPECT_EQ(transaction.refreshes, 1);
+        ASSERT_EQ(transaction.candidates.size(), 1u);
+        EXPECT_EQ(ts_test::bits(transaction.candidates[0]), ts_test::bits(e.previous));
+        ASSERT_EQ(blocks.size(), 1u);
+        EXPECT_TRUE(blocks[0].stages.empty());
+        ASSERT_EQ(blocks[0].law_samples.size(), 1u);
+        const auto& block = blocks[0].law_samples[0];
+        EXPECT_EQ(block.stage_level, points[0].level);
+        EXPECT_EQ(block.sample_index, std::optional<std::uint32_t>{0u});
+        const auto start_value = declaredValues(e, e.previous, points[0].level.state_time, 0.25, {"rate"});
+        EXPECT_EQ(bitsOf(std::get<Real>(block.values.at(channelAt("rate")))), bitsOf(start_value[0].value));
+        for (const char* absent : {"volume", "area", "total", "count", "after"}) {
+            EXPECT_TRUE(std::holds_alternative<std::monostate>(block.values.at(channelAt(absent)))) << absent;
+        }
+
+        // The record of the end state reads the start sample at its block and its own value at the end sample.
+        const systems::CollectiveCommunicator serial{};
+        auto history = functionalGroupHistory(e.system());
+        history.stagePendingStages(stageOnlyRecords(declarations, blocks, sampling, owner),
+                                   PendingStageEvidence{.stage_states = points, .endpoint_state_revision = 5u}, serial);
+        const auto own = evaluateFunctionalGroups(e.system(), e.state, 1.25, 0.25);
+        const auto mean = evaluateFunctionalGroups(e.system(), e.state, 1.25, 0.25, &law, &level);
+        ASSERT_EQ(mean.size(), 1u);
+        const Real own_rate = std::get<Real>(own[0].values.at(channelAt("rate")));
+        const Real start_rate = start_value[0].value;
+        ASSERT_NE(bitsOf(own_rate), bitsOf(start_rate));
+        const Real expected = analysis::lawSampleSum(
+            law, 1.0, analysis::LawSampleWeighting::StepMean,
+            [&](const timestepping::EnergyPairingTerm& term, double) {
+                return term.time_fraction == 0.0 ? start_rate : own_rate;
+            });
+        EXPECT_EQ(bitsOf(std::get<Real>(mean[0].values.at(channelAt("rate")))), bitsOf(expected));
+        EXPECT_DOUBLE_EQ(std::get<Real>(mean[0].values.at(channelAt("rate"))), 0.5 * start_rate + 0.5 * own_rate);
+        EXPECT_EQ(mean[0].values.at(channelAt("volume")), own[0].values.at(channelAt("volume")));
+        history.discardPendingStages();
+
+        // The default source lists no samples: no law sampling, no block, nothing installed.
+        const timestepping::StepIntegrationSource unsampled_source{};
+        const auto unsampled = interfaceStageLawSampling(row.capabilities, unsampled_source, true);
+        EXPECT_FALSE(unsampled.off_end);
+        EXPECT_FALSE(interfaceStageCaptureNeed(declarations, unsampled, owner).evaluates());
+        auto bare = level;
+        bare.evaluation_samples = unsampled_source.samples(bare, 0);
+        ASSERT_TRUE(bare.evaluation_samples.empty());
+        const auto bare_points = timestepping::attemptStageStatesAtLevel(bare, std::nullopt, e.previous, e.state,
+                                                                         context);
+        ASSERT_EQ(bare_points.size(), 1u);
+        transaction.refreshes = 0;
+        const auto none = evaluateAcceptedInterfaceStages(e.system(), declarations, bare_points, &transaction, 0.25,
+                                                          3u, 5u, unsampled);
+        EXPECT_TRUE(none[0].stages.empty());
+        EXPECT_TRUE(none[0].law_samples.empty());
+        EXPECT_EQ(transaction.refreshes, 0);
+    });
+}
+
 // The absolute masses: one line of the interface's quantities, the endpoint-difference group's two masses after
 // them, and one child line per boundary with that boundary's quantities.
 TEST(AcceptedInterfaceRecords, TheAbsoluteMassesPrintByQuantityAndBoundary)
