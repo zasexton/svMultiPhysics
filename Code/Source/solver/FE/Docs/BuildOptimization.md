@@ -47,7 +47,8 @@ The existing `FE_ENABLE_IPO` option enables LTO for the FE library only.
 settings.  Outputs are bitwise identical to the default build, with the
 same accepted steps, outer passes, Newton and linear iterations.  In the study
 below the reference cases ran 8.5-11% faster (3-4% on cases outside the
-training set); at `39c88f74` a step takes 6-18% less time (next section).
+training set); at `39c88f74` a step takes 6-18% less time, at `9bf95942b`
+1-13% on x86 and 3-7% on arm64 (next section).
 
 Recipe (configure arguments as in the default build, from `Code/`):
 
@@ -143,6 +144,8 @@ Profile policy:
   `README.md` with the commit, toolchain, training runs and date.  Not on
   scratch, which is purged, and never in the repository.
 - One profile per trained commit and host type (arm64 and x86 profiles differ).
+  On a host without group storage (the arm64 VM), keep the profile beside the
+  binaries it built.
   Delete a profile once binaries no longer need it; group storage is nearly
   full.  The script never overwrites an existing profile.
 - Retrain after changes to the hot paths (assembly, cut-volume integration,
@@ -186,6 +189,54 @@ the training did not run.  Over both of its steps the sphere proxy takes 143.3
 against 129.7 s per step (1.10); in the study the sphere step gained 1.6%,
 when 74% of it was geometry work outside Newton.  The outputs of both binaries
 are bitwise identical in all of these runs.
+
+Checks and speed at `9bf95942b` (2026-12-24), with the training set above, on
+an x86 node (Xeon Gold 5118) and on the arm64 development VM (Apple silicon,
+18 virtual CPUs):
+
+| Host | CPUs | Instrumented build | Training | Optimized build | Coverage mismatches |
+|------|------|--------------------|----------|-----------------|---------------------|
+| x86 | 24 | 645 s | 2570 s (longest run 42 min) | 1113 s, 8 targets | 0 |
+| arm64 | 8 | 506 s | 706 s (longest run 12 min) | 613 s, 6 targets | 0 |
+
+- x86: the validation gate set (`benchmark_sets.json`, set `gate`: 99 run
+  directories, serial and on 2 and 4 ranks) gives byte-identical rank
+  streams, VTK files and records with the default and the LTO + PGO binaries
+  (`compare_run_outputs.py --exact`), and its 736 reported values and
+  verdicts are equal.
+- arm64: of the 82 entries of the free-surface deck list (solver decks serial
+  and on 2 ranks, the WP-10 runners, FS-16, the carried-interface and WP-8
+  test groups), 80 are byte-identical.  In the other two, `test_application`
+  and `test_fe_timestepping` run the same tests in another order: LTO orders
+  the static initializers that register GoogleTest tests differently, and
+  GoogleTest runs them in registration order.  Each test's output is
+  identical and every test passes.  The default binaries of this commit
+  reproduce the deck base recorded at `b7e33546a` in all 82 entries.
+- The speed runs below give identical outputs too.
+
+Speed, measured as for `39c88f74` (both binaries at the same time on separate
+cores, swapping cores on every repetition, four repetitions, seconds per step
+from the end of step 1; the phase transport is a `test_fe_levelset` release
+point timed whole):
+
+| Case | Ranks | Steps | x86 default | x86 LTO + PGO | x86 speed-up | arm64 default | arm64 LTO + PGO | arm64 speed-up |
+|------|-------|-------|-------------|---------------|--------------|---------------|-----------------|----------------|
+| sessile drop, R/h = 32, 60° | 1 | 60 | 3.54 | 3.12 | 1.13 (0.97-1.33) | 0.875 | 0.821 | 1.066 (1.060-1.068) |
+| sessile drop, R/h = 64, 60° | 1 | 20 | 34.9 | 32.6 | 1.07 (0.98-1.12) | 7.98 | 7.77 | 1.028 (1.019-1.038) |
+| sessile drop, R/h = 64, 60° | 4 | 20 | 15.9 | 15.6 | 1.02 (1.00-1.04) | | | |
+| 3D sessile drop, R/h = 8 | 1 | 20 | 13.9 | 12.8 | 1.09 (1.00-1.20) | 4.12 | 3.89 | 1.059 (1.056-1.062) |
+| 3D phase transport, Enright, 32³, CFL 0.5 | 1 | 426 | 0.294 | 0.291 | 1.010 (1.006-1.015) | 0.0794 | 0.0764 | 1.040 (1.028-1.047) |
+
+The ranges are those of the four paired repetitions.  The x86 node also ran
+the gate-set job, and its repetitions vary by up to 30%; on arm64 they agree
+within 2%.  Only the R/h = 16 sessile drops and the 3D sessile drop are in
+the training set, and the gain falls as the linear solve takes a larger share
+of the step (R/h = 64, several ranks); the phase transport runs code the
+training covers only through the solver's own transport.  Whole runs show
+the same order: the deck list on arm64 took 3883 s with the default binaries
+and 3272 s with LTO + PGO (82 entries, 8 at a time, one run after the other),
+and the gate set on x86 4124 s and 3454 s (the first run also compiled the
+JIT kernels).
 
 ## Measured Effect
 
@@ -260,6 +311,30 @@ field scale (parasitic velocity in `drop_L8_kagc`); all others are below 4e-12,
 and step, outer-pass, Newton and linear-iteration counts are unchanged.  The 3D
 tanks are at rest: their exact velocity is zero and the computed one is
 round-off of about 2e-14, which changes by up to 1e-14 in absolute terms.
+
+On the arm64 development VM (Apple silicon; GCC 12.4 with the system
+assembler, binutils 2.35.2), `-mcpu=native` cannot be used as it is
+(2026-12-24, `9bf95942b`):
+
+- GCC expands it to `.arch armv8-a+crypto+crc+lse+rcpc+rdma+dotprod+sha3+fp16fml+sb+sve2+i8mm+bf16+flagm`,
+  and the assembler rejects the first dot-product instruction under the
+  `armv8-a` base ("selected processor does not support `udot`").  The same
+  list on an `armv8.2-a` base assembles and defines exactly the predefined
+  macros of `-mcpu=native`.
+- GCC takes `+sve2` from the `sve2` flag of `/proc/cpuinfo`, but the VM raises
+  SIGILL on every SVE instruction (one `cntb` suffices), so that build stops
+  at its first SVE instruction.
+
+Without `+sve2`,
+`-march=armv8.2-a+crypto+crc+lse+rcpc+rdma+dotprod+sha3+fp16fml+sb+i8mm+bf16+flagm`
+is the native set the VM executes.  Measured as above, all four builds side by
+side, against the default (generic `armv8-a`) build of the same commit: 1.000
+(3D sessile drop), 1.006 (sessile drop R/h = 32), 1.000 (R/h = 64) and 0.999
+(phase transport).  With LTO + PGO on top (the generic build's profile, no
+coverage mismatch): 1.052, 1.061, 1.030 and 1.038, the same as LTO + PGO alone
+in the same runs (1.056, 1.062, 1.025, 1.053).  The outputs of all four builds
+were byte-identical in these runs.  On arm64, too, the instruction set is not
+worth a build option.
 
 ## JIT Code Generation
 
