@@ -38,6 +38,7 @@
 #include "ns_solver.h"
 #include "precond.h"
 #include "Core/EnvironmentNames.h"
+#include "Systems/ExactAccumulator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -73,8 +74,8 @@ void traceLocalArrayStats(const FSILS_lhsType& lhs,
     return;
   }
 
-  long double owned_sq = 0.0L;
-  long double ghost_sq = 0.0L;
+  svmp::FE::systems::ExactAccumulator owned_sq;
+  svmp::FE::systems::ExactAccumulator ghost_sq;
   double owned_max = 0.0;
   double ghost_max = 0.0;
   std::size_t owned_nnz = 0;
@@ -85,13 +86,13 @@ void traceLocalArrayStats(const FSILS_lhsType& lhs,
       const double value = R(i, a);
       const double abs_v = std::abs(value);
       if (owned) {
-        owned_sq += static_cast<long double>(value) * static_cast<long double>(value);
+        owned_sq.addProduct(value, value);
         owned_max = std::max(owned_max, abs_v);
         if (abs_v > 1e-14) {
           ++owned_nnz;
         }
       } else {
-        ghost_sq += static_cast<long double>(value) * static_cast<long double>(value);
+        ghost_sq.addProduct(value, value);
         ghost_max = std::max(ghost_max, abs_v);
         if (abs_v > 1e-14) {
           ++ghost_nnz;
@@ -103,10 +104,10 @@ void traceLocalArrayStats(const FSILS_lhsType& lhs,
   std::ostringstream oss;
   oss << "[fsils_solve_vec] rank=" << lhs.commu.task
       << " phase=" << phase
-      << " owned_l2=" << std::sqrt(static_cast<double>(owned_sq))
+      << " owned_l2=" << std::sqrt(owned_sq.value())
       << " owned_nnz=" << owned_nnz
       << " owned_max=" << owned_max
-      << " ghost_l2=" << std::sqrt(static_cast<double>(ghost_sq))
+      << " ghost_l2=" << std::sqrt(ghost_sq.value())
       << " ghost_nnz=" << ghost_nnz
       << " ghost_max=" << ghost_max;
   std::fprintf(stderr, "%s\n", oss.str().c_str());

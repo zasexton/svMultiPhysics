@@ -14,6 +14,8 @@
 #include "Backends/FSILS/FsilsVector.h"
 #include "Core/FEException.h"
 #include "Core/Logger.h"
+#include "Systems/ExactAccumulator.h"
+#include "Systems/SystemCollectives.h"
 
 #include "Array.h"
 #include "Vector.h"
@@ -105,6 +107,67 @@ struct FsilsLocalConstraintMeanStats {
     Real rms{0.0};
     Real fluctuation_rms{0.0};
 };
+
+// Mean, root mean square and root-mean-square fluctuation about the mean of
+// @p count values with the given sum and sum of squares.
+template <class Stats>
+[[nodiscard]] Stats meanStatsFromSums(double sum, double sum_of_squares, std::uint64_t count) noexcept
+{
+    Stats stats;
+    if (count == 0u) {
+        return stats;
+    }
+    const double n = static_cast<double>(count);
+    const double mean = sum / n;
+    const double rms_sq = std::max(0.0, sum_of_squares / n);
+    const double fluct_sq = std::max(0.0, rms_sq - mean * mean);
+    stats.valid = std::isfinite(mean) && std::isfinite(rms_sq) && std::isfinite(fluct_sq);
+    stats.count = count;
+    stats.mean = static_cast<Real>(mean);
+    stats.rms = static_cast<Real>(std::sqrt(rms_sq));
+    stats.fluctuation_rms = static_cast<Real>(std::sqrt(fluct_sq));
+    return stats;
+}
+
+// systems::collectiveExactSums over the FSILS communicator, recorded in its
+// collective statistics like every other reduction of a solve: on more than
+// one rank, one call of ExactAccumulator::kSlots words per accumulator.
+[[nodiscard]] std::vector<double> fsilsCollectiveExactSums(
+    std::span<const systems::ExactAccumulator> local,
+    fe_fsi_linear_solver::FSILS_commuType& commu)
+{
+#if FE_HAS_MPI
+    const systems::CollectiveCommunicator comm(commu.comm, commu.task, commu.nTasks);
+#else
+    const systems::CollectiveCommunicator comm;
+#endif
+    if (commu.nTasks <= 1 || local.empty()) {
+        return systems::collectiveExactSums(local, comm);
+    }
+    const double start = MPI_Wtime();
+    auto sums = systems::collectiveExactSums(local, comm);
+    fe_fsi_linear_solver::fsils_record_allreduce(
+        commu,
+        static_cast<int>(local.size() * systems::ExactAccumulator::kSlots),
+        MPI_Wtime() - start);
+    return sums;
+}
+
+// Mean statistics over all ranks of the values whose exact sum, exact sum of
+// squares and count each rank holds, in one exact reduction: the count enters
+// as a third sum, which is exact in binary64 below 2^53.
+[[nodiscard]] FsilsConstraintMeanStats fsilsCollectiveMeanStats(
+    const systems::ExactAccumulator& sum,
+    const systems::ExactAccumulator& sum_of_squares,
+    std::uint64_t count,
+    fe_fsi_linear_solver::FSILS_commuType& commu)
+{
+    std::array<systems::ExactAccumulator, 3> local{sum, sum_of_squares, systems::ExactAccumulator{}};
+    local[2].add(static_cast<double>(count));
+    const auto global = fsilsCollectiveExactSums(local, commu);
+    return meanStatsFromSums<FsilsConstraintMeanStats>(
+        global[0], global[1], static_cast<std::uint64_t>(global[2]));
+}
 
 [[nodiscard]] int fsilsDumpPreparedRowGlobalNode() noexcept
 {
@@ -3270,22 +3333,24 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
     double validation_time_seconds = 0.0;
     const auto solve_buffer = std::span<Real>(ri_internal_work_.data(), ri_internal_work_.size());
 
+    // The diagnostic sums below are exact (ExactAccumulator), so a reduced
+    // statistic does not depend on the partition.
     auto accumulateLocalBufferStats = [](std::span<const Real> values,
                                         int local_dof,
                                         int local_nNo,
                                         int local_mynNo,
-                                        long double& owned_sq,
-                                        long double& ghost_sq,
+                                        systems::ExactAccumulator& owned_sq,
+                                        systems::ExactAccumulator& ghost_sq,
                                         Real& owned_max,
                                         Real& ghost_max,
                                         std::size_t& owned_nnz,
                                         std::size_t& ghost_nnz) {
-        auto accumulate_stats = [](Real value, long double& sq, Real& max_abs, std::size_t& nnz) {
-            sq += static_cast<long double>(value) * static_cast<long double>(value);
+        auto accumulate_stats = [](Real value, systems::ExactAccumulator& sq, Real& max_abs, std::size_t& nonzeros) {
+            sq.addProduct(value, value);
             const Real abs_v = std::abs(value);
             max_abs = std::max(max_abs, abs_v);
             if (abs_v > static_cast<Real>(1e-14)) {
-                ++nnz;
+                ++nonzeros;
             }
         };
 
@@ -3308,8 +3373,8 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             return;
         }
 
-        long double internal_owned_sq = 0.0L;
-        long double internal_ghost_sq = 0.0L;
+        systems::ExactAccumulator internal_owned_sq;
+        systems::ExactAccumulator internal_ghost_sq;
         Real internal_owned_max = Real(0.0);
         Real internal_ghost_max = Real(0.0);
         std::size_t internal_owned_nnz = 0;
@@ -3329,10 +3394,10 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
         oss << "FsilsLinearSolver::solve: local solve buffer"
             << " phase='" << phase << "'"
             << " rank=" << lhs.commu.task
-            << " internal_owned_l2=" << std::sqrt(static_cast<double>(internal_owned_sq))
+            << " internal_owned_l2=" << std::sqrt(internal_owned_sq.value())
             << " internal_owned_nnz=" << internal_owned_nnz
             << " internal_owned_max=" << internal_owned_max
-            << " internal_ghost_l2=" << std::sqrt(static_cast<double>(internal_ghost_sq))
+            << " internal_ghost_l2=" << std::sqrt(internal_ghost_sq.value())
             << " internal_ghost_nnz=" << internal_ghost_nnz
             << " internal_ghost_max=" << internal_ghost_max;
         traceLog(oss.str());
@@ -3365,8 +3430,8 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             return;
         }
 
-        long double internal_owned_sq = 0.0L;
-        long double internal_ghost_sq = 0.0L;
+        systems::ExactAccumulator internal_owned_sq;
+        systems::ExactAccumulator internal_ghost_sq;
         Real internal_owned_max = Real(0.0);
         Real internal_ghost_max = Real(0.0);
         std::size_t internal_owned_nnz = 0;
@@ -3386,8 +3451,8 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
         const std::size_t owned_old_entries =
             static_cast<std::size_t>(std::max(shared_layout->owned_node_count, 0)) *
             static_cast<std::size_t>(std::max(shared_layout->dof, 0));
-        long double old_owned_sq = 0.0L;
-        long double old_ghost_sq = 0.0L;
+        systems::ExactAccumulator old_owned_sq;
+        systems::ExactAccumulator old_ghost_sq;
         Real old_owned_max = Real(0.0);
         Real old_ghost_max = Real(0.0);
         std::size_t old_owned_nnz = 0;
@@ -3396,13 +3461,13 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             const Real value = x_data_local[i];
             const Real abs_v = std::abs(value);
             if (i < owned_old_entries) {
-                old_owned_sq += static_cast<long double>(value) * static_cast<long double>(value);
+                old_owned_sq.addProduct(value, value);
                 old_owned_max = std::max(old_owned_max, abs_v);
                 if (abs_v > static_cast<Real>(1e-14)) {
                     ++old_owned_nnz;
                 }
             } else {
-                old_ghost_sq += static_cast<long double>(value) * static_cast<long double>(value);
+                old_ghost_sq.addProduct(value, value);
                 old_ghost_max = std::max(old_ghost_max, abs_v);
                 if (abs_v > static_cast<Real>(1e-14)) {
                     ++old_ghost_nnz;
@@ -3414,16 +3479,16 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
         oss << "FsilsLinearSolver::solve: local returned solution"
             << " phase='" << phase << "'"
             << " rank=" << lhs.commu.task
-            << " internal_owned_l2=" << std::sqrt(static_cast<double>(internal_owned_sq))
+            << " internal_owned_l2=" << std::sqrt(internal_owned_sq.value())
             << " internal_owned_nnz=" << internal_owned_nnz
             << " internal_owned_max=" << internal_owned_max
-            << " internal_ghost_l2=" << std::sqrt(static_cast<double>(internal_ghost_sq))
+            << " internal_ghost_l2=" << std::sqrt(internal_ghost_sq.value())
             << " internal_ghost_nnz=" << internal_ghost_nnz
             << " internal_ghost_max=" << internal_ghost_max
-            << " old_owned_l2=" << std::sqrt(static_cast<double>(old_owned_sq))
+            << " old_owned_l2=" << std::sqrt(old_owned_sq.value())
             << " old_owned_nnz=" << old_owned_nnz
             << " old_owned_max=" << old_owned_max
-            << " old_ghost_l2=" << std::sqrt(static_cast<double>(old_ghost_sq))
+            << " old_ghost_l2=" << std::sqrt(old_ghost_sq.value())
             << " old_ghost_nnz=" << old_ghost_nnz
             << " old_ghost_max=" << old_ghost_max;
         traceLog(oss.str());
@@ -3781,46 +3846,16 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             return stats;
         }
 
-        long double local_sum = 0.0L;
-        long double local_sq = 0.0L;
+        std::array<systems::ExactAccumulator, 2> local_sums;
         unsigned long long local_count = 0ull;
         for (int a = 0; a < lhs.mynNo; ++a) {
             const Real value = Ri(con_start, a);
-            local_sum += static_cast<long double>(value);
-            local_sq += static_cast<long double>(value) * static_cast<long double>(value);
+            local_sums[0].add(value);
+            local_sums[1].addProduct(value, value);
             ++local_count;
         }
 
-        long double global_sum = local_sum;
-        long double global_sq = local_sq;
-        unsigned long long global_count = local_count;
-        if (lhs.commu.nTasks > 1) {
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_sum, &global_sum, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_sq, &global_sq, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_count, &global_count, 1, MPI_UNSIGNED_LONG_LONG, lhs.commu);
-        }
-
-        if (global_count == 0ull) {
-            return stats;
-        }
-
-        const long double inv_count = 1.0L / static_cast<long double>(global_count);
-        const long double mean = global_sum * inv_count;
-        const long double mean_sq = mean * mean;
-        const long double rms_sq = std::max<long double>(0.0L, global_sq * inv_count);
-        const long double fluct_sq = std::max<long double>(0.0L, rms_sq - mean_sq);
-
-        stats.valid = std::isfinite(static_cast<double>(mean)) &&
-                      std::isfinite(static_cast<double>(rms_sq)) &&
-                      std::isfinite(static_cast<double>(fluct_sq));
-        stats.count = static_cast<std::uint64_t>(global_count);
-        stats.mean = static_cast<Real>(mean);
-        stats.rms = static_cast<Real>(std::sqrt(rms_sq));
-        stats.fluctuation_rms = static_cast<Real>(std::sqrt(fluct_sq));
-        return stats;
+        return fsilsCollectiveMeanStats(local_sums[0], local_sums[1], local_count, lhs.commu);
     };
 
     auto subtractConstraintMean = [&](Real mean_shift) {
@@ -3838,8 +3873,7 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             return stats;
         }
 
-        long double local_sum = 0.0L;
-        long double local_sq = 0.0L;
+        std::array<systems::ExactAccumulator, 2> local_sums;
         unsigned long long local_count = 0ull;
         for (int old = 0; old < lhs.nNo; ++old) {
             const int internal = lhs.map(old);
@@ -3850,41 +3884,12 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
                 static_cast<std::size_t>(old) * static_cast<std::size_t>(dof) +
                 static_cast<std::size_t>(con_start);
             const Real value = x_data[idx];
-            local_sum += static_cast<long double>(value);
-            local_sq += static_cast<long double>(value) * static_cast<long double>(value);
+            local_sums[0].add(value);
+            local_sums[1].addProduct(value, value);
             ++local_count;
         }
 
-        long double global_sum = local_sum;
-        long double global_sq = local_sq;
-        unsigned long long global_count = local_count;
-        if (lhs.commu.nTasks > 1) {
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_sum, &global_sum, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_sq, &global_sq, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_count, &global_count, 1, MPI_UNSIGNED_LONG_LONG, lhs.commu);
-        }
-
-        if (global_count == 0ull) {
-            return stats;
-        }
-
-        const long double inv_count = 1.0L / static_cast<long double>(global_count);
-        const long double mean = global_sum * inv_count;
-        const long double mean_sq = mean * mean;
-        const long double rms_sq = std::max<long double>(0.0L, global_sq * inv_count);
-        const long double fluct_sq = std::max<long double>(0.0L, rms_sq - mean_sq);
-
-        stats.valid = std::isfinite(static_cast<double>(mean)) &&
-                      std::isfinite(static_cast<double>(rms_sq)) &&
-                      std::isfinite(static_cast<double>(fluct_sq));
-        stats.count = static_cast<std::uint64_t>(global_count);
-        stats.mean = static_cast<Real>(mean);
-        stats.rms = static_cast<Real>(std::sqrt(rms_sq));
-        stats.fluctuation_rms = static_cast<Real>(std::sqrt(fluct_sq));
-        return stats;
+        return fsilsCollectiveMeanStats(local_sums[0], local_sums[1], local_count, lhs.commu);
     };
 
     auto computeReturnedSolutionLocalConstraintMeanStats = [&]() -> FsilsLocalConstraintMeanStats {
@@ -3893,8 +3898,7 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             return stats;
         }
 
-        long double local_sum = 0.0L;
-        long double local_sq = 0.0L;
+        std::array<systems::ExactAccumulator, 2> local_sums;
         unsigned long long local_count = 0ull;
         for (int old = 0; old < lhs.nNo; ++old) {
             const int internal = lhs.map(old);
@@ -3905,29 +3909,13 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
                 static_cast<std::size_t>(old) * static_cast<std::size_t>(dof) +
                 static_cast<std::size_t>(con_start);
             const Real value = x_data[idx];
-            local_sum += static_cast<long double>(value);
-            local_sq += static_cast<long double>(value) * static_cast<long double>(value);
+            local_sums[0].add(value);
+            local_sums[1].addProduct(value, value);
             ++local_count;
         }
 
-        if (local_count == 0ull) {
-            return stats;
-        }
-
-        const long double inv_count = 1.0L / static_cast<long double>(local_count);
-        const long double mean = local_sum * inv_count;
-        const long double mean_sq = mean * mean;
-        const long double rms_sq = std::max<long double>(0.0L, local_sq * inv_count);
-        const long double fluct_sq = std::max<long double>(0.0L, rms_sq - mean_sq);
-
-        stats.valid = std::isfinite(static_cast<double>(mean)) &&
-                      std::isfinite(static_cast<double>(rms_sq)) &&
-                      std::isfinite(static_cast<double>(fluct_sq));
-        stats.count = static_cast<std::uint64_t>(local_count);
-        stats.mean = static_cast<Real>(mean);
-        stats.rms = static_cast<Real>(std::sqrt(rms_sq));
-        stats.fluctuation_rms = static_cast<Real>(std::sqrt(fluct_sq));
-        return stats;
+        return meanStatsFromSums<FsilsLocalConstraintMeanStats>(
+            local_sums[0].value(), local_sums[1].value(), local_count);
     };
 
     auto subtractLocalConstraintMeanFromReturnedSolution = [&](Real mean_shift) {
@@ -3951,35 +3939,25 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             return;
         }
 
-        long double local_mom_sq = 0.0L;
-        long double local_con_sq = 0.0L;
+        // Squared norms of the primary and constraint blocks.
+        std::array<systems::ExactAccumulator, 2> local_sq;
         for (int a = 0; a < lhs.mynNo; ++a) {
             for (int c = primary_start; c < primary_start + primary_ncomp; ++c) {
-                const long double v = static_cast<long double>(Ri(c, a));
-                local_mom_sq += v * v;
+                local_sq[0].addProduct(Ri(c, a), Ri(c, a));
             }
             for (int c = con_start; c < con_start + con_ncomp; ++c) {
-                const long double v = static_cast<long double>(Ri(c, a));
-                local_con_sq += v * v;
+                local_sq[1].addProduct(Ri(c, a), Ri(c, a));
             }
         }
-
-        long double global_mom_sq = local_mom_sq;
-        long double global_con_sq = local_con_sq;
-        if (lhs.commu.nTasks > 1) {
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_mom_sq, &global_mom_sq, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_con_sq, &global_con_sq, 1, MPI_LONG_DOUBLE, lhs.commu);
-        }
+        const auto global_sq = fsilsCollectiveExactSums(local_sq, lhs.commu);
 
         const auto correction_con_stats = computeConstraintMeanStats();
         const auto returned_con_stats = computeReturnedSolutionConstraintMeanStats();
         std::ostringstream oss;
         oss << "FsilsLinearSolver::solve: internal block stats"
             << " phase='" << phase << "'"
-            << " |mom|=" << std::sqrt(std::max<long double>(0.0L, global_mom_sq))
-            << " |con|=" << std::sqrt(std::max<long double>(0.0L, global_con_sq));
+            << " |mom|=" << std::sqrt(std::max(0.0, global_sq[0]))
+            << " |con|=" << std::sqrt(std::max(0.0, global_sq[1]));
         if (correction_con_stats.valid) {
             oss << " corr_con_mean=" << correction_con_stats.mean
                 << " corr_con_rms=" << correction_con_stats.rms
@@ -4037,45 +4015,33 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
         copyVectorOldToInternal(az_matrix, az_matrix_internal);
         copyVectorOldToInternal(az, az_internal);
 
-        long double local_rr = 0.0L;
-        long double local_jj = 0.0L;
-        long double local_jj_mom = 0.0L;
-        long double local_jj_con = 0.0L;
-        long double local_hh = 0.0L;
-        long double local_hh_mom = 0.0L;
-        long double local_hh_con = 0.0L;
-        long double local_raz = 0.0L;
-        long double local_aa = 0.0L;
+        // Exact sums of the probe's products, in the order of the reduction
+        // below.
+        enum ProbeSum : std::size_t { RR, JJ, JJ_MOM, JJ_CON, HH, HH_MOM, HH_CON, RAZ, AA, PROBE_SUMS };
+        std::array<systems::ExactAccumulator, PROBE_SUMS> local_probe;
         for (int node = 0; node < lhs.mynNo; ++node) {
             const std::size_t base =
                 static_cast<std::size_t>(node) * static_cast<std::size_t>(dof);
             for (int c = 0; c < dof; ++c) {
-                const long double rv =
-                    static_cast<long double>(residual_internal[base + static_cast<std::size_t>(c)]);
-                const long double jv =
-                    static_cast<long double>(az_matrix_internal[base + static_cast<std::size_t>(c)]);
-                const long double av =
-                    static_cast<long double>(az_internal[base + static_cast<std::size_t>(c)]);
-                const long double hv = av - jv;
-                local_rr += rv * rv;
-                local_jj += jv * jv;
-                local_hh += hv * hv;
-                local_raz += rv * av;
-                local_aa += av * av;
-                if (c >= con_start && c < con_start + con_ncomp) {
-                    local_jj_con += jv * jv;
-                    local_hh_con += hv * hv;
-                } else {
-                    local_jj_mom += jv * jv;
-                    local_hh_mom += hv * hv;
-                }
+                const double rv = residual_internal[base + static_cast<std::size_t>(c)];
+                const double jv = az_matrix_internal[base + static_cast<std::size_t>(c)];
+                const double av = az_internal[base + static_cast<std::size_t>(c)];
+                const double hv = av - jv;
+                local_probe[RR].addProduct(rv, rv);
+                local_probe[JJ].addProduct(jv, jv);
+                local_probe[HH].addProduct(hv, hv);
+                local_probe[RAZ].addProduct(rv, av);
+                local_probe[AA].addProduct(av, av);
+                const bool constraint = c >= con_start && c < con_start + con_ncomp;
+                local_probe[constraint ? JJ_CON : JJ_MOM].addProduct(jv, jv);
+                local_probe[constraint ? HH_CON : HH_MOM].addProduct(hv, hv);
             }
         }
 
         if (const char* rows_env = environment::value("SVMP_FSILS_MEAN_MODE_ROWS");
             rows_env != nullptr && rows_env[0] != '\0' && rows_env[0] != '0') {
             struct RowRec {
-                long double magnitude{0.0L};
+                Real magnitude{0.0};
                 Real value{0.0};
                 int internal_node{-1};
                 int old_node{-1};
@@ -4130,7 +4096,7 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
                     }
                 }
 
-                rows.push_back(RowRec{std::abs(static_cast<long double>(value)),
+                rows.push_back(RowRec{std::abs(value),
                                       value,
                                       node,
                                       old,
@@ -4151,7 +4117,7 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             rows_oss << "FsilsLinearSolver::solve: mean-mode local pressure-row top"
                      << " phase='" << phase << "'"
                      << " rank=" << lhs.commu.task
-                     << " local_Jz_con=" << std::sqrt(std::max<long double>(0.0L, local_jj_con))
+                     << " local_Jz_con=" << std::sqrt(std::max(0.0, local_probe[JJ_CON].value()))
                      << " nonzero_rows=" << rows.size();
             const auto n_print = std::min<std::size_t>(rows.size(), static_cast<std::size_t>(limit));
             for (std::size_t i = 0; i < n_print; ++i) {
@@ -4169,45 +4135,19 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             traceLog(rows_oss.str());
         }
 
-        long double global_rr = local_rr;
-        long double global_jj = local_jj;
-        long double global_jj_mom = local_jj_mom;
-        long double global_jj_con = local_jj_con;
-        long double global_hh = local_hh;
-        long double global_hh_mom = local_hh_mom;
-        long double global_hh_con = local_hh_con;
-        long double global_raz = local_raz;
-        long double global_aa = local_aa;
-        if (lhs.commu.nTasks > 1) {
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_rr, &global_rr, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_jj, &global_jj, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_jj_mom, &global_jj_mom, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_jj_con, &global_jj_con, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_hh, &global_hh, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_hh_mom, &global_hh_mom, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_hh_con, &global_hh_con, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_raz, &global_raz, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_aa, &global_aa, 1, MPI_LONG_DOUBLE, lhs.commu);
-        }
+        const auto global_probe = fsilsCollectiveExactSums(local_probe, lhs.commu);
+        const double global_rr = global_probe[RR];
+        const double global_raz = global_probe[RAZ];
+        const double global_aa = global_probe[AA];
 
         const auto mean_stats = computeReturnedSolutionConstraintMeanStats();
-        const long double az_norm = std::sqrt(std::max<long double>(0.0L, global_aa));
-        long double delta_opt = 0.0L;
-        long double residual_opt = std::sqrt(std::max<long double>(0.0L, global_rr));
-        if (global_aa > 1e-30L) {
+        const double az_norm = std::sqrt(std::max(0.0, global_aa));
+        double delta_opt = 0.0;
+        double residual_opt = std::sqrt(std::max(0.0, global_rr));
+        if (global_aa > 1e-30) {
             delta_opt = -global_raz / global_aa;
-            const long double reduced_sq =
-                std::max<long double>(0.0L,
-                                      global_rr - (global_raz * global_raz) / global_aa);
+            const double reduced_sq =
+                std::max(0.0, global_rr - (global_raz * global_raz) / global_aa);
             residual_opt = std::sqrt(reduced_sq);
         }
 
@@ -4216,13 +4156,13 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             << " phase='" << phase << "'"
             << " mean=" << (mean_stats.valid ? mean_stats.mean : Real(0.0))
             << " rhs=" << rhs_norm
-            << " |r|=" << std::sqrt(std::max<long double>(0.0L, global_rr))
-            << " |Jz|=" << std::sqrt(std::max<long double>(0.0L, global_jj))
-            << " |Jz_mom|=" << std::sqrt(std::max<long double>(0.0L, global_jj_mom))
-            << " |Jz_con|=" << std::sqrt(std::max<long double>(0.0L, global_jj_con))
-            << " |Rz|=" << std::sqrt(std::max<long double>(0.0L, global_hh))
-            << " |Rz_mom|=" << std::sqrt(std::max<long double>(0.0L, global_hh_mom))
-            << " |Rz_con|=" << std::sqrt(std::max<long double>(0.0L, global_hh_con))
+            << " |r|=" << std::sqrt(std::max(0.0, global_rr))
+            << " |Jz|=" << std::sqrt(std::max(0.0, global_probe[JJ]))
+            << " |Jz_mom|=" << std::sqrt(std::max(0.0, global_probe[JJ_MOM]))
+            << " |Jz_con|=" << std::sqrt(std::max(0.0, global_probe[JJ_CON]))
+            << " |Rz|=" << std::sqrt(std::max(0.0, global_probe[HH]))
+            << " |Rz_mom|=" << std::sqrt(std::max(0.0, global_probe[HH_MOM]))
+            << " |Rz_con|=" << std::sqrt(std::max(0.0, global_probe[HH_CON]))
             << " |Az|=" << az_norm
             << " r.Az=" << global_raz
             << " delta_opt=" << delta_opt
@@ -4406,8 +4346,7 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
             return stats;
         }
 
-        long double local_sum = 0.0L;
-        long double local_sq = 0.0L;
+        std::array<systems::ExactAccumulator, 2> local_sums;
         unsigned long long local_count = 0ull;
         const auto span = vec.localSpan();
         for (int old = 0; old < lhs.nNo; ++old) {
@@ -4419,41 +4358,12 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
                 static_cast<std::size_t>(old) * static_cast<std::size_t>(dof) +
                 static_cast<std::size_t>(component);
             const Real value = span[idx];
-            local_sum += static_cast<long double>(value);
-            local_sq += static_cast<long double>(value) * static_cast<long double>(value);
+            local_sums[0].add(value);
+            local_sums[1].addProduct(value, value);
             ++local_count;
         }
 
-        long double global_sum = local_sum;
-        long double global_sq = local_sq;
-        unsigned long long global_count = local_count;
-        if (lhs.commu.nTasks > 1) {
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_sum, &global_sum, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_sq, &global_sq, 1, MPI_LONG_DOUBLE, lhs.commu);
-            fe_fsi_linear_solver::fsils_allreduce_sum(
-                &local_count, &global_count, 1, MPI_UNSIGNED_LONG_LONG, lhs.commu);
-        }
-
-        if (global_count == 0ull) {
-            return stats;
-        }
-
-        const long double inv_count = 1.0L / static_cast<long double>(global_count);
-        const long double mean = global_sum * inv_count;
-        const long double mean_sq = mean * mean;
-        const long double rms_sq = std::max<long double>(0.0L, global_sq * inv_count);
-        const long double fluct_sq = std::max<long double>(0.0L, rms_sq - mean_sq);
-
-        stats.valid = std::isfinite(static_cast<double>(mean)) &&
-                      std::isfinite(static_cast<double>(rms_sq)) &&
-                      std::isfinite(static_cast<double>(fluct_sq));
-        stats.count = static_cast<std::uint64_t>(global_count);
-        stats.mean = static_cast<Real>(mean);
-        stats.rms = static_cast<Real>(std::sqrt(rms_sq));
-        stats.fluctuation_rms = static_cast<Real>(std::sqrt(fluct_sq));
-        return stats;
+        return fsilsCollectiveMeanStats(local_sums[0], local_sums[1], local_count, lhs.commu);
     };
 
     auto meanDominance = [](const FsilsConstraintMeanStats& stats) -> Real {

@@ -43,6 +43,7 @@
 #include "norm.h"
 #include "omp_la.h"
 #include "Core/EnvironmentNames.h"
+#include "Systems/ExactAccumulator.h"
 
 #include <unordered_map>
 
@@ -2743,8 +2744,8 @@ MomentumHatData build_momentum_hat_data(const Array<fsils_int>& rowPtr,
   };
 
   auto score_candidate = [&](const MomentumHatData& candidate) -> double {
-    long double numerator = 0.0L;
-    long double denominator = 0.0L;
+    svmp::FE::systems::ExactAccumulator numerator;
+    svmp::FE::systems::ExactAccumulator denominator;
     const fe_fsi_linear_solver::HaloExchange halo(lhs);
 
     auto accumulate_mode_score = [&](const Array<double>& left_mode,
@@ -2763,8 +2764,8 @@ MomentumHatData build_momentum_hat_data(const Array<fsils_int>& rowPtr,
       const double num = dot::fsils_dot_v(mom_ncomp, lhs.mynNo,
                                           const_cast<fe_fsi_linear_solver::FSILS_commuType&>(lhs.commu),
                                           residual, residual);
-      denominator += static_cast<long double>(den);
-      numerator += static_cast<long double>(num);
+      denominator.add(den);
+      numerator.add(num);
 
       Array<double> approx_apply_t = right_mode;
       Array<double> residual_t(mom_ncomp, nNo);
@@ -2781,8 +2782,8 @@ MomentumHatData build_momentum_hat_data(const Array<fsils_int>& rowPtr,
       const double num_t = dot::fsils_dot_v(mom_ncomp, lhs.mynNo,
                                             const_cast<fe_fsi_linear_solver::FSILS_commuType&>(lhs.commu),
                                             residual_t, residual_t);
-      denominator += static_cast<long double>(den_t);
-      numerator += static_cast<long double>(num_t);
+      denominator.add(den_t);
+      numerator.add(num_t);
     };
 
     auto score_reduced_mode =
@@ -2844,10 +2845,11 @@ MomentumHatData build_momentum_hat_data(const Array<fsils_int>& rowPtr,
       }
     }
 
-    if (!(denominator > 1e-30L)) {
+    const double denominator_sum = denominator.value();
+    if (!(denominator_sum > 1e-30)) {
       return std::numeric_limits<double>::infinity();
     }
-    return static_cast<double>(numerator / denominator);
+    return numerator.value() / denominator_sum;
   };
 
   if (has_exact_momentum_modes && approx == SchurMomentumApproximationType::ILU_K) {
