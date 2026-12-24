@@ -502,6 +502,8 @@ std::span<const NameDeclaration> solverCatalogue() noexcept
          "floating-point contraction of JIT code (on, off, default)"},
         {"SVMP_JIT_OPT_LEVEL", Performance, kJit, Integer, "the JIT options", NonReference,
          "LLVM optimization level of JIT kernels (0 to 3)"},
+        {"SVMP_JIT_PERF_MAP", Diagnostic, kJit, Flag, "off", Reference,
+         "names JIT-compiled functions for profilers in /tmp/perf-<pid>.map"},
         {"SVMP_JIT_TARGET_AWARE", Performance, kJit, Flag, "on for AVX-512 builds, otherwise off", NonReference,
          "target-aware LLVM pass pipeline"},
         {"SVMP_JIT_TELEMETRY", Diagnostic, kJit, Flag, "off", Reference,

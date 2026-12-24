@@ -83,6 +83,10 @@ struct DecodedFile {
 /// Any mismatch (magic, code-generator fingerprint, module id, sizes, checksum) yields a non-Valid status.
 [[nodiscard]] DecodedFile decodeFile(std::string_view module_id, std::string_view file_bytes) noexcept;
 
+/// The id of this process, as the operating system reports it (part of the
+/// temporary names below and of other per-process file names).
+[[nodiscard]] long long processId() noexcept;
+
 /// Temporary path in the directory of @p final_path whose name is unique
 /// across hosts, processes and threads: it contains the sanitized host name,
 /// the process id, a random 64-bit component and a per-process counter.  The

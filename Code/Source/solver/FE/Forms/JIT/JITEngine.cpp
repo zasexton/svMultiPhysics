@@ -33,6 +33,7 @@
 #endif
 
 #if SVMP_FE_ENABLE_LLVM_JIT
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/ExecutionEngine/ObjectCache.h>
 #include <llvm/ExecutionEngine/SectionMemoryManager.h>
@@ -47,6 +48,7 @@
 #include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Object/ObjectFile.h>
+#include <llvm/Object/SymbolSize.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/Scalar/ADCE.h>
 #include <llvm/Transforms/Scalar/EarlyCSE.h>
@@ -66,13 +68,6 @@
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
-
-#if __has_include(<llvm/ExecutionEngine/Orc/Debugging/PerfJITEventListener.h>)
-#include <llvm/ExecutionEngine/Orc/Debugging/PerfJITEventListener.h>
-#define SVMP_FE_LLVM_HAS_PERF_LISTENER 1
-#else
-#define SVMP_FE_LLVM_HAS_PERF_LISTENER 0
-#endif
 
 #if __has_include(<llvm/TargetParser/X86TargetParser.h>)
 #include <llvm/TargetParser/X86TargetParser.h>
@@ -1003,6 +998,83 @@ void registerExternalCallSymbols(llvm::orc::LLJIT& jit)
     }
 }
 
+/// Names JIT code for sampling profilers that read the perf map convention
+/// (Linux perf among them): for every function symbol of every object the JIT
+/// links, freshly compiled or read from the object cache, one line
+/// "START SIZE NAME" (START and SIZE in hexadecimal without 0x) appended to
+/// /tmp/perf-<pid>.map.  It needs nothing from the LLVM build, whose own perf
+/// listener exists only where LLVM was built with LLVM_USE_PERF.  A profiler
+/// reads the map after the run, so the file is kept, and a line is never
+/// removed: an address reused after an engine is destroyed is named again by
+/// the object loaded there.
+class PerfMapListener final : public llvm::JITEventListener {
+public:
+    void notifyObjectLoaded(ObjectKey /*key*/,
+                            const llvm::object::ObjectFile& object,
+                            const llvm::RuntimeDyld::LoadedObjectInfo& loaded) override
+    {
+        std::string lines;
+        for (const auto& [symbol, size] : llvm::object::computeSymbolSizes(object)) {
+            if (size == 0u) {
+                continue;
+            }
+            auto type = symbol.getType();
+            if (!type) {
+                llvm::consumeError(type.takeError());
+                continue;
+            }
+            if (*type != llvm::object::SymbolRef::ST_Function) {
+                continue;
+            }
+            auto name = symbol.getName();
+            if (!name) {
+                llvm::consumeError(name.takeError());
+                continue;
+            }
+            auto address = symbol.getAddress();
+            if (!address) {
+                llvm::consumeError(address.takeError());
+                continue;
+            }
+            auto section = symbol.getSection();
+            if (!section) {
+                llvm::consumeError(section.takeError());
+                continue;
+            }
+            if (*section == object.section_end()) {
+                continue;
+            }
+            // The symbol's offset in its section, placed at the section's
+            // load address (the object's own section addresses are those
+            // of the unlinked file).
+            const std::uint64_t section_start = loaded.getSectionLoadAddress(**section);
+            if (section_start == 0u) {
+                continue;
+            }
+            const std::uint64_t start = section_start + (*address - (*section)->getAddress());
+            lines += llvm::utohexstr(start, /*LowerCase=*/true) + ' ' +
+                     llvm::utohexstr(size, /*LowerCase=*/true) + ' ' + name->str() + '\n';
+        }
+        if (lines.empty()) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string path = "/tmp/perf-" + std::to_string(objcache::processId()) + ".map";
+        std::ofstream out(path, std::ios::binary | std::ios::app);
+        out << lines;
+        out.flush();
+        if (!out && !warned_) {
+            warned_ = true;
+            FE_LOG_WARNING("LLVM JIT: cannot append to " + path + "; JIT code stays unnamed for profilers");
+        }
+    }
+
+private:
+    std::mutex mutex_{};
+    bool warned_{false};
+};
+
 void configureEventListeners(llvm::orc::RTDyldObjectLinkingLayer& object_layer)
 {
     // NOTE: Some LLVM builds are sensitive to the lifetime of JITEventListener
@@ -1014,23 +1086,14 @@ void configureEventListeners(llvm::orc::RTDyldObjectLinkingLayer& object_layer)
         object_layer.registerJITEventListener(*gdb_listener);
     }
 
-#if SVMP_FE_LLVM_HAS_PERF_LISTENER
-    static llvm::JITEventListener* perf_listener = []() -> llvm::JITEventListener* {
-        if constexpr (requires { llvm::JITEventListener::createPerfJITEventListener(); }) {
-            return llvm::JITEventListener::createPerfJITEventListener();
-        } else if constexpr (requires { llvm::createPerfJITEventListener(); }) {
-            return llvm::createPerfJITEventListener();
-        } else if constexpr (requires { llvm::orc::createPerfJITEventListener(); }) {
-            return llvm::orc::createPerfJITEventListener();
-        }
-        return nullptr;
-    }();
-
-    if (perf_listener != nullptr) {
-        object_layer.registerJITEventListener(*perf_listener);
+    if (environment::enabled("SVMP_JIT_PERF_MAP")) {
+        static llvm::JITEventListener* const perf_map_listener = []() {
+            FE_LOG_INFO("LLVM JIT: naming JIT code for profilers in /tmp/perf-" +
+                        std::to_string(objcache::processId()) + ".map (SVMP_JIT_PERF_MAP)");
+            return new PerfMapListener();
+        }();
+        object_layer.registerJITEventListener(*perf_map_listener);
     }
-#else
-#endif
 }
 
 [[nodiscard]] std::unique_ptr<llvm::orc::LLJIT> createLLJIT(const JITOptions& options,

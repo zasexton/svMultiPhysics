@@ -63,7 +63,7 @@ Create a small wrapper around LLVM OrcJIT to isolate LLVM headers from most of F
   - [x] configure optimization pipeline (O0/O2/O3 + optional vectorization)
   - [x] hook up process symbol resolution (e.g., `DynamicLibrarySearchGenerator`)
   - [x] optional object cache hook (in-memory first; on-disk later)
-  - [x] optional perf/gdb event listeners (Linux `perf`, GDB JIT interface)
+  - [x] optional perf/gdb event listeners (Linux `perf` through the perf map that `SVMP_JIT_PERF_MAP` writes, GDB JIT interface)
   - [x] thread safety for compilation + caching (mutex or Orc facilities)
 
 ## 5. JIT Compiler Facade (FormIR → compiled kernels)
@@ -224,7 +224,7 @@ Implement concrete `assembly::AssemblyKernel` classes that invoke compiled funct
   - [x] dump generated LLVM IR before/after optimization
   - [x] optional emission of DWARF for stepping through JIT code
 - [x] Profiling hooks:
-  - [x] perf listener (Linux)
+  - [x] perf listener (Linux): `SVMP_JIT_PERF_MAP` writes `/tmp/perf-<pid>.map` with any LLVM build (README "Naming JIT Code For Profilers"); LLVM's own listener needs `LLVM_USE_PERF`, which the installed LLVM lacks
   - [x] GDB registration listener
 
 ## 12. Testing + Benchmarking

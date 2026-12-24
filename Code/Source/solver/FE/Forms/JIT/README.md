@@ -118,3 +118,23 @@ One cache directory can serve several node types only when the keys agree:
 `SVMP_JIT_CPU=x86-64-v3` together with the same `SVMP_CACHE_PROFILE` on every
 node makes AVX2 and AVX-512 nodes share objects.  Measured effects are in
 `FE/Docs/BuildOptimization.md`.
+
+## Naming JIT Code For Profilers
+
+Sampling profilers see JIT code as anonymous memory.  With
+`SVMP_JIT_PERF_MAP=1` (a diagnostic name: it changes no object, no cache key
+and no result) every engine appends one line `START SIZE NAME` (hexadecimal,
+without `0x`) per function of every object it links, freshly compiled or read
+from the object cache, to `/tmp/perf-<pid>.map`, the map Linux `perf` reads
+when it reports samples in JIT code.  Kernels then appear under their symbols
+(`svmp_fe_jit_kernel_<key>` and its split helpers `..._g<n>` and
+`..._b<k>_g<n>`).  The map is kept after the run, because `perf report` reads
+it then; each MPI rank writes its own.  `tools/run_fe_assembly_perf.sh` sets
+the name for its `perf record` runs, keeps the maps beside each profile and
+summarizes the samples per kernel.
+
+This listener needs nothing from the LLVM build.  LLVM's own perf listener
+(`JITEventListener::createPerfJITEventListener`, jitdump format) exists only
+in LLVM builds with `LLVM_USE_PERF`; the installed LLVM 17.0.6 has it off.  On
+an LLVM upgrade, check LLVM's own ORC perf support (perf map or jitdump) as the
+alternative before extending this listener.

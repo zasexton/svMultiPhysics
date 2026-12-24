@@ -34,6 +34,8 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 namespace svmp {
 namespace FE {
 namespace forms {
@@ -117,6 +119,7 @@ private:
     std::filesystem::path path_;
 };
 
+// Sets @p key to @p value (unsets it for nullptr) and restores it afterwards.
 class ScopedJITCacheEnvVar {
 public:
     ScopedJITCacheEnvVar(const char* key, const char* value)
@@ -125,7 +128,11 @@ public:
         if (const char* current = std::getenv(key); current != nullptr) {
             prior_ = std::string(current);
         }
-        ::setenv(key_.c_str(), value, 1);
+        if (value != nullptr) {
+            ::setenv(key_.c_str(), value, 1);
+        } else {
+            ::unsetenv(key_.c_str());
+        }
     }
 
     ~ScopedJITCacheEnvVar()
@@ -144,6 +151,75 @@ private:
     std::string key_;
     std::optional<std::string> prior_;
 };
+
+// The profilers' map of this process, /tmp/perf-<pid>.map, removed at the end
+// of a test that created it.
+class ScopedPerfMap {
+public:
+    ScopedPerfMap()
+        : path_("/tmp/perf-" + std::to_string(::getpid()) + ".map")
+    {
+        std::error_code ec;
+        existed_ = std::filesystem::exists(path_, ec);
+    }
+
+    ~ScopedPerfMap()
+    {
+        if (!existed_) {
+            std::error_code ec;
+            std::filesystem::remove(path_, ec);
+        }
+    }
+
+    ScopedPerfMap(const ScopedPerfMap&) = delete;
+    ScopedPerfMap& operator=(const ScopedPerfMap&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+    bool existed_{false};
+};
+
+struct PerfMapLine {
+    std::uint64_t start{0u};
+    std::uint64_t size{0u};
+    std::string name{};
+};
+
+// Every line of a perf map is "START SIZE NAME", START and SIZE in lowercase
+// hexadecimal without 0x.
+[[nodiscard]] std::vector<PerfMapLine> perfMapLines(const std::filesystem::path& path)
+{
+    std::vector<PerfMapLine> lines;
+    std::ifstream in(path);
+    for (std::string line; std::getline(in, line);) {
+        const auto first = line.find(' ');
+        const auto second = first == std::string::npos ? std::string::npos : line.find(' ', first + 1u);
+        const auto start = second == std::string::npos ? std::string() : line.substr(0u, first);
+        const auto size = second == std::string::npos ? std::string() : line.substr(first + 1u, second - first - 1u);
+        const bool well_formed =
+            isLowerHexString(start) && isLowerHexString(size) && second + 1u < line.size();
+        EXPECT_TRUE(well_formed) << path.string() << ": " << line;
+        if (well_formed) {
+            lines.push_back(PerfMapLine{std::stoull(start, nullptr, 16), std::stoull(size, nullptr, 16),
+                                        line.substr(second + 1u)});
+        }
+    }
+    return lines;
+}
+
+// True when a line names @p symbol (with the object format's global prefix,
+// if any) over a range that holds @p address.
+[[nodiscard]] bool perfMapNames(const std::vector<PerfMapLine>& lines,
+                                std::string_view symbol,
+                                std::uintptr_t address)
+{
+    return std::any_of(lines.begin(), lines.end(), [&](const PerfMapLine& line) {
+        const bool named = line.name == symbol || line.name == "_" + std::string(symbol);
+        return named && line.start <= address && address - line.start < line.size;
+    });
+}
 
 [[nodiscard]] std::string readBinaryFile(const std::filesystem::path& path)
 {
@@ -770,6 +846,77 @@ TEST(JITCompilerCache, CacheDirectoryEnvironmentVariableSetsDefaultDirectory)
     ASSERT_NE(explicit_engine, nullptr);
     EXPECT_TRUE(pathIsWithin(explicit_engine->objectCacheDirectory(), explicit_dir.path()))
         << explicit_engine->objectCacheDirectory();
+}
+
+// SVMP_JIT_PERF_MAP names every function of every linked object, freshly
+// compiled or read from the object cache, at its load address.
+TEST(JITPerfMap, NamesCompiledAndCachedKernelsAtTheirLoadAddresses)
+{
+    requireLLVMJITOrSkip();
+
+    ScopedPerfMap map;
+    ScopedJITCacheEnvVar perf_map("SVMP_JIT_PERF_MAP", "1");
+    ScopedTempDir cache_dir("jit_perf_map");
+
+    jit::ValidationOptions v;
+    v.strictness = jit::Strictness::Strict;
+    const auto integrand = FormExpr::parameterRef(861);
+
+    auto options_first = makeUnitTestJITOptions();
+    options_first.cache_directory = cache_dir.path().string();
+    options_first.dump_directory = (cache_dir.path() / "dump_first").string();
+    auto compiler_first = jit::JITCompiler::getOrCreate(options_first);
+    ASSERT_NE(compiler_first, nullptr);
+    compiler_first->resetCacheStats();
+    const auto first = compiler_first->compileFunctional(integrand, IntegralDomain::Cell, v);
+    ASSERT_TRUE(first.ok) << first.message;
+    ASSERT_EQ(first.kernels.size(), 1u);
+    ASSERT_NE(first.kernels.front().address, 0u);
+    EXPECT_GE(compiler_first->cacheStats().object.notify_compiled, 1u);
+    EXPECT_TRUE(perfMapNames(perfMapLines(map.path()), first.kernels.front().symbol,
+                             first.kernels.front().address))
+        << first.kernels.front().symbol << " is not named in " << map.path().string();
+
+    // Another engine reads the same object from the disk cache and links it
+    // elsewhere; the map names that copy too.
+    auto options_second = options_first;
+    options_second.dump_directory = (cache_dir.path() / "dump_second").string();
+    auto compiler_second = jit::JITCompiler::getOrCreate(options_second);
+    ASSERT_NE(compiler_second, nullptr);
+    compiler_second->resetCacheStats();
+    const auto second = compiler_second->compileFunctional(integrand, IntegralDomain::Cell, v);
+    ASSERT_TRUE(second.ok) << second.message;
+    ASSERT_EQ(second.kernels.size(), 1u);
+    EXPECT_GE(compiler_second->cacheStats().object.disk_hits, 1u);
+    EXPECT_EQ(second.kernels.front().symbol, first.kernels.front().symbol);
+    EXPECT_NE(second.kernels.front().address, first.kernels.front().address);
+    EXPECT_TRUE(perfMapNames(perfMapLines(map.path()), second.kernels.front().symbol,
+                             second.kernels.front().address))
+        << "the cached copy of " << second.kernels.front().symbol << " is not named in "
+        << map.path().string();
+}
+
+TEST(JITPerfMap, NamesNothingWhenTheNameIsUnset)
+{
+    requireLLVMJITOrSkip();
+
+    ScopedPerfMap map;
+    ScopedJITCacheEnvVar perf_map("SVMP_JIT_PERF_MAP", nullptr);
+    ScopedTempDir cache_dir("jit_perf_map_unset");
+
+    auto options = makeUnitTestJITOptions();
+    options.cache_directory = cache_dir.path().string();
+    options.dump_directory = (cache_dir.path() / "dump").string();
+    auto compiler = jit::JITCompiler::getOrCreate(options);
+    ASSERT_NE(compiler, nullptr);
+    jit::ValidationOptions v;
+    v.strictness = jit::Strictness::Strict;
+    const auto result = compiler->compileFunctional(FormExpr::parameterRef(862), IntegralDomain::Cell, v);
+    ASSERT_TRUE(result.ok) << result.message;
+    ASSERT_EQ(result.kernels.size(), 1u);
+    ASSERT_NE(result.kernels.front().address, 0u);
+    EXPECT_FALSE(perfMapNames(perfMapLines(map.path()), result.kernels.front().symbol,
+                              result.kernels.front().address));
 }
 
 TEST(JITKernelWrapper, EnsureCompiledIsExplicitAndIdempotent)

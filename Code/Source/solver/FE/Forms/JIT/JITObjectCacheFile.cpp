@@ -107,15 +107,6 @@ void appendLE64(std::string& out, std::uint64_t value)
     return token;
 }
 
-[[nodiscard]] long long processId() noexcept
-{
-#if defined(_WIN32)
-    return static_cast<long long>(::_getpid());
-#else
-    return static_cast<long long>(::getpid());
-#endif
-}
-
 [[nodiscard]] std::uint64_t splitMix64(std::uint64_t x) noexcept
 {
     x += 0x9E3779B97F4A7C15ULL;
@@ -177,6 +168,15 @@ void appendLE64(std::string& out, std::uint64_t value)
 #endif
 
 } // namespace
+
+long long processId() noexcept
+{
+#if defined(_WIN32)
+    return static_cast<long long>(::_getpid());
+#else
+    return static_cast<long long>(::getpid());
+#endif
+}
 
 const char* toString(FileStatus status) noexcept
 {
