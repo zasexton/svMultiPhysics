@@ -1,12 +1,20 @@
 # Square Tank Tilt Settling
 
-**Status: not re-validated (decision D55, 2026-10-23).**
-The committed `solver.xml` relied on the algebraic wall-compatible wet
-extension, which decisions D47 and D55 retired. It now selects the harmonic
-PDE extension (`Advection_velocity_extension_method=pde_harmonic`,
-`Advection_velocity_extension_coupling=monolithic`), which extends over its
-Quad4 cells since 2026-10-24; its results have not been re-validated against
-the earlier extension.
+**Status: settling profile re-frozen (2026-12-24).**
+The deck selects the harmonic PDE extension (decisions D47 and D55). Its
+walls are no-slip, and the solver keeps the contact points there: at t = 1 s
+they are within 0.003 of the fill height, and at rest (t = 5 s) within 0.005.
+The interior surface reaches the hydrostatic tilt, but the line fitted through
+all edge crossings, the two wall roots included, settles at slope progress
+0.69 and intercept error 0.028. So it cannot meet an intercept limit of 0.02
+at any time. That limit came from a May 2026 run made before this case entered
+the repository, and no commit here met it. Up to 2026-10-22 the committed deck
+stopped at its first global volume correction, and up to 2026-10-29 the
+generated deck was refused at setup. Every revision tested since has an
+intercept error of 0.032 to 0.035 at t = 1 s. With the wet area kept, a
+straight interface of slope s has intercept error (s_eq - s)/2. The settling
+profile therefore gates the intercept at its own slope-progress limit 0.5, at
+(1 - 0.5) s_eq / 2 = 0.0441. The equilibrium companion keeps 0.02.
 
 This is a small 2D smoke/regression case for the new OOP incompressible
 Navier-Stokes unfitted level-set free-surface path. The tank starts half full

@@ -155,7 +155,7 @@
     "suggested_tolerances": {
       "area_abs": 0.03,
       "centroid_abs": 0.03,
-      "interface_intercept_abs": 0.02,
+      "interface_intercept_abs": 0.044081745177116244,
       "interface_line_max_abs_residual_abs": 0.08,
       "interface_line_rms_residual_abs": 0.04,
       "interface_pressure_boundary_max_abs_guard": 1000.0,

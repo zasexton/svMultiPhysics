@@ -445,6 +445,77 @@ def test_flat_hydrostatic_deck_roots_every_cut_cell_in_an_uncut_active_neighbour
     assert set(owners) == {edge for edge, count in counts.items() if count == 1}
 
 
+def test_tilt_settling_intercept_limit_admits_contact_points_held_at_the_no_slip_walls(tmp_path):
+    # The square tank's walls are no-slip, so the contact points stay at the
+    # fill height and the line fitted through the two wall roots cannot reach
+    # the hydrostatic intercept.  A straight line of the kept area and slope s
+    # has intercept error (s_eq - s)/2, so the settling profile's intercept
+    # limit is that error at its own slope-progress limit; the equilibrium
+    # companion keeps 0.02.  States are sampled at the deck's Q1 vertices and
+    # read with the case's own verifier.
+    pytest.importorskip("pyvista")
+    import subprocess
+
+    import numpy as np
+
+    source = (Path(__file__).resolve().parents[1]
+              / "tests/cases/fluid/open_vessel_free_surface/unfitted_level_set/square_tank_tilt_settling")
+    committed = json.loads((source / "expected_results.json").read_text())
+    generated = {}
+    for profile, args in (("settling", []), ("equilibrium", ["--initial-state", "equilibrium", "--time-steps", "5"])):
+        case_dir = tmp_path / profile
+        shutil.copytree(source, case_dir)
+        subprocess.run([sys.executable, "generate_case.py", *args], cwd=case_dir, check=True,
+                       capture_output=True)
+        generated[profile] = json.loads((case_dir / "expected_results.json").read_text())
+    settling, equilibrium = generated["settling"], generated["equilibrium"]
+    assert settling["verification"]["profile"] == committed["verification"]["profile"] == "settling"
+    assert equilibrium["verification"]["profile"] == "equilibrium"
+    tolerances = committed["verification"]["suggested_tolerances"]
+    assert settling["verification"]["suggested_tolerances"] == tolerances
+    assert equilibrium["verification"]["suggested_tolerances"]["interface_intercept_abs"] == 2.0e-2
+    line = committed["analytic_equilibrium"]["free_surface_line"]
+    slope_eq, intercept_eq = line["slope"], line["intercept"]
+    progress_min = tolerances["interface_slope_progress_min"]
+    assert progress_min == 0.5
+    assert tolerances["interface_intercept_abs"] == pytest.approx(0.5 * (1.0 - progress_min) * slope_eq,
+                                                                  rel=1.0e-15)
+
+    case_dir = tmp_path / "settling"
+    spec = importlib.util.spec_from_file_location("square_tank_tilt_settling_verifier",
+                                                  case_dir / "verify_expected_results.py")
+    verifier = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = verifier  # the verifier's dataclasses look their module up
+    spec.loader.exec_module(verifier)
+    grid = verifier.pv.read(case_dir / "mesh/background/mesh-complete.mesh.vtu")
+    points = np.asarray(grid.points)
+    cells = verifier.quad_cells(grid)
+    x, y = points[:, 0], points[:, 1]
+
+    def intercept_error_and_progress(phi):
+        crossings = verifier.edge_zero_crossings(points, phi, cells)
+        slope, intercept = verifier.fit_interface_line(crossings)
+        return abs(intercept - intercept_eq), verifier.slope_progress_fraction(slope, committed)
+
+    # A straight line of the kept area at the slope-progress limit sits on the intercept limit.
+    slope = progress_min * slope_eq
+    error, progress = intercept_error_and_progress(y - (0.5 - 0.5 * slope + slope * x))
+    assert progress == pytest.approx(progress_min, rel=1.0e-12)
+    assert error == pytest.approx(tolerances["interface_intercept_abs"], rel=1.0e-12)
+    # The hydrostatic surface with its two contact points held at the fill height fails the
+    # former limit 0.02 and passes this one.
+    held = y - (intercept_eq + slope_eq * x)
+    wall = (x == 0.0) | (x == 1.0)
+    held[wall] = y[wall] - 0.5
+    error, progress = intercept_error_and_progress(held)
+    assert 2.0e-2 < error < tolerances["interface_intercept_abs"]
+    assert progress_min < progress < 1.0
+    # The equilibrium itself is exact.
+    error, progress = intercept_error_and_progress(y - (intercept_eq + slope_eq * x))
+    assert error == pytest.approx(0.0, abs=1.0e-15)
+    assert progress == pytest.approx(1.0, rel=1.0e-14)
+
+
 @pytest.mark.parametrize("case_name", sorted(SPHERIC_UNFITTED_DECKS))
 def test_spheric_unfitted_decks_state_the_current_level_set_protocol(case_name):
     smoke = _load_smoke_module()

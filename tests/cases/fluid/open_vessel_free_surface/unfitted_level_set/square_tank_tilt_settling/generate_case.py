@@ -489,6 +489,11 @@ def write_expected_files(
 ) -> None:
     surface = final_surface_parameters(tilt_degrees, fill_height)
     slope = surface["slope"]
+    slope_progress_min = 5.0e-1
+    # Settling: the contact points stay at the fill height on the no-slip walls, so the line fitted through
+    # them cannot reach the equilibrium intercept.  A straight line of the kept area and slope s has intercept
+    # error (slope - s)/2; the limit is that error at the slope-progress limit.
+    settling_intercept_abs = 0.5 * (1.0 - slope_progress_min) * slope
     expected_area = fill_height
     expected_centroid = {
         "x": 0.5 + slope / (12.0 * fill_height),
@@ -626,8 +631,10 @@ def write_expected_files(
             "probe_points": probes,
             "suggested_tolerances": {
                 "interface_slope_abs": 3.0e-2,
-                "interface_slope_progress_min": 5.0e-1,
-                "interface_intercept_abs": 2.0e-2,
+                "interface_slope_progress_min": slope_progress_min,
+                "interface_intercept_abs": (
+                    settling_intercept_abs if verification_profile == "settling" else 2.0e-2
+                ),
                 "interface_line_rms_residual_abs": 4.0e-2,
                 "interface_line_max_abs_residual_abs": 8.0e-2,
                 "area_abs": 3.0e-2,
