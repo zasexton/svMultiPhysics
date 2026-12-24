@@ -594,7 +594,7 @@ class outputType
     OutputOptions options;
 
     // The group that this belong to (one of outType_*)
-    consts::OutputNameType grp = consts::OutputNameType::outGrp_NA;
+    consts::OutputGroupType grp = consts::OutputGroupType::NA;
 
     // Length of the outputed variable
     int l = 0;
@@ -1059,6 +1059,9 @@ class mshType
 
     /// @brief Function spaces (basis)
     std::vector<fsType> fs;
+
+    /// @brief Taylor-Hood pressure basis (fs[1]) evaluated at the element's reference nodes, size (fs[1].eNoN, eNoN); set only when nFs == 2
+    Array<double> pressure_node_weights;
 
     /// @brief BSpline in different directions (NURBS)
     std::vector<bsType> bs;

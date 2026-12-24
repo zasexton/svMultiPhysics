@@ -5,9 +5,10 @@
 // This file contains PetscImpl and PETSc-dependent functions. 
 
 #include "petsc_impl.h"
-#include <filesystem>
 #include <locale.h>
 #include <set>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -42,11 +43,12 @@ void petsc_initialize(const PetscInt nNo, const PetscInt mynNo, const PetscInt n
 {   
     // char* in_file = rm_blank(inp);
     char* in_file = inp;
-    std::error_code error;
-    if (std::filesystem::exists(in_file, error)) {
+    // read_ls() has checked that the file exists. PETSc reads it on rank 0 and
+    // broadcasts it, so every rank must take the same branch here.
+    if (in_file[0] != '\0') {
         PetscInitialize(NULL, NULL, in_file, NULL);
         PetscPrintf(MPI_COMM_WORLD, " <PETSC_INITIALIZE>: "
-                "use linear solver config. from file.\n");
+                "use linear solver config. from file %s.\n", in_file);
     }
     else {
         PetscInitialize(NULL, NULL, NULL, NULL);
@@ -177,7 +179,9 @@ void petsc_create_linearsolver(const consts::SolverType lsType, const consts::Pr
             break;
         case SolverType::lSolver_GMRES:
             KSPSetType(psol[cEq].ksp, KSPGMRES);
-//            KSPGMRESSetRestart(psol[cEq].ksp, *kSpace);
+            if (kSpace > 0) {
+                KSPGMRESSetRestart(psol[cEq].ksp, kSpace);
+            }
             break;
         case SolverType::lSolver_BICGS:
             KSPSetType(psol[cEq].ksp, KSPBCGS);
@@ -299,6 +303,16 @@ void petsc_solve(PetscReal *resNorm,  PetscReal *initNorm,  PetscReal *dB,
     KSPSetUp(psol[cEq].ksp);
     KSPSolve(psol[cEq].ksp, psol[cEq].b, psol[cEq].b);
 
+    /* Only a converged solve or one that hit the iteration limit gives a usable
+       solution; after any other divergence the residual history can be empty. */
+    KSPGetConvergedReason(psol[cEq].ksp, &reason);
+    if (reason < 0 && reason != KSP_DIVERGED_ITS) {
+        PetscFree(a);
+        PetscLogStagePop();
+        throw std::runtime_error(std::string("[svMultiPhysics] ERROR: The PETSc linear solve failed with ") +
+            KSPConvergedReasons[reason] + ".");
+    }
+
     /* Rescale solution for RCS preconditioner */
     if (psol[cEq].rcs){
         VecPointwiseMult(psol[cEq].b, psol[cEq].b, psol[cEq].Dc);
@@ -320,7 +334,6 @@ void petsc_solve(PetscReal *resNorm,  PetscReal *initNorm,  PetscReal *dB,
         *resNorm   = a[na-1];
     }
     KSPGetIterationNumber(psol[cEq].ksp, numIter);
-    KSPGetConvergedReason(psol[cEq].ksp, &reason);
     *converged = reason > 0 ? true : false;
     *dB        = 10.0 * log(*resNorm / *initNorm);
     *execTime  = te - ts;
@@ -1118,12 +1131,13 @@ PetscLinearAlgebra::PetscImpl::coupled_neumann_dofs(const ComMod& com_mod) const
 //
 void PetscLinearAlgebra::PetscImpl::initialize(ComMod& com_mod, eqType& equation)
 {
+  // PETSc is initialized once, with the options file of the first equation that uses it.
   if (!pesc_initialized) {
     petsc_destroy_all(com_mod.nEq);
 
     petsc_initialize(com_mod.lhs.nNo, com_mod.lhs.mynNo, com_mod.lhs.nnz, com_mod.nEq, 
         com_mod.ltg.data(), com_mod.lhs.map.data(), com_mod.lhs.rowPtr.data(), 
-        com_mod.lhs.colPtr.data(), com_mod.eq[0].ls.config.data());
+        com_mod.lhs.colPtr.data(), equation.ls.config.data());
 
     pesc_initialized = true;
   }
