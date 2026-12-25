@@ -1399,6 +1399,50 @@ TEST(OpenVesselExamples, SimulationBuilderRegistersEquationCutDomainWithUnfitted
 #endif
 }
 
+TEST(SimulationBuilderSolverOptions, EveryFsilsPreconditionerNameSelectsItsScaling)
+{
+  // The deck reader accepts "rcs" and "row-column-scaling" as the same FSILS
+  // row-column scaling (consts::preconditioner_name_to_type).  On a fluid
+  // block with neither an unfitted free surface nor a structure, no override
+  // applies, so the deck name alone selects the scaling.
+  using svmp::FE::backends::PreconditionerType;
+  const std::pair<const char*, PreconditionerType> cases[] = {
+      {"fsils", PreconditionerType::Diagonal},
+      {"rcs", PreconditionerType::RowColumnScaling},
+      {"row-column-scaling", PreconditionerType::RowColumnScaling},
+  };
+  for (const auto& [name, expected] : cases) {
+    SCOPED_TRACE(name);
+    const std::string xml = std::string(R"xml(
+<Add_equation type="fluid">
+  <Coupled>true</Coupled>
+  <Min_iterations>1</Min_iterations>
+  <Max_iterations>4</Max_iterations>
+  <Tolerance>1.0e-4</Tolerance>
+  <Density>1</Density>
+  <Viscosity model="Constant"><Value>0.01</Value></Viscosity>
+  <LS type="GMRES">
+    <Linear_algebra type="fsils">
+      <Preconditioner>)xml") + name + R"xml(</Preconditioner>
+    </Linear_algebra>
+    <Max_iterations>100</Max_iterations>
+    <Krylov_space_dimension>50</Krylov_space_dimension>
+    <Tolerance>1.0e-8</Tolerance>
+  </LS>
+</Add_equation>
+)xml";
+    Parameters params;
+    params.equation_parameters.push_back(
+        equationParametersFromText(xml.c_str()).release());
+    const auto options = application::core::detail::translateSolverOptions(
+        params, svmp::FE::backends::BackendKind::FSILS);
+    EXPECT_EQ(options.method, svmp::FE::backends::SolverMethod::GMRES);
+    EXPECT_EQ(options.preconditioner, expected);
+    EXPECT_EQ(options.fsils_use_rcs,
+              expected == PreconditionerType::RowColumnScaling);
+  }
+}
+
 TEST(OpenVesselExamples,
      PublicDriverPreservesBuilderInstallationAndSetupErrorOrder)
 {

@@ -27,6 +27,7 @@ namespace backends {
 class BackendFactory;
 class LinearSolver;
 struct BlockLayout;
+struct SolverOptions;
 enum class BackendKind : std::uint8_t;
 enum class SolverMethod : std::uint8_t;
 } // namespace backends
@@ -110,6 +111,15 @@ void requireTwoFluidMaterialInterfaceSolverLayout(
     svmp::FE::backends::BackendKind backend_kind,
     svmp::FE::backends::SolverMethod solver_method,
     const svmp::FE::backends::BlockLayout& layout);
+
+/**
+ * The backend solver options that the deck's linear-solver blocks select for
+ * @p backend_kind: method, tolerances, budgets, preconditioner and right
+ * preconditioner, before the block layout is derived from the FE system.
+ */
+[[nodiscard]] svmp::FE::backends::SolverOptions translateSolverOptions(
+    const Parameters& params,
+    svmp::FE::backends::BackendKind backend_kind);
 
 } // namespace detail
 

@@ -29,6 +29,7 @@
 #include "Physics/Options/NavierStokesOptionSchema.h"
 #include "Physics/Options/NavierStokesRegistration.h"
 #include "Parameters.h"
+#include "consts.h"
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/Core/EnvironmentNames.h"
 
@@ -480,26 +481,34 @@ svmp::FE::backends::PreconditionerType toPreconditioner(const std::string& legac
   using svmp::FE::backends::PreconditionerType;
   const auto v = lower_copy(legacy_prec);
 
-  if (v.empty() || v == "none") {
+  // The deck reader's name table is the one list of <Preconditioner> names, so every
+  // spelling it accepts (for example both "rcs" and "row-column-scaling") selects the
+  // same preconditioner here.
+  const auto named = consts::preconditioner_name_to_type.find(v);
+  if (named == consts::preconditioner_name_to_type.end()) {
     return PreconditionerType::None;
   }
-  if (v == "fsils") {
-    // Legacy FSILS "fsils" preconditioner corresponds to the built-in diagonal scaling.
-    return PreconditionerType::Diagonal;
+  switch (named->second) {
+    case consts::PreconditionerType::PREC_NONE:
+      return PreconditionerType::None;
+    case consts::PreconditionerType::PREC_FSILS:
+      // Legacy FSILS "fsils" preconditioner corresponds to the built-in diagonal scaling.
+      return PreconditionerType::Diagonal;
+    case consts::PreconditionerType::PREC_RCS:
+    case consts::PreconditionerType::PREC_PETSC_RCS:
+      return PreconditionerType::RowColumnScaling;
+    case consts::PreconditionerType::PREC_PETSC_JACOBI:
+    case consts::PreconditionerType::PREC_TRILINOS_DIAGONAL:
+    case consts::PreconditionerType::PREC_TRILINOS_BLOCK_JACOBI:
+      return PreconditionerType::Diagonal;
+    case consts::PreconditionerType::PREC_TRILINOS_ILU:
+    case consts::PreconditionerType::PREC_TRILINOS_ILUT:
+    case consts::PreconditionerType::PREC_TRILINOS_IC:
+    case consts::PreconditionerType::PREC_TRILINOS_ICT:
+      return PreconditionerType::ILU;
+    case consts::PreconditionerType::PREC_TRILINOS_ML:
+      return PreconditionerType::AMG;
   }
-  if (v == "row-column-scaling" || v == "petsc-rcs") {
-    return PreconditionerType::RowColumnScaling;
-  }
-  if (v == "petsc-jacobi" || v == "trilinos-diagonal" || v == "trilinos-blockjacobi") {
-    return PreconditionerType::Diagonal;
-  }
-  if (v == "trilinos-ilu" || v == "trilinos-ilut" || v == "trilinos-ic" || v == "trilinos-ict") {
-    return PreconditionerType::ILU;
-  }
-  if (v == "trilinos-ml") {
-    return PreconditionerType::AMG;
-  }
-
   return PreconditionerType::None;
 }
 
@@ -1136,6 +1145,13 @@ bool twoFluidMaterialInterfaceFieldContractHolds(
 }
 
 } // namespace
+
+svmp::FE::backends::SolverOptions detail::translateSolverOptions(
+    const Parameters& params,
+    svmp::FE::backends::BackendKind backend_kind)
+{
+  return ::translateSolverOptions(params, backend_kind);
+}
 
 void detail::requireTwoFluidMaterialInterfaceSolverLayout(
     const svmp::FE::systems::FESystem& system,
