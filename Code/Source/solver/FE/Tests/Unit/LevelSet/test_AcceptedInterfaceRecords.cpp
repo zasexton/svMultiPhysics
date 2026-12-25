@@ -2980,8 +2980,8 @@ TEST(AcceptedInterfaceRecords, ALawSampleOffTheEndStateIsEvaluatedAtItsOwnBlock)
     });
 }
 
-// The start sample of a level that lists evaluation samples, through the per-point harness (the starting step of a
-// BDF2 run, its theta step, before that integrator hands attempts to the candidate stage): under the sampling of that
+// The start sample of a level that lists evaluation samples, through the per-point harness (the starting step of an
+// integrator whose source lists two samples, before it hands attempts to candidate stages): under the sampling of that
 // integrator's row and source, a declaration whose catalogue flags a step mean and that has no boundary evaluated at
 // a stage needs law-sample blocks but no capture, at the starting step only.  The level's points
 // (timestepping::attemptStageStatesAtLevel, no capture: the level has no integrator parameters) are its start sample,
