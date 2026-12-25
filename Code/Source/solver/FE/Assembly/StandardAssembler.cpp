@@ -1911,6 +1911,62 @@ void addMappingCurvature(AssemblyContext::Matrix3x3& H,
     }
 }
 
+/// The scalar-basis expansion: a product space on one scalar basis has that
+/// basis's physical data for every component, so entry (q, i) of a
+/// point-major table of n_dofs entries per point is entry (q, i % n_scalar)
+/// of the scalar functions' table, whose points are scalar_row entries
+/// apart.  When `scalar` is `out` itself (the first n_scalar entries of each
+/// point, scalar_row == n_dofs), only the entries from n_scalar on are
+/// written.
+template <class Entry>
+void expandScalarBasisEntries(const Entry* scalar,
+                              std::size_t scalar_row,
+                              LocalIndex n_scalar,
+                              LocalIndex n_points,
+                              LocalIndex n_dofs,
+                              Entry* out)
+{
+    const LocalIndex first = (scalar == out) ? n_scalar : LocalIndex{0};
+    for (LocalIndex q = 0; q < n_points; ++q) {
+        const Entry* source = scalar + static_cast<std::size_t>(q) * scalar_row;
+        Entry* target = out + static_cast<std::size_t>(q) * static_cast<std::size_t>(n_dofs);
+        for (LocalIndex i = first; i < n_dofs; ++i) {
+            target[i] = source[i % n_scalar];
+        }
+    }
+}
+
+/// One block's physical basis gradients (and Hessians, when its kernel needs
+/// them) of its test space and, unless it is the test space, its trial
+/// space, expanded from the per-cell tables of the block's shared scalar
+/// basis (entry (q, si) at q * n_scalar + si).
+void expandScalarBasisIntoBlock(AssemblyContext& context,
+                                const AssemblyContext::CoupledBlockMetadata& meta,
+                                LocalIndex n_qpts,
+                                LocalIndex n_scalar,
+                                const AssemblyContext::Vector3D* gradients,
+                                const AssemblyContext::Matrix3x3* hessians)
+{
+    const bool need_hessians = hasFlag(meta.required_data, RequiredData::BasisHessians);
+    const auto row = static_cast<std::size_t>(n_scalar);
+    const auto test_count = static_cast<std::size_t>(meta.n_test_dofs * n_qpts);
+    expandScalarBasisEntries(gradients, row, n_scalar, n_qpts, meta.n_test_dofs,
+                             context.testPhysGradientsWritePtr(test_count));
+    if (need_hessians) {
+        expandScalarBasisEntries(hessians, row, n_scalar, n_qpts, meta.n_test_dofs,
+                                 context.testPhysHessiansWritePtr(test_count));
+    }
+    if (!meta.trial_is_test) {
+        const auto trial_count = static_cast<std::size_t>(meta.n_trial_dofs * n_qpts);
+        expandScalarBasisEntries(gradients, row, n_scalar, n_qpts, meta.n_trial_dofs,
+                                 context.trialPhysGradientsWritePtr(trial_count));
+        if (need_hessians) {
+            expandScalarBasisEntries(hessians, row, n_scalar, n_qpts, meta.n_trial_dofs,
+                                     context.trialPhysHessiansWritePtr(trial_count));
+        }
+    }
+}
+
 } // namespace
 
 bool StandardAssembler::perCellCacheStorageReuseEnabled() noexcept
@@ -12603,59 +12659,10 @@ void StandardAssembler::assembleMonolithicCellBatch(const MonolithicBatchLoop& l
 
                 const auto n_test = meta.n_test_dofs;
                 const auto n_trial = meta.n_trial_dofs;
-                const auto nq = coupled_scalar_n_qpts_;
-                const auto ns = coupled_scalar_n_dofs_;
                 const bool same_sp = meta.trial_is_test;
-                const bool need_hess =
-                    hasFlag(meta.required_data, RequiredData::BasisHessians);
                 const auto& slotc = coupled_slot_phys_cache_[slot];
-
-                const auto test_count = static_cast<std::size_t>(n_test * nq);
-                auto* tg = ctx.testPhysGradientsWritePtr(test_count);
-                for (LocalIndex q = 0; q < nq; ++q) {
-                    for (LocalIndex i = 0; i < n_test; ++i) {
-                        const auto si =
-                            static_cast<LocalIndex>(i % static_cast<LocalIndex>(ns));
-                        tg[static_cast<std::size_t>(q * n_test + i)] =
-                            slotc.phys_grads[q * ns + si];
-                    }
-                }
-
-                if (need_hess) {
-                    auto* th = ctx.testPhysHessiansWritePtr(test_count);
-                    for (LocalIndex q = 0; q < nq; ++q) {
-                        for (LocalIndex i = 0; i < n_test; ++i) {
-                            const auto si =
-                                static_cast<LocalIndex>(i % static_cast<LocalIndex>(ns));
-                            th[static_cast<std::size_t>(q * n_test + i)] =
-                                slotc.phys_hess[q * ns + si];
-                        }
-                    }
-                }
-
-                if (!same_sp) {
-                    const auto trial_count = static_cast<std::size_t>(n_trial * nq);
-                    auto* trg = ctx.trialPhysGradientsWritePtr(trial_count);
-                    for (LocalIndex q = 0; q < nq; ++q) {
-                        for (LocalIndex j = 0; j < n_trial; ++j) {
-                            const auto sj =
-                                static_cast<LocalIndex>(j % static_cast<LocalIndex>(ns));
-                            trg[static_cast<std::size_t>(q * n_trial + j)] =
-                                slotc.phys_grads[q * ns + sj];
-                        }
-                    }
-                    if (need_hess) {
-                        auto* trh = ctx.trialPhysHessiansWritePtr(trial_count);
-                        for (LocalIndex q = 0; q < nq; ++q) {
-                            for (LocalIndex j = 0; j < n_trial; ++j) {
-                                const auto sj =
-                                    static_cast<LocalIndex>(j % static_cast<LocalIndex>(ns));
-                                trh[static_cast<std::size_t>(q * n_trial + j)] =
-                                    slotc.phys_hess[q * ns + sj];
-                            }
-                        }
-                    }
-                }
+                expandScalarBasisIntoBlock(ctx, meta, coupled_scalar_n_qpts_, coupled_scalar_n_dofs_,
+                                           slotc.phys_grads.data(), slotc.phys_hess.data());
 
                 if (const auto* tc = findCoupledQptCache(n_test)) {
                     ctx.setTestBasisValuesOnlyQptMajor(n_test, *tc);
@@ -13825,12 +13832,9 @@ AssemblyResult StandardAssembler::assembleCellsFused(
                         CoupledSpaceQptCache cache;
                         cache.n_dofs = n_dofs;
                         cache.qpt_values.resize(nq * nd);
-                        for (std::size_t q = 0; q < nq; ++q) {
-                            for (std::size_t i = 0; i < nd; ++i) {
-                                cache.qpt_values[q * nd + i] =
-                                    coupled_scalar_basis_values_[q * ns + (i % ns)];
-                            }
-                        }
+                        expandScalarBasisEntries(coupled_scalar_basis_values_.data(), ns,
+                                                 coupled_n_scalar, n_qpts, n_dofs,
+                                                 cache.qpt_values.data());
                         coupled_space_qpt_caches_.push_back(std::move(cache));
                     }
 
@@ -14665,59 +14669,10 @@ AssemblyResult StandardAssembler::assembleCellsFused(
 
                     const auto n_test = meta.n_test_dofs;
                     const auto n_trial = meta.n_trial_dofs;
-                    const auto nq = coupled_scalar_n_qpts_;
-                    const auto ns = coupled_scalar_n_dofs_;
                     const bool same_sp = meta.trial_is_test;
-                    const bool need_hess =
-                        hasFlag(meta.required_data, RequiredData::BasisHessians);
                     const auto& slotc = coupled_slot_phys_cache_[0];
-
-                    const auto test_count = static_cast<std::size_t>(n_test * nq);
-                    auto* tg = workspace.ctx.testPhysGradientsWritePtr(test_count);
-                    for (LocalIndex q = 0; q < nq; ++q) {
-                        for (LocalIndex i = 0; i < n_test; ++i) {
-                            const auto si =
-                                static_cast<LocalIndex>(i % static_cast<LocalIndex>(ns));
-                            tg[static_cast<std::size_t>(q * n_test + i)] =
-                                slotc.phys_grads[q * ns + si];
-                        }
-                    }
-
-                    if (need_hess) {
-                        auto* th = workspace.ctx.testPhysHessiansWritePtr(test_count);
-                        for (LocalIndex q = 0; q < nq; ++q) {
-                            for (LocalIndex i = 0; i < n_test; ++i) {
-                                const auto si =
-                                    static_cast<LocalIndex>(i % static_cast<LocalIndex>(ns));
-                                th[static_cast<std::size_t>(q * n_test + i)] =
-                                    slotc.phys_hess[q * ns + si];
-                            }
-                        }
-                    }
-
-                    if (!same_sp) {
-                        const auto trial_count = static_cast<std::size_t>(n_trial * nq);
-                        auto* trg = workspace.ctx.trialPhysGradientsWritePtr(trial_count);
-                        for (LocalIndex q = 0; q < nq; ++q) {
-                            for (LocalIndex j = 0; j < n_trial; ++j) {
-                                const auto sj =
-                                    static_cast<LocalIndex>(j % static_cast<LocalIndex>(ns));
-                                trg[static_cast<std::size_t>(q * n_trial + j)] =
-                                    slotc.phys_grads[q * ns + sj];
-                            }
-                        }
-                        if (need_hess) {
-                            auto* trh = workspace.ctx.trialPhysHessiansWritePtr(trial_count);
-                            for (LocalIndex q = 0; q < nq; ++q) {
-                                for (LocalIndex j = 0; j < n_trial; ++j) {
-                                    const auto sj =
-                                        static_cast<LocalIndex>(j % static_cast<LocalIndex>(ns));
-                                    trh[static_cast<std::size_t>(q * n_trial + j)] =
-                                        slotc.phys_hess[q * ns + sj];
-                                }
-                            }
-                        }
-                    }
+                    expandScalarBasisIntoBlock(workspace.ctx, meta, coupled_scalar_n_qpts_, coupled_scalar_n_dofs_,
+                                               slotc.phys_grads.data(), slotc.phys_hess.data());
 
                     if (const auto* tc = findCoupledQptCache(n_test)) {
                         workspace.ctx.setTestBasisValuesOnlyQptMajor(n_test, *tc);
@@ -15852,10 +15807,9 @@ AssemblyResult StandardAssembler::assembleCellsFused(
                             CoupledSpaceQptCache cache;
                             cache.n_dofs = n_dofs;
                             cache.qpt_values.resize(nq * nd);
-                            for (std::size_t q = 0; q < nq; ++q)
-                                for (std::size_t i = 0; i < nd; ++i)
-                                    cache.qpt_values[q * nd + i] =
-                                        coupled_scalar_basis_values_[q * ns + (i % ns)];
+                            expandScalarBasisEntries(coupled_scalar_basis_values_.data(), ns,
+                                                     coupled_n_scalar, n_qpts, n_dofs,
+                                                     cache.qpt_values.data());
                             coupled_space_qpt_caches_.push_back(std::move(cache));
                         }
                     }
@@ -16103,61 +16057,9 @@ AssemblyResult StandardAssembler::assembleCellsFused(
                             const auto n_test = meta.n_test_dofs;
                             const auto n_trial = meta.n_trial_dofs;
                             const bool same_sp = meta.trial_is_test;
-                            const bool blk_need_hess = hasFlag(
-                                meta.required_data, RequiredData::BasisHessians);
-
-                            // Test gradients
-                            const auto test_count =
-                                static_cast<std::size_t>(n_test * nq);
-                            auto* tg_ptr = thread_ctx.testPhysGradientsWritePtr(
-                                test_count);
-                            for (LocalIndex q = 0; q < nq; ++q)
-                                for (LocalIndex i = 0; i < n_test; ++i) {
-                                    const auto si = static_cast<LocalIndex>(
-                                        i % static_cast<LocalIndex>(ns));
-                                    tg_ptr[static_cast<std::size_t>(q * n_test + i)] =
-                                        slot_phys.phys_grads[q * ns + si];
-                                }
-
-                            if (blk_need_hess) {
-                                auto* th = thread_ctx.testPhysHessiansWritePtr(
-                                    test_count);
-                                for (LocalIndex q = 0; q < nq; ++q)
-                                    for (LocalIndex i = 0; i < n_test; ++i) {
-                                        const auto si = static_cast<LocalIndex>(
-                                            i % static_cast<LocalIndex>(ns));
-                                        th[static_cast<std::size_t>(q * n_test + i)] =
-                                            slot_phys.phys_hess[q * ns + si];
-                                    }
-                            }
-
-                            // Trial side
-                            if (!same_sp) {
-                                const auto trial_count =
-                                    static_cast<std::size_t>(n_trial * nq);
-                                auto* trg = thread_ctx.trialPhysGradientsWritePtr(
-                                    trial_count);
-                                for (LocalIndex q = 0; q < nq; ++q)
-                                    for (LocalIndex j = 0; j < n_trial; ++j) {
-                                        const auto sj = static_cast<LocalIndex>(
-                                            j % static_cast<LocalIndex>(ns));
-                                        trg[static_cast<std::size_t>(q * n_trial + j)] =
-                                            slot_phys.phys_grads[q * ns + sj];
-                                    }
-                                if (blk_need_hess) {
-                                    auto* trh =
-                                        thread_ctx.trialPhysHessiansWritePtr(
-                                            trial_count);
-                                    for (LocalIndex q = 0; q < nq; ++q)
-                                        for (LocalIndex j = 0; j < n_trial; ++j) {
-                                            const auto sj = static_cast<LocalIndex>(
-                                                j % static_cast<LocalIndex>(ns));
-                                            trh[static_cast<std::size_t>(
-                                                    q * n_trial + j)] =
-                                                slot_phys.phys_hess[q * ns + sj];
-                                        }
-                                }
-                            }
+                            expandScalarBasisIntoBlock(thread_ctx, meta, nq, ns,
+                                                       slot_phys.phys_grads.data(),
+                                                       slot_phys.phys_hess.data());
 
                             // Basis values from pre-built qpt-major cache (generic N-space lookup)
                             if (const auto* tc = findCoupledQptCache(n_test)) {
@@ -16601,59 +16503,13 @@ AssemblyResult StandardAssembler::assembleCellsFused(
 
                             const auto n_test = meta.n_test_dofs;
                             const auto n_trial = meta.n_trial_dofs;
-                            const auto nq = coupled_scalar_n_qpts_;
-                            const auto ns = coupled_scalar_n_dofs_;
                             const bool same_sp = meta.trial_is_test;
-                            const bool need_hess = hasFlag(
-                                meta.required_data, RequiredData::BasisHessians);
-
                             const auto& slotc = coupled_slot_phys_cache_[slot];
 
-                            // Test gradients: expand scalar phys → DOF layout
-                            const auto test_count = static_cast<std::size_t>(n_test * nq);
-                            auto* tg = ctx.testPhysGradientsWritePtr(test_count);
-                            for (LocalIndex q = 0; q < nq; ++q)
-                                for (LocalIndex i = 0; i < n_test; ++i) {
-                                    const auto si = static_cast<LocalIndex>(
-                                        i % static_cast<LocalIndex>(ns));
-                                    tg[static_cast<std::size_t>(q * n_test + i)] =
-                                        slotc.phys_grads[q * ns + si];
-                                }
-
-                            // Test hessians
-                            if (need_hess) {
-                                auto* th = ctx.testPhysHessiansWritePtr(test_count);
-                                for (LocalIndex q = 0; q < nq; ++q)
-                                    for (LocalIndex i = 0; i < n_test; ++i) {
-                                        const auto si = static_cast<LocalIndex>(
-                                            i % static_cast<LocalIndex>(ns));
-                                        th[static_cast<std::size_t>(q * n_test + i)] =
-                                            slotc.phys_hess[q * ns + si];
-                                    }
-                            }
-
-                            // Trial side
-                            if (!same_sp) {
-                                const auto trial_count = static_cast<std::size_t>(n_trial * nq);
-                                auto* trg = ctx.trialPhysGradientsWritePtr(trial_count);
-                                for (LocalIndex q = 0; q < nq; ++q)
-                                    for (LocalIndex j = 0; j < n_trial; ++j) {
-                                        const auto sj = static_cast<LocalIndex>(
-                                            j % static_cast<LocalIndex>(ns));
-                                        trg[static_cast<std::size_t>(q * n_trial + j)] =
-                                            slotc.phys_grads[q * ns + sj];
-                                    }
-                                if (need_hess) {
-                                    auto* trh = ctx.trialPhysHessiansWritePtr(trial_count);
-                                    for (LocalIndex q = 0; q < nq; ++q)
-                                        for (LocalIndex j = 0; j < n_trial; ++j) {
-                                            const auto sj = static_cast<LocalIndex>(
-                                                j % static_cast<LocalIndex>(ns));
-                                            trh[static_cast<std::size_t>(q * n_trial + j)] =
-                                                slotc.phys_hess[q * ns + sj];
-                                        }
-                                }
-                            }
+                            // Expand the scalar physical data to the block's DOF layout.
+                            expandScalarBasisIntoBlock(ctx, meta, coupled_scalar_n_qpts_,
+                                                       coupled_scalar_n_dofs_, slotc.phys_grads.data(),
+                                                       slotc.phys_hess.data());
 
                             // Basis values from pre-built qpt-major cache (generic N-space lookup)
                             if (const auto* tc = findCoupledQptCache(n_test)) {
