@@ -206,25 +206,6 @@ struct DispatchMemoEntry {
     return false;
 }
 
-[[nodiscard]] bool wrappedKernelHasCutVolumeTerms(const assembly::AssemblyKernel& kernel) noexcept
-{
-    if (const auto* k = dynamic_cast<const FormKernel*>(&kernel)) {
-        return k->ir().hasCutVolumeTerms();
-    }
-    if (const auto* k = dynamic_cast<const LinearFormKernel*>(&kernel)) {
-        return k->bilinearIR().hasCutVolumeTerms() ||
-               (k->linearIR().has_value() && k->linearIR()->hasCutVolumeTerms());
-    }
-    if (const auto* k = dynamic_cast<const NonlinearFormKernel*>(&kernel)) {
-        return k->residualIR().hasCutVolumeTerms();
-    }
-    if (const auto* k = dynamic_cast<const SymbolicNonlinearFormKernel*>(&kernel)) {
-        return k->residualIR().hasCutVolumeTerms() ||
-               k->tangentIR().hasCutVolumeTerms();
-    }
-    return false;
-}
-
 [[nodiscard]] CutVolumeSide toFormsCutVolumeSide(geometry::CutIntegrationSide side) noexcept
 {
     return side == geometry::CutIntegrationSide::Positive
@@ -483,6 +464,16 @@ inline void prepareCellBatchEntryV6(
     output_out = makeOutputViewV6(output, matrix_override, vector_override);
 }
 
+/// The per-element arguments that packCellKernelArgsV6() packs beside the side
+/// and the output: the derivative of the element's cut-volume rule fraction.
+inline void setCellRuleArgsV6(assembly::jit::CellKernelArgsV6& args,
+                              const assembly::AssemblyContext& ctx) noexcept
+{
+    const auto fraction = ctx.cutFractionDerivative();
+    args.cut_fraction_derivative = fraction.columns.data();
+    args.cut_fraction_field = fraction.field;
+}
+
 inline void prepareCellArgsV6(const PreparedCellBatchTemplateV6& prepared,
                               assembly::jit::CellKernelArgsV6& args,
                               const assembly::AssemblyContext& ctx,
@@ -494,6 +485,22 @@ inline void prepareCellArgsV6(const PreparedCellBatchTemplateV6& prepared,
     args.side = prepared.side;
     patchCellSideArgsV6(args.side, ctx);
     args.output = makeOutputViewV6(output, matrix_override, vector_override);
+    setCellRuleArgsV6(args, ctx);
+}
+
+/// Scalar-ABI arguments of one prepared entry of a batch-ABI call.
+[[nodiscard]] inline assembly::jit::CellKernelArgsV6 cellArgsOfBatchEntryV6(
+    const PreparedCellBatchTemplateV6& prepared,
+    const assembly::jit::KernelSideArgsV6& side,
+    const assembly::jit::KernelOutputViewV6& output,
+    const assembly::AssemblyContext& ctx) noexcept
+{
+    assembly::jit::CellKernelArgsV6 args;
+    args.abi_version = prepared.abi_version;
+    args.side = side;
+    args.output = output;
+    setCellRuleArgsV6(args, ctx);
+    return args;
 }
 
 inline void accumulateDenseMatVecRaw(const Real* matrix_ptr,
@@ -958,10 +965,6 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
         computeCellBatchWithFallback(*fallback_, contexts, outputs, n);
         return;
     }
-    if (wrappedKernelHasCutVolumeTerms(*fallback_)) {
-        computeCellBatchWithFallback(*fallback_, contexts, outputs, n);
-        return;
-    }
 
     // --- Batch fast-path: hoist per-batch invariant work ---
     //
@@ -973,7 +976,11 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
     //   - individual try/catch per element
     //
     // The fast-path below does each of these once per batch, then runs a tight
-    // pack-and-call loop for each element.
+    // pack-and-call loop for each element.  Each element calls the compiled
+    // dispatches computeCell() would call, in the same order: the cell kernel,
+    // then in a cut-volume context the cut-volume kernel of the context's
+    // marker and side.  Where computeCell() would leave the compiled path, the
+    // batch runs computeCell() per element instead.
 
     // Find the first non-null context to derive batch-invariant properties.
     const assembly::AssemblyContext* first_ctx = nullptr;
@@ -989,21 +996,63 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
         return;
     }
 
+    const auto computeEachCell = [&]() {
+        for (std::size_t j = 0; j < n; ++j) {
+            if (contexts[j]) computeCell(*contexts[j], outputs[j]);
+        }
+    };
+
     // Each compiled dispatch and output stride is specialized to this shape.
     // Adaptive fields can change degree within an ordinary assembly batch.
+    // The cell-like domain (the cell, or the cut volume of one marker and
+    // side) selects the dispatches, so it is batch-invariant too.
     for (std::size_t i = 0; i < n; ++i) {
         const auto* ctx = contexts[i];
         if (ctx == nullptr || ctx->numQuadraturePoints() != first_ctx->numQuadraturePoints() ||
             ctx->numTestDofs() != first_ctx->numTestDofs() || ctx->numTrialDofs() != first_ctx->numTrialDofs() ||
             ctx->dimension() != first_ctx->dimension() ||
+            ctx->cutVolumeMarker() != first_ctx->cutVolumeMarker() ||
+            ctx->cutVolumeSide() != first_ctx->cutVolumeSide() ||
             outputs[i].has_matrix != outputs[first_idx].has_matrix ||
             outputs[i].has_vector != outputs[first_idx].has_vector) {
-            for (std::size_t j = 0; j < n; ++j) {
-                if (contexts[j]) computeCell(*contexts[j], outputs[j]);
-            }
+            computeEachCell();
             return;
         }
     }
+
+    const bool cut_volume_batch = hasCutVolumeDomain(*first_ctx);
+    const auto active_domain = cut_volume_batch ? IntegralDomain::CutVolume : IntegralDomain::Cell;
+    const auto active_cut_side = toFormsCutVolumeSide(first_ctx->cutVolumeSide());
+    const auto cutVolumeAddress = [&](const CompiledDispatch& dispatch) noexcept -> std::uintptr_t {
+        return cut_volume_batch
+            ? cutVolumeRegionAddress(dispatch.cut_volume_by_region, first_ctx->cutVolumeMarker(), active_cut_side)
+            : std::uintptr_t{0};
+    };
+    const auto hasCellLikeDispatch = [&](const CompiledDispatch& dispatch) noexcept {
+        return dispatch.cell != 0 || cutVolumeAddress(dispatch) != 0;
+    };
+    // computeCell() leaves the compiled path for a cut-volume rule that lacks
+    // the fraction derivative its form needs.
+    const auto anyCutFractionDerivativeMissing = [&](const FormIR& ir) {
+        if (!cut_volume_batch) return false;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (cutFractionDerivativeMissing(ir, *contexts[i])) return true;
+        }
+        return false;
+    };
+    // After a batch-ABI cell call, the cut-volume kernel runs per element on
+    // the scalar ABI with the same entry, as computeCell() calls it.
+    const auto callCutVolumeOnEntries =
+        [&](std::uintptr_t addr,
+            const PreparedCellBatchTemplateV6& prepared,
+            const std::vector<assembly::jit::KernelSideArgsV6>& sides,
+            const std::vector<assembly::jit::KernelOutputViewV6>& views) {
+            if (addr == 0) return;
+            for (std::size_t idx = 0; idx < n; ++idx) {
+                const auto args = cellArgsOfBatchEntryV6(prepared, sides[idx], views[idx], *contexts[idx]);
+                callJIT(addr, &args);
+            }
+        };
 
     try {
         const auto checks = assembly::jit::PackingChecks{.validate_alignment = false};
@@ -1019,8 +1068,15 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
 
                 // Resolve specialization once for the whole batch.
                 const auto disp = getSpecializedDispatch(
-                    KernelRole::Form, k->ir(), IntegralDomain::Cell, *first_ctx, nullptr);
+                    KernelRole::Form, k->ir(), active_domain, *first_ctx, nullptr);
                 const auto& compiled = disp ? *disp : compiled_form_;
+                const auto form_cut = cutVolumeAddress(compiled);
+                if (cut_volume_batch &&
+                    (!hasCellLikeDispatch(compiled) ||
+                     (want_matrix && anyCutFractionDerivativeMissing(k->ir())))) {
+                    computeEachCell();
+                    return;
+                }
 
                 // Pre-reserve all outputs: allocates to correct size
                 // so the per-element loop only needs to clear.
@@ -1116,6 +1172,7 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
                     batch_args.outputs = batch_outputs.data();
 
                     callJIT(compiled.cell, &batch_args);
+                    callCutVolumeOnEntries(form_cut, prepared, batch_sides, batch_outputs);
 
                 } else {
                     for (std::size_t idx = 0; idx < n; ++idx) {
@@ -1138,6 +1195,7 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
                         assembly::jit::CellKernelArgsV6 args;
                         prepareCellArgsV6(prepared, args, ctx, output);
                         callJIT(compiled.cell, &args);
+                        callJIT(form_cut, &args);
 
                         output.has_matrix = want_matrix;
                         output.has_vector = want_vector;
@@ -1158,15 +1216,25 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
 
                 // Resolve specializations once for the whole batch.
                 const auto disp_bi = getSpecializedDispatch(
-                    KernelRole::Bilinear, k->bilinearIR(), IntegralDomain::Cell, *first_ctx, nullptr);
+                    KernelRole::Bilinear, k->bilinearIR(), active_domain, *first_ctx, nullptr);
                 const auto& compiled_bi = disp_bi ? *disp_bi : compiled_bilinear_;
 
                 const CompiledDispatch* disp_lin = nullptr;
                 const CompiledDispatch* compiled_lin_ptr = nullptr;
                 if (has_compiled_linear_ && k->linearIR().has_value()) {
                     disp_lin = getSpecializedDispatch(
-                        KernelRole::Linear, *k->linearIR(), IntegralDomain::Cell, *first_ctx, nullptr);
+                        KernelRole::Linear, *k->linearIR(), active_domain, *first_ctx, nullptr);
                     compiled_lin_ptr = disp_lin ? disp_lin : &compiled_linear_;
+                }
+                const auto bi_cut = cutVolumeAddress(compiled_bi);
+                const auto lin_cut =
+                    compiled_lin_ptr != nullptr ? cutVolumeAddress(*compiled_lin_ptr) : std::uintptr_t{0};
+                if (cut_volume_batch &&
+                    (((want_matrix || want_vector) && !hasCellLikeDispatch(compiled_bi)) ||
+                     (want_vector && compiled_lin_ptr != nullptr && !hasCellLikeDispatch(*compiled_lin_ptr)) ||
+                     (want_matrix && anyCutFractionDerivativeMissing(k->bilinearIR())))) {
+                    computeEachCell();
+                    return;
                 }
 
                 // Pre-reserve all outputs.
@@ -1269,11 +1337,13 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
                     // the per-cell scratch the entries point at, for K*u below.
                     if (want_matrix || want_vector) {
                         callJIT(compiled_bi.cell, &batch_args);
+                        callCutVolumeOnEntries(bi_cut, prepared, batch_sides, batch_outputs);
                     }
 
                     if (want_vector) {
                         if (compiled_lin_ptr != nullptr) {
                             callJIT(compiled_lin_ptr->cell, &batch_args);
+                            callCutVolumeOnEntries(lin_cut, prepared, batch_sides, batch_outputs);
                         }
 
                         // K*u contribution.
@@ -1334,6 +1404,7 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
                         // 1) Jacobian (bilinear part).
                         if (want_matrix) {
                             callJIT(compiled_bi.cell, &args);
+                            callJIT(bi_cut, &args);
                         }
 
                         // 2) Residual vector = (linear part) + (K*u).
@@ -1346,6 +1417,7 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
 
                             if (compiled_lin_ptr != nullptr) {
                                 callJIT(compiled_lin_ptr->cell, &args);
+                                callJIT(lin_cut, &args);
                             }
 
                             // K*u contribution.
@@ -1356,6 +1428,7 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
                                 tmp.clear();
                                 args.output = makeOutputViewV6(tmp);
                                 callJIT(compiled_bi.cell, &args);
+                                callJIT(bi_cut, &args);
 
                                 accumulateDenseMatVecRaw(
                                     tmp.local_matrix.data(),
@@ -1392,8 +1465,8 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
 
                 // Verify compiled addresses are available before committing to
                 // the batch fast-path.
-                const bool can_batch = (!want_matrix || compiled_tangent_.cell != 0) &&
-                                       (!want_vector || compiled_residual_.cell != 0);
+                const bool can_batch = (!want_matrix || hasCellLikeDispatch(compiled_tangent_)) &&
+                                       (!want_vector || hasCellLikeDispatch(compiled_residual_));
 
                 if (can_batch) {
                     const bool has_updates = !updates.empty();
@@ -1407,7 +1480,7 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
                         // For now, we fall back to the generic tangent if k_nl.
                         if (k_sym) {
                             disp_tan = getSpecializedDispatch(
-                                KernelRole::Tangent, k_sym->tangentIR(), IntegralDomain::Cell, *first_ctx, nullptr);
+                                KernelRole::Tangent, k_sym->tangentIR(), active_domain, *first_ctx, nullptr);
                             if (disp_tan) compiled_tan_ptr = disp_tan;
                         }
                     }
@@ -1416,8 +1489,21 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
                     const CompiledDispatch* compiled_res_ptr = &compiled_residual_;
                     if (want_vector) {
                         disp_res = getSpecializedDispatch(
-                            KernelRole::Residual, residual_ir, IntegralDomain::Cell, *first_ctx, nullptr);
+                            KernelRole::Residual, residual_ir, active_domain, *first_ctx, nullptr);
                         if (disp_res) compiled_res_ptr = disp_res;
+                    }
+                    const auto tan_cut = want_matrix ? cutVolumeAddress(*compiled_tan_ptr) : std::uintptr_t{0};
+                    const auto res_cut = want_vector ? cutVolumeAddress(*compiled_res_ptr) : std::uintptr_t{0};
+                    // The vectorized branches below call the cell kernels only, so a
+                    // vectorized kernel runs a cut-volume batch per element.
+                    if (cut_volume_batch &&
+                        (options_.vectorize ||
+                         (want_matrix && !hasCellLikeDispatch(*compiled_tan_ptr)) ||
+                         (want_vector && !hasCellLikeDispatch(*compiled_res_ptr)) ||
+                         (want_matrix && k_sym != nullptr &&
+                          anyCutFractionDerivativeMissing(k_sym->tangentIR())))) {
+                        computeEachCell();
+                        return;
                     }
 
                     // Pre-reserve all outputs.
@@ -1621,7 +1707,9 @@ void JITKernelWrapper::computeCellBatch(std::span<const assembly::AssemblyContex
                             assembly::jit::CellKernelArgsV6 args;
                             prepareCellArgsV6(prepared, args, ctx, output);
                             if (tan_addr != 0) callJIT(tan_addr, &args);
+                            callJIT(tan_cut, &args);
                             if (res_addr != 0) callJIT(res_addr, &args);
+                            callJIT(res_cut, &args);
 
                             output.has_matrix = want_matrix;
                             output.has_vector = want_vector;

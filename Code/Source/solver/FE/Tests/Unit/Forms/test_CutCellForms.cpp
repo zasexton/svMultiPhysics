@@ -28,11 +28,15 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -3636,4 +3640,417 @@ TEST(CutCellForms, InterfaceNormalUsesEachMappedQuadraturePoint)
     const auto rule_y = cutRuleNormal().component(1);
     EXPECT_DOUBLE_EQ(assembleInterpreterInterfaceTotal(rule_y, ctx, marker), 0.0);
     EXPECT_DOUBLE_EQ(assembleJITInterfaceTotal(rule_y, ctx, marker), 0.0);
+}
+
+namespace {
+
+using svmp::FE::FieldId;
+using svmp::FE::GlobalIndex;
+using svmp::FE::LocalIndex;
+using svmp::FE::assembly::AssemblyKernel;
+using svmp::FE::assembly::KernelOutput;
+using svmp::FE::forms::jit::JITKernelWrapper;
+
+struct ReferencePoint {
+    AssemblyContext::Point3D point;
+    Real weight;
+};
+
+[[nodiscard]] std::string batchElementLabel(svmp::FE::ElementType type)
+{
+    switch (type) {
+        case svmp::FE::ElementType::Triangle3: return "Triangle3";
+        case svmp::FE::ElementType::Quad4: return "Quad4";
+        case svmp::FE::ElementType::Tetra4: return "Tetra4";
+        default: return "element " + std::to_string(static_cast<int>(type));
+    }
+}
+
+// Points inside each reference cell; they need not form a quadrature rule,
+// since every path integrates the same points.
+[[nodiscard]] std::vector<ReferencePoint> batchReferencePoints(svmp::FE::ElementType type)
+{
+    switch (type) {
+        case svmp::FE::ElementType::Triangle3:
+            return {{{0.2, 0.1, 0.0}, 0.10}, {{0.55, 0.3, 0.0}, 0.15}, {{0.1, 0.6, 0.0}, 0.12}};
+        case svmp::FE::ElementType::Quad4:
+            return {{{-0.6, -0.4, 0.0}, 0.9}, {{0.5, -0.7, 0.0}, 1.1},
+                    {{0.45, 0.55, 0.0}, 0.8}, {{-0.3, 0.75, 0.0}, 1.2}};
+        case svmp::FE::ElementType::Tetra4:
+            return {{{0.1, 0.2, 0.15}, 0.020}, {{0.3, 0.1, 0.2}, 0.030},
+                    {{0.15, 0.4, 0.1}, 0.025}, {{0.2, 0.2, 0.4}, 0.015}};
+        default:
+            throw std::invalid_argument("batchReferencePoints: element type without test points");
+    }
+}
+
+// A cell batch as an assembler hands it to a kernel. Cell c is its reference
+// cell scaled by 1 + c/5 (J = s I), with its own points, weights and
+// coefficients. The first cut_cells cells carry the cut-volume domain
+// (marker, side) unless side is Interface; with a fraction field, each of
+// them also carries its own rule-fraction derivative unless it is listed in
+// cells_without_fraction.
+class ScaledReferenceCellBatch {
+public:
+    static constexpr std::size_t kCells = 4;
+
+    ScaledReferenceCellBatch(const svmp::FE::spaces::FunctionSpace& space,
+                             RequiredData required,
+                             int marker,
+                             CutIntegrationSide side,
+                             std::size_t cut_cells = kCells,
+                             std::optional<FieldId> fraction_field = std::nullopt,
+                             std::vector<std::size_t> cells_without_fraction = {})
+    {
+        const int dim = space.topological_dimension();
+        const auto active_dims = static_cast<std::size_t>(dim);
+        const auto n_dofs = static_cast<LocalIndex>(space.dofs_per_element());
+        const auto dof_count = space.dofs_per_element();
+        const auto& basis = space.element().basis();
+        const auto base = batchReferencePoints(space.element_type());
+        for (std::size_t c = 0; c < kCells; ++c) {
+            auto ctx = std::make_unique<AssemblyContext>();
+            ctx->configure(static_cast<GlobalIndex>(c), space, space, required);
+            ctx->reserve(n_dofs, static_cast<LocalIndex>(base.size()), dim);
+
+            const Real scale = Real(1) + Real(0.2) * static_cast<Real>(c);
+            const Real shrink = Real(1) - Real(0.1) * static_cast<Real>(c);
+            const Real det = std::pow(scale, dim);
+            AssemblyContext::Matrix3x3 jacobian{}, inverse{};
+            for (std::size_t d = 0; d < 3; ++d) {
+                jacobian[d][d] = d < active_dims ? scale : Real(1);
+                inverse[d][d] = d < active_dims ? Real(1) / scale : Real(1);
+            }
+
+            std::vector<AssemblyContext::Point3D> points, physical;
+            std::vector<Real> weights, integration, dets;
+            std::vector<AssemblyContext::Matrix3x3> jacobians, inverses;
+            std::vector<Real> values;
+            std::vector<AssemblyContext::Vector3D> gradients, physical_gradients;
+            std::vector<Real> point_values;
+            std::vector<svmp::FE::basis::Gradient> point_gradients;
+            for (const auto& reference : base) {
+                AssemblyContext::Point3D xi{};
+                AssemblyContext::Point3D x{};
+                for (std::size_t d = 0; d < active_dims; ++d) {
+                    xi[d] = shrink * reference.point[d];
+                    x[d] = scale * xi[d];
+                }
+                const Real weight = reference.weight * (Real(1) + Real(0.05) * static_cast<Real>(c));
+                points.push_back(xi);
+                physical.push_back(x);
+                weights.push_back(weight);
+                integration.push_back(weight * det);
+                jacobians.push_back(jacobian);
+                inverses.push_back(inverse);
+                dets.push_back(det);
+
+                basis.evaluate_values(svmp::FE::math::Vector<Real, 3>{xi[0], xi[1], xi[2]}, point_values);
+                basis.evaluate_gradients(svmp::FE::math::Vector<Real, 3>{xi[0], xi[1], xi[2]}, point_gradients);
+                for (std::size_t i = 0; i < dof_count; ++i) {
+                    values.push_back(point_values[i]);
+                    AssemblyContext::Vector3D g{}, pg{};
+                    for (std::size_t d = 0; d < active_dims; ++d) {
+                        g[d] = point_gradients[i][d];
+                        pg[d] = g[d] / scale;
+                    }
+                    gradients.push_back(g);
+                    physical_gradients.push_back(pg);
+                }
+            }
+
+            ctx->setQuadratureData(points, weights);
+            ctx->setPhysicalPoints(physical);
+            ctx->setJacobianData(jacobians, inverses, dets);
+            ctx->setIntegrationWeights(integration);
+            ctx->setEntityMeasures(/*cell_diameter=*/scale, /*cell_volume=*/det, /*facet_area=*/Real(0));
+            ctx->setTestBasisDataQptMajor(n_dofs, values, gradients);
+            ctx->setPhysicalGradients(physical_gradients, std::span<const AssemblyContext::Vector3D>{});
+
+            std::vector<Real> solution;
+            for (std::size_t i = 0; i < dof_count; ++i) {
+                solution.push_back(Real(0.2) + Real(0.15) * std::sin(Real(1.7) * static_cast<Real>(i) +
+                                                                     Real(0.9) * static_cast<Real>(c)));
+            }
+            ctx->setSolutionCoefficients(solution);
+
+            if (side != CutIntegrationSide::Interface && c < cut_cells) {
+                ctx->setCutVolumeDomain(marker, side);
+                const bool without = std::find(cells_without_fraction.begin(), cells_without_fraction.end(), c) !=
+                                     cells_without_fraction.end();
+                if (fraction_field && !without) {
+                    std::vector<Real> columns;
+                    for (std::size_t j = 0; j < dof_count; ++j) {
+                        columns.push_back(Real(0.05) * static_cast<Real>(j + 1) *
+                                          (Real(1) + Real(0.3) * static_cast<Real>(c)) *
+                                          (j % 2 != 0 ? Real(-1) : Real(1)));
+                    }
+                    bindings_.push_back(std::make_unique<cut_surface::Binding>(*ctx, *fraction_field, columns));
+                }
+            }
+            pointers_.push_back(ctx.get());
+            contexts_.push_back(std::move(ctx));
+        }
+    }
+
+    [[nodiscard]] std::span<const AssemblyContext* const> contexts() const noexcept { return pointers_; }
+
+private:
+    std::vector<std::unique_ptr<AssemblyContext>> contexts_;
+    std::vector<std::unique_ptr<cut_surface::Binding>> bindings_;  // destroyed before the contexts they bind
+    std::vector<const AssemblyContext*> pointers_;
+};
+
+[[nodiscard]] std::vector<KernelOutput> computeAsBatch(AssemblyKernel& kernel, const ScaledReferenceCellBatch& cells)
+{
+    std::vector<KernelOutput> outputs(cells.contexts().size());
+    kernel.computeCellBatch(cells.contexts(), outputs);
+    return outputs;
+}
+
+[[nodiscard]] std::vector<KernelOutput> computeEachCell(AssemblyKernel& kernel, const ScaledReferenceCellBatch& cells)
+{
+    std::vector<KernelOutput> outputs(cells.contexts().size());
+    for (std::size_t c = 0; c < outputs.size(); ++c) {
+        kernel.computeCell(*cells.contexts()[c], outputs[c]);
+    }
+    return outputs;
+}
+
+void expectSameBits(std::span<const Real> actual, std::span<const Real> expected, const std::string& label)
+{
+    ASSERT_EQ(actual.size(), expected.size()) << label;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(actual[i]), std::bit_cast<std::uint64_t>(expected[i]))
+            << label << " entry " << i << ": " << actual[i] << " vs " << expected[i];
+    }
+}
+
+void expectNearRelative(std::span<const Real> actual, std::span<const Real> expected, const std::string& label)
+{
+    ASSERT_EQ(actual.size(), expected.size()) << label;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_NEAR(actual[i], expected[i], Real(1e-12) * std::max(Real(1), std::abs(expected[i])))
+            << label << " entry " << i;
+    }
+}
+
+[[nodiscard]] Real maxOutputDifference(const std::vector<KernelOutput>& a, const std::vector<KernelOutput>& b)
+{
+    Real difference = 0;
+    for (std::size_t c = 0; c < a.size(); ++c) {
+        difference = std::max(difference, maxAbsDifference(a[c].local_matrix, b[c].local_matrix));
+        difference = std::max(difference, maxAbsDifference(a[c].local_vector, b[c].local_vector));
+    }
+    return difference;
+}
+
+// The compiled batch calls the dispatches of the compiled per-cell path in its
+// order, so the two agree bit for bit; the interpreter agrees at round-off.
+void expectCompiledBatchMatches(JITKernelWrapper& compiled,
+                                AssemblyKernel& compiled_source,
+                                AssemblyKernel& interpreted,
+                                const ScaledReferenceCellBatch& cells,
+                                const std::string& label)
+{
+    const auto batch = computeAsBatch(compiled, cells);
+    svmp::FE::forms::test::expectCompiledExecution(compiled, compiled_source);
+    const auto each = computeEachCell(compiled, cells);
+    svmp::FE::forms::test::expectCompiledExecution(compiled, compiled_source);
+    const auto reference = computeAsBatch(interpreted, cells);
+    for (std::size_t c = 0; c < batch.size(); ++c) {
+        const auto cell = label + " cell " + std::to_string(c);
+        EXPECT_EQ(batch[c].has_matrix, each[c].has_matrix) << cell;
+        EXPECT_EQ(batch[c].has_vector, each[c].has_vector) << cell;
+        EXPECT_EQ(batch[c].has_matrix, reference[c].has_matrix) << cell;
+        EXPECT_EQ(batch[c].has_vector, reference[c].has_vector) << cell;
+        if (batch[c].has_matrix) {
+            expectSameBits(batch[c].local_matrix, each[c].local_matrix, cell + " matrix, batch vs cell path");
+            expectNearRelative(batch[c].local_matrix, reference[c].local_matrix, cell + " matrix, vs interpreter");
+        }
+        if (batch[c].has_vector) {
+            expectSameBits(batch[c].local_vector, each[c].local_vector, cell + " vector, batch vs cell path");
+            expectNearRelative(batch[c].local_vector, reference[c].local_vector, cell + " vector, vs interpreter");
+        }
+    }
+}
+
+[[nodiscard]] JITOptions cellBatchJITOptions(bool vectorize, bool specialize)
+{
+    auto options = svmp::FE::forms::test::makeUnitTestJITOptions();
+    options.optimization_level = 2;
+    options.vectorize = vectorize;
+    options.simd_batch = vectorize;
+    options.specialization.enable = specialize;
+    options.specialization.specialize_n_qpts = true;
+    options.specialization.specialize_dofs = true;
+    return options;
+}
+
+struct CellBatchDomain {
+    std::string name;
+    CutIntegrationSide side;
+    std::size_t cut_cells;
+};
+
+// Plain cells; each side of marker 51; and a batch whose cells do not share
+// one domain (it runs cell by cell).
+[[nodiscard]] std::vector<CellBatchDomain> cellBatchDomains()
+{
+    return {{"cell", CutIntegrationSide::Interface, 0},
+            {"cut 51-", CutIntegrationSide::Negative, ScaledReferenceCellBatch::kCells},
+            {"cut 51+", CutIntegrationSide::Positive, ScaledReferenceCellBatch::kCells},
+            {"mixed 51-/cell", CutIntegrationSide::Negative, 2}};
+}
+
+} // namespace
+
+TEST(CutCellForms, CompiledCellBatchesWithCutVolumeTermsMatchTheCellPathAndTheInterpreter)
+{
+    requireLLVMJITOrSkip();
+    using svmp::FE::ElementType;
+    constexpr int marker = 51;
+
+    for (const auto type : {ElementType::Triangle3, ElementType::Quad4, ElementType::Tetra4}) {
+        svmp::FE::spaces::H1Space space(type, /*order=*/1);
+        const auto u = TrialFunction(space, "u");
+        const auto v = TestFunction(space, "v");
+        // Cell terms, a term on each side of the batches' marker and one on a
+        // marker no batch carries.
+        const auto residual =
+            (inner(grad(u), grad(v)) + u * u * v).dx() +
+            (Real(2.0) * u * v + Real(0.5) * u * inner(grad(u), grad(v))).dCutVolume(marker, CutVolumeSide::Negative) +
+            (Real(3.0) * u * u * v).dCutVolume(marker, CutVolumeSide::Positive) +
+            (Real(7.0) * u * v).dCutVolume(marker + 1, CutVolumeSide::Negative);
+        const auto bilinear =
+            (inner(grad(u), grad(v)) + Real(0.5) * u * v).dx() +
+            (Real(2.0) * u * v).dCutVolume(marker, CutVolumeSide::Negative) +
+            (Real(3.0) * inner(grad(u), grad(v))).dCutVolume(marker, CutVolumeSide::Positive);
+        const auto linear = (Real(1.5) * v).dx() + (Real(-2.5) * v).dCutVolume(marker, CutVolumeSide::Negative);
+        const std::string element = batchElementLabel(type);
+
+        FormCompiler compiler;
+        for (const bool specialize : {false, true}) {
+            SymbolicNonlinearFormKernel interpreted(compiler.compileResidual(residual), NonlinearKernelOutput::Both);
+            interpreted.resolveInlinableConstitutives();
+            auto source = std::make_shared<SymbolicNonlinearFormKernel>(
+                compiler.compileResidual(residual), NonlinearKernelOutput::Both);
+            JITKernelWrapper compiled(source, cellBatchJITOptions(/*vectorize=*/false, specialize));
+            compiled.resolveInlinableConstitutives();
+            for (const auto& domain : cellBatchDomains()) {
+                const ScaledReferenceCellBatch cells(
+                    space, compiled.getRequiredData(), marker, domain.side, domain.cut_cells);
+                expectCompiledBatchMatches(compiled, *source, interpreted, cells,
+                                           element + " residual and tangent, " + domain.name +
+                                               (specialize ? ", specialized" : ""));
+            }
+        }
+
+        for (const bool vectorize : {false, true}) {
+            const auto options = cellBatchJITOptions(vectorize, /*specialize=*/false);
+            const auto suffix = vectorize ? ", batch ABI" : ", scalar ABI";
+
+            FormKernel bilinear_interpreted(compiler.compileBilinear(bilinear));
+            auto bilinear_source = std::make_shared<FormKernel>(compiler.compileBilinear(bilinear));
+            JITKernelWrapper bilinear_compiled(bilinear_source, options);
+
+            std::vector<std::unique_ptr<LinearFormKernel>> linear_interpreted;
+            std::vector<std::shared_ptr<LinearFormKernel>> linear_sources;
+            std::vector<std::unique_ptr<JITKernelWrapper>> linear_compiled;
+            for (const auto output : {LinearKernelOutput::Both, LinearKernelOutput::VectorOnly}) {
+                linear_interpreted.push_back(std::make_unique<LinearFormKernel>(
+                    compiler.compileBilinear(bilinear), compiler.compileLinear(linear), output));
+                linear_sources.push_back(std::make_shared<LinearFormKernel>(
+                    compiler.compileBilinear(bilinear), compiler.compileLinear(linear), output));
+                linear_compiled.push_back(std::make_unique<JITKernelWrapper>(linear_sources.back(), options));
+            }
+
+            for (const auto& domain : cellBatchDomains()) {
+                const ScaledReferenceCellBatch cells(
+                    space, bilinear_compiled.getRequiredData(), marker, domain.side, domain.cut_cells);
+                expectCompiledBatchMatches(bilinear_compiled, *bilinear_source, bilinear_interpreted, cells,
+                                           element + " bilinear, " + domain.name + suffix);
+                for (std::size_t k = 0; k < linear_compiled.size(); ++k) {
+                    expectCompiledBatchMatches(*linear_compiled[k], *linear_sources[k], *linear_interpreted[k], cells,
+                                               element + (k == 0 ? " linear both, " : " linear vector, ") +
+                                                   domain.name + suffix);
+                }
+            }
+        }
+
+        // The cut-volume terms contribute: a batch that dropped them would
+        // differ from the interpreter far beyond round-off.
+        SymbolicNonlinearFormKernel reference(compiler.compileResidual(residual), NonlinearKernelOutput::Both);
+        reference.resolveInlinableConstitutives();
+        const ScaledReferenceCellBatch plain(
+            space, reference.getRequiredData(), marker, CutIntegrationSide::Interface);
+        for (const auto side : {CutIntegrationSide::Negative, CutIntegrationSide::Positive}) {
+            const ScaledReferenceCellBatch cut(space, reference.getRequiredData(), marker, side);
+            EXPECT_GT(maxOutputDifference(computeAsBatch(reference, cut), computeAsBatch(reference, plain)),
+                      Real(1e-3))
+                << element;
+        }
+    }
+}
+
+TEST(CutCellForms, CompiledCellBatchesPassEachRuleItsOwnFractionDerivative)
+{
+    requireLLVMJITOrSkip();
+    using svmp::FE::ElementType;
+    constexpr int marker = 51;
+    constexpr FieldId fraction_field = 7;
+
+    for (const auto type : {ElementType::Triangle3, ElementType::Quad4}) {
+        svmp::FE::spaces::H1Space space(type, /*order=*/1);
+        const auto u = TrialFunction(space, "u");
+        const auto v = TestFunction(space, "v");
+        const auto phi = FormExpr::discreteField(fraction_field, space, "phi");
+        const auto fraction_variation = FormExpr::cutSurfaceVariation(
+            phi, u, static_cast<int>(CutSurfaceComponent::VolumeFractionDerivative));
+        const auto bilinear = inner(grad(u), grad(v)).dx() +
+                              (Real(4.0) * fraction_variation * v).dCutVolume(marker, CutVolumeSide::Negative);
+        const std::string element = batchElementLabel(type);
+
+        FormCompiler compiler;
+        for (const bool vectorize : {false, true}) {
+            FormKernel interpreted(compiler.compileBilinear(bilinear));
+            auto source = std::make_shared<FormKernel>(compiler.compileBilinear(bilinear));
+            JITKernelWrapper compiled(source, cellBatchJITOptions(vectorize, /*specialize=*/false));
+            ASSERT_TRUE(svmp::FE::assembly::hasFlag(compiled.getRequiredData(), RequiredData::CutFractionDerivative));
+            const ScaledReferenceCellBatch cells(space, compiled.getRequiredData(), marker,
+                                                 CutIntegrationSide::Negative, ScaledReferenceCellBatch::kCells,
+                                                 fraction_field);
+            expectCompiledBatchMatches(compiled, *source, interpreted, cells,
+                                       element + " fraction derivative" + (vectorize ? ", batch ABI" : ""));
+        }
+    }
+}
+
+TEST(CutCellForms, CompiledCellBatchWithoutARuleFractionDerivativeFailsAsTheCellPathFails)
+{
+    requireLLVMJITOrSkip();
+    constexpr int marker = 51;
+    constexpr FieldId fraction_field = 7;
+
+    svmp::FE::spaces::H1Space space(svmp::FE::ElementType::Triangle3, /*order=*/1);
+    const auto u = TrialFunction(space, "u");
+    const auto v = TestFunction(space, "v");
+    const auto phi = FormExpr::discreteField(fraction_field, space, "phi");
+    const auto bilinear =
+        inner(grad(u), grad(v)).dx() +
+        (FormExpr::cutSurfaceVariation(phi, u, static_cast<int>(CutSurfaceComponent::VolumeFractionDerivative)) * v)
+            .dCutVolume(marker, CutVolumeSide::Negative);
+
+    FormCompiler compiler;
+    const auto make = [&]() {
+        return std::make_unique<JITKernelWrapper>(std::make_shared<FormKernel>(compiler.compileBilinear(bilinear)),
+                                                  cellBatchJITOptions(/*vectorize=*/false, /*specialize=*/false));
+    };
+    auto batch_kernel = make();
+    auto cell_kernel = make();
+    // The third rule lacks the derivative its form needs.
+    const ScaledReferenceCellBatch cells(space, batch_kernel->getRequiredData(), marker, CutIntegrationSide::Negative,
+                                         ScaledReferenceCellBatch::kCells, fraction_field, {2});
+    EXPECT_THROW((void)computeEachCell(*cell_kernel, cells), std::exception);
+    EXPECT_THROW((void)computeAsBatch(*batch_kernel, cells), std::exception);
 }
