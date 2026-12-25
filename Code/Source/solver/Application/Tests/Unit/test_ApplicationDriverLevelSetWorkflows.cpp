@@ -16882,7 +16882,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto stamp = svmp::FE::systems::record_support::captureOperatorStageGeometry(system.meshAccess());
   const auto observed = ts::test::issuedObservation(
       ts::test::issuedParameterLevel(0.5, energy_golden::historyAttempt(h, 1, 0)), {}, &h.u(), &h.uDot(), stamp);
-  const auto survived = [&](auto&& call) {
+  const auto refused = [&](auto&& call) {
     try {
       call();
     } catch (const std::logic_error&) {
@@ -16891,28 +16891,28 @@ TEST(ApplicationDriverLevelSetWorkflows,
     return false;
   };
   capture->beginAttempt(h);
-  EXPECT_FALSE(survived([&] { capture->requireCaptureConsumed(); })) << "nothing captured yet";
+  EXPECT_FALSE(refused([&] { capture->requireCaptureConsumed(); })) << "nothing captured yet";
   capture->onCandidateStage(observed);
   ASSERT_TRUE(capture->pendingCapture().has_value());
   EXPECT_EQ(capture->pendingCapture()->time_level, observed.time_level);
   EXPECT_EQ(capture->pendingCapture()->slices.full_state_size, n);
   EXPECT_FALSE(capture->pendingCapture()->slices.slices.empty());
-  EXPECT_TRUE(survived([&] { capture->requireCaptureConsumed(); })) << "an unconsumed capture at commit";
+  EXPECT_TRUE(refused([&] { capture->requireCaptureConsumed(); })) << "an unconsumed capture at commit";
   // The attempt is rejected after its candidate stage.
   capture->clearPendingCapture();
   EXPECT_FALSE(capture->pendingCapture().has_value());
-  EXPECT_FALSE(survived([&] { capture->requireCaptureConsumed(); }));
+  EXPECT_FALSE(refused([&] { capture->requireCaptureConsumed(); }));
   // The retry begins and captures its own stage.
-  EXPECT_FALSE(survived([&] { capture->beginAttempt(h); }));
+  EXPECT_FALSE(refused([&] { capture->beginAttempt(h); }));
   const auto retried = ts::test::issuedObservation(
       ts::test::issuedParameterLevel(0.5, energy_golden::historyAttempt(h, 1, 1)), {}, &h.u(), &h.uDot(), stamp);
   capture->onCandidateStage(retried);
   ASSERT_TRUE(capture->pendingCapture().has_value());
   EXPECT_EQ(capture->pendingCapture()->time_level.prospective_attempt, 1u);
   // A capture neither consumed nor cleared is refused at the next attempt's start.
-  EXPECT_TRUE(survived([&] { capture->beginAttempt(h); })) << "an unconsumed capture at the next attempt";
+  EXPECT_TRUE(refused([&] { capture->beginAttempt(h); })) << "an unconsumed capture at the next attempt";
   capture->clearPendingCapture();
-  EXPECT_FALSE(survived([&] { capture->requireCaptureConsumed(); }));
+  EXPECT_FALSE(refused([&] { capture->requireCaptureConsumed(); }));
 #endif
 }
 
