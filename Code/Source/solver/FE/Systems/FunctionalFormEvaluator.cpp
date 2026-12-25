@@ -21,6 +21,7 @@
 #include "Forms/JIT/ExternalCalls.h"
 #include "Forms/Vocabulary.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
+#include "PostProcessing/Reduction.h"
 #include "Spaces/FunctionSpace.h"
 #include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
@@ -244,13 +245,16 @@ struct FormTotals {
     std::uint64_t nan_points{0};
     /// The largest signed integrand value that is not NaN.
     Real maximum{-std::numeric_limits<Real>::infinity()};
+    /// The points whose signed integrand value is above zero and below zero.
+    PointSignCounts sign_counts{};
 };
 
 /**
  * The integrand of one term, interpreted, adding each weighted quadrature
  * value w_q f_q (with the term's sign) and |w_q f_q| to exact accumulators,
- * counting the points and taking the largest signed value of f_q.  The
- * totals it returns to the assembler are zero.
+ * counting the points, taking the largest signed value of f_q and counting
+ * the points at which that value is above zero and below zero.  The totals
+ * it returns to the assembler are zero.
  */
 class ExactTermKernel final : public assembly::FunctionalKernel {
 public:
@@ -273,6 +277,8 @@ public:
             if (part.maximum > totals.maximum) {
                 totals.maximum = part.maximum;
             }
+            totals.sign_counts.above += part.above_zero.matching_count;
+            totals.sign_counts.below += part.below_zero.matching_count;
         }
     }
 
@@ -350,6 +356,8 @@ private:
         std::uint64_t points{0};
         std::uint64_t nan_points{0};
         Real maximum{-std::numeric_limits<Real>::infinity()};
+        post::ThresholdReductionResult above_zero{};
+        post::ThresholdReductionResult below_zero{};
     };
 
     Sums& workerSums() noexcept
@@ -377,10 +385,19 @@ private:
         if (signed_f > sums.maximum) {
             sums.maximum = signed_f;
         }
+        // The sign census: one unweighted sample of each threshold count at
+        // zero, which neither a zero nor a NaN passes.
+        const post::ReductionSample sample{.value = signed_f};
+        post::ReductionEvaluator::accumulateThreshold(above_zero_, sample, sums.above_zero);
+        post::ReductionEvaluator::accumulateThreshold(below_zero_, sample, sums.below_zero);
     }
 
     std::shared_ptr<assembly::FunctionalKernel> integrand_;
     bool negated_{false};
+    const post::ThresholdReductionDefinition above_zero_{
+        .sense = post::ThresholdSense::Above, .threshold = Real{0.0}, .weighted = false};
+    const post::ThresholdReductionDefinition below_zero_{
+        .sense = post::ThresholdSense::Below, .threshold = Real{0.0}, .weighted = false};
     std::vector<Sums> partials_;
 #ifdef _OPENMP
     int caller_level_{omp_get_level()};
@@ -534,15 +551,18 @@ std::vector<FunctionalFormValue> evaluateMeasures(
                            "failed the local evaluation of collective phase",
                            "functional_form_evaluation");
 
-    // values[form], absolute masses[form], point counts[form] and NaN point
-    // counts[form], for one reduction.  A count is an exact integer as a
-    // double below 2^53, so its exact sum is the count.
-    std::vector<ExactAccumulator> sums(4u * count);
+    // values[form], absolute masses[form], point counts[form], NaN point
+    // counts[form] and the sign census's two counts[form], for one reduction.
+    // A count is an exact integer as a double below 2^53, so its exact sum is
+    // the count.
+    std::vector<ExactAccumulator> sums(6u * count);
     for (std::size_t form = 0; form < count; ++form) {
         sums[form] = totals[form].value;
         sums[count + form] = totals[form].absolute_mass;
         sums[2u * count + form].add(static_cast<double>(totals[form].points));
         sums[3u * count + form].add(static_cast<double>(totals[form].nan_points));
+        sums[4u * count + form].add(static_cast<double>(totals[form].sign_counts.above));
+        sums[5u * count + form].add(static_cast<double>(totals[form].sign_counts.below));
     }
     const auto reduced = collectiveExactSums(sums, comm);
 
@@ -573,6 +593,8 @@ std::vector<FunctionalFormValue> evaluateMeasures(
         values[form].maximum = reduced[3u * count + form] != 0.0
                                    ? std::numeric_limits<Real>::quiet_NaN()
                                    : (largest == Real{0.0} ? Real{0.0} : largest);
+        values[form].sign_counts = PointSignCounts{.above = static_cast<std::uint64_t>(reduced[4u * count + form]),
+                                                   .below = static_cast<std::uint64_t>(reduced[5u * count + form])};
     }
     return values;
 }

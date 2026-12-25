@@ -48,10 +48,11 @@
  * Over the same quadrature points the evaluator also counts the points of
  * every integral of a form (a point of two integrals counts once for each)
  * and, for a form that is one integral (isSingleIntegral), takes the largest
- * value of its integrand, the integral's sign applied.  The counts, and the
- * counts of the points whose integrand is NaN, are reduced exactly with the
- * sums; the largest values with one collectiveMaxDoubles.  Both are the same
- * at every rank count.
+ * value of its integrand, the integral's sign applied, and counts the points
+ * at which that value is above zero and below zero (its sign census).  The
+ * counts, and the counts of the points whose integrand is NaN, are reduced
+ * exactly with the sums; the largest values with one collectiveMaxDoubles.
+ * All are the same at every rank count.
  *
  * Every function here is collective over its communicator: every rank passes
  * the same forms in the same order.  A rank-local failure is rethrown on that
@@ -84,6 +85,18 @@ class FESystem;
 struct OperatorStageMeasurementMetadata;
 struct SystemStateView;
 
+/// The sign census of a form that is one integral (isSingleIntegral): the
+/// numbers of its quadrature points, on every rank, at which its integrand,
+/// the integral's sign applied, is above zero and below zero.  A point whose
+/// integrand is a zero of either sign or NaN counts in neither.  Exact, the
+/// same at every rank count.
+struct PointSignCounts {
+    std::uint64_t above{0};
+    std::uint64_t below{0};
+
+    bool operator==(const PointSignCounts&) const = default;
+};
+
 /// The value of one measured 0-form.
 struct FunctionalFormValue {
     /// The sum of w_q f_q over every integral of the form, correctly rounded.
@@ -101,6 +114,11 @@ struct FunctionalFormValue {
     /// for a form of more than one integral, whose integrands are not one
     /// function.  The same at every rank count.
     std::optional<Real> maximum{};
+    /// For a form that is one integral: its sign census, counted at each
+    /// point as the threshold counts of post::ReductionEvaluator::accumulateThreshold
+    /// at zero, unweighted; the points in neither count are point_count less
+    /// both.  Empty for a form of more than one integral.
+    std::optional<PointSignCounts> sign_counts{};
 };
 
 /**

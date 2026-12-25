@@ -514,6 +514,8 @@ TEST(FunctionalFormEvaluatorMPI, ValuesAreTheSameAtEveryRankCount)
              {-1.0, Measure::Interface, fixture::kInterfaceMarker, negative, u},
              {1.0, Measure::Boundary, fixture::kWallMarker, negative, u * y + x},
              {-1.0, Measure::CutVolume, fixture::kInterfaceMarker, negative, u}},
+            // One integral whose integrand takes both signs, negated.
+            {{-1.0, Measure::Cell, -1, negative, x - FormExpr::constant(2.0)}},
         };
     };
     const auto parallel_terms = build(parallel);
@@ -555,18 +557,21 @@ TEST(FunctionalFormEvaluatorMPI, ValuesAreTheSameAtEveryRankCount)
         EXPECT_EQ(low, high);
     }
 
-    // The point counts and the largest integrands: those of the one-rank
-    // points, bit for bit, at every rank count and on every rank.
+    // The point counts, the largest integrands and the sign census: those of
+    // the one-rank points, bit for bit, at every rank count and on every rank.
     for (std::size_t i = 0; i < serial_forms.size(); ++i) {
         SCOPED_TRACE("form " + std::to_string(i));
         std::uint64_t points = 0;
         Real largest = -std::numeric_limits<Real>::infinity();
+        systems::PointSignCounts signs;
         for (const auto& term : serial_terms[i]) {
             for (const auto& point : fixture::recordQuadraturePoints(serial.assembler, serial.cut_context.get(),
                                                                      term.measure, term.marker, term.side,
                                                                      term.integrand)) {
                 ++points;
                 largest = std::max(largest, term.sign * point.value);
+                signs.above += term.sign * point.value > Real{0.0} ? 1u : 0u;
+                signs.below += term.sign * point.value < Real{0.0} ? 1u : 0u;
             }
         }
         EXPECT_EQ(one_rank[i].point_count, points);
@@ -574,21 +579,32 @@ TEST(FunctionalFormEvaluatorMPI, ValuesAreTheSameAtEveryRankCount)
         const bool single = serial_terms[i].size() == 1u;
         ASSERT_EQ(one_rank[i].maximum.has_value(), single);
         ASSERT_EQ(distributed[i].maximum.has_value(), single);
-        std::uint64_t words[2] = {points, 0u};
+        ASSERT_EQ(one_rank[i].sign_counts.has_value(), single);
+        ASSERT_EQ(distributed[i].sign_counts.has_value(), single);
+        std::uint64_t words[4] = {points, 0u, 0u, 0u};
         if (single) {
             EXPECT_EQ(std::bit_cast<std::uint64_t>(*one_rank[i].maximum), std::bit_cast<std::uint64_t>(largest));
             EXPECT_EQ(std::bit_cast<std::uint64_t>(*distributed[i].maximum), std::bit_cast<std::uint64_t>(largest))
                 << *distributed[i].maximum << " vs " << largest;
             words[1] = std::bit_cast<std::uint64_t>(*distributed[i].maximum);
+            EXPECT_EQ(*one_rank[i].sign_counts, signs);
+            EXPECT_EQ(*distributed[i].sign_counts, signs);
+            words[2] = distributed[i].sign_counts->above;
+            words[3] = distributed[i].sign_counts->below;
         }
         words[0] = distributed[i].point_count;
-        std::uint64_t low[2] = {words[0], words[1]};
-        std::uint64_t high[2] = {words[0], words[1]};
-        MPI_Allreduce(MPI_IN_PLACE, low, 2, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, high, 2, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
-        EXPECT_EQ(low[0], high[0]);
-        EXPECT_EQ(low[1], high[1]);
+        std::uint64_t low[4] = {words[0], words[1], words[2], words[3]};
+        std::uint64_t high[4] = {words[0], words[1], words[2], words[3]};
+        MPI_Allreduce(MPI_IN_PLACE, low, 4, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, high, 4, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+        for (std::size_t k = 0; k < 4u; ++k) {
+            EXPECT_EQ(low[k], high[k]);
+        }
     }
+    // The last form's integrand takes both signs.
+    ASSERT_TRUE(one_rank.back().sign_counts.has_value());
+    EXPECT_GT(one_rank.back().sign_counts->above, 0u);
+    EXPECT_GT(one_rank.back().sign_counts->below, 0u);
     if (rank == 0) {
         RecordProperty("mpi_rank_count", size);
     }
@@ -668,6 +684,22 @@ TEST(FunctionalFormEvaluatorMPI, ANaNPointOnOneRankAndZerosOfBothSignsGiveTheSam
     }
     EXPECT_FALSE(distributed[4].maximum.has_value());
     EXPECT_TRUE(std::isnan(distributed[4].value));
+    // The sign census at every rank count: the NaN point and every zero in neither count, and no census for the
+    // form of two integrals.
+    for (std::size_t i = 0; i < distributed.size(); ++i) {
+        SCOPED_TRACE("form " + std::to_string(i));
+        EXPECT_EQ(distributed[i].sign_counts, one_rank[i].sign_counts);
+    }
+    const auto u_points = fixture::recordQuadraturePoints(serial.assembler, nullptr, Measure::Cell, -1, negative,
+                                                          serial.u());
+    const auto u_above = static_cast<std::uint64_t>(
+        std::count_if(u_points.begin(), u_points.end(), [](const auto& p) { return p.value > Real{0.0}; }));
+    ASSERT_EQ(u_above, cell_points);
+    EXPECT_EQ(*distributed[0].sign_counts, (systems::PointSignCounts{.above = cell_points - 1u, .below = 0u}));
+    EXPECT_EQ(*distributed[1].sign_counts, (systems::PointSignCounts{.above = 0u, .below = cell_points - 1u}));
+    EXPECT_EQ(*distributed[2].sign_counts, systems::PointSignCounts{});
+    EXPECT_EQ(*distributed[3].sign_counts, systems::PointSignCounts{});
+    EXPECT_FALSE(distributed[4].sign_counts.has_value());
     // Every rank: a NaN maximum (forms 0 and 1) and +0 (forms 2 and 3).
     int local[4] = {std::isnan(*distributed[0].maximum) ? 1 : 0, std::isnan(*distributed[1].maximum) ? 1 : 0,
                     std::bit_cast<std::uint64_t>(*distributed[2].maximum) == 0u ? 1 : 0,
@@ -804,6 +836,17 @@ TEST(FunctionalFormEvaluatorMPI, AtAnIssuedLevelTheValuesAreTheSameAtEveryRankCo
         MPI_Allreduce(MPI_IN_PLACE, &low, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(MPI_IN_PLACE, &high, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         EXPECT_EQ(low, high);
+        // The sign census: the one-rank one, at the level and directly, on every rank.
+        ASSERT_TRUE(values[i].sign_counts.has_value());
+        EXPECT_EQ(values[i].sign_counts, reference[i].sign_counts);
+        EXPECT_EQ(reference[i].sign_counts, direct[i].sign_counts);
+        EXPECT_EQ(values[i].point_count, reference[i].point_count);
+        std::uint64_t counts_low[2] = {values[i].sign_counts->above, values[i].sign_counts->below};
+        std::uint64_t counts_high[2] = {counts_low[0], counts_low[1]};
+        MPI_Allreduce(MPI_IN_PLACE, counts_low, 2, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, counts_high, 2, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+        EXPECT_EQ(counts_low[0], counts_high[0]);
+        EXPECT_EQ(counts_low[1], counts_high[1]);
     }
 }
 

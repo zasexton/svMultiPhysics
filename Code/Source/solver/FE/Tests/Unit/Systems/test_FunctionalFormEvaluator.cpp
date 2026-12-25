@@ -321,6 +321,8 @@ TEST(FunctionalFormEvaluator, CountsThePointsAndTakesTheLargestIntegrandOfAFormO
     forms.push_back((u.minus() + Real{2.0} * u.plus()).dI(fixture::kInterfaceMarker));
     forms.push_back(u.dx() + x.ds(fixture::kWallMarker));
     forms.push_back(u.dI(fixture::kInterfaceMarker) - u.dI(fixture::kInterfaceMarker));
+    // An integrand of both signs over the strip.
+    forms.push_back((x - Real{2.0}).dx());
 
     const auto values = cut.evaluate(forms);
     ASSERT_EQ(values.size(), forms.size());
@@ -331,15 +333,28 @@ TEST(FunctionalFormEvaluator, CountsThePointsAndTakesTheLargestIntegrandOfAFormO
         ASSERT_TRUE(cut.assembler.getLastResult().success) << cut.assembler.getLastResult().error_message;
         ASSERT_FALSE(points.empty());
         Real largest = -std::numeric_limits<Real>::infinity();
+        systems::PointSignCounts signs;
         for (const auto& point : points) {
-            largest = std::max(largest, cases[i].negated ? -point.value : point.value);
+            const Real signed_value = cases[i].negated ? -point.value : point.value;
+            largest = std::max(largest, signed_value);
+            signs.above += signed_value > Real{0.0} ? 1u : 0u;
+            signs.below += signed_value < Real{0.0} ? 1u : 0u;
         }
-        // The points the evaluator integrates, and the largest signed value at them, bit for bit.
+        // The points the evaluator integrates, the largest signed value at them, bit for bit, and the points at
+        // which the signed value is above and below zero.
         EXPECT_EQ(values[i].point_count, points.size());
         ASSERT_TRUE(values[i].maximum.has_value());
         EXPECT_EQ(std::bit_cast<std::uint64_t>(*values[i].maximum), std::bit_cast<std::uint64_t>(largest))
             << *values[i].maximum << " vs " << largest;
+        ASSERT_TRUE(values[i].sign_counts.has_value());
+        EXPECT_EQ(values[i].sign_counts->above, signs.above);
+        EXPECT_EQ(values[i].sign_counts->below, signs.below);
     }
+    // A negated form swaps the counts of its integrand: u > 0 on the strip and x > 0 on the active boundary
+    // subset, so u is above zero at every point and -u and -x below.
+    EXPECT_EQ(*values[0].sign_counts, (systems::PointSignCounts{.above = values[0].point_count, .below = 0u}));
+    EXPECT_EQ(*values[1].sign_counts, (systems::PointSignCounts{.above = 0u, .below = values[1].point_count}));
+    EXPECT_EQ(*values[7].sign_counts, (systems::PointSignCounts{.above = 0u, .below = values[7].point_count}));
     // Every cell's own rule integrates dx.
     const auto rule = cut.space.element().quadrature();
     ASSERT_NE(rule, nullptr);
@@ -358,11 +373,28 @@ TEST(FunctionalFormEvaluator, CountsThePointsAndTakesTheLargestIntegrandOfAFormO
     EXPECT_EQ(values[8].point_count, values[5].point_count);
     ASSERT_TRUE(values[8].maximum.has_value());
     EXPECT_NEAR(*values[8].maximum, Real{3.0} * *values[5].maximum, Real{1.0e-12});
-    // More than one integral: the points of each, and no largest value.
+    ASSERT_TRUE(values[8].sign_counts.has_value());
+    EXPECT_EQ(values[8].sign_counts->above + values[8].sign_counts->below, values[8].point_count);
+    // More than one integral: the points of each, and no largest value or sign census.
     EXPECT_EQ(values[9].point_count, values[0].point_count + values[2].point_count);
     EXPECT_FALSE(values[9].maximum.has_value());
+    EXPECT_FALSE(values[9].sign_counts.has_value());
     EXPECT_EQ(values[10].point_count, 2u * values[5].point_count);
     EXPECT_FALSE(values[10].maximum.has_value());
+    EXPECT_FALSE(values[10].sign_counts.has_value());
+    // x - 2 is above zero at the points right of x = 2 and below at those left of it.
+    const auto both_signs = fixture::recordQuadraturePoints(cut.assembler, nullptr, Measure::Cell, -1, negative,
+                                                            x - Real{2.0});
+    const auto right = static_cast<std::uint64_t>(
+        std::count_if(both_signs.begin(), both_signs.end(), [](const auto& p) { return p.value > Real{0.0}; }));
+    const auto left = static_cast<std::uint64_t>(
+        std::count_if(both_signs.begin(), both_signs.end(), [](const auto& p) { return p.value < Real{0.0}; }));
+    EXPECT_GT(right, 0u);
+    EXPECT_GT(left, 0u);
+    EXPECT_EQ(right + left, values[0].point_count);
+    EXPECT_EQ(values[11].point_count, values[0].point_count);
+    ASSERT_TRUE(values[11].sign_counts.has_value());
+    EXPECT_EQ(*values[11].sign_counts, (systems::PointSignCounts{.above = right, .below = left}));
 }
 
 TEST(FunctionalFormEvaluator, TheLargestIntegrandIsNaNAfterANaNPointPlusZeroForZerosAndMinusInfinityWithoutPoints)
@@ -418,6 +450,9 @@ TEST(FunctionalFormEvaluator, TheLargestIntegrandIsNaNAfterANaNPointPlusZeroForZ
         EXPECT_TRUE(std::isnan(values[i].value));
         EXPECT_EQ(values[i].point_count, cell_points);
     }
+    // The NaN point counts in neither sign; u > 0 at the others, -u < 0.
+    EXPECT_EQ(*values[0].sign_counts, (systems::PointSignCounts{.above = cell_points - 1u, .below = 0u}));
+    EXPECT_EQ(*values[1].sign_counts, (systems::PointSignCounts{.above = 0u, .below = cell_points - 1u}));
     for (std::size_t i : {2u, 3u, 4u}) {
         SCOPED_TRACE(i);
         ASSERT_TRUE(values[i].maximum.has_value());
@@ -426,6 +461,8 @@ TEST(FunctionalFormEvaluator, TheLargestIntegrandIsNaNAfterANaNPointPlusZeroForZ
         EXPECT_EQ(values[i].value, Real{0.0});
         EXPECT_FALSE(std::signbit(values[i].value));
         EXPECT_EQ(values[i].point_count, cell_points);
+        // A zero of either sign counts in neither.
+        EXPECT_EQ(values[i].sign_counts, std::optional<systems::PointSignCounts>(systems::PointSignCounts{}));
     }
     for (std::size_t i : {5u, 6u}) {
         SCOPED_TRACE(i);
@@ -434,8 +471,11 @@ TEST(FunctionalFormEvaluator, TheLargestIntegrandIsNaNAfterANaNPointPlusZeroForZ
         EXPECT_EQ(*values[i].maximum, -std::numeric_limits<Real>::infinity());
         EXPECT_EQ(values[i].value, Real{0.0});
         EXPECT_EQ(values[i].absolute_mass, Real{0.0});
+        // No point: no point of either sign.
+        EXPECT_EQ(values[i].sign_counts, std::optional<systems::PointSignCounts>(systems::PointSignCounts{}));
     }
     EXPECT_FALSE(values[7].maximum.has_value());
+    EXPECT_FALSE(values[7].sign_counts.has_value());
     EXPECT_TRUE(std::isnan(values[7].value));
     EXPECT_EQ(values[7].point_count, 2u * cell_points);
 }
@@ -469,6 +509,12 @@ TEST(FunctionalFormEvaluator, ThreadedCellEvaluationPreservesTheExactValueMassPo
     EXPECT_GT(*serial[2].maximum, static_cast<Real>(cells - 1));
     EXPECT_LT(*serial[2].maximum, static_cast<Real>(cells));
     EXPECT_EQ(serial[0].point_count, static_cast<std::uint64_t>(cells) * space.element().quadrature()->num_points());
+    // u = 2x - cells is below zero on the left half and above on the right: half of the points each.
+    ASSERT_TRUE(serial[1].sign_counts.has_value());
+    EXPECT_EQ(serial[1].sign_counts->above, serial[0].point_count / 2u);
+    EXPECT_EQ(serial[1].sign_counts->below, serial[0].point_count / 2u);
+    EXPECT_EQ(*serial[2].sign_counts,
+              (systems::PointSignCounts{.above = serial[1].sign_counts->below, .below = serial[1].sign_counts->above}));
     for (int workers : {2, 4, 4}) {
         const auto parallel = evaluate(workers);
         ASSERT_EQ(parallel.size(), serial.size());
@@ -479,6 +525,7 @@ TEST(FunctionalFormEvaluator, ThreadedCellEvaluationPreservesTheExactValueMassPo
             ASSERT_TRUE(parallel[i].maximum.has_value());
             EXPECT_EQ(std::bit_cast<std::uint64_t>(*parallel[i].maximum),
                       std::bit_cast<std::uint64_t>(*serial[i].maximum));
+            EXPECT_EQ(parallel[i].sign_counts, serial[i].sign_counts);
         }
     }
 }
@@ -658,6 +705,7 @@ TEST(FunctionalFormEvaluator, EvaluatesAtTheClockOfAnIssuedLevelOnSimplexAndQuad
         declare("u", Measure::ContactLines, u);
         declare("step", Measure::ActiveBoundarySubset, FormExpr::timeStep());
         declare("subset", Measure::ActiveBoundarySubset, one());
+        declare("below", Measure::ActiveBoundarySubset, -u);
         std::vector<Real> u_values;
         ASSERT_NO_FATAL_FAILURE(setUpOnOneRank(sys, *mesh, vertex_count, u_field, planeU, u_values));
         auto context = std::make_shared<svmp::FE::assembly::CutIntegrationContext>();
@@ -665,7 +713,7 @@ TEST(FunctionalFormEvaluator, EvaluatesAtTheClockOfAnIssuedLevelOnSimplexAndQuad
         sys.setCutIntegrationContext(context);
 
         const std::vector<int> markers{boundary_marker};
-        const std::vector<std::string_view> quantities{"clock", "points", "u", "step", "subset"};
+        const std::vector<std::string_view> quantities{"clock", "points", "u", "step", "subset", "below"};
         const auto declared =
             systems::declaredBoundaryFunctionalForms(sys, "t.", *snapshot, markers, negative, quantities);
         ASSERT_EQ(declared.size(), quantities.size());
@@ -696,7 +744,18 @@ TEST(FunctionalFormEvaluator, EvaluatesAtTheClockOfAnIssuedLevelOnSimplexAndQuad
             ASSERT_TRUE(direct[i].maximum.has_value());
             EXPECT_EQ(std::bit_cast<std::uint64_t>(*values[i].maximum),
                       std::bit_cast<std::uint64_t>(*direct[i].maximum));
+            ASSERT_TRUE(values[i].sign_counts.has_value());
+            EXPECT_EQ(values[i].sign_counts, direct[i].sign_counts);
         }
+        // Every integrand but -u is above zero at each of its points, and -u is below (u > 0 on the mesh).
+        for (std::size_t i = 0; i < forms.size(); ++i) {
+            SCOPED_TRACE(quantities[i]);
+            const auto expected = quantities[i] == "below"
+                                      ? systems::PointSignCounts{.above = 0u, .below = values[i].point_count}
+                                      : systems::PointSignCounts{.above = values[i].point_count, .below = 0u};
+            EXPECT_EQ(*values[i].sign_counts, expected);
+        }
+        EXPECT_EQ(values[5].point_count, values[4].point_count);
         // The points and the largest values on the snapshot: the interface-
         // boundary intersection is one point, where the clock is the state
         // time; the step and the measure of the active boundary subset take
