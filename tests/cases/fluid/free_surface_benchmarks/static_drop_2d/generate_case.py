@@ -350,10 +350,18 @@ def write_face_vtp(path: Path, points, node_ids, parent_cells) -> None:
 # Solver input
 # ---------------------------------------------------------------------------
 def fsils_gmres_block() -> str:
+    """FSILS GMRES(50) with row-column scaling and the backend's aggregation
+    multigrid as right preconditioner (owner decision OD-P7-1 (a),
+    2026-12-24): its aggregates and smoother do not depend on the partition,
+    so the results agree on every rank count up to round-off.  In the runs
+    behind the decision a solve took 20-50 iterations with it and 50-1,000
+    with the scaling alone.  It changes results only within the linear
+    tolerance."""
     return """    <LS type="GMRES">
       <Linear_algebra type="fsils">
         <Preconditioner>rcs</Preconditioner>
       </Linear_algebra>
+      <Right_preconditioner>amg</Right_preconditioner>
       <Max_iterations>100</Max_iterations>
       <Krylov_space_dimension>50</Krylov_space_dimension>
       <Tolerance>1.0e-8</Tolerance>

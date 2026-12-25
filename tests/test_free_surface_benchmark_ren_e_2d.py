@@ -100,6 +100,12 @@ def test_generated_deck_is_the_sessile_deck_with_dynamic_ren_e(tmp_path: Path):
         "\n      <Contact_line_law_enforcement>Weak</Contact_line_law_enforcement>", "") == strong_text
     walls = {b.attrib["name"]: b for b in root.iter("Add_BC") if b.attrib.get("name", "").startswith("wall_")}
     assert walls["wall_bottom"].findtext("Effective_direction") == "0 1"
+    # The sessile deck's linear solver (OD-P7-1 (a)): FSILS GMRES with
+    # row-column scaling and the aggregation multigrid right preconditioner.
+    assert [(ls.get("type"), ls.find("Linear_algebra").get("type"),
+             ls.findtext("Linear_algebra/Preconditioner").strip(),
+             ls.findtext("Right_preconditioner").strip())
+            for ls in root.findall("Add_equation/LS")] == [("GMRES", "fsils", "rcs", "amg")] * 2
     # Equal-area initial caps for the two cases.
     other = generate.generate(16, "receding", 1, tmp_path / "run2")
     assert case["initial_cap"]["area"] == pytest.approx(other["initial_cap"]["area"], rel=1e-13)

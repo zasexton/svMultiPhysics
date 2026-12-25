@@ -622,6 +622,11 @@ def _fluid_linear_solver(root):
 FREE_SURFACE_FSILS_GMRES_SOLVER = ("GMRES", "fsils", "rcs", {
     "Max_iterations": "100", "Krylov_space_dimension": "50",
     "Tolerance": "1.0e-8", "Absolute_tolerance": "1.0e-10"})
+# The free-surface benchmark generators' block (fsils_gmres_block): the same
+# solver with the aggregation multigrid as right preconditioner (OD-P7-1 (a),
+# which set it for the benchmark generators only).
+BENCHMARK_FSILS_GMRES_SOLVER = FREE_SURFACE_FSILS_GMRES_SOLVER[:3] + (
+    {**FREE_SURFACE_FSILS_GMRES_SOLVER[3], "Right_preconditioner": "amg"},)
 
 
 @pytest.mark.parametrize("case_name", sorted(SPHERIC_UNFITTED_DECKS))
@@ -636,9 +641,11 @@ def test_spheric_unfitted_decks_use_the_fsils_gmres_fluid_solver(case_name):
 
 def test_validation_generator_writes_the_fsils_gmres_fluid_solver_by_default(tmp_path):
     # Decision D64 item 1: the SPHERIC decks take the fluid solver settings of
-    # the other FSILS free-surface decks (the benchmark generators' block);
-    # "--fluid-solver eigen_direct" writes the serial Eigen direct solver of
-    # the earlier decks, with the same Newton controls.
+    # the other FSILS free-surface decks (the benchmark generators' block)
+    # but for its right preconditioner, which OD-P7-1 (a) added to the
+    # benchmark generators only; "--fluid-solver eigen_direct" writes the
+    # serial Eigen direct solver of the earlier decks, with the same Newton
+    # controls.
     generator = _load_validation_mesh_generator()
     assert generator.SPHERIC_FLUID_SOLVER == "fsils_gmres"
     benchmark = Path(__file__).resolve().parent / "cases/fluid/free_surface_benchmarks/static_drop_2d"
@@ -647,7 +654,7 @@ def test_validation_generator_writes_the_fsils_gmres_fluid_solver_by_default(tmp
     static_drop = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(static_drop)
     assert _linear_solver(ET.fromstring(static_drop.fsils_gmres_block())) == \
-        FREE_SURFACE_FSILS_GMRES_SOLVER
+        BENCHMARK_FSILS_GMRES_SOLVER
 
     common = dict(mesh_path="mesh/background/mesh-complete.mesh.vtu", faces=["wall_top"],
                   fitted=False, fill_height=0.1, time_step=0.001, time_steps=1,

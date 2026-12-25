@@ -382,10 +382,13 @@ def write_face_vtp(path: Path, points, triangles, parents) -> None:
 # Solver input
 # ---------------------------------------------------------------------------
 def fsils_gmres_block() -> str:
+    """The linear solver of static_drop_2d: FSILS GMRES(50) with row-column
+    scaling and the aggregation multigrid right preconditioner (OD-P7-1 (a))."""
     return """    <LS type="GMRES">
       <Linear_algebra type="fsils">
         <Preconditioner>rcs</Preconditioner>
       </Linear_algebra>
+      <Right_preconditioner>amg</Right_preconditioner>
       <Max_iterations>100</Max_iterations>
       <Krylov_space_dimension>50</Krylov_space_dimension>
       <Tolerance>1.0e-8</Tolerance>

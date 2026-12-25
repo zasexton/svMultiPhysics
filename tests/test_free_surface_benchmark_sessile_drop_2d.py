@@ -122,6 +122,12 @@ def test_generated_case_uses_the_d4_configuration(tmp_path):
     assert fluid.find("LS").get("type") == "GMRES"
     assert fluid.find("LS/Linear_algebra").get("type") == "fsils"
     assert case["linear_solver"] == "fsils"
+    # OD-P7-1 (a): both linear-solver blocks are FSILS GMRES with row-column
+    # scaling and the aggregation multigrid as right preconditioner.
+    assert [(ls.get("type"), ls.find("Linear_algebra").get("type"),
+             ls.findtext("Linear_algebra/Preconditioner").strip(),
+             ls.findtext("Right_preconditioner").strip())
+            for ls in root.findall("Add_equation/LS")] == [("GMRES", "fsils", "rcs", "amg")] * 2
     assert case["time_integration_scheme"] == "GeneralizedAlpha"
     assert "SVMP_" not in text
     # Default transport: the harmonic PDE extension, monolithic coupling (tracker M4, 2026-10-05).
@@ -161,6 +167,7 @@ def test_generated_case_uses_the_d4_configuration(tmp_path):
     direct = gen.solver_xml("surface_stress", 90, schedule, 10, 1, linear_solver="eigen_direct",
                             time_integration="backward_euler")
     assert '<LS type="Direct">' in direct and 'Linear_algebra type="eigen"' in direct
+    assert "Right_preconditioner" not in direct
     assert "<Transient_time_integration_scheme>BackwardEuler" in direct
     assert "Spectral_radius_of_infinite_time_step" not in direct
     # The projection reinitialization is retired (decision D47): no deck

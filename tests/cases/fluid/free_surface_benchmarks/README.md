@@ -77,8 +77,10 @@ change it once, with a one-line justification in the tracker.
 - **JIT object cache.** Benchmark run scripts set `SVMP_JIT_CPU=x86-64-v3` and `SVMP_CACHE_PROFILE=L1d:32768,L1i:32768,L2:1048576,L3:16777216`, so one kernel cache serves both the Skylake and the Milan nodes of the partition. Outputs are bitwise identical to the default host target, and cold runs skip 10–15 s of kernel compilation (tracker D17; `Code/Source/solver/FE/Docs/BuildOptimization.md`). Bitwise comparisons between solver builds use the default target.
 - **Requesting resources.** amarsden allows at most 8000 MB per CPU. A request above that silently adds CPUs: a one-task job with `--mem=8G` gets 2 CPUs, half of them idle. Request at most 8000 MB × CPUs (for example `--mem=7G` serial, `--mem=8G` for 4 ranks). Check finished jobs with `seff <jobid>`.
 - **Run configurations (tracker D35).**
-  - **Gated protocol runs** keep FSILS GMRES with row-column scaling, so their results stay comparable with earlier runs.
-  - **Development runs** may use the opt-in aggregation multigrid preconditioner (`<Right_preconditioner>amg</Right_preconditioner>` in `<LS type="GMRES">`). It gives the same results on every rank count up to round-off, and changes results only within the linear tolerance.
+  - **Linear solver (owner decision OD-P7-1 (a), 2026-12-24).** The GMRES generators (`static_drop_2d`, `static_sphere_3d`, `capillary_wave_2d`, `sessile_drop_2d`, and `oscillating_drop_2d`, `ren_e_2d` and `sessile_drop_3d`, which take their blocks) write FSILS GMRES with row-column scaling and the aggregation multigrid as right preconditioner (`<Right_preconditioner>amg</Right_preconditioner>` in each `<LS type="GMRES">`).
+    - It gives the same results on every rank count up to round-off, and it changes results only within the linear tolerance: fields move by about 1e-9 relative against row-column scaling alone. In the comparison runs the benchmark metrics moved by at most 6.4e-7 relative, except values near zero (area drifts near 1e-9, the 0.004° contact-angle error of the sessile drop at R/h = 64), which moved far inside their bands; every verdict was unchanged.
+    - In those runs full protocols ran 2.0 times faster on the oscillating drop, 1.6 times on the capillary wave and 1.07 times on the static drop. On relaxing sessile runs the solves cost between 5 % more (R/h = 16) and 1 % less (R/h = 64) of the run. The 3D sphere at R/h = 16 converged its second step only with the multigrid.
+    - Runs recorded before 2026-12-24 used row-column scaling alone.
   - **3D production runs** use 8 ranks × 3 assembly threads per node (`<Assembly_threads>3</Assembly_threads>` in the deck):
 
     ```
@@ -87,7 +89,7 @@ change it once, with a one-line justification in the tracker.
     mpiexec -n $SLURM_NTASKS --map-by slot:PE=$SLURM_CPUS_PER_TASK --bind-to core svmultiphysics solver.xml
     ```
 
-    The assembly and geometry threads give bitwise-identical results for any thread count. The multigrid preconditioner is recommended there from R/h = 16 on.
+    The assembly and geometry threads give bitwise-identical results for any thread count.
   - **3D production runs from R/h = 16 on (tracker D36)** also factorize the PDE velocity extension with sequential MUMPS: a binary built with `FE_ENABLE_MUMPS=ON` (`-ltopgo-mumps`), run with `export SVMP_PDE_EXTENSION_FACTORIZATION=mumps_serial` and ScaLAPACK and METIS (`/share/software/user/open/{scalapack/2.2.0,metis/5.1.0}/lib`) on `LD_LIBRARY_PATH`. The result is bitwise independent of the rank count; a step takes about 22% less time at R/h = 16. Distributed `mumps` is not reproducible run to run and is not used.
   - **Startup partition (tracker D45).** Multi-rank runs with an unfitted level-set free surface use the cost-weighted startup partition by default (`<Partition_weighting>` in `<Add_mesh>`, default `auto`). It changes the partition and hence the results at round-off, within the spread between rank counts, which the run record must state. Serial runs are not partitioned and are unaffected.
     - The partition weights each cell by the sign of the initial level set at its vertices, and ParMETIS balances two things per rank: the cell count and the cut-volume work.

@@ -167,6 +167,12 @@ def test_generated_case_is_complete_and_respects_time_step_rule(tmp_path):
     for wall in gen.WALLS:
         assert (tmp_path / f"c/mesh/mesh-surfaces/{wall}.vtp").is_file()
     assert sum(1 for b in root.iter("Add_BC") if b.findtext("Type") == "Dir") == 6
+    # OD-P7-1 (a): both linear-solver blocks are FSILS GMRES with row-column
+    # scaling and the aggregation multigrid as right preconditioner.
+    assert [(ls.get("type"), ls.find("Linear_algebra").get("type"),
+             ls.findtext("Linear_algebra/Preconditioner").strip(),
+             ls.findtext("Right_preconditioner").strip())
+            for ls in root.findall("Add_equation/LS")] == [("GMRES", "fsils", "rcs", "amg")] * 2
     schedule = gen.time_schedule(8, 12.0, 5.0, 100)
     stress = gen.solver_xml("surface_stress", schedule, 10, 1, "pde_extension")
     assert "Curvature_field" not in stress
@@ -483,11 +489,14 @@ def test_half_step_and_diagnostic_step_options(tmp_path):
 DECK_SHA256_BEFORE_D25 = {
     ("surface_stress", 12.0, 2.0): "7d46e112013245f8862e622d8b4806dc2af6e9c9bf2bfc8bfd2889b0c40701e5",
 }
+# The one line that OD-P7-1 (a) added to each of the deck's two linear-solver
+# blocks: the aggregation multigrid right preconditioner.
+RIGHT_PRECONDITIONER_LINE = b"\n      <Right_preconditioner>amg</Right_preconditioner>"
 
 
 def test_decks_before_d25_are_reproducible_bitwise(tmp_path):
     """--dt-multiple <m> --surface-tension-semi-implicit None --kinematic-reconciliation off
-    --ghost-layers derived."""
+    --ghost-layers derived, without the right preconditioner lines of OD-P7-1 (a)."""
     for (form, laplace, multiple), digest in DECK_SHA256_BEFORE_D25.items():
         out = tmp_path / f"old_{form}_{laplace:g}"
         assert gen.main(["--level", "8", "--capillary-form", form,
@@ -495,7 +504,9 @@ def test_decks_before_d25_are_reproducible_bitwise(tmp_path):
                          "--dt-multiple", f"{multiple:g}",
                          "--surface-tension-semi-implicit", "None",
                          "--kinematic-reconciliation", "off", "--ghost-layers", "derived"]) == 0
-        assert hashlib.sha256((out / "solver.xml").read_bytes()).hexdigest() == digest
+        deck = (out / "solver.xml").read_bytes()
+        assert deck.count(RIGHT_PRECONDITIONER_LINE) == 2
+        assert hashlib.sha256(deck.replace(RIGHT_PRECONDITIONER_LINE, b"")).hexdigest() == digest
         case = json.loads((out / "case.json").read_text())
         assert case["dt_rule"] == "multiple_override" and case["dt_multiple_of_dt_B"] == multiple
         assert case["steps"] % 100 == 0

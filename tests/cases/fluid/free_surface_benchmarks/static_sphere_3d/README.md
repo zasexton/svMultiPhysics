@@ -99,7 +99,7 @@ README for the sources); none was chosen for this case.
 | Semi-implicit capillary term | `Surface_tension_semi_implicit=NormalIncrement` in the free-surface block (`--surface-tension-semi-implicit None` removes it) | D13; protocol value since D25, as in `static_drop_2d` under D19 |
 | Time integration | generalized-alpha, `rho_inf = 0.5` | all free-surface decks |
 | Nonlinear solve | relative tolerance 1e-4 per equation, at most 8 Newton iterations; level-set absolute gate 1e-10 | production decks |
-| Linear solve | FSILS GMRES with the RCS preconditioner, 100 iterations, Krylov dimension 50, tolerances 1e-8 / 1e-10 | as `static_drop_2d` |
+| Linear solve | FSILS GMRES with the RCS preconditioner and the aggregation multigrid right preconditioner (RCS alone before 2026-12-24), 100 iterations, Krylov dimension 50, tolerances 1e-8 / 1e-10 | as `static_drop_2d` |
 | Mesh overlap | `<Ghost_layers>12</Ghost_layers>` in `<Add_mesh>` (`--ghost-layers N`; `derived` leaves it unset, and the solver then derives 8) | multi-rank runs only. With the derived 8 layers every constraint rebuild on 4 to 24 ranks reports `off_rank_constraint_fill_outside_halo` and `canonical_row_coupled_slaves_beyond_halo` (an inexact Jacobian); 12 is the provisional value of the MPI-scaling work (2026-10-07). Multi-rank logs must show none of these diagnostics nor `canonical_halo_limited_root_choices` > 0. |
 
 **Level-set transport (decision D9).** `generate_case.py --transport`

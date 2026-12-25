@@ -73,7 +73,7 @@ none was chosen for this case.
 | Level-set kinematic reconciliation | on (`Enable_kinematic_reconciliation=true`; `--kinematic-reconciliation off` reproduces the earlier decks): after every accepted step the transported `phi` is corrected locally so that the step's change of the sharp P1 area equals the interface flux of the transport velocity (`FE/LevelSet/LevelSetKinematicReconciliation.h`) | parameter-free and local, not a volume target or global shift; the area drift stays a measured quantity (the flux of a discretely divergence-free velocity) |
 | Time integration | generalized-alpha, `rho_inf = 0.5` | all free-surface decks |
 | Nonlinear solve | relative tolerance 1e-4 per equation, at most 8 Newton iterations; the level-set block also has the absolute gate 1e-10 taken from its linear-solver block | production decks |
-| Linear solve | FSILS GMRES with the RCS preconditioner, 100 iterations, Krylov dimension 50, tolerances 1e-8 / 1e-10 | September capillary decks (monolithic phi/u/p system) |
+| Linear solve | FSILS GMRES with the RCS preconditioner and the aggregation multigrid right preconditioner (`<Right_preconditioner>amg</Right_preconditioner>`; RCS alone before 2026-12-24), 100 iterations, Krylov dimension 50, tolerances 1e-8 / 1e-10 | September capillary decks (monolithic phi/u/p system); owner decision OD-P7-1 (a) for the multigrid ([README](../README.md), "Run configurations") |
 
 **Level-set advection velocity (D9).** The fluid velocity is zero on the
 inactive vertices beyond the cut cells, so advecting `phi` with it freezes the

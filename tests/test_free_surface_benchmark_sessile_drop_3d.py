@@ -97,6 +97,12 @@ def test_generated_quarter_deck(tmp_path):
     mesh = root.find("Add_mesh")
     assert mesh.find("Ghost_layers") is None
     assert {f.get("name") for f in mesh.iter("Add_face")} == {p[0] for p in gen.QUARTER_PLANES}
+    # The static sphere's linear solver (OD-P7-1 (a)): FSILS GMRES with
+    # row-column scaling and the aggregation multigrid right preconditioner.
+    assert [(ls.get("type"), ls.find("Linear_algebra").get("type"),
+             ls.findtext("Linear_algebra/Preconditioner").strip(),
+             ls.findtext("Right_preconditioner").strip())
+            for ls in root.findall("Add_equation/LS")] == [("GMRES", "fsils", "rcs", "amg")] * 2
     full = gen.generate(8, 90, tmp_path / "f8", domain="full")
     assert full["n_tetrahedra"] == 4 * case["n_tetrahedra"]
 

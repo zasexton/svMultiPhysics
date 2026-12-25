@@ -59,9 +59,11 @@ SPHERIC_3D_GHOST_LAYERS = 18
 # Fluid linear solver of the SPHERIC decks (decision D64 item 1): FSILS GMRES,
 # which runs on any number of ranks, with the settings of the other FSILS
 # free-surface decks (fsils_gmres_block of the free_surface_benchmarks
-# generators, the reference sets).  "--fluid-solver eigen_direct" writes the
-# serial Eigen direct solver of the earlier decks, which the solver refuses on
-# more than one rank.  The Newton controls are the same for both.
+# generators, the reference sets) but for the aggregation multigrid right
+# preconditioner that OD-P7-1 (a) added to those generators only.
+# "--fluid-solver eigen_direct" writes the serial Eigen direct solver of the
+# earlier decks, which the solver refuses on more than one rank.  The Newton
+# controls are the same for both.
 SPHERIC_FLUID_SOLVER = "fsils_gmres"
 SPHERIC_FLUID_SOLVERS = ("fsils_gmres", "eigen_direct")
 FREE_SURFACE_FSILS_GMRES = {

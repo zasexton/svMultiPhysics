@@ -107,6 +107,12 @@ def test_generated_case_is_complete_and_respects_time_step_rule(tmp_path):
     assert case["min_abs_phi_over_h"] > 1e-3
     for wall in gen.WALLS:
         assert (tmp_path / f"c/mesh/mesh-surfaces/{wall}.vtp").is_file()
+    # OD-P7-1 (a): both linear-solver blocks are FSILS GMRES with row-column
+    # scaling and the aggregation multigrid as right preconditioner.
+    assert [(ls.get("type"), ls.find("Linear_algebra").get("type"),
+             ls.findtext("Linear_algebra/Preconditioner").strip(),
+             ls.findtext("Right_preconditioner").strip())
+            for ls in root.findall("Add_equation/LS")] == [("GMRES", "fsils", "rcs", "amg")] * 2
     stress = gen.solver_xml("surface_stress", gen.time_schedule(8, 12.0, 5.0, 100), 10, 1)
     assert "Curvature_field" not in stress
     pde = gen.solver_xml("surface_stress", gen.time_schedule(8, 12.0, 5.0, 100), 10, 1,

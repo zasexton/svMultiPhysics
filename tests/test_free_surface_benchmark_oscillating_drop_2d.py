@@ -298,6 +298,12 @@ def test_generated_case_is_complete_and_respects_time_step_rule(tmp_path):
     assert root.find("GeneralSimulationParameters/Number_of_time_steps").text == str(case["steps"])
     fluid = root.find("Add_equation[@type='fluid']")
     assert float(fluid.findtext("Viscosity/Value")) == pytest.approx(0.05, rel=1e-14)
+    # The capillary wave's linear solver (OD-P7-1 (a)): FSILS GMRES with
+    # row-column scaling and the aggregation multigrid right preconditioner.
+    assert [(ls.get("type"), ls.find("Linear_algebra").get("type"),
+             ls.findtext("Linear_algebra/Preconditioner").strip(),
+             ls.findtext("Right_preconditioner").strip())
+            for ls in root.findall("Add_equation/LS")] == [("GMRES", "fsils", "rcs", "amg")] * 2
     bcs = {bc.get("name"): bc for bc in fluid.findall("Add_BC")}
     assert all(bcs[w].find("Effective_direction") is None for w in gen.WALLS)
     free_surface = bcs["free_surface"]
