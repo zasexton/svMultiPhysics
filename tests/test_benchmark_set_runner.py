@@ -18,6 +18,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -113,6 +114,17 @@ class BenchmarkSetFixture(unittest.TestCase):
         sys.modules.pop("fs16_physical_matrix", None)
         self._tmp.cleanup()
 
+    def write_stub_deck(self) -> str:
+        """A copied case whose deck has a GeneralSimulationParameters block."""
+        deck = ("<svMultiPhysicsFile>\n  <GeneralSimulationParameters>\n"
+                "    <Use_new_OOP_solver>true</Use_new_OOP_solver>\n"
+                "    <Number_of_time_steps>40</Number_of_time_steps>\n"
+                "  </GeneralSimulationParameters>\n</svMultiPhysicsFile>\n")
+        case = self.source / "tests/cases/fluid/stub_deck"
+        case.mkdir(parents=True, exist_ok=True)
+        (case / "solver.xml").write_text(deck)
+        return deck
+
     def context(self, data: dict) -> "rvm.SetContext":
         data = {"format": rvm.BENCHMARK_SET_FORMAT, "edits": {}, "studies": {}, "sets": {}, **data}
         path = self.root / "sets.json"
@@ -169,6 +181,39 @@ class RenderTests(BenchmarkSetFixture):
             self.context({"cases": {"c": {"kind": "solver", "generator": "stub", "edits": ["missing"]}}})
         with self.assertRaisesRegex(ValueError, "unknown kind"):
             self.context({"cases": {"c": {"kind": "elsewhere"}}})
+        for case in ({"kind": "solver", "copy": "stub_deck", "threads": 0},
+                     {"kind": "solver", "copy": "stub_deck", "threads": "2"},
+                     {"kind": "fs16", "args": [], "threads": 2}):
+            with self.assertRaisesRegex(ValueError, "threads must be a positive integer of a solver case"):
+                self.context({"cases": {"c": case}})
+
+    def test_a_threaded_case_states_its_assembly_threads_in_the_deck(self) -> None:
+        deck = self.write_stub_deck()
+        ctx = self.context({"cases": {"threaded": {"kind": "solver", "copy": "stub_deck", "threads": 3},
+                                      "serial": {"kind": "solver", "copy": "stub_deck"}}})
+        case = rvm.render_set_case(ctx, self.out, "threaded")
+        self.assertEqual(case["threads"], 3)
+        self.assertEqual((self.out / "threaded/solver.xml").read_text(), deck.replace(
+            "  <GeneralSimulationParameters>\n",
+            "  <GeneralSimulationParameters>\n    <Assembly_threads>3</Assembly_threads>\n"))
+        self.assertEqual(json.loads((self.out / "threaded/run.json").read_text())["threads"], 3)
+        # One thread, the default, leaves the deck as the case renders it.
+        rvm.render_set_case(ctx, self.out, "serial")
+        self.assertEqual((self.out / "serial/solver.xml").read_text(), deck)
+        # The render option replaces each case's count: one thread renders the threaded case
+        # unchanged, and a count replaces a value the deck already states.
+        self.assertEqual(rvm.render_set_case(ctx, self.out, "threaded", threads=1)["threads"], 1)
+        self.assertEqual((self.out / "threaded/solver.xml").read_text(), deck)
+        rvm.render_set_case(ctx, self.out, "serial", threads=4)
+        self.assertEqual(rvm.set_deck_assembly_threads((self.out / "serial/solver.xml").read_text(), 2),
+                         deck.replace("  <GeneralSimulationParameters>\n",
+                                      "  <GeneralSimulationParameters>\n    <Assembly_threads>2</Assembly_threads>\n"))
+
+    def test_a_deck_without_general_parameters_cannot_take_threads(self) -> None:
+        ctx = self.context({"cases": {"lowres": {"kind": "solver", "generator": "stub", "args": ["--level", "8"],
+                                                 "threads": 2}}})
+        with self.assertRaisesRegex(RuntimeError, "no single GeneralSimulationParameters"):
+            rvm.render_set_case(ctx, self.out, "lowres")
 
 
 class RunTests(BenchmarkSetFixture):
@@ -189,6 +234,26 @@ class RunTests(BenchmarkSetFixture):
         self.assertEqual(rvm.run_set_cases(ctx, self.out, ["marker"], self.bin, 4, 60.0), 0)
         self.assertEqual(sorted(item["id"] for item in json.loads((self.out / "runs.json").read_text())),
                          ["lowres", "marker"])
+
+    def test_a_threaded_case_holds_ranks_times_threads_slots_and_one_openmp_thread(self) -> None:
+        self.assertEqual(rvm.set_case_slots({"ranks": 2, "threads": 3}, 8), 6)
+        self.assertEqual(rvm.set_case_slots({"ranks": 4, "threads": 3}, 8), 8)
+        self.assertEqual(rvm.set_case_slots({"ranks": 2}, 8), 2)
+        self.assertEqual(rvm.set_case_slots({"ranks": 1, "threads": 4, "slots": 2}, 8), 2)
+        self.write_stub_deck()
+        write_executable(self.bin / "svmultiphysics", "#!/bin/sh\necho openmp=$OMP_NUM_THREADS\n")
+        ctx = self.context({"cases": {"threaded": {"kind": "solver", "copy": "stub_deck", "threads": 2},
+                                      "serial": {"kind": "solver", "copy": "stub_deck"}}})
+        for case_id in ("threaded", "serial"):
+            rvm.render_set_case(ctx, self.out, case_id)
+        # A caller's OpenMP count reaches a one-thread case; a threaded case runs with one OpenMP thread.
+        with unittest.mock.patch.dict(rvm.os.environ, {"OMP_NUM_THREADS": "4"}):
+            self.assertEqual(rvm.run_set_cases(ctx, self.out, ["threaded", "serial"], self.bin, 4, 60.0), 0)
+        for case_id, openmp in (("threaded", "1"), ("serial", "4")):
+            with gzip.open(self.out / case_id / "solver_run.log.gz", "rt") as log:
+                self.assertEqual(log.read(), f"openmp={openmp}\n")
+        runs = {item["id"]: item for item in json.loads((self.out / "runs.json").read_text())}
+        self.assertEqual((runs["threaded"]["threads"], runs["serial"]["threads"]), (2, 1))
 
     def test_clean_slurm_env_drops_the_scheduler_variables(self) -> None:
         env = {"SLURM_JOB_ID": "1", "PMI_RANK": "0", "PMIX_NAMESPACE": "x", "PATH": "/bin"}

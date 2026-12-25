@@ -5947,7 +5947,7 @@ def run_probe(
 # verifier and writes one report with the values later gates compare with.
 #
 #   --benchmark-sets FILE --set NAME --benchmark-action list
-#   ... --benchmark-action render --set-output DIR [--max-steps N]
+#   ... --benchmark-action render --set-output DIR [--max-steps N] [--assembly-threads N]
 #   ... --benchmark-action run --set-output DIR --bin-dir DIR --slots N
 #   ... --benchmark-action verify --set-output DIR
 #   ... --benchmark-action report --set-output DIR [--baseline FILE]
@@ -5965,7 +5965,12 @@ def run_probe(
 #           an entry of the file's "edits" table) and a step cap ("steps").
 #           Run as <launcher> <preflags> -n <ranks> svmultiphysics solver.xml;
 #           rank 0's output is kept as solver_run.log.gz, the file the
-#           benchmark verifiers read.
+#           benchmark verifiers read.  "threads" (default 1) gives each rank
+#           that many assembly threads: the deck states <Assembly_threads>,
+#           the case holds ranks x threads slots and runs with one OpenMP
+#           thread.  Results do not depend on the thread count
+#           (Code/Source/solver/FE/Docs/ThreadedAssembly.md), only the run
+#           time does; render --assembly-threads N gives every solver case N.
 #   fs16    run_test05_velocity_growth_smoke.py with the arguments of the
 #           FS-16 matrix spec "spec" at mesh "mesh" (default 16), followed by
 #           "extra_args", or with "args" given directly.
@@ -6012,6 +6017,9 @@ SET_STUDY_KINDS = (
 )
 SLURM_ENVIRONMENT_PREFIXES = ("SLURM_", "PMI_", "PMIX_")
 STEP_COUNT_RE = re.compile(r"<Number_of_time_steps>\s*(\d+)\s*</Number_of_time_steps>")
+ASSEMBLY_THREADS_RE = re.compile(r"<Assembly_threads>\s*\d+\s*</Assembly_threads>")
+# The opening tag's line and the indentation of the line after it, where the key goes.
+GENERAL_PARAMETERS_RE = re.compile(r"^[ \t]*<GeneralSimulationParameters>[ \t]*\n([ \t]*)", re.MULTILINE)
 SET_LOG_GZIP_BYTES = 1 << 20
 DRIFT_RELATIVE_BAND = 0.10
 DRIFT_LIMIT_BAND = 0.01
@@ -6063,6 +6071,9 @@ def load_benchmark_sets(path: Path) -> dict[str, Any]:
         for edit in case.get("edits", []):
             if isinstance(edit, str) and edit not in edits:
                 raise ValueError(f"case {case_id}: unknown edit {edit!r}")
+        if "threads" in case and (case["kind"] != "solver" or not isinstance(case["threads"], int)
+                                  or isinstance(case["threads"], bool) or case["threads"] < 1):
+            raise ValueError(f"case {case_id}: threads must be a positive integer of a solver case")
     for study_id, study in studies.items():
         if study.get("kind") not in SET_STUDY_KINDS:
             raise ValueError(f"study {study_id}: unknown kind {study.get('kind')!r}")
@@ -6133,6 +6144,21 @@ def set_deck_step_count(text: str, steps: int) -> str:
     return text
 
 
+def set_deck_assembly_threads(text: str, threads: int) -> str:
+    """State <Assembly_threads> in the deck's GeneralSimulationParameters (replacing a value it
+    already states): the assembly threads per rank, which change run times but not results."""
+    line = f"<Assembly_threads>{threads}</Assembly_threads>"
+    text, count = ASSEMBLY_THREADS_RE.subn(line, text)
+    if count == 1:
+        return text
+    if count > 1:
+        raise RuntimeError("the deck states Assembly_threads more than once")
+    text, count = GENERAL_PARAMETERS_RE.subn(lambda match: match.group(0) + line + "\n" + match.group(1), text)
+    if count != 1:
+        raise RuntimeError("the deck has no single GeneralSimulationParameters")
+    return text
+
+
 def fs16_matrix_spec(source_root: Path, spec_name: str, mesh: int) -> tuple[list[str], str]:
     """The arguments and matrix kind of one FS-16 spec at one mesh."""
     module = load_module_from_path(
@@ -6151,8 +6177,10 @@ def run_checked(command: list[str], *, cwd: Path, where: str) -> str:
     return completed.stdout
 
 
-def render_set_case(ctx: SetContext, out: Path, case_id: str, max_steps: int | None = None) -> dict[str, Any]:
-    """Render one case into out/<case id>/ and write its run.json."""
+def render_set_case(ctx: SetContext, out: Path, case_id: str, max_steps: int | None = None,
+                    threads: int | None = None) -> dict[str, Any]:
+    """Render one case into out/<case id>/ and write its run.json; `threads`, if given, replaces a
+    solver case's assembly threads per rank."""
     case = copy.deepcopy(ctx.data["cases"][case_id])
     case_dir = out.resolve() / case_id
     if case_dir.exists():
@@ -6204,6 +6232,10 @@ def render_set_case(ctx: SetContext, out: Path, case_id: str, max_steps: int | N
             if steps < int(match.group(1)):
                 text = set_deck_step_count(text, steps)
         text = apply_deck_edits(text, resolve_set_edits(ctx.data, case.get("edits", [])), case_id)
+        if threads is not None:
+            case["threads"] = threads
+        if int(case.get("threads", 1)) > 1:
+            text = set_deck_assembly_threads(text, int(case["threads"]))
         xml.write_text(text)
         match = STEP_COUNT_RE.search(text)
         case["steps"] = int(match.group(1)) if match else None
@@ -6223,7 +6255,9 @@ def render_set_case(ctx: SetContext, out: Path, case_id: str, max_steps: int | N
 
 
 def set_case_slots(case: dict[str, Any], slots: int) -> int:
-    return max(1, min(slots, int(case.get("slots", case.get("ranks", 1)))))
+    """The CPUs a case holds while it runs: its "slots", else ranks x assembly threads, at most `slots`."""
+    need = case.get("slots", int(case.get("ranks", 1)) * int(case.get("threads", 1)))
+    return max(1, min(slots, int(need)))
 
 
 def without_slurm_environment(env: dict[str, str]) -> dict[str, str]:
@@ -6296,6 +6330,9 @@ def run_set_case(ctx: SetContext, out: Path, case_id: str, bin_dir: Path, timeou
     env = dict(env_base)
     env.update(extra_env)
     env.update({key: str(value) for key, value in case.get("env", {}).items()})
+    if int(case.get("threads", 1)) > 1:
+        # Assembly threads run only with one OpenMP thread (FE/Docs/ThreadedAssembly.md).
+        env["OMP_NUM_THREADS"] = "1"
     if case.get("clean_slurm_env"):
         env = without_slurm_environment(env)
     (case_dir / "command.txt").write_text(shlex.join(command) + "\n")
@@ -6318,8 +6355,8 @@ def run_set_case(ctx: SetContext, out: Path, case_id: str, bin_dir: Path, timeou
             shutil.rmtree(case_dir / "tmp", ignore_errors=True)
     if case["kind"] == "gtest":
         shutil.rmtree(case_dir / "tmp", ignore_errors=True)
-    return {"id": case_id, "kind": case["kind"], "ranks": case.get("ranks", 1), "steps": case.get("steps"),
-            "rc": returncode, "seconds": round(seconds, 1), "host": platform_node()}
+    return {"id": case_id, "kind": case["kind"], "ranks": case.get("ranks", 1), "threads": case.get("threads", 1),
+            "steps": case.get("steps"), "rc": returncode, "seconds": round(seconds, 1), "host": platform_node()}
 
 
 def platform_node() -> str:
@@ -6967,9 +7004,13 @@ def benchmark_set_main(args: argparse.Namespace) -> int:
     out = args.set_output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     if action == "render":
+        if args.assembly_threads is not None and args.assembly_threads < 1:
+            raise SystemExit("--assembly-threads must be at least 1")
         for case_id in case_ids:
-            case = render_set_case(ctx, out, case_id, args.max_steps)
-            print(case_id, case["kind"], f"ranks={case.get('ranks', 1)}", f"steps={case.get('steps')}", flush=True)
+            threads = args.assembly_threads if ctx.data["cases"][case_id]["kind"] == "solver" else None
+            case = render_set_case(ctx, out, case_id, args.max_steps, threads)
+            print(case_id, case["kind"], f"ranks={case.get('ranks', 1)}", f"threads={case.get('threads', 1)}",
+                  f"steps={case.get('steps')}", flush=True)
         return 0
     if action == "run":
         if args.bin_dir is None:
@@ -7043,6 +7084,12 @@ def parse_args() -> argparse.Namespace:
     sets.add_argument("--bin-dir", type=Path, help="Directory of svmultiphysics and the test binaries.")
     sets.add_argument("--slots", type=int, default=8, help="CPUs shared by the concurrent cases.")
     sets.add_argument("--max-steps", type=int, help="Cap every solver case at this many steps (smoke runs).")
+    sets.add_argument(
+        "--assembly-threads",
+        type=int,
+        help="Render every solver case with N assembly threads per rank instead of its own \"threads\" "
+             "(results do not depend on it).",
+    )
     sets.add_argument("--timeout-per-case", type=float, default=4 * 3600.0)
     sets.add_argument("--set-python", help="Interpreter for generators, runners and verifiers.")
     sets.add_argument("--set-launcher", default="mpiexec", help="MPI launcher executable.")
