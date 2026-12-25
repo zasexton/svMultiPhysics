@@ -13,6 +13,7 @@
 #include "Assembly/CutIntegrationContext.h"
 #include "Dofs/DofHandler.h"
 #include "Dofs/EntityDofMap.h"
+#include "Forms/FormExpr.h"
 #include "Geometry/CutQuadratureMapping.h"
 #include "Interfaces/CopyOnWriteVector.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
@@ -20,6 +21,9 @@
 #include "LevelSet/LevelSetInterfaceLifecycle.h"
 #include "Spaces/H1Space.h"
 #include "Systems/FESystem.h"
+#include "Systems/FunctionalFormEvaluator.h"
+#include "Systems/SystemCollectives.h"
+#include "Systems/SystemState.h"
 
 #include "Mesh/Core/MeshBase.h"
 #include "Mesh/Mesh.h"
@@ -717,6 +721,82 @@ TEST(LevelSetSnapshotCompactRecords,
         // Without the mesh the count fails closed.
         EXPECT_THROW((void)interfaces::ownedSnapshotRulePointCount(*compact, role),
                      std::invalid_argument);
+    }
+}
+
+// Declared functionals integrate the cut integration context's rules, which
+// the context imports from the snapshot's source regions, and rebuild a rule
+// that covers its whole cell from the cell's own quadrature: they read no
+// stored full-cell point.  So a snapshot that stores the full cells of one
+// side, or of both, classification-only gives every functional's value,
+// absolute mass, point count and largest value bit for bit, and a host keeps
+// no full-cell point for such a consumer.
+TEST(LevelSetSnapshotCompactRecords, DeclaredFunctionalsIntegrateACompactSnapshotExactly)
+{
+    const SphereSnapshotFixture fixture;
+    ASSERT_TRUE(fixture.generated.success) << fixture.generated.diagnostic;
+    const auto full = fixture.snapshot(std::nullopt);
+    ASSERT_NE(full, nullptr);
+    const int marker = full->revision().interface_marker;
+    using FE::forms::CutVolumeSide;
+    using FE::forms::FormExpr;
+    const auto one = FormExpr::constant(1.0);
+    const auto phi =
+        FormExpr::discreteField(fixture.phi, *fixture.system.fieldRecord(fixture.phi).space, "phi");
+    const std::vector<FormExpr> functionals{
+        one.dCutVolume(marker, CutVolumeSide::Negative),
+        one.dCutVolume(marker, CutVolumeSide::Positive),
+        (phi * phi).dCutVolume(marker, CutVolumeSide::Negative),
+        (phi * phi).dCutVolume(marker, CutVolumeSide::Positive),
+        one.dI(marker),
+        phi.dI(marker),
+        one.dCutVolume(marker, CutVolumeSide::Negative) + one.dCutVolume(marker, CutVolumeSide::Positive),
+    };
+    FE::systems::SystemStateView state;
+    state.u = fixture.solution;
+    const FE::systems::CollectiveCommunicator comm{};
+    const auto evaluate = [&](const std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>& snapshot) {
+        FE::assembly::CutIntegrationContext context;
+        context.addLevelSetGeometrySnapshot(snapshot);
+        return FE::systems::evaluateFunctionalForms(fixture.system, functionals, state, comm, &context);
+    };
+    const auto reference = evaluate(full);
+    ASSERT_EQ(reference.size(), functionals.size());
+    // Each side's measure is positive and integrates whole and cut cells.
+    EXPECT_GT(reference[0].value, FE::Real{0.0});
+    EXPECT_GT(reference[1].value, FE::Real{0.0});
+    EXPECT_GT(reference[4].value, FE::Real{0.0});
+    EXPECT_FALSE(reference[6].maximum.has_value());
+
+    for (const bool both_sides : {false, true}) {
+        SCOPED_TRACE(both_sides ? "both sides classification-only" : "positive side classification-only");
+        const auto compact = fixture.snapshot(geometry::CutIntegrationSide::Positive, both_sides);
+        ASSERT_NE(compact, nullptr);
+        EXPECT_EQ(compact->revision().snapshot_revision_key, full->revision().snapshot_revision_key);
+        std::size_t negative_released = 0u;
+        std::size_t positive_released = 0u;
+        for (const auto& record : compact->rules()) {
+            if (!record.classification_only) {
+                continue;
+            }
+            negative_released += record.role == interfaces::LevelSetGeometryRuleRole::NegativeVolume ? 1u : 0u;
+            positive_released += record.role == interfaces::LevelSetGeometryRuleRole::PositiveVolume ? 1u : 0u;
+        }
+        EXPECT_GT(positive_released, 0u);
+        EXPECT_EQ(negative_released > 0u, both_sides);
+
+        const auto values = evaluate(compact);
+        ASSERT_EQ(values.size(), reference.size());
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            SCOPED_TRACE("functional " + std::to_string(i));
+            EXPECT_TRUE(sameBits(values[i].value, reference[i].value));
+            EXPECT_TRUE(sameBits(values[i].absolute_mass, reference[i].absolute_mass));
+            EXPECT_EQ(values[i].point_count, reference[i].point_count);
+            ASSERT_EQ(values[i].maximum.has_value(), reference[i].maximum.has_value());
+            if (values[i].maximum.has_value()) {
+                EXPECT_TRUE(sameBits(*values[i].maximum, *reference[i].maximum));
+            }
+        }
     }
 }
 
