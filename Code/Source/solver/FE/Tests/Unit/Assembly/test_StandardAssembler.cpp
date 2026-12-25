@@ -9849,10 +9849,13 @@ public:
     }
 
     std::vector<std::uint64_t> recorded;
+    /// Test DOFs, trial DOFs and points of each recorded call.
+    std::vector<std::array<LocalIndex, 3>> shapes;
 
 private:
     void record(const AssemblyContext& ctx)
     {
+        shapes.push_back({ctx.numTestDofs(), ctx.numTrialDofs(), ctx.numQuadraturePoints()});
         for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
             for (LocalIndex i = 0; i < ctx.numTestDofs(); ++i) {
                 for (const auto& row : ctx.physicalHessian(i, q)) {
@@ -9867,6 +9870,12 @@ private:
             }
         }
     }
+};
+
+/// What one assembly recorded: the kernel's records and the shape of each call.
+struct BasisHessianRecords {
+    std::vector<std::uint64_t> recorded;
+    std::vector<std::array<LocalIndex, 3>> shapes;
 };
 
 } // namespace
@@ -10117,6 +10126,8 @@ TEST(StandardAssemblerHessianTransforms, ZeroRuleKeepsCellAndFaceBasisHessiansBi
     // (prepareBasis's cell-to-cell path) and transforms them with its own
     // J_inv.  Affine tetrahedra and triangles, where P1 Hessians are zero and P2
     // Hessians are not, and two cubes, whose Q1 Hessians are not zero.
+    // Each case returns its records with the rule on, so that a product
+    // space's records can be compared with its scalar space's.
     const auto two_cell_case = [&](const IMeshAccess& mesh, const spaces::FunctionSpace& test,
                                    const spaces::FunctionSpace& trial, const char* label) {
         SCOPED_TRACE(label);
@@ -10124,6 +10135,7 @@ TEST(StandardAssemblerHessianTransforms, ZeroRuleKeepsCellAndFaceBasisHessiansBi
         const auto n_trial = static_cast<GlobalIndex>(trial.dofs_per_element());
         auto row_map = createTwoCellDisjointDofMap(n_test);
         auto col_map = createTwoCellDisjointDofMap(n_trial);
+        BasisHessianRecords last;
         run_both([&] {
             StandardAssembler assembler;
             if (&test == &trial) {
@@ -10136,36 +10148,114 @@ TEST(StandardAssemblerHessianTransforms, ZeroRuleKeepsCellAndFaceBasisHessiansBi
             BasisHessianRecordingKernel kernel;
             DenseMatrixView A(2 * n_test, 2 * n_trial);
             (void)assembler.assembleMatrix(mesh, test, trial, kernel, A);
+            last = BasisHessianRecords{kernel.recorded, kernel.shapes};
             return kernel.recorded;
         });
+        EXPECT_EQ(last.shapes.size(), 2u);
+        return last;
+    };
+
+    // A product space on one scalar basis: every component block of its
+    // records (gradient and Hessian of test DOF c * n + s, Hessian of trial
+    // DOF c * m + s) equals the scalar space's records of DOF s, bit for bit.
+    const auto expect_component_blocks = [](const BasisHessianRecords& product,
+                                            const BasisHessianRecords& scalar, const char* label) {
+        SCOPED_TRACE(label);
+        ASSERT_EQ(product.shapes.size(), scalar.shapes.size());
+        std::size_t p_at = 0;
+        std::size_t s_at = 0;
+        std::size_t compared = 0;
+        for (std::size_t call = 0; call < product.shapes.size(); ++call) {
+            const auto [p_test, p_trial, nq] = product.shapes[call];
+            const auto [s_test, s_trial, s_nq] = scalar.shapes[call];
+            ASSERT_EQ(nq, s_nq);
+            ASSERT_EQ(p_test % s_test, 0u);
+            ASSERT_EQ(p_trial % s_trial, 0u);
+            for (LocalIndex q = 0; q < nq; ++q) {
+                const std::size_t p_point = p_at;
+                const std::size_t s_point = s_at;
+                for (LocalIndex i = 0; i < p_test; ++i) {
+                    for (std::size_t k = 0; k < 12; ++k) {
+                        ++compared;
+                        EXPECT_EQ(product.recorded[p_point + 12u * i + k],
+                                  scalar.recorded[s_point + 12u * (i % s_test) + k])
+                            << "call " << call << " point " << q << " test dof " << i;
+                    }
+                }
+                const std::size_t p_trial_at = p_point + 12u * p_test;
+                const std::size_t s_trial_at = s_point + 12u * s_test;
+                for (LocalIndex j = 0; j < p_trial; ++j) {
+                    for (std::size_t k = 0; k < 9; ++k) {
+                        ++compared;
+                        EXPECT_EQ(product.recorded[p_trial_at + 9u * j + k],
+                                  scalar.recorded[s_trial_at + 9u * (j % s_trial) + k])
+                            << "call " << call << " point " << q << " trial dof " << j;
+                    }
+                }
+                p_at = p_trial_at + 9u * p_trial;
+                s_at = s_trial_at + 9u * s_trial;
+            }
+        }
+        EXPECT_EQ(p_at, product.recorded.size());
+        EXPECT_EQ(s_at, scalar.recorded.size());
+        EXPECT_GT(compared, 0u);
     };
     {
         MockMeshAccess tetrahedra;
         auto p1 = std::make_shared<spaces::H1Space>(ElementType::Tetra4, /*order=*/1);
         auto p2 = std::make_shared<spaces::H1Space>(ElementType::Tetra4, /*order=*/2);
         spaces::ProductSpace p1_vector(p1, /*components=*/3);
-        two_cell_case(tetrahedra, *p1, *p1, "two tetrahedra P1");
-        two_cell_case(tetrahedra, *p2, *p2, "two tetrahedra P2");
-        two_cell_case(tetrahedra, *p1, *p2, "two tetrahedra P1 x P2");
-        two_cell_case(tetrahedra, p1_vector, p1_vector, "two tetrahedra P1^3");
-        two_cell_case(tetrahedra, p1_vector, *p1, "two tetrahedra P1^3 x P1");
-        two_cell_case(tetrahedra, *p1, p1_vector, "two tetrahedra P1 x P1^3");
+        spaces::ProductSpace p2_vector(p2, /*components=*/3);
+        const auto s1 = two_cell_case(tetrahedra, *p1, *p1, "two tetrahedra P1");
+        const auto s2 = two_cell_case(tetrahedra, *p2, *p2, "two tetrahedra P2");
+        const auto s12 = two_cell_case(tetrahedra, *p1, *p2, "two tetrahedra P1 x P2");
+        expect_component_blocks(two_cell_case(tetrahedra, p1_vector, p1_vector, "two tetrahedra P1^3"), s1,
+                                "P1^3");
+        expect_component_blocks(two_cell_case(tetrahedra, p2_vector, p2_vector, "two tetrahedra P2^3"), s2,
+                                "P2^3");
+        expect_component_blocks(two_cell_case(tetrahedra, p1_vector, *p1, "two tetrahedra P1^3 x P1"), s1,
+                                "P1^3 x P1");
+        expect_component_blocks(two_cell_case(tetrahedra, *p1, p1_vector, "two tetrahedra P1 x P1^3"), s1,
+                                "P1 x P1^3");
+        expect_component_blocks(two_cell_case(tetrahedra, p1_vector, p2_vector, "two tetrahedra P1^3 x P2^3"),
+                                s12, "P1^3 x P2^3");
     }
     {
         TwoTriangleSquareMeshAccess triangles;
         auto p1 = std::make_shared<spaces::H1Space>(ElementType::Triangle3, /*order=*/1);
         auto p2 = std::make_shared<spaces::H1Space>(ElementType::Triangle3, /*order=*/2);
         spaces::ProductSpace p1_vector(p1, /*components=*/2);
-        two_cell_case(triangles, *p1, *p1, "two triangles P1");
-        two_cell_case(triangles, *p2, *p2, "two triangles P2");
-        two_cell_case(triangles, p1_vector, p1_vector, "two triangles P1^2");
+        const auto s1 = two_cell_case(triangles, *p1, *p1, "two triangles P1");
+        (void)two_cell_case(triangles, *p2, *p2, "two triangles P2");
+        expect_component_blocks(two_cell_case(triangles, p1_vector, p1_vector, "two triangles P1^2"), s1,
+                                "P1^2");
     }
     {
         TwoHexStackedMeshAccess cubes;
         auto q1 = std::make_shared<spaces::H1Space>(ElementType::Hex8, /*order=*/1);
         spaces::ProductSpace q1_vector(q1, /*components=*/3);
-        two_cell_case(cubes, *q1, *q1, "two cubes Q1");
-        two_cell_case(cubes, q1_vector, q1_vector, "two cubes Q1^3");
+        const auto s1 = two_cell_case(cubes, *q1, *q1, "two cubes Q1");
+        expect_component_blocks(two_cell_case(cubes, q1_vector, q1_vector, "two cubes Q1^3"), s1, "Q1^3");
+    }
+    {
+        // Two non-affine trapezoids (x = s, y = t (1 + s / 2), as in
+        // MixedBlocksOnNonAffineTrapezoids): the cell-to-cell path's
+        // non-affine branch.
+        auto base = std::make_shared<MeshBase>();
+        const std::vector<real_t> coordinates{-1, -0.5, 1, -1.5, 1, 1.5, -1, 0.5,
+                                              -1, 3.5,  1, 2.5,  1, 5.5, -1, 4.5};
+        std::vector<index_t> nodes(8);
+        std::iota(nodes.begin(), nodes.end(), index_t{0});
+        base->build_from_arrays(2, coordinates, {0, 4, 8}, nodes,
+                                std::vector<CellShape>(2, CellShape{CellFamily::Quad, 4, 1}));
+        base->finalize();
+        const auto trapezoid_mesh = create_mesh(std::move(base));
+        MeshAccess trapezoids(*trapezoid_mesh);
+        auto q1 = std::make_shared<spaces::H1Space>(ElementType::Quad4, /*order=*/1);
+        spaces::ProductSpace q1_vector(q1, /*components=*/2);
+        const auto s1 = two_cell_case(trapezoids, *q1, *q1, "two trapezoids Q1");
+        expect_component_blocks(two_cell_case(trapezoids, q1_vector, q1_vector, "two trapezoids Q1^2"), s1,
+                                "trapezoids Q1^2");
     }
 
     // The coupled cell loops of assembleCellsFused, 256 cells of a mixed-block

@@ -8016,6 +8016,11 @@ void StandardAssembler::prepareBasis(
         FE_CHECK_ARG(n_trial_dofs == n_trial_scalar_dofs,
                      "StandardAssembler::prepareBasis: non-Product trial space DOF count mismatch");
     }
+    // A product space on one scalar basis has that basis's physical data for
+    // every component: both paths below transform the scalar functions once
+    // per point and expand them (expandScalarBasisEntries).
+    const LocalIndex n_test_transformed = test_is_product ? n_test_scalar_dofs : n_test_dofs;
+    const LocalIndex n_trial_transformed = trial_is_product ? n_trial_scalar_dofs : n_trial_dofs;
     const bool need_basis_hessians = hasFlag(required_data, RequiredData::BasisHessians);
     const bool need_basis_curls = hasFlag(required_data, RequiredData::BasisCurls);
     const bool need_basis_divergences = hasFlag(required_data, RequiredData::BasisDivergences);
@@ -8114,10 +8119,11 @@ void StandardAssembler::prepareBasis(
         const auto ctx_inv_jacs_r = context.inverseJacobians();
 
         auto transformGradientsDirect = [&](LocalIndex n_dofs,
+                                            LocalIndex n_transformed,
                                             const std::vector<AssemblyContext::Vector3D>& ref_grads,
                                             AssemblyContext::Vector3D* __restrict__ out,
                                             const AssemblyContext::Matrix3x3& J_inv_const) {
-            for (LocalIndex i = 0; i < n_dofs; ++i) {
+            for (LocalIndex i = 0; i < n_transformed; ++i) {
                 for (LocalIndex q = 0; q < n_qpts; ++q) {
                     const std::size_t ref_idx = static_cast<std::size_t>(i * n_qpts + q);
                     const std::size_t phys_idx = static_cast<std::size_t>(q * n_dofs + i);
@@ -8137,25 +8143,29 @@ void StandardAssembler::prepareBasis(
                     out[phys_idx] = gp;
                 }
             }
+            expandScalarBasisEntries(out, n_dofs, n_transformed, n_qpts, n_dofs, out);
         };
 
         auto transformHessiansAffineDirect = [&](LocalIndex n_dofs,
+                                                  LocalIndex n_transformed,
                                                   const std::vector<AssemblyContext::Matrix3x3>& ref_hess,
                                                   AssemblyContext::Matrix3x3* __restrict__ out,
                                                   const AssemblyContext::Matrix3x3& J_inv) {
             const bool zero_rule_applies = detail::affineBasisHessianZeroRuleApplies(J_inv, dim);
-            for (LocalIndex i = 0; i < n_dofs; ++i) {
+            for (LocalIndex i = 0; i < n_transformed; ++i) {
                 for (LocalIndex q = 0; q < n_qpts; ++q) {
                     const std::size_t ref_idx = static_cast<std::size_t>(i * n_qpts + q);
                     const std::size_t qpt_idx = static_cast<std::size_t>(q * n_dofs + i);
                     out[qpt_idx] = detail::affineBasisHessian(J_inv, ref_hess[ref_idx], dim, zero_rule_applies);
                 }
             }
+            expandScalarBasisEntries(out, n_dofs, n_transformed, n_qpts, n_dofs, out);
         };
 
         // Non-affine cell: J^-T H_ref J^-1 plus the mapping curvature of each
         // point, by the signed-zero rule's two functions (the general path's).
         auto transformHessiansMappedDirect = [&](LocalIndex n_dofs,
+                                                  LocalIndex n_transformed,
                                                   const std::vector<AssemblyContext::Matrix3x3>& ref_hess,
                                                   const std::vector<AssemblyContext::Vector3D>& ref_grads,
                                                   AssemblyContext::Matrix3x3* __restrict__ out) {
@@ -8168,13 +8178,14 @@ void StandardAssembler::prepareBasis(
                 std::array<AssemblyContext::Matrix3x3, 3> d2xi_dx2{};
                 const bool zero_mapping_hessian_terms = detail::inverseMappingSecondDerivatives(
                     J_inv, mapping->mapping_hessian(xi), dim, d2xi_dx2);
-                for (LocalIndex i = 0; i < n_dofs; ++i) {
+                for (LocalIndex i = 0; i < n_transformed; ++i) {
                     const std::size_t ref_idx = static_cast<std::size_t>(i * n_qpts + q);
                     const std::size_t qpt_idx = static_cast<std::size_t>(q * n_dofs + i);
                     out[qpt_idx] = detail::physicalBasisHessian(J_inv, ref_hess[ref_idx], ref_grads[ref_idx],
                                                                 d2xi_dx2, dim, zero_mapping_hessian_terms);
                 }
             }
+            expandScalarBasisEntries(out, n_dofs, n_transformed, n_qpts, n_dofs, out);
         };
 
         const auto& J_inv0 = ctx_inv_jacs_r[0];
@@ -8182,15 +8193,16 @@ void StandardAssembler::prepareBasis(
 
         // Test side: transform directly into context arena
         auto* test_phys_ptr = context.testPhysGradientsWritePtr(test_count);
-        transformGradientsDirect(n_test_dofs, scratch_ref_gradients_, test_phys_ptr, J_inv0);
+        transformGradientsDirect(n_test_dofs, n_test_transformed, scratch_ref_gradients_, test_phys_ptr, J_inv0);
 
         if (need_basis_hessians) {
             auto* test_hess_ptr = context.testPhysHessiansWritePtr(test_count);
             if (cached_mapping_affine_) {
-                transformHessiansAffineDirect(n_test_dofs, scratch_ref_hessians_, test_hess_ptr, J_inv0);
+                transformHessiansAffineDirect(n_test_dofs, n_test_transformed, scratch_ref_hessians_, test_hess_ptr,
+                                              J_inv0);
             } else {
-                transformHessiansMappedDirect(n_test_dofs, scratch_ref_hessians_, scratch_ref_gradients_,
-                                              test_hess_ptr);
+                transformHessiansMappedDirect(n_test_dofs, n_test_transformed, scratch_ref_hessians_,
+                                              scratch_ref_gradients_, test_hess_ptr);
             }
         }
 
@@ -8198,14 +8210,16 @@ void StandardAssembler::prepareBasis(
         if (!same_space) {
             const auto trial_count = static_cast<std::size_t>(n_trial_dofs * n_qpts);
             auto* trial_phys_ptr = context.trialPhysGradientsWritePtr(trial_count);
-            transformGradientsDirect(n_trial_dofs, scratch_trial_ref_gradients_, trial_phys_ptr, J_inv0);
+            transformGradientsDirect(n_trial_dofs, n_trial_transformed, scratch_trial_ref_gradients_, trial_phys_ptr,
+                                     J_inv0);
 
             if (need_basis_hessians && !scratch_trial_ref_hessians_.empty()) {
                 auto* trial_hess_ptr = context.trialPhysHessiansWritePtr(trial_count);
                 if (cached_mapping_affine_) {
-                    transformHessiansAffineDirect(n_trial_dofs, scratch_trial_ref_hessians_, trial_hess_ptr, J_inv0);
+                    transformHessiansAffineDirect(n_trial_dofs, n_trial_transformed, scratch_trial_ref_hessians_,
+                                                  trial_hess_ptr, J_inv0);
                 } else {
-                    transformHessiansMappedDirect(n_trial_dofs, scratch_trial_ref_hessians_,
+                    transformHessiansMappedDirect(n_trial_dofs, n_trial_transformed, scratch_trial_ref_hessians_,
                                                   scratch_trial_ref_gradients_, trial_hess_ptr);
                 }
             }
@@ -8728,19 +8742,24 @@ void StandardAssembler::prepareBasis(
                     test_bcache->gradientValue(sisz, 1u, qsz),
                     test_bcache->gradientValue(sisz, 2u, qsz)};
 
+                // The other components' physical data are expanded after the
+                // point loop.
+                const bool transformed = i < n_test_transformed;
                 const auto& grad_ref = scratch_ref_gradients_[idx];
-                AssemblyContext::Vector3D grad_phys = {0.0, 0.0, 0.0};
-                if (dim == 3) {
-                    grad_phys[0] = J_inv[0][0] * grad_ref[0] + J_inv[1][0] * grad_ref[1] + J_inv[2][0] * grad_ref[2];
-                    grad_phys[1] = J_inv[0][1] * grad_ref[0] + J_inv[1][1] * grad_ref[1] + J_inv[2][1] * grad_ref[2];
-                    grad_phys[2] = J_inv[0][2] * grad_ref[0] + J_inv[1][2] * grad_ref[1] + J_inv[2][2] * grad_ref[2];
-                } else if (dim == 2) {
-                    grad_phys[0] = J_inv[0][0] * grad_ref[0] + J_inv[1][0] * grad_ref[1];
-                    grad_phys[1] = J_inv[0][1] * grad_ref[0] + J_inv[1][1] * grad_ref[1];
-                } else if (dim == 1) {
-                    grad_phys[0] = J_inv[0][0] * grad_ref[0];
+                if (transformed) {
+                    AssemblyContext::Vector3D grad_phys = {0.0, 0.0, 0.0};
+                    if (dim == 3) {
+                        grad_phys[0] = J_inv[0][0] * grad_ref[0] + J_inv[1][0] * grad_ref[1] + J_inv[2][0] * grad_ref[2];
+                        grad_phys[1] = J_inv[0][1] * grad_ref[0] + J_inv[1][1] * grad_ref[1] + J_inv[2][1] * grad_ref[2];
+                        grad_phys[2] = J_inv[0][2] * grad_ref[0] + J_inv[1][2] * grad_ref[1] + J_inv[2][2] * grad_ref[2];
+                    } else if (dim == 2) {
+                        grad_phys[0] = J_inv[0][0] * grad_ref[0] + J_inv[1][0] * grad_ref[1];
+                        grad_phys[1] = J_inv[0][1] * grad_ref[0] + J_inv[1][1] * grad_ref[1];
+                    } else if (dim == 1) {
+                        grad_phys[0] = J_inv[0][0] * grad_ref[0];
+                    }
+                    scratch_phys_gradients_[idx_phys] = grad_phys;
                 }
-                scratch_phys_gradients_[idx_phys] = grad_phys;
 
                 if (need_basis_hessians) {
                     AssemblyContext::Matrix3x3 H_ref{};
@@ -8755,8 +8774,10 @@ void StandardAssembler::prepareBasis(
                     }
                     scratch_ref_hessians_[idx] = H_ref;
 
-                    scratch_phys_hessians_[idx] = detail::physicalBasisHessian(
-                        J_inv, H_ref, grad_ref, d2xi_dx2, dim, zero_mapping_hessian_terms);
+                    if (transformed) {
+                        scratch_phys_hessians_[idx] = detail::physicalBasisHessian(
+                            J_inv, H_ref, grad_ref, d2xi_dx2, dim, zero_mapping_hessian_terms);
+                    }
                 }
             }
         }
@@ -8884,15 +8905,20 @@ void StandardAssembler::prepareBasis(
                         trial_bcache->gradientValue(sjsz, 1u, qsz),
                         trial_bcache->gradientValue(sjsz, 2u, qsz)};
 
+                    const bool transformed = j < n_trial_transformed;
                     const auto& grad_ref = trial_ref_gradients[idx];
-                    AssemblyContext::Vector3D grad_phys = {0.0, 0.0, 0.0};
+                    if (transformed) {
+                        AssemblyContext::Vector3D grad_phys = {0.0, 0.0, 0.0};
 
-                    for (int d1 = 0; d1 < dim; ++d1) {
-                        for (int d2 = 0; d2 < dim; ++d2) {
-                            grad_phys[d1] += J_inv[d2][d1] * grad_ref[d2];
+                        for (int d1 = 0; d1 < dim; ++d1) {
+                            for (int d2 = 0; d2 < dim; ++d2) {
+                                grad_phys[static_cast<std::size_t>(d1)] +=
+                                    J_inv[static_cast<std::size_t>(d2)][static_cast<std::size_t>(d1)] *
+                                    grad_ref[static_cast<std::size_t>(d2)];
+                            }
                         }
+                        trial_phys_gradients[idx_phys] = grad_phys;
                     }
-                    trial_phys_gradients[idx_phys] = grad_phys;
 
                     if (need_basis_hessians) {
                         AssemblyContext::Matrix3x3 H_ref{};
@@ -8907,12 +8933,42 @@ void StandardAssembler::prepareBasis(
                         }
                         trial_ref_hessians[idx] = H_ref;
 
-                        trial_phys_hessians[idx] = detail::physicalBasisHessian(
-                            J_inv, H_ref, grad_ref, d2xi_dx2, dim, zero_mapping_hessian_terms);
+                        if (transformed) {
+                            trial_phys_hessians[idx] = detail::physicalBasisHessian(
+                                J_inv, H_ref, grad_ref, d2xi_dx2, dim, zero_mapping_hessian_terms);
+                        }
                     }
                 }
             }
         }
+    }
+
+    // Expand the transformed scalar functions to the other components of a
+    // product space.  The physical gradients are point-major; the physical
+    // Hessians are dof-major ([i * n_qpts + q]), which is one point of
+    // n_dofs * n_qpts entries whose components repeat in blocks of
+    // n_scalar * n_qpts.
+    const auto expand_product_space = [&](LocalIndex n_dofs,
+                                          LocalIndex n_transformed,
+                                          std::vector<AssemblyContext::Vector3D>& phys_gradients,
+                                          std::vector<AssemblyContext::Matrix3x3>& phys_hessians) {
+        if (n_transformed == n_dofs) {
+            return;
+        }
+        expandScalarBasisEntries(phys_gradients.data(), n_dofs, n_transformed, n_qpts, n_dofs,
+                                 phys_gradients.data());
+        if (need_basis_hessians) {
+            const auto entries = static_cast<LocalIndex>(n_dofs * n_qpts);
+            expandScalarBasisEntries(phys_hessians.data(), entries,
+                                     static_cast<LocalIndex>(n_transformed * n_qpts), LocalIndex{1}, entries,
+                                     phys_hessians.data());
+        }
+    };
+    if (!test_is_vector_basis) {
+        expand_product_space(n_test_dofs, n_test_transformed, scratch_phys_gradients_, scratch_phys_hessians_);
+    }
+    if (&test_space != &trial_space && !trial_is_vector_basis) {
+        expand_product_space(n_trial_dofs, n_trial_transformed, trial_phys_gradients, trial_phys_hessians);
     }
 
 #ifdef SVMP_FE_ASSEMBLY_TIMING
