@@ -32,6 +32,7 @@
 #include "LevelSet/LevelSetRecordLabels.h"
 #include "Math/DenseLinearAlgebra.h"
 #include "Quadrature/QuadratureFactory.h"
+#include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
 #include "Systems/SummationRounding.h"
 #include "Systems/SystemCollectives.h"
@@ -355,8 +356,11 @@ struct AggregationLineGuardValidation {
         return {false, "empty_after_merge"};
     }
 
-    long double weight_sum = 0.0L;
-    long double weight_l1 = 0.0L;
+    // The defect of the weight sum from one and the weights' l1 norm, each
+    // the exact sum rounded once.
+    systems::ExactAccumulator weight_defect;
+    weight_defect.add(-1.0);
+    systems::ExactAccumulator weight_l1;
     GlobalIndex previous_master = -1;
     for (const auto& entry : line.entries) {
         if (entry.master_dof < 0 || entry.master_dof == line.slave_dof) {
@@ -369,14 +373,14 @@ struct AggregationLineGuardValidation {
             return {false, "duplicate_or_unsorted_master"};
         }
         previous_master = entry.master_dof;
-        weight_sum += static_cast<long double>(entry.weight);
-        weight_l1 += std::abs(static_cast<long double>(entry.weight));
+        weight_defect.add(entry.weight);
+        weight_l1.add(std::abs(entry.weight));
     }
-    const long double scale = std::max(1.0L, weight_l1);
-    const long double tolerance =
-        1.0e-10L * scale +
-        64.0L * std::numeric_limits<double>::epsilon() * scale;
-    if (std::abs(weight_sum - 1.0L) > tolerance) {
+    const double scale = std::max(1.0, weight_l1.value());
+    const double tolerance =
+        1.0e-10 * scale +
+        64.0 * std::numeric_limits<double>::epsilon() * scale;
+    if (std::abs(weight_defect.value()) > tolerance) {
         return {false, "partition_of_unity"};
     }
     return {true, "valid"};
@@ -5365,7 +5369,7 @@ void buildActiveFeatureLedger(const AggregationCellGraph& graph,
         aggregationDigestMix(
             feature.canonical_cut_cell_gid_digest,
             0x43555443454c4c53ull);
-        long double physical_volume = 0.0L;
+        systems::ExactAccumulator physical_volume;
         GlobalIndex previous_gid = INVALID_GLOBAL_INDEX;
         for (const auto cell : component_cells) {
             const auto physical_gid = global_physical_cell_gid_of[cell];
@@ -5393,7 +5397,7 @@ void buildActiveFeatureLedger(const AggregationCellGraph& graph,
             feature.canonical_full_active_cell_count +=
                 klass.full_active ? 1u : 0u;
             feature.canonical_cut_cell_count += klass.cut ? 1u : 0u;
-            physical_volume += static_cast<long double>(
+            physical_volume.add(
                 global_active_cell_physical_volume_of[cell]);
         }
         if (feature.canonical_cell_count !=
@@ -5412,7 +5416,7 @@ void buildActiveFeatureLedger(const AggregationCellGraph& graph,
             static_cast<std::uint64_t>(
                 feature.canonical_cut_cell_count));
         feature.canonical_retained_physical_volume =
-            static_cast<Real>(physical_volume);
+            physical_volume.value();
         if (!(feature.canonical_retained_physical_volume > Real{0.0}) ||
             !std::isfinite(
                 feature.canonical_retained_physical_volume)) {
@@ -5449,16 +5453,16 @@ void buildActiveFeatureLedger(const AggregationCellGraph& graph,
             "invalid_active_feature_volume active features have duplicate "
             "stable IDs");
     }
-    long double rootless_physical_volume = 0.0L;
+    systems::ExactAccumulator rootless_physical_volume;
     for (const auto& feature : canonical_active_features) {
         if (feature.disposition ==
             SmallCutAggregationActiveFeatureDisposition::Rootless) {
-            rootless_physical_volume += static_cast<long double>(
+            rootless_physical_volume.add(
                 feature.canonical_retained_physical_volume);
         }
     }
     canonical_rootless_active_physical_volume =
-        static_cast<Real>(rootless_physical_volume);
+        rootless_physical_volume.value();
     if (canonical_active_features.size() !=
             canonical_rooted_active_feature_count +
                 canonical_rootless_active_feature_count ||
@@ -11426,24 +11430,24 @@ std::optional<SmallCutIslandPins> SmallCutAggregationConstraint::rootlessIslandP
     if (pinned_dofs.empty()) {
         return std::nullopt;
     }
-    long double volume = 0;
-    std::map<GlobalIndex, long double> feature_volume;
+    systems::ExactAccumulator volume;
+    std::map<GlobalIndex, systems::ExactAccumulator> feature_volume;
     for (const auto& cell : pending.active_cells) {
         const auto found = features.find(cell.active_feature_id);
         if (found != features.end()) {
-            volume += cell.retained_physical_volume;
-            feature_volume[cell.active_feature_id] += cell.retained_physical_volume;
+            volume.add(cell.retained_physical_volume);
+            feature_volume[cell.active_feature_id].add(cell.retained_physical_volume);
             found->second.cell_gids.push_back(cell.cell_gid);
         }
     }
     SmallCutIslandPins pins{pending.field, pending.interface_marker, pending.active_side,
-                            features.size(), pinned_dofs.size(), static_cast<Real>(volume), {}};
+                            features.size(), pinned_dofs.size(), volume.value(), {}};
     for (auto& [id, feature] : features) {
         for (auto* list : {&feature.cell_gids, &feature.pinned_dofs}) {
             std::sort(list->begin(), list->end());
             list->erase(std::unique(list->begin(), list->end()), list->end());
         }
-        feature.physical_volume = static_cast<Real>(feature_volume[id]);
+        feature.physical_volume = feature_volume[id].value();
         pins.features.push_back(std::move(feature));
     }
     return pins;
@@ -12544,19 +12548,19 @@ void SmallCutAggregationConstraint::publishReusedRefresh(
             staged_constraints.addConstraintLine(line);
         }
 
-        // Retained volumes: per active cell, then per feature in ascending
-        // physical cell ID (the component order of apply()), then the
-        // rootless total in ascending feature ID.
+        // Retained volumes: per active cell, then per feature and the
+        // rootless total, each the exact sum rounded once as in apply(), so
+        // the visiting order does not matter.
         auto pending = std::make_shared<
             detail::SmallCutAggregationPendingProlongation>(*record->pending);
-        std::map<GlobalIndex, long double> feature_volumes;
+        std::map<GlobalIndex, systems::ExactAccumulator> feature_volumes;
         for (std::size_t i = 0u; i < pending->active_cells.size(); ++i) {
             auto& cell = pending->active_cells[i];
             cell.retained_physical_volume = active_cell_volumes[i];
             cell.retained_rule_stable_ids =
                 active_cell_measures.stable_rule_ids[i];
-            feature_volumes[cell.active_feature_id] +=
-                static_cast<long double>(active_cell_volumes[i]);
+            feature_volumes[cell.active_feature_id].add(
+                active_cell_volumes[i]);
         }
         // As in apply(); allow_unaggregated is never reused, so it is false.
         pending->trace_bound_eligible =
@@ -12581,13 +12585,13 @@ void SmallCutAggregationConstraint::publishReusedRefresh(
                             UnaggregatedFreeIdentity;
                 });
         auto report = record->report;
-        long double rootless_physical_volume = 0.0L;
+        systems::ExactAccumulator rootless_physical_volume;
         for (auto& feature : report.canonical_active_features) {
             const auto volume = feature_volumes.find(feature.stable_feature_id);
             feature.canonical_retained_physical_volume =
                 volume == feature_volumes.end()
                     ? Real{0.0}
-                    : static_cast<Real>(volume->second);
+                    : volume->second.value();
             if (!(feature.canonical_retained_physical_volume > Real{0.0}) ||
                 !std::isfinite(feature.canonical_retained_physical_volume)) {
                 throw std::runtime_error(
@@ -12597,12 +12601,12 @@ void SmallCutAggregationConstraint::publishReusedRefresh(
             }
             if (feature.disposition ==
                 SmallCutAggregationActiveFeatureDisposition::Rootless) {
-                rootless_physical_volume += static_cast<long double>(
+                rootless_physical_volume.add(
                     feature.canonical_retained_physical_volume);
             }
         }
         report.summary.canonical_rootless_active_physical_volume =
-            static_cast<Real>(rootless_physical_volume);
+            rootless_physical_volume.value();
         if (!std::isfinite(report.summary.canonical_rootless_active_physical_volume) ||
             report.summary.canonical_rootless_active_physical_volume < Real{0.0}) {
             throw std::logic_error(

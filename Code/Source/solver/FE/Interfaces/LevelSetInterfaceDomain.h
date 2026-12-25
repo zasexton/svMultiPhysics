@@ -17,6 +17,7 @@
 #include "Interfaces/CopyOnWriteVector.h"
 #include "Geometry/CutQuadrature.h"
 #include "Quadrature/SymmetricTriangleQuadrature.h"
+#include "Systems/ExactAccumulator.h"
 
 #include <algorithm>
 #include <array>
@@ -1453,19 +1454,21 @@ public:
     }
 
     /** Apply a nodal cut volume-fraction threshold to each entire phase of a
-     * parent, which subdivision may split into many integration regions.
-     * Exact material geometry already supplies positive-measure regions and
-     * their incidence, so retain each such region regardless of fraction.
+     * parent, which subdivision may split into many integration regions (the
+     * phase's fraction is the exact sum of its regions' fractions, rounded
+     * once).  Exact material geometry already supplies positive-measure
+     * regions and their incidence, so retain each such region regardless of
+     * fraction.
      */
     [[nodiscard]] std::set<ParentPhase> prunedVolumePhases(Real minimum_fraction) const {
         if (hasExactMaterialGeometry()) {
             return {};
         }
-        std::map<ParentPhase, long double> candidate_fractions;
+        std::map<ParentPhase, systems::ExactAccumulator> candidate_fractions;
         for (const auto& region : volumeRegions()) {
             if (region.active() && !region.full_cell_equivalent &&
                 region.volume_fraction > 0 && region.volume_fraction < minimum_fraction) {
-                candidate_fractions.try_emplace({region.parent_cell, region.side}, 0);
+                candidate_fractions.try_emplace({region.parent_cell, region.side});
             }
         }
         if (candidate_fractions.empty()) {
@@ -1475,13 +1478,13 @@ public:
             if (region.active()) {
                 const auto candidate = candidate_fractions.find({region.parent_cell, region.side});
                 if (candidate != candidate_fractions.end()) {
-                    candidate->second += region.volume_fraction;
+                    candidate->second.add(region.volume_fraction);
                 }
             }
         }
         std::set<ParentPhase> pruned;
         for (const auto& [phase, fraction] : candidate_fractions) {
-            if (fraction < minimum_fraction) {
+            if (fraction.value() < minimum_fraction) {
                 pruned.insert(phase);
             }
         }
