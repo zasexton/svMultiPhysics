@@ -268,6 +268,43 @@ void computeCellBatchWithFallback(
     return (marker_bits << 1U) | side_bit;
 }
 
+// The compiled cut-volume kernel of a marker and side: the one compiled for
+// that marker, else the one compiled for every marker of that side.
+[[nodiscard]] std::uintptr_t cutVolumeRegionAddress(
+    const std::unordered_map<std::uint64_t, std::uintptr_t>& by_region,
+    int marker,
+    CutVolumeSide side) noexcept
+{
+    const auto exact = by_region.find(cutVolumeDispatchKey(marker, side));
+    if (exact != by_region.end()) {
+        return exact->second;
+    }
+    const auto wildcard = by_region.find(cutVolumeDispatchKey(-1, side));
+    return wildcard != by_region.end() ? wildcard->second : 0;
+}
+
+// A form that differentiates the reference-volume fraction of its cut-volume
+// rule needs that rule's own derivative, one column per trial dof. True when a
+// cut-volume context lacks it for a term of its marker and side.
+[[nodiscard]] bool cutFractionDerivativeMissing(const FormIR& ir,
+                                                const assembly::AssemblyContext& ctx)
+{
+    if (!hasCutVolumeDomain(ctx) ||
+        !assembly::hasFlag(ir.requiredData(), assembly::RequiredData::CutFractionDerivative) ||
+        ctx.cutFractionDerivative().columns.size() == ctx.numTrialDofs()) {
+        return false;
+    }
+    return assembly::hasFlag(ir.cutDomainRequiredData(ctx.cutVolumeMarker(), ctx.cutVolumeSide()),
+                             assembly::RequiredData::CutFractionDerivative);
+}
+
+void requireCutFractionDerivative(const FormIR& ir, const assembly::AssemblyContext& ctx)
+{
+    if (cutFractionDerivativeMissing(ir, ctx)) {
+        throw std::invalid_argument("cut fraction derivative requires the originating volume rule");
+    }
+}
+
 [[nodiscard]] std::uint64_t interiorFaceDispatchKey(
     int marker,
     CutVolumeSide side) noexcept
@@ -628,12 +665,7 @@ void JITKernelWrapper::computeCell(const assembly::AssemblyContext& ctx,
         const auto active_cut_side = toFormsCutVolumeSide(ctx.cutVolumeSide());
 
         const auto requireFractionDerivative = [&](const FormIR& ir) {
-            if (!cut_volume_context || !assembly::hasFlag(ir.requiredData(), assembly::RequiredData::CutFractionDerivative) ||
-                ctx.cutFractionDerivative().columns.size() == ctx.numTrialDofs()) return;
-            if (assembly::hasFlag(ir.cutDomainRequiredData(ctx.cutVolumeMarker(), ctx.cutVolumeSide()),
-                                  assembly::RequiredData::CutFractionDerivative)) {
-                throw std::invalid_argument("cut fraction derivative requires the originating volume rule");
-            }
+            requireCutFractionDerivative(ir, ctx);
         };
 
         // When vectorize=true, JIT kernels expect CellKernelBatchArgsV1 (batch ABI).
@@ -679,14 +711,8 @@ void JITKernelWrapper::computeCell(const assembly::AssemblyContext& ctx,
             }
         };
         const auto cutVolumeAddress = [&](const CompiledDispatch& dispatch) noexcept -> std::uintptr_t {
-            const auto exact = dispatch.cut_volume_by_region.find(
-                cutVolumeDispatchKey(ctx.cutVolumeMarker(), active_cut_side));
-            if (exact != dispatch.cut_volume_by_region.end()) {
-                return exact->second;
-            }
-            const auto wildcard = dispatch.cut_volume_by_region.find(
-                cutVolumeDispatchKey(-1, active_cut_side));
-            return wildcard != dispatch.cut_volume_by_region.end() ? wildcard->second : 0;
+            return cutVolumeRegionAddress(
+                dispatch.cut_volume_by_region, ctx.cutVolumeMarker(), active_cut_side);
         };
         const auto hasCellLikeDispatch = [&](const CompiledDispatch& dispatch) noexcept {
             return dispatch.cell != 0 ||
