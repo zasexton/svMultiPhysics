@@ -25,27 +25,47 @@ constexpr std::uint32_t kAddsBetweenNormalizations = std::uint32_t{1} << 30;
 // The weight of digit 0, bit 0: the smallest subnormal.
 constexpr int kLowestExponent = -1074;
 
+using MagnitudeWords = std::array<std::uint32_t, ExactAccumulator::kDigits + 1>;
+
 // Bits [start, start + count) of the magnitude held in little-endian 32-bit
-// words, count <= 64; bits beyond the words are zero.
-std::uint64_t bitsOf(const std::array<std::uint32_t, ExactAccumulator::kDigits + 1>& words,
-                     int start,
-                     int count) noexcept
+// words, 0 < count <= 64; bits below 0 or beyond the words are zero.  Read a
+// word at a time: the 64-bit window at `start` spans at most three words.
+std::uint64_t bitsOf(const MagnitudeWords& words, int start, int count) noexcept
 {
-  std::uint64_t out = 0;
-  for (int i = 0; i < count; ++i) {
-    const int bit = start + i;
-    if (bit < 0) {
-      continue;
-    }
-    const auto word = static_cast<std::size_t>(bit / 32);
-    if (word >= words.size()) {
-      break;
-    }
-    if ((words[word] >> (bit % 32)) & 1u) {
-      out |= std::uint64_t{1} << i;
+  if (count <= 0) {
+    return 0;
+  }
+  if (start < 0) {
+    const int below = -start;
+    return below >= count ? 0 : bitsOf(words, 0, count - below) << below;
+  }
+  const auto word = static_cast<std::size_t>(start / 32);
+  const auto offset = static_cast<unsigned>(start % 32);
+  const auto at = [&words](std::size_t k) -> std::uint64_t {
+    return k < words.size() ? words[k] : 0u;
+  };
+  std::uint64_t out = (at(word) | (at(word + 1) << 32)) >> offset;
+  if (offset != 0) {
+    out |= at(word + 2) << (64u - offset);
+  }
+  return count < 64 ? out & ((std::uint64_t{1} << count) - 1u) : out;
+}
+
+// Whether any of the bits [0, count) of the magnitude is set.
+bool anyBitBelow(const MagnitudeWords& words, int count) noexcept
+{
+  if (count <= 0) {
+    return false;
+  }
+  const auto full = static_cast<std::size_t>(count / 32);
+  for (std::size_t k = 0; k < full && k < words.size(); ++k) {
+    if (words[k] != 0) {
+      return true;
     }
   }
-  return out;
+  const auto rest = static_cast<unsigned>(count % 32);
+  return rest != 0 && full < words.size() &&
+         (words[full] & ((std::uint32_t{1} << rest) - 1u)) != 0;
 }
 
 } // namespace
@@ -192,7 +212,7 @@ double ExactAccumulator::value() const noexcept
   }
   // |N| as little-endian 32-bit words; the top digit is non-negative here and
   // may exceed 32 bits.
-  std::array<std::uint32_t, kDigits + 1> words{};
+  MagnitudeWords words{};
   for (std::size_t k = 0; k + 1 < kDigits; ++k) {
     words[k] = static_cast<std::uint32_t>(magnitude.digits_[k]);
   }
@@ -221,10 +241,7 @@ double ExactAccumulator::value() const noexcept
   } else {
     // The leading 53 bits, the next 11 and a sticky bit for the rest.
     const std::uint64_t leading = bitsOf(words, bit_length - 64, 64);
-    bool sticky = false;
-    for (int bit = 0; bit < bit_length - 64 && !sticky; ++bit) {
-      sticky = ((words[static_cast<std::size_t>(bit / 32)] >> (bit % 32)) & 1u) != 0;
-    }
+    const bool sticky = anyBitBelow(words, bit_length - 64);
     std::uint64_t mantissa = leading >> 11;
     const std::uint64_t rest = leading & 0x7ffu;
     constexpr std::uint64_t kHalf = 0x400u;

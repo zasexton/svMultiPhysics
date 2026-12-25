@@ -115,6 +115,29 @@ TEST(ExactAccumulator, RoundsToNearestWithTiesToEven)
     EXPECT_EQ(exactSum({below_two, std::ldexp(1.0, -53)}), 2.0);
 }
 
+TEST(ExactAccumulator, RoundsAtEveryBitPosition)
+{
+    // A single term in every binade is its own value: the rounding reads the
+    // leading bits at every alignment to the 32-bit digits.
+    std::mt19937_64 random(17u);
+    for (int exponent = -1074; exponent <= 1023; ++exponent) {
+        const double fraction = std::ldexp(static_cast<double>(random() >> 12), -52);
+        const double term = std::ldexp(1.0 + fraction, exponent);
+        EXPECT_EQ(bitsOf(exactSum({term})), bitsOf(term)) << "exponent " << exponent;
+        EXPECT_EQ(bitsOf(exactSum({-term})), bitsOf(-term)) << "exponent " << exponent;
+    }
+    // Halfway between two doubles, moved by one bit at every position below:
+    // the sticky bit is found wherever it lies.
+    const double two53 = std::ldexp(1.0, 53);
+    for (int k = 1; k <= 1074; ++k) {
+        const double far = std::ldexp(1.0, -k);
+        EXPECT_EQ(exactSum({two53, 1.0, far}), two53 + 2.0) << "bit " << -k;
+        EXPECT_EQ(exactSum({two53, 1.0, -far}), two53) << "bit " << -k;
+        EXPECT_EQ(exactSum({two53 + 2.0, 1.0, -far}), two53 + 2.0) << "bit " << -k;
+        EXPECT_EQ(exactSum({-two53, -1.0, -far}), -two53 - 2.0) << "bit " << -k;
+    }
+}
+
 TEST(ExactAccumulator, SubnormalsAndRangeLimits)
 {
     const double tiny = std::numeric_limits<double>::denorm_min();
