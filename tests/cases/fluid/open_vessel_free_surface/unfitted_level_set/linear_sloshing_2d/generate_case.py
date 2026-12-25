@@ -194,6 +194,15 @@ def write_boundary_surfaces(grid: pv.UnstructuredGrid, nx: int, ny: int, surface
 
 
 def write_solver_xml(args: argparse.Namespace, *, final_time: float) -> None:
+    """Write the committed deck's method at the requested mesh and step.
+
+    The level set is advected by the Gravity_wave@1 profile's harmonic PDE
+    extension of the fluid velocity (monolithic coupling), with SUPG off, the
+    accepted-step kinematic reconciliation off (it accepts only affine
+    simplices) and the weak interface kinematic term on.  With the README's
+    smoke override the deck equals the committed solver.xml byte for byte, so
+    a refinement study refines the committed deck.
+    """
     xml = f"""<?xml version="1.0" encoding="UTF-8" ?>
 <svMultiPhysicsFile version="0.1">
 
@@ -233,14 +242,10 @@ def write_solver_xml(args: argparse.Namespace, *, final_time: float) -> None:
   <Tolerance>1.0e-5</Tolerance>
   <Module_options>jit=true; jit_specialization=true</Module_options>
   <Level_set_field_name>phi</Level_set_field_name>
-  <Level_set_source>prescribed_data</Level_set_source>
-  <Velocity_source>coupled_field</Velocity_source>
-  <Velocity_field_name>Velocity</Velocity_field_name>
-  <Auto_register_velocity_field>true</Auto_register_velocity_field>
   <Enable_SUPG>false</Enable_SUPG>
   <Interface_kinematic_marker>1030234</Interface_kinematic_marker>
   <Interface_kinematic_weight_scale>1.0</Interface_kinematic_weight_scale>
-  <SUPG_tau_scale>0.5</SUPG_tau_scale>
+  <Enable_kinematic_reconciliation>false</Enable_kinematic_reconciliation>
   <Output type="Spatial">
     <Level_set>true</Level_set>
     <Generated_interface>true</Generated_interface>
@@ -249,8 +254,8 @@ def write_solver_xml(args: argparse.Namespace, *, final_time: float) -> None:
   <Output type="Volume_integral"><Volume>true</Volume></Output>
   <LS type="Direct">
     <Linear_algebra type="eigen"><Preconditioner>none</Preconditioner></Linear_algebra>
-    <Max_iterations>1</Max_iterations>
-    <Krylov_space_dimension>1</Krylov_space_dimension>
+    <Max_iterations>80</Max_iterations>
+    <Krylov_space_dimension>50</Krylov_space_dimension>
     <Tolerance>1.0e-6</Tolerance>
     <Absolute_tolerance>1.0e-10</Absolute_tolerance>
   </LS>
@@ -277,8 +282,8 @@ def write_solver_xml(args: argparse.Namespace, *, final_time: float) -> None:
   <Output type="Volume_integral"><Volume>true</Volume></Output>
   <LS type="Direct">
     <Linear_algebra type="eigen"><Preconditioner>none</Preconditioner></Linear_algebra>
-    <Max_iterations>1</Max_iterations>
-    <Krylov_space_dimension>1</Krylov_space_dimension>
+    <Max_iterations>100</Max_iterations>
+    <Krylov_space_dimension>80</Krylov_space_dimension>
     <Tolerance>1.0e-5</Tolerance>
     <Absolute_tolerance>1.0e-8</Absolute_tolerance>
     <NS_GM_max_iterations>150</NS_GM_max_iterations>
@@ -306,15 +311,13 @@ def write_solver_xml(args: argparse.Namespace, *, final_time: float) -> None:
   <Add_BC name="free_surface">
     <Type>Free_surface</Type>
     <Implementation>UnfittedLevelSet</Implementation>
+    <Free_surface_profile>Gravity_wave@1</Free_surface_profile>
     <Level_set_field_name>phi</Level_set_field_name>
     <Generated_interface_domain_id>linear_sloshing_surface</Generated_interface_domain_id>
     <Interface_marker>1030234</Interface_marker>
-    <Level_set_isovalue>0.0</Level_set_isovalue>
     <Active_domain>LevelSetNegative</Active_domain>
     <External_pressure>0.0</External_pressure>
     <Surface_tension>0.0</Surface_tension>
-    <Enable_cut_cell_stabilization>true</Enable_cut_cell_stabilization>
-    <Cut_cell_pressure_gradient_penalty>1.0</Cut_cell_pressure_gradient_penalty>
   </Add_BC>
 </Add_equation>
 

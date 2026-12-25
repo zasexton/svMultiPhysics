@@ -516,6 +516,36 @@ def test_tilt_settling_intercept_limit_admits_contact_points_held_at_the_no_slip
     assert progress == pytest.approx(1.0, rel=1.0e-14)
 
 
+def test_linear_sloshing_generator_writes_the_committed_deck(tmp_path):
+    # The Quad4 sloshing refinement study regenerates this deck at 16, 32 and 64
+    # cells, so the generator must write the committed deck's level-set method:
+    # the Gravity_wave@1 profile's harmonic PDE extension of the fluid velocity,
+    # not the fluid velocity itself (Velocity_source coupled_field), whose error
+    # grows with refinement.  With the README's smoke override the generator
+    # writes the committed solver.xml byte for byte.
+    pytest.importorskip("pyvista")
+    import subprocess
+
+    source = (Path(__file__).resolve().parents[1]
+              / "tests/cases/fluid/open_vessel_free_surface/unfitted_level_set/linear_sloshing_2d")
+    runs = {"smoke": ["--nx", "16", "--ny", "16", "--time-steps", "100", "--time-step", "0.00492423134627"],
+            "n64": ["--nx", "64", "--ny", "64"]}
+    decks = {}
+    for name, args in runs.items():
+        case_dir = tmp_path / name
+        shutil.copytree(source, case_dir)
+        subprocess.run([sys.executable, "generate_case.py", *args], cwd=case_dir, check=True,
+                       capture_output=True)
+        decks[name] = case_dir / "solver.xml"
+    assert decks["smoke"].read_bytes() == (source / "solver.xml").read_bytes()
+    root = ET.parse(decks["n64"]).getroot()
+    level_set = root.find("Add_equation[@type='level_set']")
+    assert level_set.find("Velocity_source") is None
+    assert level_set.findtext("Enable_kinematic_reconciliation") == "false"
+    assert root.find(".//Add_BC[@name='free_surface']").findtext("Free_surface_profile") == "Gravity_wave@1"
+    assert root.findtext(".//Number_of_time_steps") == "240"
+
+
 @pytest.mark.parametrize("case_name", sorted(SPHERIC_UNFITTED_DECKS))
 def test_spheric_unfitted_decks_state_the_current_level_set_protocol(case_name):
     smoke = _load_smoke_module()
