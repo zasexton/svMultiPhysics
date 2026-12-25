@@ -536,7 +536,8 @@ struct CutInterfaceReferenceSimplex {
     std::array<std::uint8_t, 4> parent_facet_masks{};
     /// Positive affine Triangle3 determinant rounded from the producer's exact
     /// reference geometry. Such a region emits one pinned triangle rule per
-    /// simplex, in decomposition order. Rounded vertices alone can coincide.
+    /// simplex, in decomposition order. Rounded vertices alone can coincide,
+    /// so the snapshot locates each rule point in its simplex by that order.
     std::optional<Real> reference_jacobian{};
 };
 

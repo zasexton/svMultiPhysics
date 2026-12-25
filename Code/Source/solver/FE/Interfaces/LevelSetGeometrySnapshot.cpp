@@ -2265,6 +2265,15 @@ makeMomentCertificateFromSamples(
     return true;
 }
 
+// The order of the pinned triangle rule that a decomposition with producer
+// determinants (CutInterfaceReferenceSimplex::reference_jacobian) emits once
+// per subcell, in decomposition order.
+[[nodiscard]] int affineTriangleFanRuleOrder(
+    const geometry::CutQuadratureRule& rule) noexcept
+{
+    return std::max(1, rule.provenance.requested_quadrature_order);
+}
+
 [[nodiscard]] bool certifyRepresentedVolumePhase(
     std::span<const CutInterfaceReferenceSimplex> subcells,
     const geometry::CutQuadratureRule& rule,
@@ -2289,30 +2298,64 @@ makeMomentCertificateFromSamples(
     const Real sign_tolerance = std::max(
         Real{128.0} * tolerance,
         Real{512.0} * std::numeric_limits<Real>::epsilon());
-    for (const auto& point : rule.points) {
+    // A decomposition with producer determinants emits one pinned triangle
+    // rule per subcell, in decomposition order, and the rounded vertices of a
+    // subcell can coincide.  Block k of the points then belongs to subcell k,
+    // and each point's barycentric weights are those of its pinned rule point,
+    // so no point is searched for.  The affine triangle fan certificate made
+    // before this one has checked every block against its subcell.
+    const bool pinned_blocks = std::any_of(
+        subcells.begin(), subcells.end(), [](const auto& subcell) {
+            return subcell.reference_jacobian.has_value();
+        });
+    std::shared_ptr<const quadrature::QuadratureRule> pinned_rule;
+    if (pinned_blocks) {
+        pinned_rule = quadrature::QuadratureFactory::create_pinned(
+            ElementType::Triangle3, affineTriangleFanRuleOrder(rule));
+        if (ambient_dimension != 2 ||
+            rule.points.size() != subcells.size() * pinned_rule->num_points()) {
+            throw std::invalid_argument(
+                "affine triangle polynomial-moment certificate has an incomplete quadrature block");
+        }
+    }
+    for (std::size_t q = 0u; q < rule.points.size(); ++q) {
+        const auto& point = rule.points[q];
         const auto& coordinate =
             rule.frame == geometry::CutGeometryFrame::Reference
                 ? point.point
                 : point.parent_coordinate;
         bool found = false;
         Real represented_value{0.0};
-        for (const auto& subcell : subcells) {
-            std::array<Real, 4> barycentric{};
-            if (!representedSimplexCoordinates(
-                    subcell,
-                    coordinate,
-                    ambient_dimension,
-                    Real{64.0} * tolerance,
-                    barycentric)) {
-                continue;
-            }
-            represented_value = Real{0.0};
-            for (std::size_t i = 0u; i < subcell.vertex_count; ++i) {
+        if (pinned_rule) {
+            const auto block = pinned_rule->num_points();
+            const auto& subcell = subcells[q / block];
+            const auto xi = pinned_rule->point(q % block);
+            const std::array<Real, 3> barycentric{
+                {Real{1.0} - xi[0] - xi[1], xi[0], xi[1]}};
+            for (std::size_t i = 0u; i < barycentric.size(); ++i) {
                 represented_value +=
                     barycentric[i] * subcell.represented_signed_values[i];
             }
             found = true;
-            break;
+        } else {
+            for (const auto& subcell : subcells) {
+                std::array<Real, 4> barycentric{};
+                if (!representedSimplexCoordinates(
+                        subcell,
+                        coordinate,
+                        ambient_dimension,
+                        Real{64.0} * tolerance,
+                        barycentric)) {
+                    continue;
+                }
+                represented_value = Real{0.0};
+                for (std::size_t i = 0u; i < subcell.vertex_count; ++i) {
+                    represented_value +=
+                        barycentric[i] * subcell.represented_signed_values[i];
+                }
+                found = true;
+                break;
+            }
         }
         if (!found) {
             throw std::invalid_argument(
@@ -2544,7 +2587,7 @@ referenceSubcellMomentSamples(
     std::vector<Real> jacobians;
     jacobians.reserve(subcells.size());
     const auto samples = referenceSubcellMomentSamples(subcells, dimension,
-        std::max(1, rule.provenance.requested_quadrature_order), &jacobians);
+        affineTriangleFanRuleOrder(rule), &jacobians);
     if (samples.size() != rule.points.size())
         throw std::invalid_argument("affine triangle polynomial-moment certificate has an incomplete quadrature block");
     const auto points_per_triangle = samples.size() / subcells.size();
