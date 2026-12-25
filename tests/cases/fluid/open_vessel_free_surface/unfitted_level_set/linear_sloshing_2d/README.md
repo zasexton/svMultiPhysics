@@ -1,12 +1,29 @@
 # Linear Sloshing 2D
 
-**Status: not re-validated (decision D55, 2026-10-23).**
+**Status (2026-12-24): a regression test with smoke tolerances; Quad4
+accuracy is gated by the M1 benchmark's Quad4 mode.**
 The committed `solver.xml` relied on the algebraic wall-compatible wet
 extension, which decisions D47 and D55 retired. It now selects the harmonic
 PDE extension (`Advection_velocity_extension_method=pde_harmonic`,
-`Advection_velocity_extension_coupling=monolithic`), which extends over its
-Quad4 cells since 2026-10-24; its results have not been re-validated against
-the earlier extension.
+`Advection_velocity_extension_coupling=monolithic`, through the
+`Gravity_wave@1` profile), which extends over its Quad4 cells since
+2026-10-24. Until 2026-12-24 `generate_case.py` wrote the fluid velocity
+itself as the level-set advection velocity, so a refinement study that
+regenerated the deck refined that earlier transport (interface height L2
+error 9.4e-5, 7.9e-5, 2.0e-4 at 16, 32, 64 cells); it now writes the
+committed deck. At the generator's step (240 steps to `t = T/2`) the committed
+method gives height L2 errors 4.1e-5, 3.7e-5, 3.4e-5 and liquid-area errors
+3.3e-5, 9.5e-6, 2.0e-5 at 16, 32, 64 cells; half and a quarter of the step
+change them by less than 1% at 32 and 64 cells. These are mostly model errors
+of the linear reference, not discretization errors: halving the amplitude `A`
+divides the height and area errors by 4.0 at 32 cells and the height error by
+3.3 to 3.9 at 16 and 64 cells, so they are second order in `kA` (the second
+harmonic and the free mode 2 that a release from rest excites), 3e-5 to 4e-5
+in height at every level. The part linear in `A`, the discretization error of
+the linear wave, is at most 5e-6 in height (0.1% of `A`) at every level.
+The frequency, damping and volume criteria for Quad4 are those of
+`tests/cases/fluid/free_surface_benchmarks/linear_sloshing_2d` run with
+`--element Quad4`, which passes them.
 
 This is a small-amplitude standing-wave free-surface regression test for the
 new OOP incompressible Navier-Stokes solver with an unfitted level-set active

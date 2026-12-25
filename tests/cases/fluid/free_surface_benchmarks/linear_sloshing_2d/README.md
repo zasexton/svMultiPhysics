@@ -280,6 +280,39 @@ protocol runs but never gates them:
 
 ## Results
 
+### Quad4 mode, OD-V1-9 (d) (2026-12-24)
+
+**Generator, verifier and tolerances of the commit that adds the Quad4 mode
+(it changes no solver code); solver built from `ae6ded1af` (binary sha256
+`ddccf46c...`), x86 (Xeon Gold 5118, JIT target `x86-64-v3`), Slurm job
+`56985278`, verified in job `56991292`.  Result: PASS** on every criterion.
+Beside it, the Triangle3 protocol from the same files with the kinematic
+reconciliation off as well (not gated; the same deck but for the cells).
+
+| L/h | steps/T | Quad4 frequency error | Quad4 spatial | Quad4 `gamma/gamma_ref` | Quad4 `max dA/A` | Triangle3 frequency error | Triangle3 spatial | Triangle3 `gamma/gamma_ref` | Triangle3 `max dA/A` |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 128 | -0.007% | +0.015% | 1.061 | 1.4e-5 | -0.000% | +0.022% | 1.029 | 9.2e-6 |
+| 32 | 64 | -0.043% | - | 1.002 | 3.8e-6 | -0.045% | - | 1.007 | 4.9e-6 |
+| 32 | 128 | +0.032% | +0.053% | 1.005 | 3.8e-6 | +0.029% | +0.052% | 1.006 | 5.1e-6 |
+| 32 | 256 | +0.048% | - | 1.008 | 3.8e-6 | +0.046% | - | 1.006 | 5.2e-6 |
+| 64 | 128 | +0.042% | +0.064% | 0.997 | 3.3e-5 | +0.035% | +0.057% | 0.999 | 3.2e-5 |
+
+Time-step study at `L/h = 32`: observed temporal order 2.17 (Quad4) and 2.12
+(Triangle3); time error at 128 steps per period -0.021% and -0.022%.
+
+| Criterion (Quad4) | Result |
+|---|---|
+| `frequency` | PASS: 0.064% <= 1% at `L/h = 64`; not decreasing (0.015%, 0.053%, 0.064%), observed order -1.06: decrease and order not gated, all errors below the error floor 1e-3 (D36) |
+| `damping` | PASS: 0.29% <= 5% |
+| `volume_drift` | PASS: at most 3.3e-5 on all five runs |
+
+The quadrilaterals reproduce the triangles: the spatial frequency errors
+differ by at most 0.007% of `omega_ref`, and they sit at the floor the
+Triangle3 protocol showed before the kinematic reconciliation (0.020%, 0.051%,
+0.057% under D36, below).  Raw output:
+`/scratch/users/zsexton/ns-remig-v/out/FV7/fix-56985278` on Sherlock (`verify-Q.txt`,
+`verify-Q.json`, `verify-R.txt`).
+
 ### Re-verification with the error floor, D36 (2026-10-11)
 
 The same protocol runs re-verified with `verify.py` after D36 (no new solver
