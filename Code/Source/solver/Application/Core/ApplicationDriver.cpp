@@ -3802,11 +3802,11 @@ svmp::FE::level_set::LevelSetGeometryHost levelSetGeometryHost(
           [&sim](const std::vector<ActiveCutVolumeRequest>& requests) {
             return generatedCutNeedsEveryGhostLayer(sim, requests);
           },
-      .consumer_requires_full_cell_volume_points =
-          keep_full_cell_points || (sim.fe_system &&
-          !svmp::FE::level_set::twoSidedStageHistory(std::as_const(*sim.fe_system))
-               .declarations()
-               .empty()),
+      // No consumer integrates the snapshot's full-cell volume records
+      // without the mesh: declared functionals integrate the cut context's
+      // rules, and the record readers rematerialize the points from the
+      // mesh.  Only the switch keeps them.
+      .consumer_requires_full_cell_volume_points = keep_full_cell_points,
       .record_labels = free_surface::levelSetRecordLabels,
   };
 }

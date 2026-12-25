@@ -6410,6 +6410,103 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
 #endif
 }
 
+// A two-fluid run keeps no full-cell point for its two-sided group: the
+// group's declared functionals integrate the cut integration context, so the
+// driver's geometry host asks the snapshot to keep full-cell points only
+// under the switch.  The authoritative snapshot of the interface then stores
+// the full cells of the request's inactive side classification-only, as for
+// any level-set domain (its revision key is the materialized snapshot's, so
+// the run's records keep their bytes: kInterfaceRecord); the context keeps
+// every point of both sides, since each phase's operator integrates its own
+// side; and the group's evaluation runs on that snapshot.  Any rank count;
+// the suite's two-rank entry runs it partitioned.
+TEST(ApplicationDriverLevelSetWorkflowsMPI,
+     TwoFluidGroupKeepsNoFullCellPointsInItsSnapshot)
+{
+#if !FE_HAS_FSILS
+  GTEST_SKIP() << "The two-fluid deck uses FSILS";
+#else
+  namespace deck = application_test::two_fluid_constant_state;
+  namespace free_surface = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace interfaces = svmp::FE::interfaces;
+  const bool host_switch = svmp::FE::level_set::fullCellPointsRequested(
+      free_surface::environmentRegistry, free_surface::keepDryCellPointsControl);
+  const bool solver_switch = svmp::FE::level_set::fullCellPointsRequested(
+      svmp::FE::environment::EnvironmentNameRegistry::solver(), "SVMP_KEEP_FULL_CELL_POINTS");
+  const deck::DeckDirectory directory;
+  Parameters parameters;
+  parameters.read_xml(directory.xml().string());
+  auto sim = application::core::SimulationBuilder(parameters).build();
+  ASSERT_TRUE(sim.fe_system);
+  auto history = svmp::FE::level_set::twoSidedStageHistory(*sim.fe_system);
+  const auto declarations = history.declarations();
+  ASSERT_EQ(declarations.size(), 1u);
+  EXPECT_EQ(levelSetGeometryHost(sim).consumer_requires_full_cell_volume_points, host_switch);
+  if (host_switch || solver_switch) {
+    GTEST_SKIP() << "A switch asks the snapshot to keep every full-cell point.";
+  }
+
+  const auto requests = application::core::activeCutVolumeRequests(parameters);
+  ASSERT_EQ(requests.size(), 1u);
+  const auto active_side = svmp::FE::level_set::cutIntegrationSide(requests.front().active_side);
+  const auto inactive_side = active_side == svmp::FE::geometry::CutIntegrationSide::Negative
+                                 ? svmp::FE::geometry::CutIntegrationSide::Positive
+                                 : svmp::FE::geometry::CutIntegrationSide::Negative;
+  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+  ActiveCutContextRefreshCache refresh_cache;
+  const auto report = refreshActiveCutIntegrationContextCached(
+      sim, parameters, sim.time_history->u(), lifecycle, refresh_cache,
+      "two-fluid-full-cell-points");
+  ASSERT_TRUE(report.refreshed);
+  const auto* context = sim.fe_system->cutIntegrationContext();
+  ASSERT_NE(context, nullptr);
+  const auto snapshot = context->levelSetGeometrySnapshotForInterfaceMarker(
+      declarations[0].interface.interface_marker);
+  ASSERT_TRUE(snapshot);
+  ASSERT_TRUE(snapshot->policy().classification_only_full_cell_side.has_value());
+  EXPECT_EQ(*snapshot->policy().classification_only_full_cell_side, inactive_side);
+  EXPECT_FALSE(snapshot->policy().classification_only_full_cells_on_both_sides);
+  EXPECT_EQ(context->classificationOnlyVolumeRuleCount(), 0u);
+
+  // The rank-owned full-cell volume records of each side, and those of them
+  // stored classification-only.
+  std::array<std::size_t, 2> full{};
+  std::array<std::size_t, 2> released{};
+  for (const auto& record : snapshot->rules()) {
+    if (!record.locally_owned || !record.reference_rule.full_cell_equivalent) {
+      continue;
+    }
+    for (std::size_t side = 0; side < 2u; ++side) {
+      const auto role = interfaces::activeVolumeRole(side == 0u ? active_side : inactive_side);
+      if (record.role == role) {
+        ++full[side];
+        released[side] += record.classification_only ? 1u : 0u;
+      }
+    }
+  }
+  const auto comm = svmp::FE::systems::activeCollectiveCommunicator(*sim.fe_system);
+  for (std::size_t side = 0; side < 2u; ++side) {
+    full[side] = svmp::FE::systems::collectiveSumSize(full[side], comm);
+    released[side] = svmp::FE::systems::collectiveSumSize(released[side], comm);
+  }
+  EXPECT_GT(full[0], 0u);
+  EXPECT_EQ(released[0], 0u);
+  EXPECT_GT(full[1], 0u);
+  EXPECT_EQ(released[1], full[1]);
+
+  const auto state = svmp::FE::systems::captureFeOrderedVectorCollectively(sim.time_history->u(), comm);
+  svmp::FE::systems::OperatorStageMeasurementMetadata level;
+  level.state_time = 0.01;
+  level.rate_stencil_time = 0.01;
+  ASSERT_TRUE(history.texts().has_value());
+  const auto records = svmp::FE::level_set::evaluateTwoSidedStages(
+      *sim.fe_system, declarations, state, level, comm, history.texts()->evaluation);
+  ASSERT_EQ(records.size(), 1u);
+  EXPECT_EQ(records[0].geometry_revision.snapshot_revision_key,
+            snapshot->revision().snapshot_revision_key);
+#endif
+}
+
 // The records of a two-fluid run at two ranks, as the driver prints them:
 // rank 0 prints the momentum reconciliation (map entry R1.180, a root-only
 // record) and the accepted interface record (R1.9, which the record store
