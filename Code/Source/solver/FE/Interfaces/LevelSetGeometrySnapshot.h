@@ -618,6 +618,33 @@ namespace snapshot_detail {
     const std::array<Real, 3>& point,
     Real coordinate_tolerance) noexcept;
 
+/// The same double-precision evaluation's other certain verdict: true only
+/// when the extended-precision solve, with its zero-distance shortcut,
+/// accepts `point` (tetrahedra, and triangles in a coordinate plane with the
+/// point in it; never segments).
+[[nodiscard]] bool simplexCertainlyContainsPoint(
+    const std::array<std::array<Real, 3>, 4>& vertices,
+    int dimension,
+    const std::array<Real, 3>& point,
+    Real coordinate_tolerance) noexcept;
+
+/// The represented-phase check of a volume rule against its source
+/// subcells: false without represented signed values, true when every
+/// point lies in a subcell (the first one in order decides, or, for a
+/// decomposition with producer determinants, the subcell of the point's
+/// block) whose interpolated signed value is on the rule's side within the
+/// sign tolerance, and an exception otherwise.  The snapshot decides a
+/// searched subcell in double precision when the containment and the side
+/// are both certain; `allow_shortcuts` = false takes the extended-precision
+/// solve for every searched subcell, so that a test can show the outcome is
+/// the same either way.
+[[nodiscard]] bool certifyRepresentedVolumePhase(
+    std::span<const CutInterfaceReferenceSimplex> subcells,
+    const geometry::CutQuadratureRule& rule,
+    int ambient_dimension,
+    Real tolerance,
+    bool allow_shortcuts);
+
 /// The volume-partition check of the snapshot validation: every global cell
 /// has one local parent, its negative and positive volume measures sum to its
 /// parent measure (the maximum error goes to `ledger`), and the polynomial

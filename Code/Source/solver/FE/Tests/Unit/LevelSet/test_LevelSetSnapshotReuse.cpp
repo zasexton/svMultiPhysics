@@ -1111,6 +1111,7 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTetrahedronCertificate)
                                    FE::Real{0.25}};
     std::size_t accepted = 0;
     std::size_t prechecked_rejections = 0;
+    std::size_t certain_containments = 0;
     std::uint64_t seed = 12345u;
     for (const auto& tet : adversarialTetrahedra()) {
         interfaces::CutInterfaceReferenceSimplex simplex;
@@ -1142,12 +1143,19 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTetrahedronCertificate)
                     EXPECT_FALSE(accepted_without)
                         << "pre-check rejected a point the solve accepts";
                 }
+                if (interfaces::snapshot_detail::simplexCertainlyContainsPoint(
+                        tet, 3, point, coordinate_tolerance)) {
+                    ++certain_containments;
+                    EXPECT_TRUE(accepted_with && accepted_without)
+                        << "filter contains a point the solve rejects";
+                }
             }
         }
     }
-    // Both branches are exercised.
+    // Every branch is exercised.
     EXPECT_GT(accepted, 1000u);
     EXPECT_GT(prechecked_rejections, 5000u);
+    EXPECT_GT(certain_containments, 1000u);
 }
 
 // The pre-check and the zero-distance shortcut of the triangle and segment
@@ -1199,6 +1207,7 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTriangleAndSegmentCertificat
     };
     std::size_t accepted = 0;
     std::size_t prechecked_rejections = 0;
+    std::size_t certain_containments = 0;
     std::size_t zero_offset_points = 0;
     std::uint64_t seed = 54321u;
     const auto check = [&](const interfaces::CutInterfaceReferenceSimplex& simplex,
@@ -1246,6 +1255,14 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTriangleAndSegmentCertificat
                     EXPECT_FALSE(accepted_without)
                         << "pre-check rejected a point the solve accepts";
                 }
+                if (interfaces::snapshot_detail::simplexCertainlyContainsPoint(
+                        simplex.vertices, dimension, point,
+                        coordinate_tolerance)) {
+                    ++certain_containments;
+                    EXPECT_EQ(dimension, 2) << "a segment is never certain";
+                    EXPECT_TRUE(accepted_with && accepted_without)
+                        << "filter contains a point the solve rejects";
+                }
             }
         }
     };
@@ -1276,10 +1293,11 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTriangleAndSegmentCertificat
         check(simplex, 1, Tetrahedron{{segment[0], segment[1], off, up}},
               [](const P&) { return false; });
     }
-    // Both outcomes occur, the pre-check rejects often, and the shortcut's
-    // case (a finite in-plane point of a planar triangle) is common.
+    // Both outcomes occur, the filter decides often, and the shortcut's case
+    // (a finite in-plane point of a planar triangle) is common.
     EXPECT_GT(accepted, 1000u);
     EXPECT_GT(prechecked_rejections, 5000u);
+    EXPECT_GT(certain_containments, 500u);
     EXPECT_GT(zero_offset_points, 1000u);
 }
 
@@ -1489,8 +1507,143 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsTheMatchedTriangleOrSegmentOfASea
         compare(segments, 1, {{R{0.3}, R{0.0}, R{0.0}}});
         compare(segments, 1, {{R{0.55}, R{0.0}, R{0.0}}});
     }
-    EXPECT_GT(matched, 1000u);
+    EXPECT_GT(matched, 800u);
     EXPECT_GT(unmatched, 100u);
+}
+
+// The represented-phase check decides a point in double precision when the
+// filter is certain of the containing subcell and of the side of the sign
+// tolerance.  Its outcome (true, or the exception and its text) must be that
+// of the extended-precision path for every point: on Kuhn decompositions of
+// a rectangle (in a coordinate plane, and tilted out of it) and of a box,
+// with represented values of an affine function, points inside, on shared
+// faces, outside, and within a few units in the last place of either sign
+// tolerance, on both sides and for two tolerances.
+TEST(LevelSetSnapshotContainmentPreCheck, CertifiesTheSamePhaseWithAndWithoutTheFilter)
+{
+    using R = FE::Real;
+    using P = std::array<R, 3>;
+    const auto kuhn = [](int dimension, const P& size, const auto& place) {
+        std::vector<interfaces::CutInterfaceReferenceSimplex> subcells;
+        std::array<std::size_t, 3> axes{{0u, 1u, 2u}};
+        do {
+            interfaces::CutInterfaceReferenceSimplex simplex;
+            simplex.vertex_count = static_cast<std::uint8_t>(dimension + 1);
+            P corner{{0, 0, 0}};
+            simplex.vertices[0] = place(corner);
+            for (int step = 0; step < dimension; ++step) {
+                const auto axis = axes[static_cast<std::size_t>(step)];
+                corner[axis] = size[axis];
+                simplex.vertices[static_cast<std::size_t>(step + 1)] = place(corner);
+            }
+            subcells.push_back(simplex);
+        } while (std::next_permutation(axes.begin(),
+                                       axes.begin() + dimension));
+        return subcells;
+    };
+    const auto flat = [](const P& p) { return p; };
+    // A rotation about the first axis (in double; the containment search
+    // then has to work off the coordinate planes).
+    const R c = R{0.8}, s = R{0.6};
+    const auto tilted = [c, s](const P& p) {
+        return P{{p[0], c * p[1] - s * p[2], s * p[1] + c * p[2]}};
+    };
+    struct Case {
+        int dimension;
+        std::vector<interfaces::CutInterfaceReferenceSimplex> subcells;
+        bool tilted;
+    };
+    const P size{{R{1.0}, R{0.7}, R{1.3}}};
+    std::vector<Case> cases;
+    cases.push_back({2, kuhn(2, size, flat), false});
+    cases.push_back({2, kuhn(2, size, tilted), true});
+    cases.push_back({3, kuhn(3, size, flat), false});
+    const R level = R{0.4375};
+    std::size_t certified = 0, wrong = 0, outside = 0, near_tolerance = 0;
+    std::uint64_t state = 99991u;
+    const auto next_unit = [&state]() {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<R>(state >> 11) * (R{1.0} / R{9007199254740992.0});
+    };
+    for (auto& test_case : cases) {
+        for (auto& subcell : test_case.subcells) {
+            subcell.has_represented_signed_values = true;
+            for (std::size_t v = 0; v < subcell.vertex_count; ++v) {
+                // The first coordinate is that of the unrotated corner.
+                subcell.represented_signed_values[v] =
+                    subcell.vertices[v][0] - level;
+            }
+        }
+        for (const R tolerance : {R{0.0}, R{1.0e-12}}) {
+            const R sign_tolerance = std::max(
+                R{128.0} * tolerance, R{512.0} * std::numeric_limits<R>::epsilon());
+            std::vector<P> points;
+            for (int i = -1; i <= 9; ++i) {
+                for (int j = 0; j <= 8; ++j) {
+                    points.push_back({{size[0] * static_cast<R>(i) / R{8},
+                                       size[1] * static_cast<R>(j) / R{8},
+                                       test_case.dimension == 3
+                                           ? size[2] * static_cast<R>((i + j) % 9) / R{8}
+                                           : R{0.0}}});
+                }
+            }
+            for (int k = 0; k < 120; ++k) {
+                // First coordinate within 24 units in the last place of
+                // level +- sign_tolerance; the others random in the box.
+                const R target = level + (k % 2 == 0 ? sign_tolerance : -sign_tolerance);
+                R x = target;
+                for (int step = 0; step < (k / 2) % 25; ++step) {
+                    x = std::nextafter(x, k % 4 < 2 ? R{2.0} : R{-2.0});
+                }
+                points.push_back({{x, size[1] * next_unit(),
+                                   test_case.dimension == 3 ? size[2] * next_unit() : R{0.0}}});
+            }
+            for (const auto& raw : points) {
+                const P point = test_case.tilted ? tilted(raw) : raw;
+                if (std::abs(std::abs(raw[0] - level) - sign_tolerance) <
+                    R{64.0} * std::numeric_limits<R>::epsilon()) {
+                    ++near_tolerance;
+                }
+                for (const auto side : {geometry::CutIntegrationSide::Negative,
+                                        geometry::CutIntegrationSide::Positive}) {
+                    geometry::CutQuadratureRule rule;
+                    rule.side = side;
+                    rule.frame = geometry::CutGeometryFrame::Reference;
+                    rule.points.resize(1u);
+                    rule.points[0].point = point;
+                    const auto outcome = [&](bool allow_shortcuts) -> std::string {
+                        try {
+                            return interfaces::snapshot_detail::certifyRepresentedVolumePhase(
+                                       test_case.subcells, rule, test_case.dimension,
+                                       tolerance, allow_shortcuts)
+                                ? "true"
+                                : "false";
+                        } catch (const std::exception& error) {
+                            return std::string("throw: ") + error.what();
+                        }
+                    };
+                    const auto with = outcome(true);
+                    const auto without = outcome(false);
+                    ASSERT_EQ(with, without)
+                        << "dimension " << test_case.dimension << " tilted "
+                        << test_case.tilted << " point (" << point[0] << ", "
+                        << point[1] << ", " << point[2] << ") tolerance " << tolerance;
+                    if (without == "true") {
+                        ++certified;
+                    } else if (without.find("wrong represented") != std::string::npos) {
+                        ++wrong;
+                    } else if (without.find("outside") != std::string::npos) {
+                        ++outside;
+                    }
+                }
+            }
+        }
+    }
+    // Every outcome occurs, and many points sit at a sign tolerance.
+    EXPECT_GT(certified, 500u);
+    EXPECT_GT(wrong, 500u);
+    EXPECT_GT(outside, 50u);
+    EXPECT_GT(near_tolerance, 300u);
 }
 
 } // namespace

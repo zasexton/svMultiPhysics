@@ -1959,12 +1959,15 @@ makeMomentCertificateFromSamples(
     return hash == 0u ? 1u : hash;
 }
 
-// Double-precision rejection pre-check for representedSimplexCoordinates().
-// Returns true only when that function's extended-precision solve (long
-// double) certainly returns false for `point` and the simplex of the first
+// Double-precision filter of the containment certificate of
+// representedSimplexCoordinates(): for `point` and the simplex of the first
 // `dimension` + 1 `vertices` (a segment, triangle or tetrahedron with
-// three-component vertices), so that the caller may return false without it;
-// any doubt returns false ("no skip").
+// three-component vertices), Outside only when that function's
+// extended-precision solve (long double) certainly returns false, Inside only
+// when the solve with its zero-distance shortcut certainly returns true, and
+// Undecided otherwise, so that a caller may skip the solve on a certain
+// verdict and must run it on any doubt.  With a verdict come the
+// double-precision coordinates w and their radii r, |w_long - w| <= r.
 //
 // Both computations solve, from the same double inputs (the differences of
 // the other vertices and of the point from vertex a), the same Cramer system
@@ -2013,12 +2016,36 @@ makeMomentCertificateFromSamples(
 // out of range in long double when w + 4r < -(t + 4u_D) or
 // w - 4r > 1 + t + 8u_D: the doubled margins absorb the rounding of these
 // comparisons (r >= 4u_D|w|).
-[[nodiscard]] bool simplexCertainlyRejectsPoint(
+//
+// Inside.  Every coordinate is certainly in range when w - 4r >= -t/2 and
+// w + 4r <= 1 + t/2, both computed in double: rounding to nearest gives
+// w_long >= w - 4r >= -(t/2)(1 + 2u_D) >= -t and
+// w_long <= w + 4r <= (1 + t/2)(1 + 4u_D) <= (1 + t)(1 - u_D)
+// <= fl_long(1 + t) for t >= 11 u_D (the caller's t is at least 2^8 u_D).
+// The long-double coordinates are then finite, and so are their roundings
+// to double.  A segment's solve also tests the point's distance from its
+// line, which the filter does not bound, so a segment is never Inside.  A
+// triangle's solve skips that test for a point in its plane; the filter is
+// Inside only when the edges and the point's difference all have a zero
+// component k (the triangle and the point lie in the coordinate plane
+// normal to e_k, which makes k the dominant component of the normal): the
+// other two normal components are then +-0 in either precision, and so is
+// the point's offset.
+enum class ContainmentVerdict : std::uint8_t { Undecided, Outside, Inside };
+
+struct DoubleSimplexContainment {
+    ContainmentVerdict verdict{ContainmentVerdict::Undecided};
+    std::array<Real, 4> coordinates{};
+    std::array<Real, 4> radii{};
+};
+
+[[nodiscard]] DoubleSimplexContainment doubleSimplexContainment(
     const std::array<std::array<Real, 3>, 4>& vertices,
     int dimension,
     const std::array<Real, 3>& point,
     Real coordinate_tolerance) noexcept
 {
+    DoubleSimplexContainment result;
     using Vec = std::array<Real, 3>;
     constexpr Real u = std::numeric_limits<Real>::epsilon() / Real{2};
     constexpr Real tiny = std::numeric_limits<Real>::denorm_min();
@@ -2027,7 +2054,7 @@ makeMomentCertificateFromSamples(
     if (dimension < 1 || dimension > 3 ||
         !std::isfinite(coordinate_tolerance) ||
         !(coordinate_tolerance >= Real{0.0})) {
-        return false;
+        return result;
     }
     const auto edges = static_cast<std::size_t>(dimension);
     const auto subtract = [](const Vec& lhs, const Vec& rhs) {
@@ -2047,7 +2074,7 @@ makeMomentCertificateFromSamples(
                 (magnitude != Real{0.0} &&
                  (magnitude < lower_component ||
                   magnitude > upper_component))) {
-                return false;
+                return result;
             }
         }
     }
@@ -2098,6 +2125,8 @@ makeMomentCertificateFromSamples(
     Real determinant_bound{0.0};
     std::array<Real, 3> numerators{};
     std::array<Real, 3> numerator_bounds{};
+    // Whether the solve's zero-distance shortcut certainly applies.
+    bool zero_distance = dimension == 3;
     if (dimension == 3) {
         const auto& ac = differences[1];
         const auto& ad = differences[2];
@@ -2133,8 +2162,10 @@ makeMomentCertificateFromSamples(
         }
         const std::size_t k = certain_dominant(normal, normal_bounds);
         if (k == 3u) {
-            return false;
+            return result;
         }
+        zero_distance = ab[k] == Real{0.0} && ac[k] == Real{0.0} &&
+                        ap[k] == Real{0.0};
         determinant = normal[k];
         determinant_bound = normal_bounds[k];
         numerators = {{cross_component(ap, ac, k),
@@ -2148,7 +2179,7 @@ makeMomentCertificateFromSamples(
         }
         const std::size_t k = certain_dominant(ab, bounds);
         if (k == 3u) {
-            return false;
+            return result;
         }
         determinant = ab[k];
         determinant_bound = bounds[k];
@@ -2158,10 +2189,10 @@ makeMomentCertificateFromSamples(
     }
     if (!std::isfinite(determinant) || !std::isfinite(determinant_bound) ||
         !(std::abs(determinant) >= Real{4.0} * determinant_bound)) {
-        return false;
+        return result;
     }
-    std::array<Real, 4> coordinate{};
-    std::array<Real, 4> radius{};
+    auto& coordinate = result.coordinates;
+    auto& radius = result.radii;
     coordinate[0] = Real{1.0};
     Real magnitudes = Real{1.0};
     for (std::size_t i = 0u; i < edges; ++i) {
@@ -2181,43 +2212,62 @@ makeMomentCertificateFromSamples(
     const Real above = Real{1.0} + coordinate_tolerance + Real{8.0} * u;
     for (std::size_t i = 0u; i <= edges; ++i) {
         if (!std::isfinite(coordinate[i]) || !std::isfinite(radius[i])) {
-            return false;
+            return result;
         }
     }
     for (std::size_t i = 0u; i <= edges; ++i) {
         if (coordinate[i] + Real{4.0} * radius[i] < below ||
             coordinate[i] - Real{4.0} * radius[i] > above) {
-            return true;
+            result.verdict = ContainmentVerdict::Outside;
+            return result;
         }
     }
-    return false;
+    if (!zero_distance) {
+        return result;
+    }
+    const Real inside_below = -(coordinate_tolerance / Real{2.0});
+    const Real inside_above = Real{1.0} + coordinate_tolerance / Real{2.0};
+    for (std::size_t i = 0u; i <= edges; ++i) {
+        if (!(coordinate[i] - Real{4.0} * radius[i] >= inside_below) ||
+            !(coordinate[i] + Real{4.0} * radius[i] <= inside_above)) {
+            return result;
+        }
+    }
+    result.verdict = ContainmentVerdict::Inside;
+    return result;
 }
 
-// `allow_shortcuts` = false is for tests only: it disables the
-// double-precision pre-check and the zero-distance shortcut below, so that a
-// test can show the certificate is the same with them.
-[[nodiscard]] bool representedSimplexCoordinates(
+[[nodiscard]] bool simplexCertainlyRejectsPoint(
+    const std::array<std::array<Real, 3>, 4>& vertices,
+    int dimension,
+    const std::array<Real, 3>& point,
+    Real coordinate_tolerance) noexcept
+{
+    return doubleSimplexContainment(vertices, dimension, point,
+                                    coordinate_tolerance)
+               .verdict == ContainmentVerdict::Outside;
+}
+
+[[nodiscard]] Real containmentCoordinateTolerance(Real tolerance) noexcept
+{
+    return std::max(tolerance,
+                    Real{128.0} * std::numeric_limits<Real>::epsilon());
+}
+
+// The extended-precision containment solve of
+// representedSimplexCoordinates(), without its double-precision filter;
+// `allow_shortcuts` = false (tests only) disables the zero-distance shortcut
+// below.
+[[nodiscard]] bool extendedSimplexCoordinates(
     const CutInterfaceReferenceSimplex& simplex,
     const std::array<Real, 3>& point,
     int ambient_dimension,
     Real tolerance,
     std::array<Real, 4>& coordinates,
-    bool allow_shortcuts = true) noexcept
+    bool allow_shortcuts) noexcept
 {
     if (simplex.vertex_count !=
         static_cast<std::uint8_t>(ambient_dimension + 1)) {
-        return false;
-    }
-    // Most (point, subcell) pairs of a containment search are far from
-    // containment; reject those without the extended-precision solve (on
-    // arm64 long double is software binary128).
-    if (allow_shortcuts &&
-        simplexCertainlyRejectsPoint(
-            simplex.vertices,
-            ambient_dimension,
-            point,
-            std::max(tolerance,
-                     Real{128.0} * std::numeric_limits<Real>::epsilon()))) {
         return false;
     }
     // A source quadrature point is formed from these same vertices.  Recover
@@ -2368,6 +2418,101 @@ makeMomentCertificateFromSamples(
     return true;
 }
 
+// `allow_shortcuts` = false is for tests only: it disables the
+// double-precision filter and the zero-distance shortcut, so that a test can
+// show the certificate is the same with them.
+[[nodiscard]] bool representedSimplexCoordinates(
+    const CutInterfaceReferenceSimplex& simplex,
+    const std::array<Real, 3>& point,
+    int ambient_dimension,
+    Real tolerance,
+    std::array<Real, 4>& coordinates,
+    bool allow_shortcuts = true) noexcept
+{
+    if (simplex.vertex_count !=
+        static_cast<std::uint8_t>(ambient_dimension + 1)) {
+        return false;
+    }
+    // Most (point, subcell) pairs of a containment search are far from
+    // containment; reject those without the extended-precision solve (on
+    // arm64 long double is software binary128).
+    if (allow_shortcuts &&
+        simplexCertainlyRejectsPoint(simplex.vertices,
+                                     ambient_dimension,
+                                     point,
+                                     containmentCoordinateTolerance(tolerance))) {
+        return false;
+    }
+    return extendedSimplexCoordinates(simplex, point, ambient_dimension,
+                                      tolerance, coordinates, allow_shortcuts);
+}
+
+// Which side of the sign tolerance the represented value of a point lies
+// on, decided from the double-precision coordinates of an Inside verdict.
+// The extended-precision path rounds its coordinates W to doubles c and sums
+// rho = sum c_i v_i in double, in vertex order; the filter sums
+// rho_D = sum w_i v_i the same way.  With |W - w| <= r and |c - W| <= u|W|,
+// |c_i - w_i| <= r_i + u(|w_i| + r_i), and each sum of at most four products
+// rounds at most four times, so
+//   |rho - rho_D| <= sum |v_i| (r_i (1 + 6u) + 10u |w_i|) + 4 denorm_min
+//                 <= R = sum |v_i| (2 r_i + 16u |w_i|) + 8 denorm_min,
+// the absolute term covering products in the subnormal range.  rho_D +- 2R
+// against the tolerance then decides rho's comparison: R >= 16u |rho_D|
+// absorbs the rounding of R and of the comparison.  Non-finite values, or a
+// tolerance band within 2R of rho_D, leave the decision to the
+// extended-precision path.
+enum class RepresentedSide : std::uint8_t { Undecided, Allowed, Wrong };
+
+[[nodiscard]] RepresentedSide certainRepresentedSide(
+    const DoubleSimplexContainment& containment,
+    const CutInterfaceReferenceSimplex& subcell,
+    geometry::CutIntegrationSide side,
+    Real sign_tolerance) noexcept
+{
+    constexpr Real u = std::numeric_limits<Real>::epsilon() / Real{2};
+    constexpr Real tiny = std::numeric_limits<Real>::denorm_min();
+    Real value{0.0};
+    Real bound{0.0};
+    for (std::size_t i = 0u; i < subcell.vertex_count; ++i) {
+        const Real vertex_value = subcell.represented_signed_values[i];
+        if (!std::isfinite(vertex_value)) {
+            return RepresentedSide::Undecided;
+        }
+        value += containment.coordinates[i] * vertex_value;
+        bound += std::abs(vertex_value) *
+                 (Real{2.0} * containment.radii[i] +
+                  Real{16.0} * u * std::abs(containment.coordinates[i]));
+    }
+    bound += Real{8.0} * tiny;
+    if (!std::isfinite(value) || !std::isfinite(bound) ||
+        !std::isfinite(sign_tolerance)) {
+        return RepresentedSide::Undecided;
+    }
+    const Real lower = value - Real{2.0} * bound;
+    const Real upper = value + Real{2.0} * bound;
+    if (side == geometry::CutIntegrationSide::Negative) {
+        // The extended path finds the wrong side when rho > tolerance.
+        if (upper <= sign_tolerance) {
+            return RepresentedSide::Allowed;
+        }
+        if (lower > sign_tolerance) {
+            return RepresentedSide::Wrong;
+        }
+        return RepresentedSide::Undecided;
+    }
+    if (side != geometry::CutIntegrationSide::Positive) {
+        return RepresentedSide::Allowed;
+    }
+    // Positive side: wrong when rho < -tolerance.
+    if (lower >= -sign_tolerance) {
+        return RepresentedSide::Allowed;
+    }
+    if (upper < -sign_tolerance) {
+        return RepresentedSide::Wrong;
+    }
+    return RepresentedSide::Undecided;
+}
+
 // The order of the pinned triangle rule that a decomposition with producer
 // determinants (CutInterfaceReferenceSimplex::reference_jacobian) emits once
 // per subcell, in decomposition order.
@@ -2377,11 +2522,15 @@ makeMomentCertificateFromSamples(
     return std::max(1, rule.provenance.requested_quadrature_order);
 }
 
+// `allow_shortcuts` = false is for tests only (as for
+// representedSimplexCoordinates()): every subcell then takes the
+// extended-precision solve.
 [[nodiscard]] bool certifyRepresentedVolumePhase(
     std::span<const CutInterfaceReferenceSimplex> subcells,
     const geometry::CutQuadratureRule& rule,
     int ambient_dimension,
-    Real tolerance)
+    Real tolerance,
+    bool allow_shortcuts = true)
 {
     const bool has_signed_values = std::any_of(
         subcells.begin(), subcells.end(), [](const auto& subcell) {
@@ -2401,6 +2550,16 @@ makeMomentCertificateFromSamples(
     const Real sign_tolerance = std::max(
         Real{128.0} * tolerance,
         Real{512.0} * std::numeric_limits<Real>::epsilon());
+    const Real containment_tolerance = Real{64.0} * tolerance;
+    const Real coordinate_tolerance =
+        containmentCoordinateTolerance(containment_tolerance);
+    const auto vertex_count = static_cast<std::uint8_t>(ambient_dimension + 1);
+    const auto wrong_side_of = [&rule, sign_tolerance](Real represented_value) {
+        return (rule.side == geometry::CutIntegrationSide::Negative &&
+                represented_value > sign_tolerance) ||
+               (rule.side == geometry::CutIntegrationSide::Positive &&
+                represented_value < -sign_tolerance);
+    };
     // A decomposition with producer determinants emits one pinned triangle
     // rule per subcell, in decomposition order, and the rounded vertices of a
     // subcell can coincide.  Block k of the points then belongs to subcell k,
@@ -2428,34 +2587,62 @@ makeMomentCertificateFromSamples(
                 ? point.point
                 : point.parent_coordinate;
         bool found = false;
-        Real represented_value{0.0};
+        bool wrong_side = false;
         if (pinned_rule) {
             const auto block = pinned_rule->num_points();
             const auto& subcell = subcells[q / block];
             const auto xi = pinned_rule->point(q % block);
             const std::array<Real, 3> barycentric{
                 {Real{1.0} - xi[0] - xi[1], xi[0], xi[1]}};
+            Real represented_value{0.0};
             for (std::size_t i = 0u; i < barycentric.size(); ++i) {
                 represented_value +=
                     barycentric[i] * subcell.represented_signed_values[i];
             }
+            wrong_side = wrong_side_of(represented_value);
             found = true;
         } else {
             for (const auto& subcell : subcells) {
-                std::array<Real, 4> barycentric{};
-                if (!representedSimplexCoordinates(
-                        subcell,
-                        coordinate,
-                        ambient_dimension,
-                        Real{64.0} * tolerance,
-                        barycentric)) {
+                if (subcell.vertex_count != vertex_count) {
                     continue;
                 }
-                represented_value = Real{0.0};
+                // The first subcell, in order, that contains the point
+                // decides.  The double-precision filter skips a subcell that
+                // certainly does not, and decides a subcell that certainly
+                // does when it also decides the side; any doubt takes the
+                // extended-precision solve.
+                if (allow_shortcuts) {
+                    const auto filtered = doubleSimplexContainment(
+                        subcell.vertices, ambient_dimension, coordinate,
+                        coordinate_tolerance);
+                    if (filtered.verdict == ContainmentVerdict::Outside) {
+                        continue;
+                    }
+                    if (filtered.verdict == ContainmentVerdict::Inside) {
+                        const auto decided = certainRepresentedSide(
+                            filtered, subcell, rule.side, sign_tolerance);
+                        if (decided != RepresentedSide::Undecided) {
+                            found = true;
+                            wrong_side = decided == RepresentedSide::Wrong;
+                            break;
+                        }
+                    }
+                }
+                std::array<Real, 4> barycentric{};
+                if (!extendedSimplexCoordinates(subcell,
+                                                coordinate,
+                                                ambient_dimension,
+                                                containment_tolerance,
+                                                barycentric,
+                                                allow_shortcuts)) {
+                    continue;
+                }
+                Real represented_value{0.0};
                 for (std::size_t i = 0u; i < subcell.vertex_count; ++i) {
                     represented_value +=
                         barycentric[i] * subcell.represented_signed_values[i];
                 }
+                wrong_side = wrong_side_of(represented_value);
                 found = true;
                 break;
             }
@@ -2473,11 +2660,6 @@ makeMomentCertificateFromSamples(
                 std::to_string(coordinate[1]) + ", " +
                 std::to_string(coordinate[2]) + ")");
         }
-        const bool wrong_side =
-            (rule.side == geometry::CutIntegrationSide::Negative &&
-             represented_value > sign_tolerance) ||
-            (rule.side == geometry::CutIntegrationSide::Positive &&
-             represented_value < -sign_tolerance);
         if (wrong_side) {
             throw std::invalid_argument(
                 "volume quadrature point has the wrong represented source phase");
@@ -4226,6 +4408,28 @@ bool simplexCertainlyRejectsPoint(
 {
     return interfaces::simplexCertainlyRejectsPoint(
         vertices, dimension, point, coordinate_tolerance);
+}
+
+bool simplexCertainlyContainsPoint(
+    const std::array<std::array<Real, 3>, 4>& vertices,
+    int dimension,
+    const std::array<Real, 3>& point,
+    Real coordinate_tolerance) noexcept
+{
+    return interfaces::doubleSimplexContainment(vertices, dimension, point,
+                                                coordinate_tolerance)
+               .verdict == ContainmentVerdict::Inside;
+}
+
+bool certifyRepresentedVolumePhase(
+    std::span<const CutInterfaceReferenceSimplex> subcells,
+    const geometry::CutQuadratureRule& rule,
+    int ambient_dimension,
+    Real tolerance,
+    bool allow_shortcuts)
+{
+    return interfaces::certifyRepresentedVolumePhase(
+        subcells, rule, ambient_dimension, tolerance, allow_shortcuts);
 }
 
 void validateVolumePartition(
