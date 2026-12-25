@@ -40,6 +40,8 @@
 #include "norm.h"
 
 #include <math.h>
+#include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace cgrad {
@@ -200,7 +202,7 @@ void schur(FSILS_lhsType& lhs, FSILS_subLsType& ls, const int dof, const Array<d
 //---------
 //
 void cgrad_v(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinearSystem& system,
-    FSILS_subLsType& ls, Array<double>& R)
+    FSILS_subLsType& ls, Array<double>& R, const Array<double>* row_scaling)
 {
   #define n_debug_cgrad_v 
   #ifdef debug_cgrad_v
@@ -231,10 +233,14 @@ void cgrad_v(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinea
   const double callD_before = ls.callD;
   const auto collective_before = lhs.commu.collective_stats;
   ls.suc = false;
-  ls.iNorm = norm::fsi_ls_normv(dof, mynNo, lhs.commu, R);
-  double eps = pow(std::max(ls.absTol, ls.relTol* ls.iNorm), 2.0);
+  // err is the squared scaled residual norm the iteration needs; res, the
+  // stopping test and the reported norms are the original system's (cgrad.h).
+  const double scaled_initial = norm::fsi_ls_normv(dof, mynNo, lhs.commu, R);
+  double res = (row_scaling != nullptr) ? norm::original_residual_norm_v(dof, mynNo, lhs.commu, R, row_scaling) : scaled_initial;
+  ls.iNorm = norm::convergence_reference_norm(ls, res);
+  const double eps = norm::convergence_target(ls, ls.iNorm);
 
-  double errO = ls.iNorm * ls.iNorm;
+  double errO = scaled_initial * scaled_initial;
   double err  = errO;
   X = 0.0;
   P = R;
@@ -254,7 +260,7 @@ void cgrad_v(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinea
     #endif
     last_i = i;
 
-    if (err < eps) {
+    if (res < eps) {
       ls.suc = true;
       break;
     }
@@ -271,11 +277,24 @@ void cgrad_v(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinea
     omp_la::omp_sum_v(dof, nNo, alpha, X, P);
     omp_la::omp_sum_v(dof, nNo, -alpha, R, KP);
 
-    err = norm::fsi_ls_normv(dof, mynNo, lhs.commu, R);
-    err = err * err;
+    if (row_scaling != nullptr) {
+      // The original residual's sum joins the same reduction.
+      double locals[2] = {norm::fsi_ls_norm_sq_local_v(dof, mynNo, R), norm::original_residual_norm_sq_local_v(dof, mynNo, R, row_scaling)};
+      double globals[2] = {locals[0], locals[1]};
+      fe_fsi_linear_solver::CollectiveOps(lhs.commu).allreduce_sum(locals, globals, 2);
+      err = globals[0];
+      res = std::sqrt(std::max(0.0, globals[1]));
+    } else {
+      err = norm::fsi_ls_normv(dof, mynNo, lhs.commu, R);
+      res = err;
+      err = err * err;
+    }
 
-    // Standard CG update: beta = err/errO, P = R + beta*P
-    if (std::abs(errO) <= std::numeric_limits<double>::epsilon()) {
+    // Standard CG update: beta = err/errO, P = R + beta*P.  The previous
+    // residual has vanished to round-off of the initial one: nothing is left
+    // to reduce.  (The bound is relative: an absolute one stops a solve
+    // whose right-hand side is small before it reaches its tolerance.)
+    if (!(std::abs(errO) > std::pow(std::numeric_limits<double>::epsilon() * scaled_initial, 2.0))) {
       break;
     }
     double beta = err / errO;
@@ -285,7 +304,7 @@ void cgrad_v(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinea
 
   R = X;
   ls.itr = last_i;
-  ls.fNorm = sqrt(err);
+  ls.fNorm = res;
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t() - ls.callD;
 
   if (errO < std::numeric_limits<double>::epsilon()) {
@@ -316,7 +335,7 @@ void cgrad_v(FSILS_lhsType& lhs, FSILS_subLsType& ls, const int dof, const Array
 //---------
 //
 void cgrad_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinearSystem& system,
-    FSILS_subLsType& ls, Vector<double>& R)
+    FSILS_subLsType& ls, Vector<double>& R, const Vector<double>* row_scaling)
 {
   #define n_debug_cgrad_s 
   #ifdef debug_cgrad_s
@@ -346,9 +365,13 @@ void cgrad_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
   const double callD_before = ls.callD;
   const auto collective_before = lhs.commu.collective_stats;
   ls.suc = false;
-  ls.iNorm = norm::fsi_ls_norms(mynNo, lhs.commu, R);
-  double eps = pow(std::max(ls.absTol, ls.relTol* ls.iNorm), 2.0);
-  double errO = ls.iNorm * ls.iNorm;
+  // err is the squared scaled residual norm the iteration needs; res, the
+  // stopping test and the reported norms are the original system's (cgrad.h).
+  const double scaled_initial = norm::fsi_ls_norms(mynNo, lhs.commu, R);
+  double res = (row_scaling != nullptr) ? norm::original_residual_norm_s(mynNo, lhs.commu, R, row_scaling) : scaled_initial;
+  ls.iNorm = norm::convergence_reference_norm(ls, res);
+  const double eps = norm::convergence_target(ls, ls.iNorm);
+  double errO = scaled_initial * scaled_initial;
   double err  = errO;
   X = 0.0;
   P = R;
@@ -368,7 +391,7 @@ void cgrad_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
     #endif
     last_i = i;
 
-    if (err < eps) {
+    if (res < eps) {
       ls.suc = true;
       break;
     }
@@ -385,11 +408,24 @@ void cgrad_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
     omp_la::omp_sum_s(nNo, alpha, X, P);
     omp_la::omp_sum_s(nNo, -alpha, R, KP);
 
-    err = norm::fsi_ls_norms(mynNo, lhs.commu, R);
-    err = err * err;
+    if (row_scaling != nullptr) {
+      // The original residual's sum joins the same reduction.
+      double locals[2] = {norm::fsi_ls_norm_sq_local_s(mynNo, R), norm::original_residual_norm_sq_local_s(mynNo, R, row_scaling)};
+      double globals[2] = {locals[0], locals[1]};
+      fe_fsi_linear_solver::CollectiveOps(lhs.commu).allreduce_sum(locals, globals, 2);
+      err = globals[0];
+      res = std::sqrt(std::max(0.0, globals[1]));
+    } else {
+      err = norm::fsi_ls_norms(mynNo, lhs.commu, R);
+      res = err;
+      err = err * err;
+    }
 
-    // Standard CG update: beta = err/errO, P = R + beta*P
-    if (std::abs(errO) <= std::numeric_limits<double>::epsilon()) {
+    // Standard CG update: beta = err/errO, P = R + beta*P.  The previous
+    // residual has vanished to round-off of the initial one: nothing is left
+    // to reduce.  (The bound is relative: an absolute one stops a solve
+    // whose right-hand side is small before it reaches its tolerance.)
+    if (!(std::abs(errO) > std::pow(std::numeric_limits<double>::epsilon() * scaled_initial, 2.0))) {
       break;
     }
     double beta = err / errO;
@@ -399,7 +435,7 @@ void cgrad_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
 
   R = X;
   ls.itr = last_i;
-  ls.fNorm = sqrt(err);
+  ls.fNorm = res;
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t() - ls.callD;
 
   if (errO < std::numeric_limits<double>::epsilon()) {

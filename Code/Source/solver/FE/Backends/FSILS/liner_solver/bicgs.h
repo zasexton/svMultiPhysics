@@ -36,14 +36,22 @@
 
 namespace bicgs {
 
+/// BiCGSTAB on the (scaled) system.  It stops when the residual of the
+/// original system, the scaled one divided row by row by @p row_scaling
+/// (norm::original_residual_norm_v), meets max(absTol, relTol * reference),
+/// with the reference norm::convergence_reference_norm; iNorm and fNorm are
+/// those norms.  Without a scaling the original system is the scaled one.
 void bicgsv(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinearSystem& system,
-            fe_fsi_linear_solver::FSILS_subLsType& ls, Array<double>& R);
+            fe_fsi_linear_solver::FSILS_subLsType& ls, Array<double>& R,
+            const Array<double>* row_scaling = nullptr);
 
 void bicgsv(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::FSILS_subLsType& ls, const int dof,
             const Array<double>& K, Array<double>& R);
 
+/// The scalar BiCGSTAB, with the stopping test of bicgsv.
 void bicgss(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinearSystem& system,
-            fe_fsi_linear_solver::FSILS_subLsType& ls, Vector<double>& R);
+            fe_fsi_linear_solver::FSILS_subLsType& ls, Vector<double>& R,
+            const Vector<double>* row_scaling = nullptr);
 
 void bicgss(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::FSILS_subLsType& ls,
             const Vector<double>& K, Vector<double>& R);

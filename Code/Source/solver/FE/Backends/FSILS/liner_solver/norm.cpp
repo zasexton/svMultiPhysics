@@ -40,10 +40,14 @@
 #include "norm.h"
 
 #include "CmMod.h"
+#include "distributed_mpi_ops.h"
 
 #include "mpi.h"
 
 #include <math.h>
+
+#include <algorithm>
+#include <cmath>
 
 #ifdef _OPENMP
   #include <omp.h>
@@ -57,6 +61,14 @@ namespace norm {
 // fixed thread-ID order for bit-reproducible results.
 // ---------------------------------------------------------------------------
 namespace {
+
+[[nodiscard]] double unscale_residual_value(const double value, const double row_scale) noexcept
+{
+  constexpr double min_scale = 1e-300;
+  return (std::isfinite(row_scale) && std::abs(row_scale) > min_scale)
+      ? value / row_scale
+      : value;
+}
 
 inline double deterministic_norm_sq(const double* __restrict__ u, fsils_int n)
 {
@@ -132,6 +144,74 @@ double fsi_ls_normv(const int dof, const fsils_int nNo, FSILS_commuType& commu, 
   }
 
   return sqrt(result);
+}
+
+double original_residual_norm_sq_local_s(const fsils_int mynNo, const Vector<double>& residual,
+    const Vector<double>* row_scaling)
+{
+  if (row_scaling == nullptr || row_scaling->size() < mynNo) {
+    return fsi_ls_norm_sq_local_s(mynNo, residual);
+  }
+  double local_sq = 0.0;
+  for (fsils_int a = 0; a < mynNo; ++a) {
+    const double value = unscale_residual_value(residual(a), (*row_scaling)(a));
+    local_sq += value * value;
+  }
+  return local_sq;
+}
+
+double original_residual_norm_sq_local_v(const int dof, const fsils_int mynNo, const Array<double>& residual,
+    const Array<double>* row_scaling)
+{
+  if (row_scaling == nullptr || row_scaling->nrows() < dof || row_scaling->ncols() < mynNo) {
+    return fsi_ls_norm_sq_local_v(dof, mynNo, residual);
+  }
+  double local_sq = 0.0;
+  for (fsils_int a = 0; a < mynNo; ++a) {
+    for (int i = 0; i < dof; ++i) {
+      const double value = unscale_residual_value(residual(i, a), (*row_scaling)(i, a));
+      local_sq += value * value;
+    }
+  }
+  return local_sq;
+}
+
+double original_residual_norm_s(const fsils_int mynNo, FSILS_commuType& commu, const Vector<double>& residual,
+    const Vector<double>* row_scaling)
+{
+  if (row_scaling == nullptr || row_scaling->size() < mynNo) {
+    return fsi_ls_norms(mynNo, commu, residual);
+  }
+  const double local_sq = original_residual_norm_sq_local_s(mynNo, residual, row_scaling);
+  double global_sq = local_sq;
+  const fe_fsi_linear_solver::CollectiveOps collectives(commu);
+  collectives.allreduce_sum(local_sq, global_sq);
+  return std::sqrt(global_sq);
+}
+
+double original_residual_norm_v(const int dof, const fsils_int mynNo, FSILS_commuType& commu,
+    const Array<double>& residual, const Array<double>* row_scaling)
+{
+  if (row_scaling == nullptr || row_scaling->nrows() < dof || row_scaling->ncols() < mynNo) {
+    return fsi_ls_normv(dof, mynNo, commu, residual);
+  }
+  const double local_sq = original_residual_norm_sq_local_v(dof, mynNo, residual, row_scaling);
+  double global_sq = local_sq;
+  const fe_fsi_linear_solver::CollectiveOps collectives(commu);
+  collectives.allreduce_sum(local_sq, global_sq);
+  return std::sqrt(global_sq);
+}
+
+double convergence_reference_norm(const FSILS_subLsType& ls, const double fallback_norm)
+{
+  return (std::isfinite(ls.convergence_ref_norm) && ls.convergence_ref_norm >= 0.0)
+      ? ls.convergence_ref_norm
+      : fallback_norm;
+}
+
+double convergence_target(const FSILS_subLsType& ls, const double reference_norm)
+{
+  return std::max(ls.absTol, ls.relTol * std::max(reference_norm, 0.0));
 }
 
 };

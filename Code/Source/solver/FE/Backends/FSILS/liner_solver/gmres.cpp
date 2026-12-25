@@ -245,75 +245,6 @@ bool backsolve_hessenberg(const Array<double>& h,
   }
 }
 
-[[nodiscard]] double unscale_residual_value(const double value, const double row_scale) noexcept
-{
-  constexpr double min_scale = 1e-300;
-  return (std::isfinite(row_scale) && std::abs(row_scale) > min_scale)
-      ? value / row_scale
-      : value;
-}
-
-[[nodiscard]] double convergence_reference_norm(const fe_fsi_linear_solver::FSILS_subLsType& ls,
-                                                const double fallback_norm) noexcept
-{
-  return (std::isfinite(ls.convergence_ref_norm) && ls.convergence_ref_norm >= 0.0)
-      ? ls.convergence_ref_norm
-      : fallback_norm;
-}
-
-[[nodiscard]] double convergence_target(const fe_fsi_linear_solver::FSILS_subLsType& ls,
-                                        const double reference_norm) noexcept
-{
-  return std::max(ls.absTol, ls.relTol * std::max(reference_norm, 0.0));
-}
-
-[[nodiscard]] double original_residual_norm_s(const fsils_int mynNo,
-                                             fe_fsi_linear_solver::FSILS_commuType& commu,
-                                             const Vector<double>& residual,
-                                             const Vector<double>* row_scaling)
-{
-  if (row_scaling == nullptr || row_scaling->size() < mynNo) {
-    return norm::fsi_ls_norms(mynNo, commu, residual);
-  }
-
-  double local_sq = 0.0;
-  for (fsils_int a = 0; a < mynNo; ++a) {
-    const double value = unscale_residual_value(residual(a), (*row_scaling)(a));
-    local_sq += value * value;
-  }
-
-  double global_sq = local_sq;
-  const fe_fsi_linear_solver::CollectiveOps collectives(commu);
-  collectives.allreduce_sum(local_sq, global_sq);
-  return std::sqrt(global_sq);
-}
-
-[[nodiscard]] double original_residual_norm_v(const int dof,
-                                             const fsils_int mynNo,
-                                             fe_fsi_linear_solver::FSILS_commuType& commu,
-                                             const Array<double>& residual,
-                                             const Array<double>* row_scaling)
-{
-  if (row_scaling == nullptr ||
-      row_scaling->nrows() < dof ||
-      row_scaling->ncols() < mynNo) {
-    return norm::fsi_ls_normv(dof, mynNo, commu, residual);
-  }
-
-  double local_sq = 0.0;
-  for (fsils_int a = 0; a < mynNo; ++a) {
-    for (int i = 0; i < dof; ++i) {
-      const double value = unscale_residual_value(residual(i, a), (*row_scaling)(i, a));
-      local_sq += value * value;
-    }
-  }
-
-  double global_sq = local_sq;
-  const fe_fsi_linear_solver::CollectiveOps collectives(commu);
-  collectives.allreduce_sum(local_sq, global_sq);
-  return std::sqrt(global_sq);
-}
-
 struct GmresEnhancements {
   enum class RecycleUpdateMode { each_restart, once_per_solve, off };
   enum class ReorthMode { selective, off };
@@ -2454,10 +2385,10 @@ void gmres_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
   const auto collective_before = lhs.commu.collective_stats;
 
   const double scaled_initial_norm = norm::fsi_ls_norms(mynNo, lhs.commu, R);
-  const double original_initial_norm = original_residual_norm_s(mynNo, lhs.commu, R, row_scaling);
-  ls.iNorm = convergence_reference_norm(ls, original_initial_norm);
+  const double original_initial_norm = norm::original_residual_norm_s(mynNo, lhs.commu, R, row_scaling);
+  ls.iNorm = norm::convergence_reference_norm(ls, original_initial_norm);
   ls.fNorm = original_initial_norm;
-  double eps = convergence_target(ls, ls.iNorm);
+  double eps = norm::convergence_target(ls, ls.iNorm);
   const double scaled_eps = std::max(
       std::numeric_limits<double>::epsilon() * std::max(scaled_initial_norm, 1.0),
       ls.relTol * std::max(scaled_initial_norm, 0.0));
@@ -2506,7 +2437,7 @@ void gmres_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
     omp_la::omp_axpby_s(nNo, u_col_curr, R, -1.0, u_col_curr);
 
     err[0] = norm::fsi_ls_norms(mynNo, lhs.commu, u_col_curr);
-    ls.fNorm = original_residual_norm_s(mynNo, lhs.commu, u_col_curr, row_scaling);
+    ls.fNorm = norm::original_residual_norm_s(mynNo, lhs.commu, u_col_curr, row_scaling);
     if (ls.fNorm <= eps) {
       ls.suc = true;
       break;
@@ -2631,7 +2562,7 @@ void gmres_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
         dso::ghost_synced_input(X),
         dso::owned_only_output(residual));
     omp_la::omp_axpby_s(nNo, residual, R, -1.0, residual);
-    ls.fNorm = original_residual_norm_s(mynNo, lhs.commu, residual, row_scaling);
+    ls.fNorm = norm::original_residual_norm_s(mynNo, lhs.commu, residual, row_scaling);
     ls.suc = (ls.fNorm <= eps);
   }
 
@@ -2722,10 +2653,10 @@ void gmres_v_impl(const fe_fsi_linear_solver::distributed_solver_bundles::Vector
   tp_norm += TP() - tp0;
   ++tp_norm_calls;
 
-  const double original_initial_norm = original_residual_norm_v(dof, mynNo, lhs.commu, R, row_scaling);
-  ls.iNorm = convergence_reference_norm(ls, original_initial_norm);
+  const double original_initial_norm = norm::original_residual_norm_v(dof, mynNo, lhs.commu, R, row_scaling);
+  ls.iNorm = norm::convergence_reference_norm(ls, original_initial_norm);
   ls.fNorm = original_initial_norm;
-  double eps = convergence_target(ls, ls.iNorm);
+  double eps = norm::convergence_target(ls, ls.iNorm);
   const double scaled_eps = std::max(
       std::numeric_limits<double>::epsilon() * std::max(scaled_initial_norm, 1.0),
       ls.relTol * std::max(scaled_initial_norm, 0.0));
@@ -3283,7 +3214,7 @@ void gmres_v_impl(const fe_fsi_linear_solver::distributed_solver_bundles::Vector
     ++tp_norm_calls;
 
     tp0 = TP();
-    ls.fNorm = original_residual_norm_v(dof, mynNo, lhs.commu, u_slice, row_scaling);
+    ls.fNorm = norm::original_residual_norm_v(dof, mynNo, lhs.commu, u_slice, row_scaling);
     tp_norm += TP() - tp0;
     ++tp_norm_calls;
     if (ls.fNorm <= eps) {
@@ -3697,7 +3628,7 @@ void gmres_v_impl(const fe_fsi_linear_solver::distributed_solver_bundles::Vector
       add_bc_mul::add_bc_mul(lhs, BcopType::BCOP_TYPE_PRE, dof, residual, residual);
     }
     omp_la::omp_axpby_v(dof, nNo, residual, R, -1.0, residual);
-    ls.fNorm = original_residual_norm_v(dof, mynNo, lhs.commu, residual, row_scaling);
+    ls.fNorm = norm::original_residual_norm_v(dof, mynNo, lhs.commu, residual, row_scaling);
     ls.suc = (ls.fNorm <= eps);
   }
 

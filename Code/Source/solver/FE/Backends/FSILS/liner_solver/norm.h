@@ -42,4 +42,31 @@ double fsi_ls_norms(const fsils_int nNo, FSILS_commuType& commu, const Vector<do
 
 double fsi_ls_normv(const int dof, const fsils_int nNo, FSILS_commuType& commu, const Array<double>& U);
 
+// Norms of the original system's residual.  A Krylov kernel iterates on the
+// system its diagonal or row-column scaling made; the scaled residual of row
+// i is the original one times the row's scale, so each owned value is divided
+// by its scale (a vanishing or non-finite scale leaves it as it is).  Without
+// a scaling these are the plain norms.  The local sums are those of the owned
+// rows, for a kernel that reduces them with its own values in one call.
+
+double original_residual_norm_sq_local_s(const fsils_int mynNo, const Vector<double>& residual,
+    const Vector<double>* row_scaling);
+
+double original_residual_norm_sq_local_v(const int dof, const fsils_int mynNo, const Array<double>& residual,
+    const Array<double>* row_scaling);
+
+double original_residual_norm_s(const fsils_int mynNo, FSILS_commuType& commu, const Vector<double>& residual,
+    const Vector<double>* row_scaling);
+
+double original_residual_norm_v(const int dof, const fsils_int mynNo, FSILS_commuType& commu,
+    const Array<double>& residual, const Array<double>* row_scaling);
+
+// The reference norm of a solve's relative tolerance: the norm of the
+// original right-hand side when the solve recorded it
+// (FSILS_subLsType::convergence_ref_norm), otherwise the fallback.
+double convergence_reference_norm(const FSILS_subLsType& ls, const double fallback_norm);
+
+// The stopping target max(absTol, relTol * reference_norm).
+double convergence_target(const FSILS_subLsType& ls, const double reference_norm);
+
 };

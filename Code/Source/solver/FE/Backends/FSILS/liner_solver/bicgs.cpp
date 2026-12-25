@@ -72,7 +72,8 @@ constexpr int kNativeFaceDuplicateCouplingId = -2;
 
 /// @brief Biconjugate-gradient stabilized algorithm for vector systems.
 void bicgsv(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinearSystem& system,
-    fe_fsi_linear_solver::FSILS_subLsType& ls, Array<double>& R)
+    fe_fsi_linear_solver::FSILS_subLsType& ls, Array<double>& R,
+    const Array<double>* row_scaling)
 {
   #define n_debug_bicgsv
   #ifdef debug_bicgsv
@@ -109,10 +110,14 @@ void bicgsv(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinear
   const auto collective_before = lhs.commu.collective_stats;
   ls.suc = false;
   const CollectiveOps collectives(lhs.commu);
+  // err is the scaled residual norm the iteration needs; res, the stopping
+  // test and the reported norms are the original system's (bicgs.h).
   double err = norm::fsi_ls_normv(dof, mynNo, lhs.commu, R);
-  double errO = err;
-  ls.iNorm = err;
-  double eps = std::max(ls.absTol,ls.relTol*err);
+  const double scaled_initial = err;
+  double res = (row_scaling != nullptr) ? norm::original_residual_norm_v(dof, mynNo, lhs.commu, R, row_scaling) : err;
+  double resO = res;
+  ls.iNorm = norm::convergence_reference_norm(ls, res);
+  const double eps = norm::convergence_target(ls, ls.iNorm);
   double rho = err*err;
   double beta = rho;
   X = 0.0;
@@ -132,7 +137,7 @@ void bicgsv(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinear
     dmsg << "err: " << err;
     dmsg << "eps: " << eps;
     #endif
-    if (err < eps) {
+    if (res < eps) {
       ls.suc = true;
       break;
     }
@@ -158,23 +163,23 @@ void bicgsv(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinear
     double schur_globals[3] = {schur_locals[0], schur_locals[1], schur_locals[2]};
     collectives.allreduce_sum(schur_locals, schur_globals, 3);
     double s_sq = schur_globals[0];
-    if (std::sqrt(s_sq) < std::numeric_limits<double>::epsilon() * ls.iNorm) {
+    if (std::sqrt(s_sq) < std::numeric_limits<double>::epsilon() * scaled_initial) {
       omp_la::omp_axpby_v(dof, nNo, X, X, alpha, P);
       R = S;
-      errO = err;
-      err = std::sqrt(std::max(0.0, s_sq));
-      ls.suc = true;
+      resO = res;
+      res = (row_scaling != nullptr) ? norm::original_residual_norm_v(dof, mynNo, lhs.commu, S, row_scaling) : std::sqrt(std::max(0.0, s_sq));
+      ls.suc = (res < eps);
       ++i_itr;
       break;
     }
 
     double t_sq = schur_globals[1];
-    if (std::sqrt(t_sq) < std::numeric_limits<double>::epsilon() * ls.iNorm) {
+    if (std::sqrt(t_sq) < std::numeric_limits<double>::epsilon() * scaled_initial) {
       omp_la::omp_axpbypgz_v(dof, nNo, X, X, alpha, P, 0.0, S);
       R = S;
-      errO = err;
-      err = std::sqrt(std::max(0.0, s_sq));
-      ls.suc = (err < eps);
+      resO = res;
+      res = (row_scaling != nullptr) ? norm::original_residual_norm_v(dof, mynNo, lhs.commu, S, row_scaling) : std::sqrt(std::max(0.0, s_sq));
+      ls.suc = (res < eps);
       ++i_itr;
       break;
     }
@@ -183,14 +188,18 @@ void bicgsv(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinear
     omp_la::omp_axpbypgz_v(dof, nNo, X, X, alpha, P, omega, S);
     omp_la::omp_axpby_v(dof, nNo, R, S, -omega, T);
 
-    errO = err;
-    double update_locals[2] = {
+    resO = res;
+    // The original residual's sum joins the same reduction.
+    const int update_count = (row_scaling != nullptr) ? 3 : 2;
+    double update_locals[3] = {
         norm::fsi_ls_norm_sq_local_v(dof, mynNo, R),
         dot::fsils_nc_dot_v(dof, mynNo, R, Rh),
+        (row_scaling != nullptr) ? norm::original_residual_norm_sq_local_v(dof, mynNo, R, row_scaling) : 0.0,
     };
-    double update_globals[2] = {update_locals[0], update_locals[1]};
-    collectives.allreduce_sum(update_locals, update_globals, 2);
+    double update_globals[3] = {update_locals[0], update_locals[1], update_locals[2]};
+    collectives.allreduce_sum(update_locals, update_globals, update_count);
     err = std::sqrt(std::max(0.0, update_globals[0]));
+    res = (row_scaling != nullptr) ? std::sqrt(std::max(0.0, update_globals[2])) : err;
     double rhoO  = rho;
     rho = update_globals[1];
     double denom_beta = rhoO * omega;
@@ -213,16 +222,16 @@ void bicgsv(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinear
   halo.sync_owned_to_ghost_vector(dof, X);
   R = X;
   ls.itr = i_itr - 1;
-  ls.fNorm = err;
+  ls.fNorm = res;
   ls.callD =  fe_fsi_linear_solver::fsils_cpu_t() - ls.callD;
   #ifdef debug_bicgsv
   dmsg << "ls.itr: " << ls.itr;
   #endif
 
-  if (errO < std::numeric_limits<double>::epsilon()) {
+  if (resO < std::numeric_limits<double>::epsilon()) {
      ls.dB = 0.0;
   } else {
-     ls.dB = 10.0 * std::log(err / errO);
+     ls.dB = 10.0 * std::log(res / resO);
   }
   ls.stats.record_call(ls.itr - itr_before,
                        /*restart_cycles=*/1,
@@ -243,7 +252,8 @@ void bicgsv(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::FSIL
 //--------
 //
 void bicgss(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinearSystem& system,
-    fe_fsi_linear_solver::FSILS_subLsType& ls, Vector<double>& R)
+    fe_fsi_linear_solver::FSILS_subLsType& ls, Vector<double>& R,
+    const Vector<double>* row_scaling)
 {
   #define n_debug_bicgss
   #ifdef debug_bicgss
@@ -278,10 +288,14 @@ void bicgss(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinear
   const auto collective_before = lhs.commu.collective_stats;
   ls.suc = false;
   const CollectiveOps collectives(lhs.commu);
+  // err is the scaled residual norm the iteration needs; res, the stopping
+  // test and the reported norms are the original system's (bicgs.h).
   double err = norm::fsi_ls_norms(mynNo, lhs.commu, R);
-  double errO = err;
-  ls.iNorm = err;
-  double eps = std::max(ls.absTol,ls.relTol*err);
+  const double scaled_initial = err;
+  double res = (row_scaling != nullptr) ? norm::original_residual_norm_s(mynNo, lhs.commu, R, row_scaling) : err;
+  double resO = res;
+  ls.iNorm = norm::convergence_reference_norm(ls, res);
+  const double eps = norm::convergence_target(ls, ls.iNorm);
   double rho = err*err;
   double beta = rho;
   X = 0.0;
@@ -301,7 +315,7 @@ void bicgss(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinear
     dmsg << "err: " << err;
     dmsg << "eps: " << eps;
     #endif
-    if (err < eps) {
+    if (res < eps) {
       ls.suc = true;
       break;
     }
@@ -327,23 +341,23 @@ void bicgss(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinear
     double schur_globals[3] = {schur_locals[0], schur_locals[1], schur_locals[2]};
     collectives.allreduce_sum(schur_locals, schur_globals, 3);
     double s_sq = schur_globals[0];
-    if (std::sqrt(s_sq) < std::numeric_limits<double>::epsilon() * ls.iNorm) {
+    if (std::sqrt(s_sq) < std::numeric_limits<double>::epsilon() * scaled_initial) {
       omp_la::omp_axpby_s(nNo, X, X, alpha, P);
       R = S;
-      errO = err;
-      err = std::sqrt(std::max(0.0, s_sq));
-      ls.suc = true;
+      resO = res;
+      res = (row_scaling != nullptr) ? norm::original_residual_norm_s(mynNo, lhs.commu, S, row_scaling) : std::sqrt(std::max(0.0, s_sq));
+      ls.suc = (res < eps);
       ++i_itr;
       break;
     }
 
     double t_sq = schur_globals[1];
-    if (std::sqrt(t_sq) < std::numeric_limits<double>::epsilon() * ls.iNorm) {
+    if (std::sqrt(t_sq) < std::numeric_limits<double>::epsilon() * scaled_initial) {
       omp_la::omp_axpbypgz_s(nNo, X, X, alpha, P, 0.0, S);
       R = S;
-      errO = err;
-      err = std::sqrt(std::max(0.0, s_sq));
-      ls.suc = (err < eps);
+      resO = res;
+      res = (row_scaling != nullptr) ? norm::original_residual_norm_s(mynNo, lhs.commu, S, row_scaling) : std::sqrt(std::max(0.0, s_sq));
+      ls.suc = (res < eps);
       ++i_itr;
       break;
     }
@@ -352,14 +366,18 @@ void bicgss(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinear
     omp_la::omp_axpbypgz_s(nNo, X, X, alpha, P, omega, S);
     omp_la::omp_axpby_s(nNo, R, S, -omega, T);
 
-    errO = err;
-    double update_locals[2] = {
+    resO = res;
+    // The original residual's sum joins the same reduction.
+    const int update_count = (row_scaling != nullptr) ? 3 : 2;
+    double update_locals[3] = {
         norm::fsi_ls_norm_sq_local_s(mynNo, R),
         dot::fsils_nc_dot_s(mynNo, R, Rh),
+        (row_scaling != nullptr) ? norm::original_residual_norm_sq_local_s(mynNo, R, row_scaling) : 0.0,
     };
-    double update_globals[2] = {update_locals[0], update_locals[1]};
-    collectives.allreduce_sum(update_locals, update_globals, 2);
+    double update_globals[3] = {update_locals[0], update_locals[1], update_locals[2]};
+    collectives.allreduce_sum(update_locals, update_globals, update_count);
     err = std::sqrt(std::max(0.0, update_globals[0]));
+    res = (row_scaling != nullptr) ? std::sqrt(std::max(0.0, update_globals[2])) : err;
     double rhoO  = rho;
     rho = update_globals[1];
     double denom_beta = rhoO * omega;
@@ -382,16 +400,16 @@ void bicgss(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinear
   halo.sync_owned_to_ghost_scalar(X);
   R = X;
   ls.itr = i_itr - 1;
-  ls.fNorm = err;
+  ls.fNorm = res;
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t() - ls.callD;
   #ifdef debug_bicgss
   dmsg << "ls.itr: " << ls.itr;
   #endif
 
-  if (errO < std::numeric_limits<double>::epsilon()) {
+  if (resO < std::numeric_limits<double>::epsilon()) {
      ls.dB = 0.0;
   } else {
-     ls.dB = 10.0 * std::log(err / errO);
+     ls.dB = 10.0 * std::log(res / resO);
   }
   ls.stats.record_call(ls.itr - itr_before,
                        /*restart_cycles=*/1,

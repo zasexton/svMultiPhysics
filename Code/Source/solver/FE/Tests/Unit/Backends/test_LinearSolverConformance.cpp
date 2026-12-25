@@ -883,6 +883,95 @@ TEST_P(LinearSolverConformance, RowColumnScalingOptionDoesNotBreakSolve)
     EXPECT_TRUE(tu::allFinite(x->localSpan()));
 }
 
+TEST_P(LinearSolverConformance, ConvergedKrylovSolveMeetsTheTargetOfTheOriginalSystem)
+{
+    const auto kind = GetParam();
+    auto factory = createFactoryOrSkip(kind);
+
+    // A = D A0 D with A0 the 1D stiffness matrix and D = diag(s), s from 1 to
+    // 1e6, and b = A e_0, which lies where s is small.  A diagonal or
+    // row-column scaling removes D, so the scaled system is well conditioned,
+    // but its residual and the original one differ row by row by up to the
+    // factor 1e6.  The tolerances of SolverOptions are those of the original
+    // system: a converged report must meet them there.
+    constexpr GlobalIndex n = 60;
+    const auto pattern = tu::makeTridiagPattern(n);
+    std::vector<Real> s(static_cast<std::size_t>(n), 1.0);
+    for (GlobalIndex i = 0; i < n; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(n - 1);
+        s[static_cast<std::size_t>(i)] = static_cast<Real>(std::pow(1e6, t));
+    }
+    const auto entry = [&](GlobalIndex i, GlobalIndex j) -> Real {
+        const Real si = s[static_cast<std::size_t>(i)];
+        const Real sj = s[static_cast<std::size_t>(j)];
+        if (i == j) return si * ((i == 0 || i + 1 == n) ? 2.0 : 4.0) * si;
+        return si * (-1.0) * sj;
+    };
+    std::vector<Real> rhs(static_cast<std::size_t>(n), 0.0);
+    rhs[0] = entry(0, 0);
+    rhs[1] = entry(1, 0);
+
+    struct Route {
+        SolverMethod method;
+        PreconditionerType preconditioner;
+    };
+    const Route routes[] = {
+        {SolverMethod::GMRES, PreconditionerType::Diagonal},
+        {SolverMethod::GMRES, PreconditionerType::RowColumnScaling},
+        {SolverMethod::BiCGSTAB, PreconditionerType::Diagonal},
+        {SolverMethod::BiCGSTAB, PreconditionerType::RowColumnScaling},
+        {SolverMethod::CG, PreconditionerType::Diagonal},
+    };
+    for (const auto& route : routes) {
+        SCOPED_TRACE("backend=" + tu::backendName(kind) + " method=" +
+                     std::string(solverMethodToString(route.method)) + " preconditioner=" +
+                     std::string(preconditionerToString(route.preconditioner)));
+        auto A = factory->createMatrix(pattern);
+        auto b = factory->createVector(n);
+        auto x = factory->createVector(n);
+        auto Ax = factory->createVector(n);
+        auto viewA = A->createAssemblyView();
+        viewA->beginAssemblyPhase();
+        for (GlobalIndex i = 0; i < n; ++i) {
+            for (GlobalIndex j = std::max<GlobalIndex>(0, i - 1); j <= std::min<GlobalIndex>(n - 1, i + 1); ++j) {
+                viewA->addMatrixEntry(i, j, entry(i, j), assembly::AddMode::Insert);
+            }
+        }
+        viewA->finalizeAssembly();
+        A->finalizeAssembly();
+        tu::assembleVector(*b, rhs);
+
+        SolverOptions opts;
+        opts.method = route.method;
+        opts.preconditioner = route.preconditioner;
+        opts.rel_tol = 1e-8;
+        opts.abs_tol = 0.0;
+        opts.max_iter = 3000;
+        auto solver = factory->createLinearSolver(opts);
+        const auto rep = solver->solve(*A, *x, *b);
+        expectReportSane(rep, opts.max_iter);
+        if (kind == BackendKind::FSILS) {
+            // (Eigen's GMRES restarts every 30 iterations and does not reach
+            // the tolerance within the budget here; it reports so.)
+            EXPECT_TRUE(rep.converged);
+        }
+
+        A->mult(*x, *Ax);
+        const auto ax = Ax->localSpan();
+        Real r2 = 0.0;
+        Real b2 = 0.0;
+        for (std::size_t i = 0; i < rhs.size(); ++i) {
+            const Real ri = rhs[i] - ax[i];
+            r2 += ri * ri;
+            b2 += rhs[i] * rhs[i];
+        }
+        const Real true_relative = std::sqrt(r2) / std::sqrt(b2);
+        if (rep.converged) {
+            EXPECT_LE(true_relative, 1.1 * opts.rel_tol);
+        }
+    }
+}
+
 TEST_P(LinearSolverConformance, DiagonalMatrixConvergesFast)
 {
     const auto kind = GetParam();

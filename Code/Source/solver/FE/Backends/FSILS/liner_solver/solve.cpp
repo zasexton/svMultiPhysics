@@ -241,6 +241,19 @@ void fsils_solve(FSILS_lhsType& lhs, FSILS_lsType& ls, const int dof, Array<doub
     row_scaling = &Wr;
   }
 
+  // The scalar kernels take the first row of the scaling.
+  Vector<double> row_scaling_v;
+  const auto scalar_row_scaling = [&]() -> const Vector<double>* {
+    if (row_scaling == nullptr) {
+      return nullptr;
+    }
+    row_scaling_v.resize(row_scaling->ncols());
+    for (int a = 0; a < row_scaling->ncols(); ++a) {
+      row_scaling_v(a) = (*row_scaling)(0, a);
+    }
+    return &row_scaling_v;
+  };
+
   // Solve for 'R'.
   //
   tp0 = TP();
@@ -259,15 +272,7 @@ void fsils_solve(FSILS_lhsType& lhs, FSILS_lsType& ls, const int dof, Array<doub
           std::none_of(lhs.face.begin(), lhs.face.end(), [](const auto& face) { return face.coupledFlag; })) {
         auto Valv = Val.row(0);
         auto Rv = R.row(0);
-        const Vector<double>* row_scaling_v_ptr = nullptr;
-        Vector<double> row_scaling_v;
-        if (row_scaling != nullptr) {
-          row_scaling_v.resize(row_scaling->ncols());
-          for (int a = 0; a < row_scaling->ncols(); ++a) {
-            row_scaling_v(a) = (*row_scaling)(0, a);
-          }
-          row_scaling_v_ptr = &row_scaling_v;
-        }
+        const Vector<double>* row_scaling_v_ptr = scalar_row_scaling();
         gmres::gmres_s(fe_fsi_linear_solver::distributed_solver_bundles::make_scalar_linear_system(lhs, Valv),
                        ls.RI, Rv, row_scaling_v_ptr);
         Val.set_row(0,Valv);
@@ -295,12 +300,12 @@ void fsils_solve(FSILS_lhsType& lhs, FSILS_lsType& ls, const int dof, Array<doub
         auto Valv = Val.row(0);
         auto Rv = R.row(0);
         cgrad::cgrad_s(fe_fsi_linear_solver::distributed_solver_bundles::make_scalar_linear_system(lhs, Valv),
-                       ls.RI, Rv);
+                       ls.RI, Rv, scalar_row_scaling());
         Val.set_row(0,Valv);
         R.set_row(0,Rv);
       } else {
         cgrad::cgrad_v(fe_fsi_linear_solver::distributed_solver_bundles::make_vector_linear_system(lhs, dof, Val),
-                       ls.RI, R);
+                       ls.RI, R, row_scaling);
       }
     break;
 
@@ -309,12 +314,12 @@ void fsils_solve(FSILS_lhsType& lhs, FSILS_lsType& ls, const int dof, Array<doub
         auto Valv = Val.row(0);
         auto Rv = R.row(0);
         bicgs::bicgss(fe_fsi_linear_solver::distributed_solver_bundles::make_scalar_linear_system(lhs, Valv),
-                      ls.RI, Rv);
+                      ls.RI, Rv, scalar_row_scaling());
         Val.set_row(0,Valv);
         R.set_row(0,Rv);
       } else {
         bicgs::bicgsv(fe_fsi_linear_solver::distributed_solver_bundles::make_vector_linear_system(lhs, dof, Val),
-                      ls.RI, R);
+                      ls.RI, R, row_scaling);
       }
     break;
 
