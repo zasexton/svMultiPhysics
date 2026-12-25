@@ -22,7 +22,7 @@
   "cwave_L64": {"kind": "solver", "generator": "capillary_wave_2d", "args": ["--level", "64"], "ranks": 1, "est": 600},
   "odrop_r8": {"kind": "solver", "generator": "oscillating_drop_2d", "args": ["--level", "8"], "ranks": 1, "est": 200},
   "sess60_r16": {"kind": "solver", "generator": "sessile_drop_2d", "args": ["--level", "16", "--contact-angle", "60"], "ranks": 1, "est": 900},
-  "sess120_r16": {"kind": "solver", "generator": "sessile_drop_2d", "args": ["--level", "16", "--contact-angle", "120"], "ranks": 1, "est": 1500},
+  "sess120_r16": {"kind": "solver", "generator": "sessile_drop_2d", "args": ["--level", "16", "--contact-angle", "120"], "ranks": 1, "threads": 4, "est": 1500},
   "sess60_r16_be": {"kind": "solver", "generator": "sessile_drop_2d", "args": ["--level", "16", "--contact-angle", "60", "--time-integration", "backward_euler"], "ranks": 1, "est": 1100},
   "rene_advancing_r8": {"kind": "solver", "generator": "ren_e_2d", "args": ["--level", "8", "--case", "advancing"], "ranks": 1, "est": 100},
   "rene_receding_r8": {"kind": "solver", "generator": "ren_e_2d", "args": ["--level", "8", "--case", "receding"], "ranks": 1, "est": 100},
