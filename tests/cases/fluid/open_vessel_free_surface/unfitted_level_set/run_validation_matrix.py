@@ -3295,8 +3295,9 @@ def summarize_step_history(records: list[dict[str, Any]]) -> dict[str, Any]:
     max_interface_fragments = 0
     max_cut_cells = 0
     max_relative_wet_volume_drift = None
-    max_newton_iterations = 0
-    max_linear_iterations = 0
+    # From the Newton timing blocks: None (not available) when the log has none.
+    max_newton_iterations: int | None = None
+    max_linear_iterations: int | None = None
     accepted_dt_values: list[float] = []
     accepted_time_values: list[float] = []
     for record in records:
@@ -3337,10 +3338,12 @@ def summarize_step_history(records: list[dict[str, Any]]) -> dict[str, Any]:
         if isinstance(newton_timing, dict):
             newton_iterations = newton_timing.get("newton_iterations")
             if isinstance(newton_iterations, int):
-                max_newton_iterations = max(max_newton_iterations, newton_iterations)
+                max_newton_iterations = (newton_iterations if max_newton_iterations is None
+                                         else max(max_newton_iterations, newton_iterations))
             linear_iterations = newton_timing.get("linear_iterations")
             if isinstance(linear_iterations, int):
-                max_linear_iterations = max(max_linear_iterations, linear_iterations)
+                max_linear_iterations = (linear_iterations if max_linear_iterations is None
+                                         else max(max_linear_iterations, linear_iterations))
 
     summary["min_active_volume_fraction"] = min_volume
     summary["max_implicit_cut_fallback_cells"] = max_fallback
@@ -5846,6 +5849,9 @@ def run_probe(
 
     log_path = case_dir / "solver_run.log"
     solver_env = os.environ.copy()
+    # The probe summary reads the Newton timing blocks, which print under the
+    # registered timing gate.
+    solver_env.setdefault("SVMP_ASSEMBLY_TIMING", "1")
     solver_env.update(dict(probe.solver_env))
     solver_status, solver_timeout, _, _, solver_seconds = run_command(
         solver_command,

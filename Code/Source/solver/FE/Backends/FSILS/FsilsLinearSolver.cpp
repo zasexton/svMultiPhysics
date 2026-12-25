@@ -5556,7 +5556,8 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
         FE_LOG_INFO(oss.str());
     }
 
-    if (lhs.commu.task == 0) {
+    // Under the registered timing gate as the layout agreed it.
+    if (lhs.timing_output && lhs.commu.task == 0) {
         std::fprintf(stderr,
                      "\n=== FSILS BACKEND METRICS (rank 0) ===\n"
                      "  RHS/overlap prep:     %10.6f s\n"

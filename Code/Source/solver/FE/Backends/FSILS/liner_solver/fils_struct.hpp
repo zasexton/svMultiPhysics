@@ -383,6 +383,12 @@ class FSILS_lhsType
     /// still be present as local columns and vector halo entries.
     bool owned_row_operator = false;
 
+    /// True on every rank of `commu` when the registered timing gate
+    /// (SVMP_ASSEMBLY_TIMING) is on for at least one of them; agreed once by
+    /// fsils_lhs_create().  The solve timing and backend metrics blocks print
+    /// under it, on rank 0.
+    bool timing_output = false;
+
     /// Explicit owner-to-ghost halo plan used by PETSc-like owned-row operators.
     ///
     /// Node ids are in FSILS internal ordering. `owned_halo_send_nodes[i]` are

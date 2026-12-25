@@ -1283,6 +1283,12 @@ def solver_environment(args: argparse.Namespace) -> dict[str, str]:
         env["SVMP_INTERIOR_FACE_TIMING"] = "1"
     if args.enable_cut_volume_timing:
         env["SVMP_CUT_VOLUME_TIMING"] = "1"
+    # The assembleOperator timing blocks print under the registered timing
+    # gate; the checks that read them turn it on.
+    if (getattr(args, "require_assembly_timing_diagnostics", False) or
+            getattr(args, "max_diagnostic_assembly_timings_per_step", None) is not None or
+            getattr(args, "max_diagnostic_extra_assembly_timings_per_step", None) is not None):
+        env["SVMP_ASSEMBLY_TIMING"] = "1"
     if args.enable_jit_specialization_trace:
         env["SVMP_JIT_TRACE_SPECIALIZATION"] = "1"
     if args.enable_jit_cache_diagnostics:

@@ -543,6 +543,20 @@ def test_area_criterion_and_log_statistics_use_the_solver_log(study, tmp_path, c
     assert r["solver_log"]["wall_seconds"] == 30 and r["solver_log"]["ranks"] == 4
 
 
+def test_gmres_per_newton_is_not_available_without_newton_timing_blocks(study, capsys):
+    # The Newton timing blocks print only under SVMP_ASSEMBLY_TIMING; a log
+    # without them reports the statistic as missing, never as 0.
+    runs = study()
+    run = Path(runs[1])
+    steps = [f"[svMultiPhysics::Application] TimeLoop: nonlinear_done step={n} time=0 converged=1 "
+             f"iters=2 ||r||=1e-9 outer_iters=3 inner_iters_total=3\n" for n in range(4)]
+    with gzip.open(run / "solver_run.log.gz", "wt") as log:
+        log.write("".join(steps))
+    ver.main(runs)
+    out = capsys.readouterr().out
+    assert "4 steps, outer passes 3.00 (max 3), Newton 2.00/step, GMRES per Newton not available" in out
+
+
 def test_missing_incomplete_and_truncated_data(study, tmp_path, capsys):
     runs = study()
     assert ver.main(runs[:2]) == 1                      # no R/h = 32 run

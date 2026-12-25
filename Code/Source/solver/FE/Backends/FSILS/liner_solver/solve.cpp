@@ -355,8 +355,9 @@ void fsils_solve(FSILS_lhsType& lhs, FSILS_lsType& ls, const int dof, Array<doub
   tp_unprecond = TP() - tp0;
 
   // ===== PRINT OUTER SOLVE PROFILE =====
+  // Under the registered timing gate as the layout agreed it (lhs.timing_output).
   double tp_total = tp_alloc_and_perm + tp_precond + tp_solver + tp_unprecond;
-  if (lhs.commu.task == 0 && tp_total > 0.0) {
+  if (lhs.timing_output && lhs.commu.task == 0 && tp_total > 0.0) {
     auto pct = [&](double t) { return 100.0 * t / tp_total; };
     const auto& collective = lhs.commu.collective_stats;
     fprintf(stderr,

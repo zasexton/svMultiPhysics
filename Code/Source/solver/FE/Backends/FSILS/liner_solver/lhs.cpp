@@ -33,6 +33,7 @@
 #include "lhs.h"
 #include "CmMod.h"
 #include "DebugMsg.h"
+#include "Core/EnvironmentNames.h"
 
 #include "mpi.h"
 
@@ -96,6 +97,15 @@ static void fsils_lhs_create_impl(FSILS_lhsType& lhs, FSILS_commuType& commu, in
   if (use_explicit_owned_nodes && explicit_owned_nNo > nNo) {
     throw std::runtime_error("FSILS: explicit owned node count exceeds local node count.");
   }
+
+  // The timing gate, agreed once per layout: every rank of the communicator
+  // creates it, so every rank holds the same answer.
+  int timing_local = svmp::FE::environment::enabled("SVMP_ASSEMBLY_TIMING") ? 1 : 0;
+  int timing_any = timing_local;
+  if (nTasks > 1) {
+    MPI_Allreduce(&timing_local, &timing_any, 1, MPI_INT, MPI_MAX, comm);
+  }
+  lhs.timing_output = timing_any != 0;
   #ifdef debug_fsils_lhs_create
   dmsg << "nTasks: " << nTasks;
   dmsg << "tF: " << tF;

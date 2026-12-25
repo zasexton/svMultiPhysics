@@ -2282,6 +2282,16 @@ public:
     [[nodiscard]] bool isSetup() const noexcept { return is_setup_; }
 
     /**
+     * @brief Whether this system prints its timing blocks: the registered
+     * timing gate (SVMP_ASSEMBLY_TIMING) as setup() agreed it on the system's
+     * communicator, true on every rank when the gate is on for at least one.
+     *
+     * Decided once per setup, so a block that reduces its timers over the
+     * ranks is entered by every rank or by none.  False before setup().
+     */
+    [[nodiscard]] bool timingOutputEnabled() const noexcept { return timing_output_enabled_; }
+
+    /**
      * @brief Discard what setup() built (assembler, sparsity, assembly plans
      * and setup-time state); the next solve sets the system up again.
      *
@@ -3342,6 +3352,7 @@ private:
     mutable std::optional<TimeDerivativeFieldsMemo> time_derivative_fields_memo_{};
 
 	    bool is_setup_{false};
+	    bool timing_output_enabled_{false};
 	    Real last_auxiliary_advance_time_{0.0};
         bool partitioned_auxiliary_advance_valid_{false};
         Real partitioned_auxiliary_advance_time_{std::numeric_limits<Real>::quiet_NaN()};

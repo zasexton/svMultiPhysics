@@ -7189,6 +7189,10 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
     constraint_structure_signature_ = computeConstraintStructureSignature(affine_constraints_);
     ++sparsity_pattern_revision_;
     constraint_rebuild_incomplete_ = false;
+    // Every rank of the communicator reaches this point: the timing gate is
+    // agreed here once, so the timing reductions are entered by all or none.
+    timing_output_enabled_ = collectiveAnyTrue(environment::enabled("SVMP_ASSEMBLY_TIMING"),
+                                               activeCollectiveCommunicator(dof_handler_));
     is_setup_ = true;
     try {
         refreshGeneratedBoundaryNitscheTraceCertificates(

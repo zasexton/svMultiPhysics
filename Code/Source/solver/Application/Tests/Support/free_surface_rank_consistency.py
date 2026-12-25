@@ -10,7 +10,9 @@ svmultiphysics through mpiexec on several rank counts, and checks that
     as in the capillary wave on 4 ranks, must not abort the run, and the
     post-accept volume-correction transaction must reach consensus),
   * the Newton iteration count of every nonlinear solve agrees with the
-    1-rank run, and
+    1-rank run (read from the solver's Newton timing blocks, which print under
+    the registered timing gate SVMP_ASSEMBLY_TIMING: the runs set it, and a
+    run without any block fails), and
   * phi, Velocity and Pressure at the last step agree with the 1-rank run to
     round-off (matched by GlobalNodeID; shared vertices of partitioned
     output are also checked for agreement between their copies).
@@ -27,6 +29,7 @@ Usage:
 import argparse
 import importlib.util
 import math
+import os
 import re
 import shlex
 import shutil
@@ -43,6 +46,8 @@ FIELDS = ("phi", "Velocity", "Pressure")
 # from reduction order and the GMRES stopping point only.
 RELATIVE_TOLERANCE = 1.0e-9
 NEWTON_RE = re.compile(r"Total Newton time:\s+\S+ s\s+\((\d+) Newton iters")
+# The Newton timing blocks print only under the registered timing gate.
+SOLVER_ENVIRONMENT = {"SVMP_ASSEMBLY_TIMING": "1"}
 
 # name -> (generator directory, generator arguments, deck edits)
 CASES = {
@@ -199,7 +204,8 @@ def main():
             cmd = [a.mpiexec, a.numproc_flag, str(ranks), *shlex.split(a.mpiexec_preflags),
                    str(a.solver), "solver.xml"]
             try:
-                res = subprocess.run(cmd, cwd=run, capture_output=True, text=True, timeout=a.timeout)
+                res = subprocess.run(cmd, cwd=run, capture_output=True, text=True, timeout=a.timeout,
+                                     env={**os.environ, **SOLVER_ENVIRONMENT})
             except subprocess.TimeoutExpired:
                 failures.append(f"{name} np{ranks}: timed out after {a.timeout} s")
                 continue
@@ -209,6 +215,11 @@ def main():
                 failures.append(f"{name} np{ranks}: exit {res.returncode}\n{tail}")
                 continue
             newton = newton_counts(res.stdout + res.stderr)
+            if not newton:
+                # A missing block is missing, never an empty list that agrees.
+                failures.append(f"{name} np{ranks}: no Newton timing block in the solver log "
+                                f"(the run needs SVMP_ASSEMBLY_TIMING=1)")
+                continue
             fields = last_step_fields(run, a.steps)
             if reference is None:
                 reference, ref_newton = fields, newton

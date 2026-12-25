@@ -8417,6 +8417,10 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
     int ntp_assembly_count = 0, ntp_linear_iters_total = 0;
     auto printNewtonProfile = [&](int newton_iters) {
 #ifdef SVMP_FE_ASSEMBLY_TIMING
+        // Under the registered timing gate as the system's setup agreed it.
+        if (!sys.timingOutputEnabled()) {
+            return;
+        }
         double ntp_total = NTP() - ntp_total_start;
         ntp_other = ntp_total - ntp_assembly - ntp_linear - ntp_update - ntp_constraints;
         if (ntp_other < 0.0) ntp_other = 0.0;

@@ -402,6 +402,11 @@ def parse_solver_logs(stdout_path: Path, stderr_path: Path) -> dict[str, object]
         for match in NEWTON_TIMING_RE.finditer(text)
     ]
     total_loop = TOTAL_LOOP_RE.search(text)
+    # The Newton totals come from the Newton timing blocks (printed under
+    # SVMP_ASSEMBLY_TIMING): a log without them has the totals missing, not 0,
+    # so the ratio gates on them fail instead of passing on zeros.
+    def newton_total(key: str) -> float | int | None:
+        return sum(entry[key] for entry in newton_entries) if newton_entries else None
 
     final_nonlinear = nonlinear_entries[-1] if nonlinear_entries else None
     return {
@@ -417,11 +422,11 @@ def parse_solver_logs(stdout_path: Path, stderr_path: Path) -> dict[str, object]
         "max_linear_iters": max((entry["linear_iters"] for entry in nonlinear_entries), default=None),
         "all_nonlinear_converged": all(entry["converged"] == 1 for entry in nonlinear_entries),
         "all_linear_converged": all(entry["linear_converged"] == 1 for entry in nonlinear_entries),
-        "newton_time_sum_s": sum(entry["seconds"] for entry in newton_entries),
+        "newton_time_sum_s": newton_total("seconds"),
         "newton_timing_count": len(newton_entries),
-        "total_newton_iters": sum(entry["newton_iters"] for entry in newton_entries),
-        "total_assemblies": sum(entry["assemblies"] for entry in newton_entries),
-        "total_linear_iters": sum(entry["linear_iters"] for entry in newton_entries),
+        "total_newton_iters": newton_total("newton_iters"),
+        "total_assemblies": newton_total("assemblies"),
+        "total_linear_iters": newton_total("linear_iters"),
         "total_time_loop_s": float(total_loop.group("seconds")) if total_loop else None,
         "high_order_downgrade_count": text.count("high_order_downgrade=true"),
         "linearized_leaf_mentions": text.count("linearized"),
@@ -448,6 +453,8 @@ def run_solver(
     env = os.environ.copy()
     env.setdefault("OMP_NUM_THREADS", "1")
     env.setdefault("SVMP_FSILS_GMRES_REORTH", "off")
+    # The Newton timing blocks that the totals read print under this gate.
+    env.setdefault("SVMP_ASSEMBLY_TIMING", "1")
     env.update(extra_env)
     start = time.monotonic()
     timed_out = False

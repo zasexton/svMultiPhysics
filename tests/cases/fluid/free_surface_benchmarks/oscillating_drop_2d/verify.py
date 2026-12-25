@@ -459,10 +459,14 @@ def _log_text(r: dict) -> str:
     wall = (f", wall {log['wall_seconds']} s ({log['wall_seconds_per_step']:.2f} s/step"
             f"{', ' + str(log['ranks']) + ' ranks' if 'ranks' in log else ''})"
             if "wall_seconds" in log else "")
-    gmres = _fmt(log.get("linear_iterations_per_newton"), ".0f")
+    # GMRES per Newton comes from the Newton timing blocks, which the solver
+    # prints only under SVMP_ASSEMBLY_TIMING; a log without them has none.
+    per_newton = log.get("linear_iterations_per_newton")
+    gmres = (f"GMRES {_fmt(per_newton, '.0f')}/Newton" if per_newton is not None
+             else "GMRES per Newton not available (no Newton timing blocks)")
     return (f"{log['steps_logged']} steps, outer passes {log['outer_passes_mean']:.2f} "
             f"(max {log['outer_passes_max']}), Newton {log['newton_iterations_per_step']:.2f}/step, "
-            f"GMRES {gmres}/Newton, non-converged {log['nonconverged_steps']}{wall}")
+            f"{gmres}, non-converged {log['nonconverged_steps']}{wall}")
 
 
 def main(argv=None) -> int:

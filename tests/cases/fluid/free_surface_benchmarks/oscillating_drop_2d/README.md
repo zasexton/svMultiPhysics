@@ -301,7 +301,9 @@ python3 $B/verify.py $OUT/L{8,16,32}_dt1 $OUT/L32_dt2 --json $OUT/verify.json
 
 `verify.py` reads `solver_run.log.gz` for the per-step areas (D11) and the
 solver statistics, and `run.txt` for the wall time, so keep both beside the
-output. For a quick schema check use `--max-steps 10`; `verify.py` refuses
+output. The GMRES iterations per Newton iteration come from the Newton timing
+blocks, which the solver prints only when `SVMP_ASSEMBLY_TIMING=1` is in its
+environment; without them `verify.py` reports that statistic as not available. For a quick schema check use `--max-steps 10`; `verify.py` refuses
 such runs unless `--allow-truncated` is given.
 
 ## Smoke run

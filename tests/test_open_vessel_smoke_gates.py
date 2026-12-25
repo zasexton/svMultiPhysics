@@ -2459,6 +2459,27 @@ def test_static_compatible_pressure_initializer_requires_distance_gate():
         smoke.solver_environment(GateArgs())
 
 
+def test_assembly_timing_checks_turn_on_the_timing_gate(monkeypatch):
+    # The assembleOperator timing blocks print only under SVMP_ASSEMBLY_TIMING:
+    # every check that reads them sets it, and a run without such a check
+    # keeps the solver's default.
+    smoke = _load_smoke_module()
+    monkeypatch.delenv("SVMP_ASSEMBLY_TIMING", raising=False)
+
+    def gate_args(**values):
+        class GateArgs:
+            def __getattr__(self, name):
+                return values.get(name)
+
+        return GateArgs()
+
+    for values in ({"require_assembly_timing_diagnostics": True},
+                   {"max_diagnostic_assembly_timings_per_step": 4.0},
+                   {"max_diagnostic_extra_assembly_timings_per_step": 3.0}):
+        assert smoke.solver_environment(gate_args(**values))["SVMP_ASSEMBLY_TIMING"] == "1"
+    assert "SVMP_ASSEMBLY_TIMING" not in smoke.solver_environment(gate_args())
+
+
 def test_sessile_defaults_require_pressure_representability_but_dynamic_do_not():
     smoke = _load_smoke_module()
     base = argparse.Namespace(

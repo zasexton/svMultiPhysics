@@ -3336,37 +3336,40 @@ assembly::AssemblyResult assembleOperator(
     {
         const auto timing_comm = activeCollectiveCommunicator(system.dofHandler());
         const int rank = timing_comm.rank();
-        const int size = timing_comm.size();
         const double ao_total = ao_cell_time + ao_boundary_time + ao_other_time;
-        std::array<double, 8> local_times{
-            ao_total,
-            ao_cell_time,
-            ao_boundary_time,
-            ao_other_time,
-            ao_interior_time,
-            ao_interface_time,
-            ao_cut_volume_time,
-            ao_global_time
-        };
-        std::array<double, 8> min_times = local_times;
-        std::array<double, 8> max_times = local_times;
-        std::array<double, 8> sum_times = local_times;
+        // The timing block prints under the registered timing gate as the
+        // system's setup agreed it on its communicator, so every rank enters
+        // the reductions of the rank statistics or none does.
+        if (system.timingOutputEnabled()) {
+            const int size = timing_comm.size();
+            std::array<double, 8> local_times{
+                ao_total,
+                ao_cell_time,
+                ao_boundary_time,
+                ao_other_time,
+                ao_interior_time,
+                ao_interface_time,
+                ao_cut_volume_time,
+                ao_global_time
+            };
+            std::array<double, 8> min_times = local_times;
+            std::array<double, 8> max_times = local_times;
+            std::array<double, 8> sum_times = local_times;
 #if FE_HAS_MPI
-        if (timing_comm.isParallel()) {
-            const auto comm = timing_comm.native();
-            MPI_Allreduce(local_times.data(), min_times.data(),
-                          static_cast<int>(local_times.size()),
-                          MPI_DOUBLE, MPI_MIN, comm);
-            MPI_Allreduce(local_times.data(), max_times.data(),
-                          static_cast<int>(local_times.size()),
-                          MPI_DOUBLE, MPI_MAX, comm);
-            MPI_Allreduce(local_times.data(), sum_times.data(),
-                          static_cast<int>(local_times.size()),
-                          MPI_DOUBLE, MPI_SUM, comm);
-        }
+            if (timing_comm.isParallel()) {
+                const auto comm = timing_comm.native();
+                MPI_Allreduce(local_times.data(), min_times.data(),
+                              static_cast<int>(local_times.size()),
+                              MPI_DOUBLE, MPI_MIN, comm);
+                MPI_Allreduce(local_times.data(), max_times.data(),
+                              static_cast<int>(local_times.size()),
+                              MPI_DOUBLE, MPI_MAX, comm);
+                MPI_Allreduce(local_times.data(), sum_times.data(),
+                              static_cast<int>(local_times.size()),
+                              MPI_DOUBLE, MPI_SUM, comm);
+            }
 #endif
-        if (rank == 0) {
-            if (ao_total > 1e-7) {
+            if (rank == 0 && ao_total > 1e-7) {
                 std::fprintf(stderr,
                     "  === assembleOperator TIMING (rank 0, op='%s') ===\n"
                         "    Total:              %9.6f s\n"
@@ -3403,16 +3406,20 @@ assembly::AssemblyResult assembleOperator(
                 }
                 std::fprintf(stderr,
                     "  ================================================\n");
-                const auto memory = readProcessMemoryUsage();
-                // Rank 0 of the system's communicator only (this block).
-                logRecord(LogRecord("SystemAssembly", "process memory")
-                              .diagnostic("process_memory")
-                              .text("phase", "assemble_operator")
-                              .value("rank", rank)
-                              .quoted("op", request.op)
-                              .value("process_vm_kb", memory.vm_kb)
-                              .value("process_rss_kb", memory.rss_kb));
             }
+        }
+        // Rank 0 of the system's communicator only; the process's memory is
+        // read only for a record that prints.
+        if (rank == 0 && ao_total > 1e-7 &&
+            Logger::instance().get_level() <= LogLevel::INFO) {
+            const auto memory = readProcessMemoryUsage();
+            logRecord(LogRecord("SystemAssembly", "process memory")
+                          .diagnostic("process_memory")
+                          .text("phase", "assemble_operator")
+                          .value("rank", rank)
+                          .quoted("op", request.op)
+                          .value("process_vm_kb", memory.vm_kb)
+                          .value("process_rss_kb", memory.rss_kb));
         }
     }
 #endif

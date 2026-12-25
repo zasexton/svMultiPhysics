@@ -5,7 +5,8 @@ tests/cases/fluid/open_vessel_free_surface/unfitted_level_set/run_validation_mat
 renders, runs, verifies and reports the cases of a set file such as
 tests/cases/fluid/free_surface_benchmarks/benchmark_sets.json.  These checks use
 stub generators, a stub launcher and canned results (standard library only, no
-solver), so they run under CTest and under pytest alike.
+solver), so they run under CTest and under pytest alike.  One check covers the
+probe mode's step-history summary.
 """
 
 from __future__ import annotations
@@ -449,6 +450,20 @@ class RepositorySetFileTests(unittest.TestCase):
                 continue
             self.assertTrue(path.is_file(), f"{case_id}: {path}")
 
+
+
+class ProbeSummaryTests(unittest.TestCase):
+    def test_newton_maxima_are_missing_without_newton_timing_blocks(self) -> None:
+        # The Newton timing blocks print only under SVMP_ASSEMBLY_TIMING: a step
+        # history without them reports the maxima as not available, never as 0.
+        records = [{"step": 1, "dt": 0.1, "time": 0.1}, {"step": 2, "dt": 0.1, "time": 0.2}]
+        summary = rvm.summarize_step_history(records)
+        self.assertIsNone(summary["max_newton_iterations"])
+        self.assertIsNone(summary["max_linear_iterations"])
+        records[1]["newton_timing"] = {"newton_iterations": 3, "linear_iterations": 41}
+        summary = rvm.summarize_step_history(records)
+        self.assertEqual(summary["max_newton_iterations"], 3)
+        self.assertEqual(summary["max_linear_iterations"], 41)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

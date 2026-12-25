@@ -171,7 +171,8 @@ std::span<const NameDeclaration> solverCatalogue() noexcept
         {"SVMP_ASSEMBLY_THREAD_TIMING", Diagnostic, kAssembly, Flag, "off", Reference,
          "prints the wall time of each assembly loop and of the threaded pipeline"},
         {"SVMP_ASSEMBLY_TIMING", Diagnostic, kAssembly, Flag, "off", Reference,
-         "assembly phase timers; also the cut-volume and interior-face timers"},
+         "timing blocks of each operator assembly, nonlinear solve and FSILS linear solve (agreed over the "
+         "ranks at setup); the assembly phase timers; also the cut-volume and interior-face timers"},
         {"SVMP_CUT_VOLUME_BASIS_CACHE_MAX_ENTRIES", Performance, kAssembly, Integer, "0 (off)", Reference,
          "entries of the cut-volume basis tabulation cache"},
         {"SVMP_CUT_VOLUME_EPOCH_CACHE_MAX_MB", Performance, kAssembly, Integer, "1024", Reference,

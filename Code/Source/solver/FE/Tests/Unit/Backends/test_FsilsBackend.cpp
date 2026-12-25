@@ -2308,6 +2308,48 @@ TEST(FsilsBackend, SolveGMRESDof2SingleNode)
     EXPECT_LE(rel, opts.rel_tol * 10.0);
 }
 
+// The solve timing and backend metrics blocks print under the registered
+// timing gate as the matrix layout agreed it at creation, and only then.
+TEST(FsilsBackend, GmresTimingBlocksPrintOnlyUnderTheTimingGate)
+{
+    for (const bool on : {false, true}) {
+        ScopedEnvVar gate("SVMP_ASSEMBLY_TIMING", on ? "1" : "0");
+        FsilsFactory factory(/*dof_per_node=*/2);
+        const auto pattern = make_dense_pattern(2);
+        auto A = factory.createMatrix(pattern);
+        auto b = factory.createVector(2);
+        auto x = factory.createVector(2);
+
+        auto viewA = A->createAssemblyView();
+        viewA->beginAssemblyPhase();
+        const GlobalIndex dofs[2] = {0, 1};
+        const Real Ke[4] = {4.0, 1.0,
+                            1.0, 3.0};
+        viewA->addMatrixEntries(dofs, Ke, assembly::AddMode::Add);
+        viewA->finalizeAssembly();
+        A->finalizeAssembly();
+        auto viewb = b->createAssemblyView();
+        viewb->beginAssemblyPhase();
+        const Real be[2] = {1.0, 2.0};
+        viewb->addVectorEntries(dofs, be, assembly::AddMode::Insert);
+        viewb->finalizeAssembly();
+
+        SolverOptions opts;
+        opts.method = SolverMethod::GMRES;
+        opts.preconditioner = PreconditionerType::Diagonal;
+        opts.rel_tol = 1e-12;
+        opts.abs_tol = 1e-12;
+        opts.max_iter = 200;
+        auto solver = factory.createLinearSolver(opts);
+        ::testing::internal::CaptureStderr();
+        const auto rep = solver->solve(*A, *x, *b);
+        const auto err = ::testing::internal::GetCapturedStderr();
+        EXPECT_TRUE(rep.converged);
+        EXPECT_EQ(err.find("--- fsils_solve TIMING (rank 0) ---") != std::string::npos, on) << err;
+        EXPECT_EQ(err.find("=== FSILS BACKEND METRICS (rank 0) ===") != std::string::npos, on) << err;
+    }
+}
+
 TEST(FsilsBackend, SolveBlockSchurDof3SingleNode)
 {
     FsilsFactory factory(/*dof_per_node=*/3);

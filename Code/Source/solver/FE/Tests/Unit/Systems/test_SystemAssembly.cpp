@@ -11,6 +11,8 @@
 #include "Assembly/AssemblyKernel.h"
 #include "Assembly/GlobalSystemView.h"
 
+#include "Core/Logger.h"
+
 #include "Spaces/H1Space.h"
 
 #include "Mesh/Core/MeshBase.h"
@@ -18,7 +20,10 @@
 #include "Mesh/Topology/CellShape.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 using svmp::CellFamily;
@@ -351,4 +356,77 @@ TEST(SystemAssembly, SystemAssembly_GlobalKernelsOnly_AssemblesCorrectly)
     for (GlobalIndex i = 0; i < n; ++i) {
         EXPECT_NEAR(b.getVectorEntry(i), 1.0, 1e-12);
     }
+}
+
+// The operator-assembly timing block prints under the registered timing gate
+// as setup() agreed it, read with the registry's flag rule (0, off, false, no
+// and an empty value are off); the process_memory record prints at INFO with
+// the gate on or off.
+TEST(SystemAssembly, TimingBlockPrintsOnlyUnderTheTimingGateAgreedAtSetup)
+{
+    constexpr const char* kGate = "SVMP_ASSEMBLY_TIMING";
+    const char* prior = std::getenv(kGate);
+    const std::optional<std::string> prior_value =
+        prior != nullptr ? std::optional<std::string>(prior) : std::nullopt;
+    auto& logger = svmp::FE::Logger::instance();
+    const auto prior_level = logger.get_level();
+    logger.set_level(svmp::FE::LogLevel::INFO);
+
+    auto mesh = build_single_quad_mesh();
+    auto space = std::make_shared<svmp::FE::spaces::H1Space>(ElementType::Quad4, 1);
+    FESystem sys(mesh);
+    const auto u = sys.addField(FieldSpec{.name = "u", .space = space, .components = 1});
+    sys.addOperator("op");
+    sys.addCellKernel("op", u, u, std::make_shared<PoissonKernel>(/*constant_source=*/1.0));
+
+    struct Output {
+        bool agreed{false};
+        std::string out{};
+        std::string err{};
+    };
+    const auto assembled = [&](const char* value) {
+        if (value != nullptr) {
+            ::setenv(kGate, value, 1);
+        } else {
+            ::unsetenv(kGate);
+        }
+        sys.setup();
+        DenseMatrixView A(sys.dofHandler().getNumDofs());
+        A.zero();
+        AssemblyRequest req;
+        req.op = "op";
+        req.want_matrix = true;
+        SystemStateView state;
+        ::testing::internal::CaptureStdout();
+        ::testing::internal::CaptureStderr();
+        const auto result = svmp::FE::systems::assembleOperator(sys, req, state, &A, nullptr);
+        Output output;
+        output.err = ::testing::internal::GetCapturedStderr();
+        output.out = ::testing::internal::GetCapturedStdout();
+        output.agreed = sys.timingOutputEnabled();
+        EXPECT_TRUE(result.success);
+        return output;
+    };
+
+    for (const char* value : {static_cast<const char*>(nullptr), "0", "off", "False", "no", ""}) {
+        const auto output = assembled(value);
+        const std::string name = value != nullptr ? "'" + std::string(value) + "'" : "unset";
+        EXPECT_FALSE(output.agreed) << name;
+        EXPECT_EQ(output.err.find("assembleOperator TIMING"), std::string::npos) << name << output.err;
+        EXPECT_NE(output.out.find("diagnostic=process_memory"), std::string::npos) << name << output.out;
+    }
+    for (const char* value : {"1", "on", "yes"}) {
+        const auto output = assembled(value);
+        EXPECT_TRUE(output.agreed) << value;
+        EXPECT_NE(output.err.find("=== assembleOperator TIMING (rank 0, op='op') ==="), std::string::npos)
+            << value << output.err;
+        EXPECT_NE(output.out.find("diagnostic=process_memory"), std::string::npos) << value << output.out;
+    }
+
+    if (prior_value.has_value()) {
+        ::setenv(kGate, prior_value->c_str(), 1);
+    } else {
+        ::unsetenv(kGate);
+    }
+    logger.set_level(prior_level);
 }

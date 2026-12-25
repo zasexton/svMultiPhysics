@@ -6960,6 +6960,46 @@ TEST(NewtonSolver, ConvergesAtTheLastUpdateWithoutLineSearch)
     EXPECT_LE(rep.residual_norm, 1e-12);
 }
 
+// The nonlinear-solve timing block prints under the registered timing gate as
+// the system's setup agreed it, and only then (with the operator-assembly
+// block it times).
+TEST(NewtonSolver, PrintsItsTimingBlockOnlyUnderTheTimingGate)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "NewtonSolver tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    for (const bool on : {false, true}) {
+        ScopedEnvVar gate("SVMP_ASSEMBLY_TIMING", on ? "1" : "0");
+        auto problem = makeScalarProblem(
+            [](const svmp::FE::forms::FormExpr& u, const svmp::FE::forms::FormExpr& v) {
+                return ((u - svmp::FE::forms::FormExpr::constant(0.5)) * v).dx();
+            },
+            /*dt=*/0.1,
+            /*u0=*/{1.5});
+        EXPECT_EQ(problem.sys->timingOutputEnabled(), on);
+
+        svmp::FE::timestepping::NewtonOptions nopt;
+        nopt.residual_op = "op";
+        nopt.jacobian_op = "op";
+        nopt.max_iterations = 1;
+        nopt.abs_tolerance = 1e-12;
+        nopt.rel_tolerance = 0.0;
+        nopt.use_line_search = false;
+        svmp::FE::timestepping::NewtonSolver newton(nopt);
+        svmp::FE::timestepping::NewtonWorkspace ws;
+        newton.allocateWorkspace(*problem.sys, *problem.factory, ws);
+        problem.history.repack(*problem.factory);
+
+        ::testing::internal::CaptureStderr();
+        const auto rep = newton.solveStep(
+            *problem.transient, *problem.linear, /*solve_time=*/problem.history.dt(), problem.history, ws);
+        const auto err = ::testing::internal::GetCapturedStderr();
+        EXPECT_TRUE(rep.converged);
+        EXPECT_EQ(err.find("+++ NEWTON SOLVER TIMING (rank 0) +++") != std::string::npos, on) << err;
+        EXPECT_EQ(err.find("=== assembleOperator TIMING (rank 0, op='op') ===") != std::string::npos, on) << err;
+    }
+}
+
 TEST(NewtonSolver, ReusesStateIndependentJacobianWhenRebuildPeriodIsOne)
 {
 #if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN

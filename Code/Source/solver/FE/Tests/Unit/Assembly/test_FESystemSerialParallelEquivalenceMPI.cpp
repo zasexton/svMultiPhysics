@@ -33,10 +33,12 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace svmp::FE::assembly::testing {
@@ -507,6 +509,68 @@ TEST(FESystemSerialParallelEquivalenceMPI, CoupledNavierStokesLikeAssemblyMatche
 
         EXPECT_LT(maxAbsDiff(owned.matrix, scatter.matrix), tol);
         EXPECT_LT(maxAbsDiff(owned.vector, scatter.vector), tol);
+    }
+}
+
+// The timing gate is agreed over the ranks at setup.  Set on the last rank
+// only, it is on for every rank: every rank enters the three reductions of the
+// operator-assembly timing block and rank 0 prints it with the rank
+// statistics.  Unset on every rank, it is off for every rank and no block
+// prints (no rank waits in a reduction the others skip).
+TEST(FESystemSerialParallelEquivalenceMPI, TimingGateSetOnOneRankIsAgreedOnEveryRank)
+{
+    MPI_Comm comm = MPI_COMM_WORLD;
+    const int rank = mpiRank(comm);
+    const int size = mpiSize(comm);
+    if (size < 2) {
+        GTEST_SKIP() << "Run with 2+ MPI ranks to enable this test";
+    }
+    constexpr const char* kGate = "SVMP_ASSEMBLY_TIMING";
+    const char* prior = std::getenv(kGate);
+    const std::optional<std::string> prior_value =
+        prior != nullptr ? std::optional<std::string>(prior) : std::nullopt;
+
+    const auto cell_owners = partitionTetraCellsRoundRobin(size);
+    auto mesh = std::make_shared<FourTetraMeshAccess>(cell_owners, rank);
+    const auto topo = buildFourTetraTopology(cell_owners, rank, size);
+
+    for (const bool set_on_last_rank : {false, true}) {
+        if (set_on_last_rank && rank == size - 1) {
+            ::setenv(kGate, "1", 1);
+        } else {
+            ::unsetenv(kGate);
+        }
+        auto sys = buildCoupledNavierStokesLikeSystem(mesh,
+                                                      topo,
+                                                      comm,
+                                                      rank,
+                                                      size,
+                                                      /*assembler_name=*/"ParallelAssembler",
+                                                      /*ghost_policy=*/GhostPolicy::OwnedRowsOnly);
+        EXPECT_EQ(sys.timingOutputEnabled(), set_on_last_rank) << "rank " << rank;
+
+        std::vector<Real> U(static_cast<std::size_t>(sys.dofHandler().getNumDofs()), 0.1);
+        systems::SystemStateView state;
+        state.u = U;
+        ::testing::internal::CaptureStderr();
+        (void)assembleAndAllreduce(sys, state, comm, /*check_owned_rows=*/false);
+        const auto err = ::testing::internal::GetCapturedStderr();
+        if (rank == 0) {
+            EXPECT_EQ(err.find("=== assembleOperator TIMING (rank 0, op='ns') ===") != std::string::npos,
+                      set_on_last_rank)
+                << err;
+            EXPECT_EQ(err.find("    MPI ranks:          " + std::to_string(size) + "\n") != std::string::npos,
+                      set_on_last_rank)
+                << err;
+        } else {
+            EXPECT_EQ(err.find("assembleOperator TIMING"), std::string::npos) << err;
+        }
+    }
+
+    if (prior_value.has_value()) {
+        ::setenv(kGate, prior_value->c_str(), 1);
+    } else {
+        ::unsetenv(kGate);
     }
 }
 
