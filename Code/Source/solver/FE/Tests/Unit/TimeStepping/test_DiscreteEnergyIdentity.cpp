@@ -270,6 +270,15 @@ struct RecordedRun {
     };
 }
 
+/// The laws this file evaluates: backward Euler, BDF2's start and its one-leg step, generalized-alpha.
+[[nodiscard]] std::vector<DiscreteEnergyLaw> fileLaws(double step)
+{
+    return {energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), 0, step, step),
+            energyLawForStep(schemeOptions(SchemeKind::BDF2), 0, step, step),
+            energyLawForStep(schemeOptions(SchemeKind::BDF2), 1, step, step),
+            energyLawForStep(schemeOptions(SchemeKind::GeneralizedAlpha, 0.5), 1, step, step)};
+}
+
 /// Evaluate every step of @p run with @p law_for_step; returns the report.  The mass is the model's operator, or
 /// @p quadratic when given (the quadratic-form statement of the same mass).
 template <class LawForStep>
@@ -832,19 +841,23 @@ TEST(DiscreteEnergyIdentity, TheQuadraticFormStatementOfTheMassIsTheOperatorStat
                  InvalidArgumentException);
 }
 
-// The polarized pairing of backward Euler's law keeps its round-off at the
-// scale of the energies, because the weight is folded into the rate
-// combination: on a lumped mass of 2,000 entries in [0.5, 2] at k = 1.25e-3,
-// from rest (U^n = 0), after a small change and after a large one, the halves'
-// difference is the pairing w (M L, R) formed in long double within
-// 8 eps (K(w L) + K(R)), K = q / 2.
+// The polarized pairing keeps its round-off at the scale of the energies, because the weight is folded into the rate
+// combination, under every law of this file: on a lumped mass of 2,000 entries in [0.5, 2] at k = 1.25e-3, each
+// pairing term of backward Euler's law (one term), the BDF2 start (two), its one-leg step (one) and generalized alpha
+// (rho_inf 0.5: one term, which pairs a combination of carried rates with a blend of states) gives halves whose
+// difference is the term's pairing w (M L, R), formed in long double from the term's own levels, within
+// 8 eps (K(w L) + K(R)), K = q / 2; from rest (every earlier state and rate zero), after a small change and after a
+// large one.
 TEST(DiscreteEnergyIdentity, ThePolarizedPairingKeepsItsRoundOffAtTheEnergyScale)
 {
     constexpr std::size_t n = 2000;
     const double k = 1.25e-3;
-    const auto law = energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), 0, k, k);
-    ASSERT_EQ(law.pairing.size(), 1u);
-    const auto& term = law.pairing.front();
+    const auto laws = fileLaws(k);
+    const std::array<std::size_t, 4> terms_of_law{1u, 2u, 1u, 1u};
+    ASSERT_EQ(laws.size(), terms_of_law.size());
+    for (std::size_t l = 0; l < laws.size(); ++l) {
+        ASSERT_EQ(laws[l].pairing.size(), terms_of_law[l]) << laws[l].name;
+    }
     std::vector<Real> lumped(n);
     std::uint64_t word = 0x9e3779b97f4a7c15ull;
     const auto uniform = [&word] {
@@ -868,102 +881,8 @@ TEST(DiscreteEnergyIdentity, ThePolarizedPairingKeepsItsRoundOffAtTheEnergyScale
         Real start;
         Real change;
     };
-    for (const auto& c : {Case{"from rest", 0.0, 1.0}, Case{"small change", 1.0, 1e-3}, Case{"large change", 1.0, 1.0}}) {
-        SCOPED_TRACE(c.name);
-        analysis::EnergyStateSequence sequence;
-        std::vector<Real> before(n);
-        std::vector<Real> after(n);
-        for (std::size_t i = 0; i < n; ++i) {
-            before[i] = c.start * (uniform() - 0.5);
-            after[i] = before[i] + c.change * (uniform() - 0.5);
-        }
-        sequence.states = {before, after};
-        const auto halves = analysis::quadraticFormPairing(q, term, sequence, 0);
-        EXPECT_GE(halves.sum_square, 0.0);
-        EXPECT_GE(halves.difference_square, 0.0);
-        // The pairing of the law's own coefficients, formed in long double.
-        const auto rate = analysis::combineLevels(term.rate, sequence, 0);
-        auto scaled_rate = rate;
-        long double exact = 0.0L;
-        for (std::size_t i = 0; i < n; ++i) {
-            long double l = 0.0L;
-            for (const auto& level : term.rate) {
-                const auto& v = level.level.lag == 0 ? after : before;
-                l += static_cast<long double>(level.coefficient) * static_cast<long double>(v[i]);
-            }
-            exact += static_cast<long double>(term.weight) * static_cast<long double>(lumped[i]) * l *
-                     static_cast<long double>(after[i]);
-            scaled_rate[i] = term.weight * rate[i];
-        }
-        const Real bound = 8.0 * std::numeric_limits<Real>::epsilon() * 0.5 * (q(scaled_rate) + q(after));
-        EXPECT_LE(std::abs(static_cast<long double>(halves.sum_square - halves.difference_square) - exact), bound);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The one loop over a law's samples (analysis::lawSampleSum)
-// ---------------------------------------------------------------------------
-
-namespace {
-
-[[nodiscard]] std::uint64_t realBits(double value)
-{
-    return std::bit_cast<std::uint64_t>(value);
-}
-
-/// The laws this file evaluates: backward Euler, BDF2's start and its one-leg step, generalized-alpha.
-[[nodiscard]] std::vector<DiscreteEnergyLaw> fileLaws(double step)
-{
-    return {energyLawForStep(schemeOptions(SchemeKind::BackwardEuler), 0, step, step),
-            energyLawForStep(schemeOptions(SchemeKind::BDF2), 0, step, step),
-            energyLawForStep(schemeOptions(SchemeKind::BDF2), 1, step, step),
-            energyLawForStep(schemeOptions(SchemeKind::GeneralizedAlpha, 0.5), 1, step, step)};
-}
-
-/// The value function of the step-sum comparisons: smooth in time, distinct per term, never -0.0.
-[[nodiscard]] Real sampleOf(const EnergyPairingTerm& term, double time)
-{
-    return std::sin(3.0 * time) + 0.25 * term.time_fraction + 1.5;
-}
-
-} // namespace
-
-// The polarized pairing keeps its round-off at the energy scale under every law of this file, not only backward
-// Euler's: on a lumped mass of 2,000 entries in [0.5, 2] at k = 1.25e-3, each pairing term of backward Euler, the
-// BDF2 start, its one-leg step and generalized alpha (rho_inf 0.5, whose term pairs a combination of carried rates
-// with a blend of states) gives halves whose difference is the term's pairing w (M L, R), formed in long double from
-// the term's own levels, within 8 eps (K(w L) + K(R)), K = q / 2; from rest (every earlier state and rate zero), after
-// a small change and after a large one.
-TEST(DiscreteEnergyIdentity, ThePolarizedPairingOfEveryLawKeepsItsRoundOffAtTheEnergyScale)
-{
-    constexpr std::size_t n = 2000;
-    const double k = 1.25e-3;
-    std::vector<Real> lumped(n);
-    std::uint64_t word = 0x2545f4914f6cdd1dull;
-    const auto uniform = [&word] {
-        word ^= word << 13u;
-        word ^= word >> 7u;
-        word ^= word << 17u;
-        return static_cast<Real>(word >> 11u) * 0x1.0p-53;
-    };
-    for (auto& m : lumped) {
-        m = 0.5 + 1.5 * uniform();
-    }
-    const analysis::SymmetricQuadraticForm q = [&](std::span<const Real> x) {
-        long double sum = 0.0L;
-        for (std::size_t i = 0; i < n; ++i) {
-            sum += static_cast<long double>(lumped[i]) * static_cast<long double>(x[i]) * static_cast<long double>(x[i]);
-        }
-        return static_cast<Real>(sum);
-    };
-    struct Case {
-        const char* name;
-        Real start;
-        Real change;
-    };
-    std::size_t terms = 0u;
     bool rate_levels = false;
-    for (const auto& law : fileLaws(k)) {
+    for (const auto& law : laws) {
         for (const auto& c : {Case{"from rest", 0.0, 1.0}, Case{"small change", 1.0, 1e-3}, Case{"large change", 1.0, 1.0}}) {
             SCOPED_TRACE(::testing::Message() << law.name << ", " << c.name);
             // Levels n-1, n, n+1 of the states and the rates; the step is 1, so lags 2, 1, 0 index 0, 1, 2.
@@ -983,6 +902,7 @@ TEST(DiscreteEnergyIdentity, ThePolarizedPairingOfEveryLawKeepsItsRoundOffAtTheE
                 const auto halves = analysis::quadraticFormPairing(q, term, sequence, step);
                 EXPECT_GE(halves.sum_square, 0.0);
                 EXPECT_GE(halves.difference_square, 0.0);
+                // The pairing of the term's own coefficients and levels, formed in long double.
                 const auto level_value = [&](const EnergyLevelTerm& level, std::size_t i) {
                     rate_levels = rate_levels || level.level.kind == EnergyLevelKind::Rate;
                     const auto& vectors =
@@ -1010,14 +930,30 @@ TEST(DiscreteEnergyIdentity, ThePolarizedPairingOfEveryLawKeepsItsRoundOffAtTheE
                 const Real bound = 8.0 * std::numeric_limits<Real>::epsilon() * 0.5 * (q(scaled_rate) + q(state));
                 EXPECT_LE(std::abs(static_cast<long double>(halves.sum_square - halves.difference_square) - exact),
                           bound);
-                ++terms;
             }
         }
     }
-    // Backward Euler 1, the BDF2 start 2, its one-leg step 1, generalized alpha 1 term, three cases each.
-    EXPECT_EQ(terms, 15u);
     EXPECT_TRUE(rate_levels) << "no law of this file pairs a carried rate";
 }
+
+// ---------------------------------------------------------------------------
+// The one loop over a law's samples (analysis::lawSampleSum)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+[[nodiscard]] std::uint64_t realBits(double value)
+{
+    return std::bit_cast<std::uint64_t>(value);
+}
+
+/// The value function of the step-sum comparisons: smooth in time, distinct per term, never -0.0.
+[[nodiscard]] Real sampleOf(const EnergyPairingTerm& term, double time)
+{
+    return std::sin(3.0 * time) + 0.25 * term.time_fraction + 1.5;
+}
+
+} // namespace
 
 // StepSum is the stage-work loop as it was written before lawSampleSum (a sum from 0.0 in pairing order of w_t v_t,
 // and of |w_t v_t| for the magnitude), bit for bit, on the four laws of this file.
