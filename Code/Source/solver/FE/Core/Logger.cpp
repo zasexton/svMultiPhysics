@@ -194,38 +194,43 @@ std::string get_thread_name() {
 // Performance Logging Utilities
 // ============================================================================
 
+ProcessMemoryUsage readProcessMemoryUsage() {
+    ProcessMemoryUsage usage;
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        std::istringstream fields(line);
+        std::string key;
+        long value = -1;
+        if (!(fields >> key >> value)) {
+            continue;
+        }
+        if (key == "VmSize:") {
+            usage.vm_kb = value;
+        } else if (key == "VmRSS:") {
+            usage.rss_kb = value;
+        } else if (key == "VmPeak:") {
+            usage.peak_vm_kb = value;
+        } else if (key == "VmHWM:") {
+            usage.peak_rss_kb = value;
+        }
+    }
+    return usage;
+}
+
 /**
  * @brief Log memory usage statistics
  */
 void log_memory_stats(const std::string& context) {
     #ifdef __linux__
-    // Read from /proc/self/status for accurate memory info
-    std::ifstream status("/proc/self/status");
-    if (status.is_open()) {
-        std::string line;
-        size_t vm_size = 0, vm_rss = 0, vm_peak = 0;
-
-        while (std::getline(status, line)) {
-            if (line.find("VmSize:") == 0) {
-                std::istringstream iss(line.substr(7));
-                iss >> vm_size;
-                vm_size *= 1024; // Convert KB to bytes
-            } else if (line.find("VmRSS:") == 0) {
-                std::istringstream iss(line.substr(6));
-                iss >> vm_rss;
-                vm_rss *= 1024;
-            } else if (line.find("VmPeak:") == 0) {
-                std::istringstream iss(line.substr(7));
-                iss >> vm_peak;
-                vm_peak *= 1024;
-            }
-        }
-
+    const auto usage = readProcessMemoryUsage();
+    if (usage.vm_kb >= 0 || usage.rss_kb >= 0 || usage.peak_vm_kb >= 0) {
+        const auto bytes = [](long kb) { return kb > 0 ? static_cast<size_t>(kb) * 1024u : size_t{0}; };
         std::ostringstream msg;
         msg << "Memory stats (" << context << "): "
-            << "Virtual=" << format_memory_size(vm_size) << ", "
-            << "Resident=" << format_memory_size(vm_rss) << ", "
-            << "Peak=" << format_memory_size(vm_peak);
+            << "Virtual=" << format_memory_size(bytes(usage.vm_kb)) << ", "
+            << "Resident=" << format_memory_size(bytes(usage.rss_kb)) << ", "
+            << "Peak=" << format_memory_size(bytes(usage.peak_vm_kb));
         FE_LOG_DEBUG(msg.str());
     }
     #endif

@@ -110,6 +110,26 @@ TEST(LoggerDefaults, DefaultLevelIsInfoWithoutEnvironment)
     EXPECT_NE(out.find(std::string(kProbeTag) + " default-info"), std::string::npos) << out;
 }
 
+// The one reader of the process's memory sizes: where /proc/self/status
+// exists it states every size and the largest sizes bound the current ones
+// (one read gives one consistent snapshot); elsewhere every size is -1.
+TEST(ProcessMemoryUsage, ReadsTheSizesOfThisProcessInOneSnapshot)
+{
+    const auto usage = readProcessMemoryUsage();
+    if (!std::ifstream("/proc/self/status").good()) {
+        EXPECT_EQ(usage.vm_kb, -1);
+        EXPECT_EQ(usage.rss_kb, -1);
+        EXPECT_EQ(usage.peak_vm_kb, -1);
+        EXPECT_EQ(usage.peak_rss_kb, -1);
+        return;
+    }
+    EXPECT_GT(usage.vm_kb, 0);
+    EXPECT_GT(usage.rss_kb, 0);
+    EXPECT_LE(usage.rss_kb, usage.vm_kb);
+    EXPECT_GE(usage.peak_vm_kb, usage.vm_kb);
+    EXPECT_GE(usage.peak_rss_kb, usage.rss_kb);
+}
+
 TEST(LoggerEnvironment, WarningLevelFromEnvironmentSuppressesInfo)
 {
     const char* env = envLogLevel();

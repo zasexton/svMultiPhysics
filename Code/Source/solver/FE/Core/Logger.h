@@ -101,6 +101,27 @@ inline const char* log_level_to_string(LogLevel level) {
 std::optional<LogLevel> parse_log_level(std::string_view name);
 
 // ============================================================================
+// Process Memory
+// ============================================================================
+
+/**
+ * @brief The memory sizes of this process in kB, as /proc/self/status states
+ *        them; -1 for a size it does not state (or where the file is absent).
+ */
+struct ProcessMemoryUsage {
+    long vm_kb{-1};        ///< VmSize: virtual size
+    long rss_kb{-1};       ///< VmRSS: resident size
+    long peak_vm_kb{-1};   ///< VmPeak: largest virtual size
+    long peak_rss_kb{-1};  ///< VmHWM: largest resident size
+};
+
+/**
+ * @brief Reads /proc/self/status once: the one reader of the process's
+ *        memory sizes for FE records and logs.
+ */
+[[nodiscard]] ProcessMemoryUsage readProcessMemoryUsage();
+
+// ============================================================================
 // Timer Class for Performance Logging
 // ============================================================================
 

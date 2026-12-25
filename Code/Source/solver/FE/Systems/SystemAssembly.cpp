@@ -377,11 +377,6 @@ void requireConsistentPartitionedAuxiliaryAdvance(
 #endif
 }
 
-struct ProcessMemorySnapshot {
-    long vm_kb{-1};
-    long rss_kb{-1};
-};
-
 class ScopedAssemblyDiagnosticContext final {
 public:
     ScopedAssemblyDiagnosticContext(
@@ -408,28 +403,6 @@ public:
 private:
     assembly::Assembler& assembler_;
 };
-
-ProcessMemorySnapshot readProcessMemorySnapshot()
-{
-    ProcessMemorySnapshot snapshot;
-    std::ifstream status("/proc/self/status");
-    std::string line;
-    while (std::getline(status, line)) {
-        std::istringstream fields(line);
-        std::string key;
-        long value = -1;
-        std::string unit;
-        if (!(fields >> key >> value >> unit)) {
-            continue;
-        }
-        if (key == "VmSize:") {
-            snapshot.vm_kb = value;
-        } else if (key == "VmRSS:") {
-            snapshot.rss_kb = value;
-        }
-    }
-    return snapshot;
-}
 
 class CompositeCutVolumeCellKernel final : public assembly::AssemblyKernel {
 public:
@@ -3430,7 +3403,7 @@ assembly::AssemblyResult assembleOperator(
                 }
                 std::fprintf(stderr,
                     "  ================================================\n");
-                const auto memory = readProcessMemorySnapshot();
+                const auto memory = readProcessMemoryUsage();
                 // Rank 0 of the system's communicator only (this block).
                 logRecord(LogRecord("SystemAssembly", "process memory")
                               .diagnostic("process_memory")

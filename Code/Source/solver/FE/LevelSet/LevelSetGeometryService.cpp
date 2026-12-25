@@ -303,48 +303,6 @@ ownedBoundaryIntersectionSummary(
   return summary;
 }
 
-struct ProcessMemorySnapshot {
-  long vm_kb{-1};
-  long rss_kb{-1};
-};
-
-ProcessMemorySnapshot readProcessMemorySnapshot()
-{
-  ProcessMemorySnapshot snapshot;
-  std::ifstream status("/proc/self/status");
-  std::string line;
-  while (std::getline(status, line)) {
-    std::istringstream fields(line);
-    std::string key;
-    long value = -1;
-    std::string unit;
-    if (!(fields >> key >> value >> unit)) {
-      continue;
-    }
-    if (key == "VmSize:") {
-      snapshot.vm_kb = value;
-    } else if (key == "VmRSS:") {
-      snapshot.rss_kb = value;
-    }
-  }
-  return snapshot;
-}
-
-long readProcessPeakRssKb()
-{
-  std::ifstream status("/proc/self/status");
-  std::string line;
-  while (std::getline(status, line)) {
-    std::istringstream fields(line);
-    std::string key;
-    long value = -1;
-    if ((fields >> key >> value) && key == "VmHWM:") {
-      return value;
-    }
-  }
-  return -1;
-}
-
 } // namespace
 
 // Opt-in (SVMP_CUT_MEMORY_REPORT=1) storage breakdown of the generated cut
@@ -365,12 +323,12 @@ void logCutGeometryMemory(
   if (!cutGeometryMemoryReportEnabled()) {
     return;
   }
-  const auto memory = readProcessMemorySnapshot();
+  const auto memory = svmp::FE::readProcessMemoryUsage();
   svmp::FE::LogRecord record("LevelSetGeometryService", "cut geometry memory");
   record.diagnostic("cut_geometry_memory")
       .text("phase", phase)
       .value("rss_kb", memory.rss_kb)
-      .value("hwm_kb", readProcessPeakRssKb());
+      .value("hwm_kb", memory.peak_rss_kb);
   if (details) {
     details(record);
   }
@@ -2644,7 +2602,7 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
                   global_scale_sum /
                   static_cast<double>(global_cut_adjacent_metadata))
             : svmp::FE::Real{0.0};
-    const auto memory = readProcessMemorySnapshot();
+    const auto memory = svmp::FE::readProcessMemoryUsage();
     report.process_vm_kb = memory.vm_kb;
     report.process_rss_kb = memory.rss_kb;
     report.basis_cache_entries = svmp::FE::basis::BasisCache::instance().size();

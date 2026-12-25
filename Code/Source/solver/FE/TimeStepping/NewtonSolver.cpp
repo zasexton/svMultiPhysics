@@ -351,33 +351,6 @@ void addMatrixSupportFieldAbs(
     return *env != '\0' && *env != '0';
 }
 
-struct ProcessMemorySnapshot {
-    long vm_kb{-1};
-    long rss_kb{-1};
-};
-
-[[nodiscard]] ProcessMemorySnapshot readProcessMemorySnapshot()
-{
-    ProcessMemorySnapshot snapshot;
-    std::ifstream status("/proc/self/status");
-    std::string line;
-    while (std::getline(status, line)) {
-        std::istringstream fields(line);
-        std::string key;
-        long value = -1;
-        std::string unit;
-        if (!(fields >> key >> value >> unit)) {
-            continue;
-        }
-        if (key == "VmSize:") {
-            snapshot.vm_kb = value;
-        } else if (key == "VmRSS:") {
-            snapshot.rss_kb = value;
-        }
-    }
-    return snapshot;
-}
-
 [[nodiscard]] std::optional<std::string> firstLinearVectorDumpPrefix()
 {
     static const std::optional<std::string> prefix = []() -> std::optional<std::string> {
@@ -10165,7 +10138,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                 if (!linearSolveMemoryDiagnosticsEnabled() || mpiRank() != 0) {
                     return;
                 }
-                const auto memory = readProcessMemorySnapshot();
+                const auto memory = readProcessMemoryUsage();
                 FE_LOG_INFO(
                     std::string("[svMultiPhysics::FE] NewtonSolver diagnostic=process_memory")
                     + " phase=" + phase
