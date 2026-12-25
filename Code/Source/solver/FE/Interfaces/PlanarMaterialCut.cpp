@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -2998,6 +2999,8 @@ namespace
 using EdgeNodes = std::pair<GlobalIndex, GlobalIndex>;
 using RimEdgeCharts = std::map<EdgeNodes, std::array<Point, 2>>;
 using ParentNodes = std::array<GlobalIndex, 3>;
+// Background edges whose points both incident parents keep exact, by their two vertex identifiers.
+using ExactFacetSet = std::set<EdgeNodes>;
 
 struct LinearSeed {
     const CutInterfaceFragment* fragment{};
@@ -3151,19 +3154,57 @@ std::vector<Triangle> acceptedTriangles(const CutInterfaceVolumeRegion& r, const
     return triangles;
 }
 
-using AffineLine = std::pair<Rational, Rational>; // y = slope * x + intercept
+// The supporting line of an edge: y = slope * x + intercept, or x = intercept when vertical. The non-vertical
+// lines order first, by slope and intercept.
+struct AffineLine {
+    bool vertical{};
+    Rational slope, intercept;
+    friend bool operator==(const AffineLine&, const AffineLine&) = default;
+    bool operator<(const AffineLine& other) const
+    {
+        return std::tie(vertical, slope, intercept) < std::tie(other.vertical, other.slope, other.intercept);
+    }
+};
+AffineLine affineLine(const Vertex& a, const Vertex& b)
+{
+    if (a.x == b.x) return {true, 0, a.x};
+    Rational slope = (b.y - a.y) / (b.x - a.x);
+    Rational intercept = a.y - slope * a.x;
+    return {false, std::move(slope), std::move(intercept)};
+}
+// A point's parameter along its line: x, or y on a vertical line.
+const Rational& lineParameter(const AffineLine& line, const Vertex& v)
+{
+    return line.vertical ? v.y : v.x;
+}
+Vertex linePoint(const AffineLine& line, const Rational& s)
+{
+    return line.vertical ? Vertex{line.intercept, s} : Vertex{s, line.slope * s + line.intercept};
+}
+
+// Directed edges summed per supporting line, in the line parameter: the net boundary of a set of triangles,
+// independent of how it is triangulated.
 using AffineLineChanges = std::map<AffineLine, std::map<Rational, int>>;
 
 void addAffineEdge(AffineLineChanges& changes, const Vertex& a, const Vertex& b)
 {
-    if (a.x == b.x) return;
-    const Rational slope = (b.y - a.y) / (b.x - a.x);
-    auto& marks = changes[{slope, a.y - slope * a.x}];
-    ++marks[a.x];
-    --marks[b.x];
+    if (a == b) return;
+    const auto line = affineLine(a, b);
+    auto& marks = changes[line];
+    ++marks[lineParameter(line, a)];
+    --marks[lineParameter(line, b)];
+}
+AffineLineChanges withoutCancelledMarks(AffineLineChanges changes)
+{
+    for (auto it = changes.begin(); it != changes.end();) {
+        std::erase_if(it->second, [](const auto& change) { return change.second == 0; });
+        it = it->second.empty() ? changes.erase(it) : std::next(it);
+    }
+    return changes;
 }
 
-// The oriented boundary defines disjoint vertical trapezoids, including on either side of a hole.
+// The oriented boundary defines disjoint vertical trapezoids, including on either side of a hole. Vertical
+// edges only close the trapezoids at their cuts, so they are skipped.
 std::vector<Triangle> triangulateAffineSlabs(const AffineLineChanges& changes, const Rational& conserved_area)
 {
     struct Edge {
@@ -3174,6 +3215,8 @@ std::vector<Triangle> triangulateAffineSlabs(const AffineLineChanges& changes, c
     std::vector<Edge> outline;
     std::set<Rational> cuts;
     for (const auto& [line, marks] : changes) {
+        if (line.vertical)
+            continue;
         int sign = 0;
         Rational start = 0;
         for (const auto& [x, change] : marks) {
@@ -3215,7 +3258,8 @@ std::vector<Triangle> triangulateAffineSlabs(const AffineLineChanges& changes, c
         for (const auto& edge : outline) {
             if (edge.begin > *it || edge.end < *next)
                 continue;
-            const auto& [m, q] = edge.line;
+            const auto& m = edge.line.slope;
+            const auto& q = edge.line.intercept;
             const Rational left = m * (*it) + q, right = m * (*next) + q;
             crossings.push_back({left, right, left + right, edge.sign});
         }
@@ -3687,13 +3731,467 @@ PlanarMaterialCut::mapP1Displacement(const assembly::IMeshAccess& mesh,
     return traceMaterialVertices(domain, mesh, {}, &geometry_->cells, displacement);
 }
 
+namespace
+{
+// The representable form of the material each interval departs from. Its exact vertices are moved onto
+// machine numbers and exact facet incidence, parent by parent, so the length of the exact coordinates no
+// longer grows from one interval to the next. Every rule reads one parent's exact triangles, its physical
+// corners and the facets kept exact on both sides, never a numbering, a rank or a halo:
+//   V1 a background corner is kept;
+//   V2 a point of one facet stays on it, at its facet parameter rounded to the grid 2^-52, which is symmetric
+//      under reversal, so both incident parents give the same point; within the capture distance of a
+//      corner it is that corner; on a facet kept exact it is kept;
+//   V4 a point strictly inside one straight run of one region's boundary follows the represented run, at its
+//      run parameter rounded to the same grid;
+//   V3 any other point goes to its nearest machine-number position. Within the capture distance of a facet
+//      it is captured onto it instead: into the represented point of a neighbour on that facet when one is
+//      that close, else into the corner of two such facets, else to its foot on the facet.
+// The first rule that applies is used, in the order V1, V2, V4, V3. A parent is then checked exactly: I0
+// every point lies in it; I1 each region is a valid triangulation of its represented boundary; I2 the
+// contacts of each region with each facet are the facet images of its exact contacts; I3 no two regions
+// join; I4 no region vanishes. A parent that fails keeps its interior exact (level 1); one that still fails
+// keeps all of its exact geometry (level 2).
+struct SourcePiece {
+    Triangle vertices;
+    std::array<std::uint64_t, 3> tags;
+};
+using RegionPieces = std::map<std::uint64_t, std::vector<SourcePiece>>;
+
+struct VertexOrder {
+    bool operator()(const Vertex& a, const Vertex& b) const { return std::tie(a.x, a.y) < std::tie(b.x, b.y); }
+};
+using VertexMap = std::map<Vertex, Vertex, VertexOrder>;
+
+// Facet j joins the reference corners j and j + 1; it is the zero set of barycentric weight (j + 2) % 3.
+std::array<Rational, 3> barycentric(const Vertex& v)
+{
+    return {1 - v.x - v.y, v.x, v.y};
+}
+constexpr std::size_t facetWeight(std::size_t facet)
+{
+    return (facet + 2) % 3;
+}
+// The parameter of a point of facet j, from corner j toward corner j + 1.
+Rational facetParameter(const Vertex& v, std::size_t facet)
+{
+    return facet == 0 ? v.x : (facet == 1 ? v.y : Rational(1 - v.y));
+}
+bool insideParent(const Vertex& v)
+{
+    return v.x >= 0 && v.y >= 0 && v.x + v.y <= 1;
+}
+
+// The nearest multiple of 2^-52 to t in [0, 1], ties to even. The grid and the tie rule are symmetric under
+// t -> 1 - t, so a facet point or a run point is the same measured from either end.
+Rational onRepresentableGrid(const Rational& t)
+{
+    const Integer unit = Integer(1) << (std::numeric_limits<Real>::digits - 1);
+    Integer quotient, remainder;
+    boost::multiprecision::divide_qr(Integer(numerator(t) * unit), denominator(t), quotient, remainder);
+    const Integer twice = 2 * remainder;
+    if (twice > denominator(t) || (twice == denominator(t) && (quotient & 1) != 0)) ++quotient;
+    return Rational(quotient, unit);
+}
+
+// V2 for a point of an unmarked facet.
+Vertex facetRepresentation(const Vertex& v, std::size_t facet, const Rational& capture)
+{
+    const auto t = onRepresentableGrid(facetParameter(v, facet));
+    if (t < capture) return reference[facet];
+    if (1 - t < capture) return reference[(facet + 1) % 3];
+    return interpolate(reference[facet], reference[(facet + 1) % 3], t);
+}
+
+bool facetMarked(const ParentNodes& nodes, std::size_t facet, const ExactFacetSet& marks)
+{
+    return marks.contains(std::minmax(nodes[facet], nodes[(facet + 1) % 3]));
+}
+
+struct BoundaryPiece {
+    Vertex a, b;
+    std::uint64_t tag;
+};
+struct BoundaryRun {
+    Vertex first, last; // in increasing line parameter
+    std::vector<Vertex> inner;
+};
+struct NetBoundary {
+    std::vector<BoundaryPiece> pieces; // cut at every edge end on its supporting line
+    std::vector<BoundaryRun> runs;     // maximal straight pieces of one orientation
+};
+
+// The net oriented boundary of positive triangles: every part of an edge that no opposite edge covers,
+// with that edge's interface tag. Two triangles that cover one side of an edge overlap, which throws.
+NetBoundary netBoundary(const std::vector<SourcePiece>& triangles)
+{
+    struct Covering {
+        Rational lo, hi;
+        int sign;
+        std::uint64_t tag;
+    };
+    std::map<AffineLine, std::vector<Covering>> lines;
+    for (const auto& t : triangles)
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto& a = t.vertices[i];
+            const auto& b = t.vertices[(i + 1) % 3];
+            if (a == b) continue;
+            const auto line = affineLine(a, b);
+            const Rational s = lineParameter(line, a), e = lineParameter(line, b);
+            lines[line].push_back(s < e ? Covering{s, e, 1, t.tags[i]} : Covering{e, s, -1, t.tags[i]});
+        }
+    NetBoundary result;
+    for (const auto& [line, coverings] : lines) {
+        std::set<Rational> cuts;
+        for (const auto& c : coverings) {
+            cuts.insert(c.lo);
+            cuts.insert(c.hi);
+        }
+        std::optional<BoundaryRun> run;
+        int run_sign = 0;
+        for (auto it = cuts.begin(), next = std::next(it); next != cuts.end(); it = next++) {
+            int net = 0;
+            for (const auto& c : coverings)
+                if (c.lo <= *it && *next <= c.hi) net += c.sign;
+            if (net == 0) {
+                if (run) result.runs.push_back(std::move(*run));
+                run.reset();
+                continue;
+            }
+            std::size_t covering = 0;
+            std::uint64_t tag = 0;
+            for (const auto& c : coverings)
+                if (c.sign == net && c.lo <= *it && *next <= c.hi) {
+                    ++covering;
+                    tag = c.tag;
+                }
+            if ((net != 1 && net != -1) || covering != 1)
+                throw std::invalid_argument("overlapping planar material triangles");
+            auto lo = linePoint(line, *it), hi = linePoint(line, *next);
+            result.pieces.push_back(net > 0 ? BoundaryPiece{lo, hi, tag} : BoundaryPiece{hi, lo, tag});
+            if (run && run_sign == net && run->last == lo) {
+                run->inner.push_back(std::move(lo));
+                run->last = std::move(hi);
+            } else {
+                if (run) result.runs.push_back(std::move(*run));
+                run = BoundaryRun{std::move(lo), std::move(hi), {}};
+                run_sign = net;
+            }
+        }
+        if (run) result.runs.push_back(std::move(*run));
+    }
+    return result;
+}
+
+struct FacetContact {
+    std::uint64_t tag;
+    Rational first, last;
+    friend bool operator==(const FacetContact&, const FacetContact&) = default;
+};
+using FacetContacts = std::array<std::vector<FacetContact>, 3>;
+
+// The intervals of each facet that boundary pieces lying along it cover, in its facet parameter, merged per
+// tag. With an image, the piece ends are mapped first: the facet images of the contacts.
+FacetContacts representedFacetContacts(const std::vector<BoundaryPiece>& pieces, const VertexMap* image)
+{
+    FacetContacts contacts;
+    for (const auto& p : pieces) {
+        const unsigned common = static_cast<unsigned>(parentFacetMask(p.a)) & static_cast<unsigned>(parentFacetMask(p.b));
+        for (std::size_t facet = 0; facet < 3; ++facet) {
+            if (!((common >> facet) & 1u)) continue;
+            const auto& a = image ? image->at(p.a) : p.a;
+            const auto& b = image ? image->at(p.b) : p.b;
+            auto s = facetParameter(a, facet), e = facetParameter(b, facet);
+            if (s == e) continue;
+            if (e < s) std::swap(s, e);
+            contacts[facet].push_back({p.tag, std::move(s), std::move(e)});
+        }
+    }
+    for (auto& list : contacts) {
+        std::sort(list.begin(), list.end(), [](const auto& l, const auto& r) {
+            return std::tie(l.first, l.last, l.tag) < std::tie(r.first, r.last, r.tag);
+        });
+        std::vector<FacetContact> merged;
+        for (auto& c : list) {
+            if (!merged.empty() && merged.back().tag == c.tag && merged.back().last == c.first)
+                merged.back().last = std::move(c.last);
+            else
+                merged.push_back(std::move(c));
+        }
+        list = std::move(merged);
+    }
+    return contacts;
+}
+
+// The exact and represented triangles of one owned parent, region by region.
+struct RepresentablePartition {
+    ParentNodes nodes;
+    Triangle physical;
+    RegionPieces exact, represented;
+    std::map<std::uint64_t, NetBoundary> outline; // of each exact region
+    unsigned level{};
+};
+
+// The images of the vertices of a parent's exact triangles: every rule at level 0, corners and facets only
+// at level 1 (the interior stays exact).
+VertexMap representableVertices(const RepresentablePartition& parent, unsigned level, const ExactFacetSet& marks,
+                                const Rational& capture)
+{
+    std::map<Vertex, std::set<Vertex, VertexOrder>, VertexOrder> neighbours;
+    std::map<Vertex, std::set<std::uint64_t>, VertexOrder> regions;
+    for (const auto& [id, pieces] : parent.exact)
+        for (const auto& t : pieces)
+            for (std::size_t i = 0; i < 3; ++i) {
+                regions[t.vertices[i]].insert(id);
+                auto& n = neighbours[t.vertices[i]];
+                n.insert(t.vertices[(i + 1) % 3]);
+                n.insert(t.vertices[(i + 2) % 3]);
+            }
+    VertexMap image;
+    std::vector<const Vertex*> interior;
+    for (const auto& [v, ids] : regions) {
+        const auto w = barycentric(v);
+        const int zeros = (w[0] == 0) + (w[1] == 0) + (w[2] == 0);
+        if (zeros >= 2) {
+            image.emplace(v, v); // V1
+        } else if (zeros == 1) {
+            std::size_t facet = 0;
+            while (w[facetWeight(facet)] != 0) ++facet;
+            image.emplace(v, facetMarked(parent.nodes, facet, marks) ? v : facetRepresentation(v, facet, capture));
+        } else if (level > 0) {
+            image.emplace(v, v);
+        } else {
+            interior.push_back(&v);
+        }
+    }
+    if (interior.empty()) return image;
+
+    // A point strictly inside one run of one region, and nowhere a run end, follows that run (V4).
+    std::map<Vertex, unsigned, VertexOrder> ends, inner;
+    std::map<Vertex, const BoundaryRun*, VertexOrder> run_of;
+    for (const auto& [id, boundary] : parent.outline)
+        for (const auto& run : boundary.runs) {
+            ++ends[run.first];
+            ++ends[run.last];
+            for (const auto& v : run.inner) {
+                ++inner[v];
+                run_of[v] = &run;
+            }
+        }
+    const auto follows_run = [&](const Vertex& v) {
+        const auto it = inner.find(v);
+        return it != inner.end() && it->second == 1 && !ends.contains(v) && regions.at(v).size() == 1;
+    };
+
+    // V3, with capture onto an unmarked facet. A captured vertex merges into a neighbour whose represented point
+    // lies on that facet: a facet point, a corner, or a vertex captured before it. Vertices nearer their facet are
+    // captured first, so a chain of near-facet vertices follows its first link. A neighbour joined by an edge of the
+    // region's boundary (a trace) is preferred, so that edge collapses instead of being laid along the facet.
+    std::map<Vertex, std::set<Vertex, VertexOrder>, VertexOrder> along_boundary;
+    for (const auto& [id, boundary] : parent.outline)
+        for (const auto& p : boundary.pieces) {
+            along_boundary[p.a].insert(p.b);
+            along_boundary[p.b].insert(p.a);
+        }
+    const Rational twice = 2 * capture;
+    const auto physical_less = [&](const Vertex& a, const Vertex& b) {
+        const auto pa = affinePoint(parent.physical, a), pb = affinePoint(parent.physical, b);
+        return std::tie(pa.x, pa.y) < std::tie(pb.x, pb.y);
+    };
+    struct NearFacet {
+        const Vertex* v;
+        Rational weight;
+    };
+    std::vector<NearFacet> near_facets;
+    const auto machine_or_captured = [&](const Vertex& v, bool deferred) -> std::optional<Vertex> {
+        const auto w = barycentric(v);
+        std::array<bool, 3> near{};
+        std::size_t count = 0, facet = 0;
+        for (std::size_t f = 0; f < 3; ++f) {
+            near[f] = w[facetWeight(f)] < capture;
+            if (!near[f]) continue;
+            if (facetMarked(parent.nodes, f, marks)) return v; // no capture onto a facet kept exact
+            if (count++ == 0 || w[facetWeight(f)] < w[facetWeight(facet)]) facet = f;
+        }
+        if (count == 0) {
+            const auto xi = inversePoint(parent.physical, exact(rounded(affinePoint(parent.physical, v))));
+            return insideParent(xi) ? xi : v;
+        }
+        if (!deferred) {
+            near_facets.push_back({&v, w[facetWeight(facet)]});
+            return std::nullopt;
+        }
+        // Merge into the nearest such neighbour, a boundary neighbour first. A tie of the two smallest weights is
+        // a corner.
+        bool tied = false;
+        for (std::size_t f = 0; f < 3; ++f)
+            tied |= f != facet && near[f] && w[facetWeight(f)] == w[facetWeight(facet)];
+        if (!tied) {
+            const Vertex* best = nullptr;
+            Rational best_distance;
+            bool best_on_boundary = false;
+            const auto boundary = along_boundary.find(v);
+            for (const auto& u : neighbours.at(v)) {
+                const auto mapped = image.find(u);
+                if (mapped == image.end() || barycentric(mapped->second)[facetWeight(facet)] != 0) continue;
+                // The largest difference of the barycentric weights: exact, and within a factor sqrt(2) of the
+                // reference distance either way (|dw|_inf <= |dxi|_1 <= sqrt(2) |dxi|_2 <= 2 |dw|_inf).
+                const auto wu = barycentric(u);
+                Rational distance = 0;
+                for (std::size_t i = 0; i < 3; ++i) distance = std::max(distance, Rational(abs(wu[i] - w[i])));
+                if (!(distance < twice)) continue;
+                const bool on_boundary = boundary != along_boundary.end() && boundary->second.contains(u);
+                if (!best || (on_boundary && !best_on_boundary) ||
+                    (on_boundary == best_on_boundary &&
+                     (distance < best_distance ||
+                      (distance == best_distance && physical_less(mapped->second, image.at(*best)))))) {
+                    best = &u;
+                    best_distance = std::move(distance);
+                    best_on_boundary = on_boundary;
+                }
+            }
+            if (best) return image.at(*best);
+        }
+        if (count >= 2)
+            for (std::size_t corner = 0; corner < 3; ++corner)
+                if (near[corner] && near[(corner + 2) % 3]) return reference[corner];
+        auto foot = w;
+        foot[facetWeight(facet)] = 0;
+        const Rational sum = foot[0] + foot[1] + foot[2];
+        return facetRepresentation(Vertex{foot[1] / sum, foot[2] / sum}, facet, capture);
+    };
+    for (const auto* v : interior)
+        if (!follows_run(*v))
+            if (auto x = machine_or_captured(*v, false)) image.emplace(*v, std::move(*x));
+    std::sort(near_facets.begin(), near_facets.end(), [&](const NearFacet& a, const NearFacet& b) {
+        if (a.weight != b.weight) return a.weight < b.weight;
+        return physical_less(*a.v, *b.v);
+    });
+    for (const auto& n : near_facets) image.emplace(*n.v, *machine_or_captured(*n.v, true));
+    for (const auto* v : interior) {
+        if (!follows_run(*v)) continue;
+        const auto& run = *run_of.at(*v);
+        const auto line = affineLine(run.first, run.last);
+        const auto& start = lineParameter(line, run.first);
+        const Rational s = (lineParameter(line, *v) - start) / (lineParameter(line, run.last) - start);
+        image.emplace(*v, interpolate(image.at(run.first), image.at(run.last), onRepresentableGrid(s)));
+    }
+    return image;
+}
+
+// I0, I2 and I3 for a candidate representation of a parent (I1 and I4 hold by construction of each region).
+bool representationHolds(const RepresentablePartition& parent, const RegionPieces& represented,
+                         const VertexMap& image)
+{
+    for (const auto& [id, pieces] : represented)
+        for (const auto& t : pieces)
+            if (!std::all_of(t.vertices.begin(), t.vertices.end(), insideParent)) return false;
+    for (const auto& [id, pieces] : represented)
+        if (representedFacetContacts(netBoundary(pieces).pieces, nullptr) !=
+            representedFacetContacts(parent.outline.at(id).pieces, &image))
+            return false;
+    if (represented.size() < 2) return true;
+    std::vector<std::uint64_t> owners;
+    std::vector<Polygon> polygons;
+    for (const auto& [id, pieces] : represented)
+        for (const auto& t : pieces) {
+            owners.push_back(id);
+            polygons.emplace_back(t.vertices.begin(), t.vertices.end());
+        }
+    std::vector<PreparedPolygon> prepared;
+    prepared.reserve(polygons.size());
+    for (const auto& p : polygons) prepared.emplace_back(p);
+    for (std::size_t i = 0; i < polygons.size(); ++i)
+        for (std::size_t j = i + 1; j < polygons.size(); ++j)
+            if (owners[i] != owners[j] && !separated(prepared[i].box, prepared[j].box) &&
+                !intersect(polygons[i], polygons[j]).empty())
+                return false;
+    for (const auto& group : components(prepared))
+        for (const auto k : group)
+            if (owners[k] != owners[group.front()]) return false;
+    return true;
+}
+
+// The representation of a parent at one level, or nothing when a check fails.
+std::optional<RegionPieces> representAt(const RepresentablePartition& parent, unsigned level,
+                                        const ExactFacetSet& marks, const Rational& capture)
+{
+    const auto image = representableVertices(parent, level, marks, capture);
+    if (std::all_of(image.begin(), image.end(), [](const auto& entry) { return entry.first == entry.second; }))
+        return parent.exact;
+    RegionPieces result;
+    try {
+        for (const auto& [id, pieces] : parent.exact) {
+            AffineLineChanges changes;
+            Rational area = 0;
+            std::vector<Segment> traces;
+            for (const auto& p : parent.outline.at(id).pieces) {
+                const auto& a = image.at(p.a);
+                const auto& b = image.at(p.b);
+                if (a == b) continue;
+                addAffineEdge(changes, a, b);
+                area += a.x * b.y - a.y * b.x;
+                if (p.tag) traces.push_back({a, b, p.tag});
+            }
+            // The certificate of the represented boundary: winding, no crossing, the area it encloses (I1);
+            // an empty region throws (I4).
+            auto triangles = triangulateAffineSlabs(changes, area);
+            // Keep the exact triangulation, mapped vertex by vertex, where its directed edges sum to the same
+            // marks as that boundary on every supporting line.
+            std::vector<Triangle> mapped;
+            AffineLineChanges tiled;
+            bool tiles = true;
+            for (const auto& t : pieces) {
+                const Triangle r{image.at(t.vertices[0]), image.at(t.vertices[1]), image.at(t.vertices[2])};
+                const auto det = orient(r[0], r[1], r[2]);
+                if (det < 0) {
+                    tiles = false;
+                    break;
+                }
+                if (det == 0) continue;
+                for (std::size_t j = 0; j < 3; ++j) addAffineEdge(tiled, r[j], r[(j + 1) % 3]);
+                mapped.push_back(r);
+            }
+            if (tiles && withoutCancelledMarks(std::move(tiled)) == withoutCancelledMarks(std::move(changes)))
+                triangles = std::move(mapped);
+            // The interface tags follow the represented traces (a collapsed trace leaves none).
+            auto& out = result[id];
+            for (const auto& t : triangles)
+                emitSourceTriangles(t, sourceEdges(t, traces, {}),
+                                    [&](const Triangle& v, const std::array<std::uint64_t, 3>& tags) {
+                                        out.push_back({v, tags});
+                                    });
+        }
+        if (!representationHolds(parent, result, image)) return std::nullopt;
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+void representParent(RepresentablePartition& parent, const ExactFacetSet& marks, const Rational& capture)
+{
+    try {
+        if (parent.outline.empty())
+            for (const auto& [id, pieces] : parent.exact) parent.outline.emplace(id, netBoundary(pieces));
+        for (unsigned level = 0; level < 2; ++level)
+            if (auto pieces = representAt(parent, level, marks, capture)) {
+                parent.represented = std::move(*pieces);
+                parent.level = level;
+                return;
+            }
+    } catch (const std::invalid_argument&) {
+        parent.outline.clear();
+    }
+    parent.represented = parent.exact;
+    parent.level = 2;
+}
+
+} // namespace
+
 namespace detail
 {
 struct PlanarMaterialSourcePartition {
-    struct Piece {
-        Triangle vertices;
-        std::array<std::uint64_t, 3> tags;
-    };
+    using Piece = SourcePiece;
     struct Region {
         GlobalIndex parent;
         ParentNodes nodes;
@@ -3705,8 +4203,47 @@ struct PlanarMaterialSourcePartition {
     std::map<std::uint64_t, Region> regions;
     SharedEdgeVertices faces;
     RimEdgeCharts rim;
+    // Each owned parent's exact and represented triangles, by global identifier; the facets kept exact on
+    // both sides; the capture distance (the cut request's tolerance).
+    std::map<GlobalIndex, RepresentablePartition> parents;
+    ExactFacetSet exact_facets;
+    Rational capture;
 };
 } // namespace detail
+
+namespace
+{
+// The represented triangles of every owned parent enter their regions, their vertices the region knots and
+// their facet edges the face knots, all from empty sets. The rim knots follow.
+void stageRepresentedSources(detail::PlanarMaterialSourcePartition& partition, std::vector<std::uint64_t>& words)
+{
+    partition.faces = SharedEdgeVertices{};
+    for (auto& [id, region] : partition.regions) {
+        region.pieces.clear();
+        region.knots.clear();
+    }
+    for (const auto& [global, parent] : partition.parents) {
+        for (const auto& [id, pieces] : parent.represented) {
+            auto& region = partition.regions.at(id);
+            for (const auto& piece : pieces) {
+                const auto& xi = piece.vertices;
+                region.knots.insert(region.knots.end(), xi.begin(), xi.end());
+                for (std::size_t i = 0; i < 3; ++i) {
+                    const auto& a = xi[i];
+                    const auto& b = xi[(i + 1) % 3];
+                    // A lone vertex touching a different support contributes no face interval.
+                    if (parentFacetMask(a) & parentFacetMask(b)) {
+                        partition.faces.insert(region.nodes, a);
+                        partition.faces.insert(region.nodes, b);
+                    }
+                }
+                region.pieces.push_back(piece);
+            }
+        }
+    }
+    partition.faces.packRim(partition.rim, words);
+}
+} // namespace
 
 bool detail::PlanarMaterialCutBuilder::hasSourceInteriorSeams(const PlanarMaterialCut& cut)
 {
@@ -3868,24 +4405,23 @@ detail::PlanarMaterialCutBuilder::prepareConformingSources(const PlanarMaterialC
             mesh.getCellGlobalId(r.parent_cell), ids, exactTriangle(cell.chart.coordinates),
             cell.chart.coordinates[0][2], {}, {}});
     }
+    // The next interval departs from the representable form of these exact triangles, parent by parent.
+    partition->capture = Rational(cut.domain.request().tolerance);
     for (const auto& t : compact) {
-        auto& region = partition->regions.at(t.source_region);
+        const auto& region = partition->regions.at(t.source_region);
+        auto [entry, first] = partition->parents.try_emplace(region.parent);
+        if (first) {
+            entry->second.nodes = region.nodes;
+            entry->second.physical = region.physical;
+        }
         auto xi = exactTriangle(t.source_coordinates);
         auto departure = exactTriangle(t.departure), arrival = exactTriangle(t.arrival);
         restoreChart(t, xi, departure, arrival);
-        region.knots.insert(region.knots.end(), xi.begin(), xi.end());
-        for (std::size_t i = 0; i < 3; ++i) {
-            const auto& a = xi[i];
-            const auto& b = xi[(i + 1) % 3];
-            // A lone vertex touching a different support contributes no face interval.
-            if (parentFacetMask(a) & parentFacetMask(b)) {
-                partition->faces.insert(region.nodes, a);
-                partition->faces.insert(region.nodes, b);
-            }
-        }
-        region.pieces.push_back({std::move(xi), t.interface_edges});
+        entry->second.exact[t.source_region].push_back({std::move(xi), t.interface_edges});
     }
-    partition->faces.packRim(partition->rim, rim_words);
+    for (auto& [global, parent] : partition->parents)
+        representParent(parent, partition->exact_facets, partition->capture);
+    stageRepresentedSources(*partition, rim_words);
     return partition;
 }
 

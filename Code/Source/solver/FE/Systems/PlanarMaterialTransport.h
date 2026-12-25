@@ -50,7 +50,12 @@ namespace svmp::FE::systems
     const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm,
     interfaces::PlanarMaterialContact* failure = nullptr, interfaces::PlanarMaterialContact* retained = nullptr);
 
-/// Initial stationary source charts for independent per-vertex updates. Every
+/// Initial stationary source charts for independent per-vertex updates. They are
+/// the representable form of the accepted material: background corners, facet
+/// points at facet parameters on the grid 2^-52, other points at machine numbers
+/// or captured onto a facet within the request tolerance; each owned parent is
+/// checked exactly against its accepted geometry and keeps that geometry where
+/// no such form passes. Every
 /// positive-length shared material edge has the same exact partition on both
 /// sides, including at a rank boundary with no halo. Only owners emit sources.
 /// Distributed wet parents require globally numbered background vertices.

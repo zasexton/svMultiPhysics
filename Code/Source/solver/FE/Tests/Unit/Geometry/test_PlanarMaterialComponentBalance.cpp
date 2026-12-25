@@ -3,6 +3,7 @@
  */
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -417,6 +418,53 @@ TEST(PlanarMaterialComponentBalance, AllowsPartialPublicationAndRejectsOverlappi
     const auto target = dofs::buildPlanarMaterialP1Layout(overlapping, mesh, comm);
     EXPECT_THROW((void)measurePlanarMaterialComponentBalance(accepted, source, overlapping, target, duplicate,
                                                              mesh, mesh, 1., comm), std::exception);
+}
+
+TEST(PlanarMaterialComponentBalance, ChecksRepresentableDeparturesAgainstTheIntervalSourcesAndRecordsTheirChange)
+{
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (comm.size() > 2) GTEST_SKIP();
+    // Within the capture distance 2^-20 of the face, the vertex v goes to its foot (1/2, 1/2) in the interval's
+    // sources, which the motion departs from. Those departures stick out of the exact accepted region, which
+    // alone refuses them as it did; they lie in the interval's own sources, which the caller supplies, and then
+    // accepted - departing is the exact area between the two forms, -2^-25. Supplying sources that are not the
+    // departures' (the exact seed) still refuses them.
+    for (const bool reverse : {false, true}) {
+        SCOPED_TRACE(reverse);
+        const auto native = square(comm, 0, reverse);
+        const assembly::MeshAccess mesh(*native);
+        auto first = epoch(1), second = epoch(2);
+        first.tolerance = second.tolerance = std::ldexp(1., -20);
+        const Real offset = std::ldexp(1., -22);
+        const auto exact = seed(1, {{{.25, .25, 0}, {.5, .25, 0}, {.5 - offset, .5 - offset, 0}}});
+        std::vector<Triangle> seeds;
+        if (!comm.isParallel() || comm.rank() == (reverse ? 1 : 0)) seeds.push_back(exact);
+        const auto accepted = buildDistributedPlanarMaterialCut(first, mesh, seeds, comm);
+        const auto source = dofs::buildPlanarMaterialP1Layout(accepted, mesh, comm);
+        const auto sources = conformingPlanarMaterialSources(accepted, mesh, comm);
+        for (const auto& t : sources)
+            EXPECT_NE(std::find(t.departure.begin(), t.departure.end(), Point{.5, .5, 0}), t.departure.end());
+        auto motion = sources;
+        for (auto& t : motion) t = shift(.0625, 0)(t);
+        const auto now = buildDistributedPlanarMaterialCut(second, mesh, motion, comm);
+        const auto target = dofs::buildPlanarMaterialP1Layout(now, mesh, comm);
+        const auto measure = [&](std::span<const Triangle> accepted_sources) {
+            return measurePlanarMaterialFieldBalance(accepted, source, now, target, motion, mesh, mesh, 1., {}, comm,
+                                                    accepted_sources).geometry;
+        };
+        EXPECT_THROW((void)measure({}), std::exception);
+        EXPECT_THROW((void)measure(seeds), std::exception);
+        const auto balance = measure(sources);
+        ASSERT_EQ(balance.sources.size(), 1u);
+        const auto& row = balance.sources.begin()->second;
+        EXPECT_EQ(row.accepted.area, .03125 - std::ldexp(1., -25));
+        EXPECT_EQ(row.departing.area, .03125);
+        EXPECT_EQ(row.accepted.area - row.departing.area, -std::ldexp(1., -25));
+    }
 }
 
 TEST(PlanarMaterialComponentBalance, MeasuresMembershipAcrossAnInternalSeamAndAroundADryIndentation)

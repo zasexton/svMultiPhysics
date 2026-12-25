@@ -7,6 +7,7 @@
 #include "Assembly/MeshAccess.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
+#include "Interfaces/detail/PlanarMaterialSweptEdge.h"
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialTransport.h"
 #include "Systems/PlanarMaterialP1VertexTrace.h"
@@ -15,7 +16,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <iomanip>
+#include <iostream>
 #include <map>
 #include <set>
 #include <sstream>
@@ -141,9 +144,11 @@ void moveSharedKnot(FaceFixture fixture)
     if (comm.size() > 2) GTEST_SKIP();
     // The compact vertical subdivision through e intersects the shared face
     // at exact parameter 1/3. Its physical y and reference weights need the wire chart.
+    // The sources are its representable form: the face parameter 1/3 rounded to the grid
+    // 2^-52, (1 - 2^-52, (2^53 + 1) / (3 2^52)), the same point from either owner.
     const Real width = 3;
     const Point a{.75, .75, 0}, b{2.25, .25, 0}, d{.75, .25, 0}, e{1, .125, 0}, f{2.25, .75, 0};
-    const Point middle{1, 2./3, 0};
+    const Point middle{1 - std::ldexp(1., -52), std::ldexp(3002399751580331., -52), 0};
     const std::set<std::uint64_t> boundary{101, 102, 103, 104, 105};
     for (const bool reverse : {false, true}) {
         SCOPED_TRACE(reverse);
@@ -217,12 +222,11 @@ void moveSharedKnot(FaceFixture fixture)
         if (fixture != FaceFixture::Distributed) continue;
         // Revisiting either rigid position cuts the same support, even though
         // old trajectory triangles have crossed both owners in the meantime.
-        std::array<std::size_t, 2> source_counts{};
+        // (The source count is not compared: each interval rounds the face
+        // crossings of the last to the grid, which leaves a kink below
+        // rounding size at each of them.)
         for (unsigned step = 0; step < 6; ++step) {
             auto next = conformingPlanarMaterialSources(moved, mesh, comm);
-            const auto count = collectiveSumSize(next.size(), comm);
-            if (step < 2) source_counts[step] = count;
-            else EXPECT_EQ(count, source_counts[step % 2]);
             Coordinates translation;
             translation.fill({step % 2 ? -1./16 : 1./16, 0, 0});
             for (auto& t : next) t = t.withVertexDisplacements(translation);
@@ -857,10 +861,9 @@ std::string describeTraces(const interfaces::PlanarMaterialCut& cut, GlobalIndex
 // A rectangle of material across the common face x + y = 1 of the two parents, with the vertex v of its top side
 // on that face, seeded by the owner of each parent.
 const Point face_vertex{.75, .25, 0};
-std::vector<Triangle> faceVertexRectangle(const assembly::MeshAccess& mesh)
+std::vector<Triangle> faceVertexRectangle(const assembly::MeshAccess& mesh, const Point& v = face_vertex)
 {
     const Point bl{.25, .125, 0}, p{.875, .125, 0}, br{.9375, .125, 0}, tr{.9375, .25, 0}, tl{.25, .25, 0};
-    const auto& v = face_vertex;
     std::vector<Triangle> seeds;
     mesh.forEachOwnedCell([&](GlobalIndex cell) {
         if (mesh.getCellGlobalId(cell) == 0) {
@@ -978,6 +981,385 @@ TEST(PlanarMaterialSources, ASubcellNarrowerThanTheRoundingOfItsPointsIsCertifie
                 EXPECT_GT(collectiveMaxDouble(ledger.maximum_represented_phase_disagreement, comm), scaled_tolerance);
             }
         }
+    }
+}
+
+// ---- The representable form of each interval's sources.
+
+using Rational = boost::multiprecision::cpp_rational;
+using ExactPoint = interfaces::detail::ExactPlanarPoint;
+
+// The exact physical vertices a source departs from.
+std::array<ExactPoint, 3> exactDeparture(const Triangle& t)
+{
+    return interfaces::detail::materialTriangleAtStepOrigin(t, 0);
+}
+
+ExactPoint exactPoint(const Point& p)
+{
+    return {Rational(p[0]), Rational(p[1])};
+}
+
+Rational orient(const ExactPoint& a, const ExactPoint& b, const ExactPoint& c)
+{
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+// A source with physical vertices p in parent 0 or 1 of square() or in any parent of row(), whose reference
+// coordinates the parent's affine chart gives exactly in doubles at the points these fixtures use.
+Triangle seedIn(GlobalIndex parent, LocalIndex simplex, const Coordinates& p, Tags edges, bool row_mesh = false)
+{
+    Triangle t;
+    t.source_parent_global_id = parent;
+    t.source_region = 20u + static_cast<std::uint64_t>(parent);
+    t.source_simplex = simplex;
+    t.source_coordinates = t.departure = t.arrival = p;
+    for (auto& xi : t.source_coordinates) {
+        if (parent == 1) xi = {(xi[0] - 1) + xi[1], 1 - xi[0], 0};
+        else if (parent == 2 && row_mesh) xi = {xi[0] - 1, xi[1], 0};
+    }
+    t.interface_edges = edges;
+    return t;
+}
+
+// Every source checked: no zero area and no zero-length edge in its exact chart.
+void expectNoDegenerateSource(const std::vector<Triangle>& sources)
+{
+    for (const auto& t : sources) {
+        const auto x = exactDeparture(t);
+        EXPECT_NE(orient(x[0], x[1], x[2]), 0) << t.source_parent_global_id << "/" << t.source_simplex;
+        for (std::size_t i = 0; i < 3; ++i) EXPECT_NE(x[i], x[(i + 1) % 3]);
+    }
+}
+
+// Over all ranks: the source edges of one parent that lie on the face x + y = 1 of square(), as exact
+// intervals of y, and the knots that end them. Each parent's sources meet the face in doubles here.
+struct FaceTouch {
+    std::set<std::pair<Real, Real>> intervals; // merged
+    std::set<Real> knots;
+    bool operator==(const FaceTouch&) const = default;
+};
+FaceTouch faceTouch(const std::vector<Triangle>& sources, GlobalIndex parent, const CollectiveCommunicator& comm)
+{
+    std::vector<std::uint64_t> words;
+    for (const auto& t : sources) {
+        if (t.source_parent_global_id != parent) continue;
+        const auto x = exactDeparture(t);
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto& a = x[i];
+            const auto& b = x[(i + 1) % 3];
+            if (a[0] + a[1] != 1 || b[0] + b[1] != 1) continue;
+            EXPECT_EQ(Rational(Real(a[1])), a[1]) << "a face knot that is not a double";
+            EXPECT_EQ(Rational(Real(b[1])), b[1]) << "a face knot that is not a double";
+            const auto lo = std::min(Real(a[1]), Real(b[1])), hi = std::max(Real(a[1]), Real(b[1]));
+            words.push_back(std::bit_cast<std::uint64_t>(lo));
+            words.push_back(std::bit_cast<std::uint64_t>(hi));
+        }
+    }
+    const auto all = collectiveGatherWords(words, comm, "test face intervals");
+    std::vector<std::pair<Real, Real>> pieces;
+    FaceTouch result;
+    for (std::size_t i = 0; i + 1 < all.size(); i += 2) {
+        pieces.emplace_back(std::bit_cast<Real>(all[i]), std::bit_cast<Real>(all[i + 1]));
+        result.knots.insert(pieces.back().first);
+        result.knots.insert(pieces.back().second);
+    }
+    std::sort(pieces.begin(), pieces.end());
+    std::vector<std::pair<Real, Real>> merged;
+    for (const auto& p : pieces) {
+        if (!merged.empty() && merged.back().second >= p.first) merged.back().second = std::max(merged.back().second, p.second);
+        else merged.push_back(p);
+    }
+    result.intervals.insert(merged.begin(), merged.end());
+    return result;
+}
+
+bool hasExactVertex(const std::vector<Triangle>& sources, GlobalIndex parent, const ExactPoint& p)
+{
+    for (const auto& t : sources) {
+        if (t.source_parent_global_id != parent) continue;
+        const auto x = exactDeparture(t);
+        if (std::find(x.begin(), x.end(), p) != x.end()) return true;
+    }
+    return false;
+}
+
+bool hasExactVertexAnywhere(const std::vector<Triangle>& sources, GlobalIndex parent, const ExactPoint& p,
+                            const CollectiveCommunicator& comm)
+{
+    return collectiveAnyTrue(hasExactVertex(sources, parent, p), comm);
+}
+
+// The face-vertex rectangle with its face vertex moved by dx along x, built from the seeds directly.
+interfaces::PlanarMaterialCut movedFaceVertexRectangle(const assembly::MeshAccess& mesh,
+    const CollectiveCommunicator& comm, const Point& v, Real dx)
+{
+    auto seeds = faceVertexRectangle(mesh, v);
+    for (auto& t : seeds) {
+        Coordinates motion{};
+        for (std::size_t i = 0; i < 3; ++i)
+            if (t.departure[i] == v) motion[i] = {dx, 0, 0};
+        t = t.withVertexDisplacements(motion);
+    }
+    return buildDistributedPlanarMaterialCut(request(2), mesh, seeds, comm);
+}
+
+TEST(PlanarMaterialSources, AVertexWithinTheToleranceOfAFaceMergesIntoItsFaceNeighbourOnBothSides)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    // After the step of FV2's fixture, the face vertex v lies 2^-60 inside one parent, its trace to the face
+    // crossing a of the top side has exact length 2^-60, and a strip of the other parent's material lies between
+    // the face and the edge from p to v. The next interval's sources merge v into the represented point of a:
+    // the trace and the strip collapse, and both parents touch the face on [p, a] with the same knots. In the
+    // straddle variant v sits at a face parameter where rounding v's own foot and a separately would give two
+    // grid points; they still coincide.
+    const std::set<std::uint64_t> boundary{31, 32, 33, 34, 35, 36};
+    const Point straddle{.75 - std::ldexp(1., -53), .25 + std::ldexp(1., -53), 0};
+    for (const Point& v : {face_vertex, straddle}) {
+        for (const bool reverse : {false, true}) {
+            for (const Real shift : {-std::ldexp(1., -60), std::ldexp(1., -60)}) {
+                SCOPED_TRACE(::testing::Message() << "v.y " << v[1] << " reverse " << reverse << " shift " << shift);
+                const auto native = square(comm, reverse);
+                const assembly::MeshAccess mesh(*native);
+                const auto moved = movedFaceVertexRectangle(mesh, comm, v, shift);
+                const auto sources = conformingPlanarMaterialSources(moved, mesh, comm);
+                expectNoDegenerateSource(sources);
+                // The moved vertex is gone; both parents have the represented crossing (.75, .25).
+                const ExactPoint shifted{Rational(v[0]) + Rational(shift), Rational(v[1])};
+                for (const GlobalIndex parent : {0, 1}) {
+                    EXPECT_FALSE(hasExactVertexAnywhere(sources, parent, shifted, comm)) << parent;
+                    EXPECT_TRUE(hasExactVertexAnywhere(sources, parent, exactPoint(face_vertex), comm)) << parent;
+                }
+                const auto touch = faceTouch(sources, 0, comm);
+                EXPECT_EQ(touch, faceTouch(sources, 1, comm));
+                EXPECT_EQ(touch.intervals, (std::set<std::pair<Real, Real>>{{.125, .25}}));
+                // The next build has the traces of the unmoved rectangle, every one with its fragment.
+                const auto reference = buildDistributedPlanarMaterialCut(request(3), mesh, faceVertexRectangle(mesh, v), comm);
+                const auto next = buildDistributedPlanarMaterialCut(request(3), mesh, sources, comm);
+                expectSupport(next, comm, 11. / 128, boundary);
+                const auto traces = tracesByParent(next, comm), expected = tracesByParent(reference, comm);
+                for (const GlobalIndex parent : {0, 1})
+                    EXPECT_NEAR(traces.at(parent).second, expected.at(parent).second, 1e-15) << parent;
+            }
+        }
+    }
+}
+
+TEST(PlanarMaterialSources, AChainOfNearFacetTraceVerticesMergesIntoTheTracesFacetEnd)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    // The trace leaves the bottom facet at S and runs through R1 and R2, 2^-55 and 3 2^-56 above it, before rising
+    // to T. The slab triangulation puts facet points D1 and D2 under R1 and R2, which round to another grid point
+    // than S. Each R merges into the represented point of its trace neighbour on the facet, R1 into S, R2 into R1,
+    // so the trace collapses into S instead of being laid along the facet, and parent 0 keeps no exact R.
+    const Real q = std::ldexp(1., -54);
+    const Point o{0, 0, 0}, s{.25 + 3 * q, 0, 0}, r1{.25 + 2 * q, std::ldexp(1., -55), 0},
+        r2{.25 + q, std::ldexp(3., -56), 0}, t{0, .25, 0};
+    for (const bool reverse : {false, true}) {
+        SCOPED_TRACE(reverse);
+        const auto native = square(comm, reverse);
+        const assembly::MeshAccess mesh(*native);
+        std::vector<Triangle> seeds;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            if (mesh.getCellGlobalId(cell) != 0) return;
+            seeds.push_back(seedIn(0, 0, {o, s, r1}, {0, 81, 0}));
+            seeds.push_back(seedIn(0, 1, {o, r1, r2}, {0, 82, 0}));
+            seeds.push_back(seedIn(0, 2, {o, r2, t}, {0, 83, 0}));
+        });
+        const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, seeds, comm);
+        const auto sources = conformingPlanarMaterialSources(cut, mesh, comm);
+        expectNoDegenerateSource(sources);
+        for (const auto& p : {r1, r2}) EXPECT_FALSE(hasExactVertexAnywhere(sources, 0, exactPoint(p), comm));
+        EXPECT_TRUE(hasExactVertexAnywhere(sources, 0, {Rational(.25) + Rational(std::ldexp(1., -52)), Rational(0)}, comm));
+        const auto next = buildDistributedPlanarMaterialCut(request(2), mesh, sources, comm);
+        expectSupport(next, comm, .03125, {83});
+    }
+}
+
+TEST(PlanarMaterialSources, KeepsTheInteriorExactWhereCaptureWouldAddAFaceContact)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    // Parent 0's trace from v, 2^-50 below the face, to u on the face is nearly parallel to the face, and u is
+    // far from v. Capturing v would lay the trace along the face, a contact the exact material does not have,
+    // so parent 0 keeps its interior exact (level 1). Its other region, across the face from parent 1's material,
+    // still touches the face on the same interval as parent 1.
+    const Point bl{.25, .125, 0}, u{.625, .375, 0}, v{.75 - std::ldexp(1., -50), .25, 0};
+    const Point b2{.8125, .125, 0}, p2{.875, .125, 0}, q2{.8125, .1875, 0}, r2{.9375, .125, 0};
+    for (const bool reverse : {false, true}) {
+        SCOPED_TRACE(reverse);
+        const auto native = square(comm, reverse);
+        const assembly::MeshAccess mesh(*native);
+        std::vector<Triangle> seeds;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            if (mesh.getCellGlobalId(cell) == 0) {
+                seeds.push_back(seedIn(0, 0, {bl, v, u}, {51, 52, 53}));
+                seeds.push_back(seedIn(0, 1, {b2, p2, q2}, {54, 0, 55}));
+            } else {
+                seeds.push_back(seedIn(1, 0, {q2, p2, r2}, {0, 56, 57}));
+            }
+        });
+        const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, seeds, comm);
+        const auto sources = conformingPlanarMaterialSources(cut, mesh, comm);
+        expectNoDegenerateSource(sources);
+        EXPECT_TRUE(hasExactVertexAnywhere(sources, 0, exactPoint(v), comm));
+        const auto touch = faceTouch(sources, 0, comm);
+        EXPECT_EQ(touch, faceTouch(sources, 1, comm));
+        EXPECT_EQ(touch.intervals, (std::set<std::pair<Real, Real>>{{.125, .1875}}));
+        const auto next = buildDistributedPlanarMaterialCut(request(2), mesh, sources, comm);
+        expectSupport(next, comm, 11. / 256, {51, 52, 53, 54, 55, 56, 57});
+    }
+}
+
+// Three parents in a row, P | g | R | h | Q: P = (0,0),(1,0),(0,1), R = (1,0),(1,1),(0,1), Q = (1,0),(2,0),(1,1);
+// g is the face x + y = 1 of P and R, h the face x = 1 of R and Q. owners gives each parent's rank (zero halo);
+// reverse numbers the local vertices and cells backwards.
+std::shared_ptr<svmp::Mesh> row(const CollectiveCommunicator& comm, std::array<int, 3> owners, bool reverse)
+{
+    const std::array<Point, 5> corners{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}, {2, 0, 0}}};
+    const std::array<std::array<unsigned, 3>, 3> cells{{{0, 1, 2}, {1, 3, 2}, {1, 4, 3}}};
+    const std::array<svmp::gid_t, 5> vertex_ids{11, 23, 37, 41, 53};
+    std::vector<unsigned> local_cells, vertices;
+    for (unsigned c = 0; c < 3; ++c)
+        if (!comm.isParallel() || owners[c] == comm.rank()) local_cells.push_back(c);
+    if (reverse) std::reverse(local_cells.begin(), local_cells.end());
+    for (const auto c : local_cells)
+        for (const auto v : cells[c])
+            if (std::find(vertices.begin(), vertices.end(), v) == vertices.end()) vertices.push_back(v);
+    if (reverse) std::reverse(vertices.begin(), vertices.end());
+    std::vector<double> coords;
+    std::vector<svmp::gid_t> ids, parents;
+    for (const auto v : vertices) {
+        coords.insert(coords.end(), {corners[v][0], corners[v][1]});
+        ids.push_back(vertex_ids[v]);
+    }
+    std::vector<svmp::index_t> nodes;
+    std::vector<svmp::offset_t> offsets{0};
+    for (const auto c : local_cells) {
+        for (const auto v : cells[c])
+            nodes.push_back(static_cast<svmp::index_t>(std::find(vertices.begin(), vertices.end(), v) - vertices.begin()));
+        offsets.push_back(static_cast<svmp::offset_t>(nodes.size()));
+        parents.push_back(c);
+    }
+    auto base = std::make_shared<svmp::MeshBase>();
+    const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+    base->build_from_arrays(2, coords, offsets, nodes, std::vector(parents.size(), tri));
+    base->finalize();
+    auto meshcomm = svmp::MeshComm::self();
+#if FE_HAS_MPI
+    if (comm.isParallel()) meshcomm = svmp::MeshComm(comm.native());
+#endif
+    auto mesh = std::make_shared<svmp::Mesh>(std::move(base), meshcomm);
+    mesh->set_vertex_gids(ids);
+    mesh->set_cell_gids(parents);
+    for (std::size_t i = 0; i < parents.size(); ++i)
+        mesh->set_ownership(static_cast<svmp::index_t>(i), svmp::EntityKind::Volume, svmp::Ownership::Owned,
+                            comm.isParallel() ? owners[static_cast<std::size_t>(parents[i])] : 0);
+    return mesh;
+}
+
+TEST(PlanarMaterialSources, AVertexAboveAFaceContactIsCapturedAtItsFootAndBothSidesSplitThere)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    // R's material touches h on [p, q] and has a notch whose tip v lies 2^-50 from h, far from p and q, so the
+    // material between v and h is a sliver over the contact. v goes to its foot on h, the sliver collapses, and
+    // both R and Q keep the contact [p, q] and are split at the represented foot.
+    const Real e = std::ldexp(1., -50);
+    const Point p{1, .25, 0}, q{1, .75, 0}, tl{.375, .75, 0}, n1{.625, .5625, 0}, v{1 - e, .5, 0}, n2{.625, .4375, 0},
+        bl{.8125, .25, 0}, tip{1.25, .5, 0};
+    for (const bool reverse : {false, true}) {
+        SCOPED_TRACE(reverse);
+        const auto native = row(comm, {0, 0, 1}, reverse);
+        const assembly::MeshAccess mesh(*native);
+        std::vector<Triangle> seeds;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            if (mesh.getCellGlobalId(cell) == 1) {
+                seeds.push_back(seedIn(1, 0, {p, q, v}, {0, 0, 0}, true));
+                seeds.push_back(seedIn(1, 1, {q, tl, n1}, {91, 92, 0}, true));
+                seeds.push_back(seedIn(1, 2, {q, n1, v}, {0, 93, 0}, true));
+                seeds.push_back(seedIn(1, 3, {p, v, n2}, {0, 94, 0}, true));
+                seeds.push_back(seedIn(1, 4, {p, n2, bl}, {0, 95, 96}, true));
+            } else if (mesh.getCellGlobalId(cell) == 2) {
+                seeds.push_back(seedIn(2, 0, {q, p, tip}, {0, 97, 98}, true));
+            }
+        });
+        const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, seeds, comm);
+        const auto sources = conformingPlanarMaterialSources(cut, mesh, comm);
+        expectNoDegenerateSource(sources);
+        EXPECT_FALSE(hasExactVertexAnywhere(sources, 1, exactPoint(v), comm));
+        // The vertices of R and of Q on h, over all ranks.
+        const auto on_h = [&](GlobalIndex parent) {
+            std::vector<std::uint64_t> words;
+            for (const auto& t : sources)
+                if (t.source_parent_global_id == parent)
+                    for (const auto& x : exactDeparture(t))
+                        if (x[0] == 1) {
+                            EXPECT_EQ(Rational(Real(x[1])), x[1]);
+                            words.push_back(std::bit_cast<std::uint64_t>(Real(x[1])));
+                        }
+            const auto all = collectiveGatherWords(words, comm, "test knots on h");
+            std::set<Real> knots;
+            for (const auto w : all) knots.insert(std::bit_cast<Real>(w));
+            return knots;
+        };
+        const auto knots = on_h(1);
+        EXPECT_EQ(knots, on_h(2));
+        ASSERT_EQ(knots.size(), 3u);
+        EXPECT_EQ(*knots.begin(), .25);
+        EXPECT_EQ(*knots.rbegin(), .75);
+        EXPECT_NEAR(*std::next(knots.begin()), .5, 4 * e);
+        const auto next = buildDistributedPlanarMaterialCut(request(2), mesh, sources, comm);
+        expectSupport(next, comm, .232421875, {91, 92, 93, 94, 95, 96, 97, 98});
+    }
+}
+
+TEST(PlanarMaterialSources, TheExactChartsOfTheSourcesStayBoundedUnderRepeatedNonuniformMotion)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    // Material below y = 1/4 on the boundary facets of the square, with its material boundary across the face.
+    // Each step moves it vertically, affine in each parent with a kink across the face, so that boundary crosses
+    // the face at new points whose exact crossings are long fractions. Each interval departs from the
+    // representable form, so the words of every exact chart stay within a fixed bound however many steps are
+    // taken (without it they grow past it within two steps).
+    constexpr std::size_t bound = 32;
+    const auto native = square(comm, false);
+    const assembly::MeshAccess mesh(*native);
+    const Point o{0, 0, 0}, a{1, 0, 0}, c{.75, .25, 0}, d{0, .25, 0}, b{1, .25, 0};
+    std::vector<Triangle> seeds;
+    mesh.forEachOwnedCell([&](GlobalIndex cell) {
+        if (mesh.getCellGlobalId(cell) == 0) {
+            seeds.push_back(seedIn(0, 0, {o, a, c}, {0, 0, 0}));
+            seeds.push_back(seedIn(0, 1, {o, c, d}, {0, 81, 0}));
+        } else {
+            seeds.push_back(seedIn(1, 0, {a, b, c}, {0, 82, 0}));
+        }
+    });
+    auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, seeds, comm);
+    for (unsigned step = 0; step < 20; ++step) {
+        auto sources = conformingPlanarMaterialSources(cut, mesh, comm);
+        std::size_t words = 0;
+        for (const auto& t : sources) words = std::max(words, t.source_chart_words.size());
+        words = static_cast<std::size_t>(collectiveMaxDouble(static_cast<Real>(words), comm));
+        const auto count = collectiveSumSize(sources.size(), comm);
+        if (comm.rank() == 0)
+            std::cout << "step " << step << " sources " << count << " largest chart words " << words << std::endl;
+        EXPECT_LE(words, bound) << step;
+        // The vertical displacement: e y in parent 0, and the affine continuation with its value f at (1, 1)
+        // in parent 1. It vanishes on the bottom, keeps the boundary facets and is continuous across the face.
+        const Real e = std::ldexp(step % 2 ? -1. : 1., -6) * (1 + step / 16.), f = -e / 2;
+        for (auto& t : sources) {
+            Coordinates motion{};
+            for (std::size_t i = 0; i < 3; ++i) {
+                const auto x = t.departure[i][0], y = t.departure[i][1];
+                motion[i] = {0, x + y <= 1 ? e * y : e * (1 - x) + f * (x + y - 1), 0};
+            }
+            t = t.withVertexDisplacements(motion);
+        }
+        cut = buildDistributedPlanarMaterialCut(request(2 + step), mesh, sources, comm);
     }
 }
 } // namespace
