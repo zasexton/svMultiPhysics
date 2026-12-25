@@ -1828,8 +1828,9 @@ public:
      * of every channel that takes its value from a declared functional
      * (ChannelDeclaration::functional_read), once for each side for a
      * channel of each side, all of an always-present channel's and all or
-     * none of an optional one's, a Max read's functional one integral
-     * (systems::isSingleIntegral), and no functional that no channel reads.
+     * none of an optional one's, the functional of a Max or a census read
+     * one integral (systems::isSingleIntegral), and no functional that no
+     * channel reads.
      * Each is then declared on the system as "<prefix><name>" under the
      * declaration's owner (systems::declareFunctionalForm, whose refusals
      * stand).  A declaration without its catalogues or evaluation data is a
@@ -1978,8 +1979,10 @@ private:
  * evaluates them in one call at the level on @p state
  * (systems::evaluateFunctionalFormsAtLevel), exactly and the same at every
  * rank count, and enters each read: its integral (Sum), its largest
- * integrand value (Max) or its point count (Count); a channel of several
- * components as one array; an absent optional channel absent.  The record
+ * integrand value (Max), its point count (Count), the points of its sign
+ * census above or below zero (CountAbove, CountBelow) or the rest of its
+ * points (CountNeither); a channel of several components as one array; an
+ * absent optional channel absent.  The record
  * of those sums (finalizeTwoSidedStage).  The records hold their
  * declaration, the snapshot's revisions and their rows; their stage is the
  * caller's.

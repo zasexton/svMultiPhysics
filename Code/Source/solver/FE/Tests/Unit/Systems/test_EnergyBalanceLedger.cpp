@@ -1898,7 +1898,9 @@ TEST(ChannelModel, AChannelTakesItsValueFromOneSource)
     };
     const std::vector<ChannelTerm> one{termOf({valueOf("a")})};
     // A channel read from a declared functional, of any member, is a plain channel to the rest of the model.
-    for (const auto read : {FunctionalValueRead::Sum, FunctionalValueRead::Max, FunctionalValueRead::Count}) {
+    for (const auto read : {FunctionalValueRead::Sum, FunctionalValueRead::Max, FunctionalValueRead::Count,
+                            FunctionalValueRead::CountAbove, FunctionalValueRead::CountBelow,
+                            FunctionalValueRead::CountNeither}) {
         EXPECT_EQ(refusal({.name = "x", .components = 3u, .functional_read = read}), "accepted");
     }
     const std::string both = "Channel 'x' takes its value from a declared functional and from a readout or a derive.";
@@ -1907,6 +1909,9 @@ TEST(ChannelModel, AChannelTakesItsValueFromOneSource)
               both);
     EXPECT_EQ(refusal({.name = "x", .readout = systems::ChannelReadout{.record = "r", .channel = "c"},
                        .functional_read = FunctionalValueRead::Count}),
+              both);
+    EXPECT_EQ(refusal({.name = "x", .identity = {.rule = Rule::LinearCombination, .terms = one},
+                       .functional_read = FunctionalValueRead::CountNeither}),
               both);
     // The member takes part in equality.
     const ChannelDeclaration sum{.name = "x", .functional_read = FunctionalValueRead::Sum};

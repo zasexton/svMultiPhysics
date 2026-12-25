@@ -149,9 +149,12 @@ enum class ChannelPresence : std::uint8_t { Always, Optional, SingleOwner };
 
 /// The member of a declared functional's value (FunctionalFormValue) that a
 /// channel holds: Sum the integral (value), Max the largest integrand value
-/// over its quadrature points (maximum; a functional of one integral only),
-/// Count the number of those points (point_count).
-enum class FunctionalValueRead : std::uint8_t { Sum, Max, Count };
+/// over its quadrature points (maximum), Count the number of those points
+/// (point_count), CountAbove and CountBelow the points of its sign census
+/// (sign_counts), CountNeither the rest of its points (point_count less
+/// both).  Max and the three census reads take a functional of one integral
+/// only.
+enum class FunctionalValueRead : std::uint8_t { Sum, Max, Count, CountAbove, CountBelow, CountNeither };
 
 /**
  * @brief One factor of a term: the value of the table named @p name ("{}"

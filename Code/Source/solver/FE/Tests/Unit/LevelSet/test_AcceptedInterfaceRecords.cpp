@@ -3211,7 +3211,10 @@ std::shared_ptr<const RecordCatalogue> twoSidedRecordCatalogue()
                      {.name = "{}.integral", .components = 3},
                      {.name = "{}.mean", .components = 3},
                      {.name = "{}.max_norm", .nonnegative = true},
-                     {.name = "{}.force_work"}},
+                     {.name = "{}.force_work"},
+                     {.name = "{}.above"},
+                     {.name = "{}.below"},
+                     {.name = "{}.neither"}},
         .checks = {ChannelIdentity{.rule = Rule::LinearCombination,
                                    .operands = {"jump_sq"},
                                    .terms = {ChannelTerm{.factors = {valueOf("normal_sq")}},
@@ -3259,14 +3262,18 @@ std::shared_ptr<const RecordCatalogue> twoSidedRecordCatalogue()
 }
 
 /// The evaluation catalogue: the channels read from the group's functionals
-/// (twoSidedFunctionals), the derived ones and three steps (finiteness alone;
-/// signs and presence; a difference identity with its own text).
+/// (twoSidedFunctionals; each side's three counts of a sign census), the
+/// derived ones and three steps (finiteness alone; signs and presence; a
+/// difference identity with its own text).
 std::shared_ptr<const RecordCatalogue> twoSidedEvaluationCatalogue()
 {
     using Read = ChannelFactor::Read;
     constexpr auto Sum = systems::FunctionalValueRead::Sum;
     constexpr auto Max = systems::FunctionalValueRead::Max;
     constexpr auto Count = systems::FunctionalValueRead::Count;
+    constexpr auto CountAbove = systems::FunctionalValueRead::CountAbove;
+    constexpr auto CountBelow = systems::FunctionalValueRead::CountBelow;
+    constexpr auto CountNeither = systems::FunctionalValueRead::CountNeither;
     const auto derive = [](std::string name, std::vector<ChannelTerm> terms, std::vector<int> signs = {},
                            std::size_t components = 0u) {
         return ChannelDeclaration{.name = std::move(name),
@@ -3293,6 +3300,9 @@ std::shared_ptr<const RecordCatalogue> twoSidedEvaluationCatalogue()
                      {.name = "{}.measure", .functional_read = Sum},
                      {.name = "{}.integral", .components = 3, .functional_read = Sum},
                      {.name = "{}.max_sq", .functional_read = Max},
+                     {.name = "{}.above", .functional_read = CountAbove},
+                     {.name = "{}.below", .functional_read = CountBelow},
+                     {.name = "{}.neither", .functional_read = CountNeither},
                      derive("flux_jump", {ChannelTerm{.factors = {valueOf("flux_minus")}},
                                           ChannelTerm{.factors = {valueOf("flux_plus")}}},
                             {1, -1}),
@@ -3352,7 +3362,11 @@ std::shared_ptr<const TwoSidedEvaluationData> twoSidedEvaluationData()
 /// ([u].n)^2, their nonnegative difference, u-.n, u+.n, the gain times |[u]|^2,
 /// (([p]) - target)^2 when the target is held and deltat_eff h_n when the step
 /// switch holds; on each side 1 (point count and measure), u (three
-/// components, the third zero) and |u|^2 (read as its largest value).
+/// components, the third zero), |u|^2 (read as its largest value) and three
+/// forms read by their sign census: on the minus side |u|^2, its negation and
+/// -0, each read by the count that holds every point (above, below, neither),
+/// on the plus side -|u|^2, |u|^2 and |u|^2, each read by a count that holds
+/// none.
 std::vector<systems::FunctionalFormDeclaration> twoSidedFunctionals(
     int marker, ElementType type, std::span<const std::optional<params::Value>> coefficients)
 {
@@ -3401,6 +3415,12 @@ std::vector<systems::FunctionalFormDeclaration> twoSidedFunctionals(
                 (k < 2 ? u.component(k) : FormExpr::constant(0.0)).dCutVolume(marker, side));
         }
         add(prefix + "max_sq", Kind::Integral, forms::inner(u, u).dCutVolume(marker, side));
+        // The state is positive, so |u|^2 > 0 at every point.
+        const bool minus = side == forms::CutVolumeSide::Negative;
+        const auto squared = forms::inner(u, u).dCutVolume(marker, side);
+        add(prefix + "above", Kind::Integral, minus ? squared : -squared);
+        add(prefix + "below", Kind::Integral, minus ? -squared : squared);
+        add(prefix + "neither", Kind::Integral, minus ? FormExpr::constant(-0.0).dCutVolume(marker, side) : squared);
     }
     return functionals;
 }
@@ -3752,6 +3772,14 @@ TEST(TwoSidedStages, InstallChecksEachDefectInOrderAndReplaysAnIdenticalDeclarat
         }
     }
     EXPECT_EQ(declare(two_integrals), "functional coverage");
+    // A census read takes one integral too.
+    auto census_of_two = twoSidedDeclaration(107);
+    for (auto& functional : census_of_two.functionals) {
+        if (functional.name == "plus.neither") {
+            functional.form = functional.form + forms::FormExpr::constant(1.0).dI(107);
+        }
+    }
+    EXPECT_EQ(declare(census_of_two), "functional coverage");
     EXPECT_TRUE(systems::functionalForms(open).empty()) << "a refused declaration declares nothing";
     // Accepted, with its functionals declared under its prefix and owner; an equal one is a replay, which declares
     // nothing more, another one of the marker a conflict.  An optional channel's functional may be absent: the
@@ -3844,9 +3872,9 @@ std::map<std::string, systems::FunctionalFormValue> twoSidedFunctionalValues(
 
 // The evaluation on both cell kinds: the record's rows hold the group's
 // declared functionals' values under their channels (an integral, a point
-// count, a largest value) and the evaluation catalogue's derives in today's
-// association; an optional channel without its functional is absent; the
-// time word applies under its switch.
+// count, a largest value, a count of a sign census) and the evaluation
+// catalogue's derives in today's association; an optional channel without
+// its functional is absent; the time word applies under its switch.
 TEST(TwoSidedStages, TheEvaluationReadsTheDeclaredFunctionalsOnBothCellKinds)
 {
     const auto check = [](ElementType type,
@@ -3903,6 +3931,20 @@ TEST(TwoSidedStages, TheEvaluationReadsTheDeclaredFunctionalsOnBothCellKinds)
             EXPECT_EQ(bits(values.find("minus.force_work")),
                       std::bit_cast<std::uint64_t>(((0.0 + 0.5 * integral[0]) + -2.0 * integral[1]) +
                                                    0.0 * integral[2]));
+            // The three counts of a sign census, each as an integer: every point of the side on the minus side
+            // (|u|^2 above zero, its negation below, -0 in neither), none on the plus side.
+            for (const std::string side : {"minus", "plus"}) {
+                SCOPED_TRACE(side);
+                const auto points = f.at(side + ".points").point_count;
+                EXPECT_GT(points, 0u);
+                const auto expected = side == "minus" ? points : std::uint64_t{0};
+                for (const char* count : {".above", ".below", ".neither"}) {
+                    SCOPED_TRACE(count);
+                    ASSERT_TRUE(f.at(side + count).sign_counts.has_value());
+                    EXPECT_EQ(f.at(side + count).point_count, points);
+                    EXPECT_EQ(std::get<std::uint64_t>(*values.find(side + count)), expected);
+                }
+            }
             EXPECT_EQ(bits(values.find("time_word")), std::bit_cast<std::uint64_t>(0.0625));
             if (target_value.has_value()) {
                 EXPECT_EQ(bits(values.find("target")), std::bit_cast<std::uint64_t>(0.125));
@@ -3940,7 +3982,8 @@ TEST(TwoSidedStages, OneGroupFinalisedFromItsReadsIsTheRecordTheEvaluationGives)
     const auto evaluated = evaluateTwoSidedStages(system, declarations, state, levelOfStep(0.0625), comm, texts);
     ASSERT_EQ(evaluated.size(), 1u);
 
-    // Each read by its channel: an integral, a point count or a largest value; a vector by its components.
+    // Each read by its channel: an integral, a point count, a largest value or a count of a sign census (the rest
+    // of the points for neither); a vector by its components.
     const auto f = twoSidedFunctionalValues(system, declaration, state, levelOfStep(0.0625));
     RecordValues sums;
     sums.set("trace_points", f.at("trace_points").point_count);
@@ -3954,6 +3997,10 @@ TEST(TwoSidedStages, OneGroupFinalisedFromItsReadsIsTheRecordTheEvaluationGives)
         sums.set(side + ".integral", std::vector<Real>{f.at(side + ".integral.0").value, f.at(side + ".integral.1").value,
                                                        f.at(side + ".integral.2").value});
         sums.set(side + ".max_sq", *f.at(side + ".max_sq").maximum);
+        sums.set(side + ".above", f.at(side + ".above").sign_counts->above);
+        sums.set(side + ".below", f.at(side + ".below").sign_counts->below);
+        const auto& neither = f.at(side + ".neither");
+        sums.set(side + ".neither", neither.point_count - neither.sign_counts->above - neither.sign_counts->below);
     }
     const auto flags = systems::gatherCheckStepFlags(*declaration.evaluation_catalogue);
     const auto record = finalizeTwoSidedStage(declaration, flags, s.snapshot->revision(), s.snapshot->localMeshRevision(),

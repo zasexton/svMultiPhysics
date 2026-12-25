@@ -2369,11 +2369,19 @@ std::vector<CatalogueRead> catalogueReads(const systems::FESystem& system, const
     return reads;
 }
 
+/// Whether @p read takes a member that only a functional of one integral has:
+/// its largest integrand value or its sign census.
+bool readsOneIntegral(systems::FunctionalValueRead read) noexcept
+{
+    return read != systems::FunctionalValueRead::Sum && read != systems::FunctionalValueRead::Count;
+}
+
 /// Whether the functionals of @p declaration cover the reads of its
 /// evaluation catalogue: one per component of each read (a channel's, once
 /// per side for a channel of each side), all of an always-present channel's
-/// and all or none of an optional one's, a Max read's one integral
-/// (systems::isSingleIntegral), and no functional that no read names.
+/// and all or none of an optional one's, one integral (systems::isSingleIntegral)
+/// for a read of a member only such a functional has (readsOneIntegral), and no
+/// functional that no read names.
 bool functionalsCoverReads(const TwoSidedStageDeclaration& declaration)
 {
     const auto& catalogue = evaluationCatalogueOf(declaration);
@@ -2397,7 +2405,7 @@ bool functionalsCoverReads(const TwoSidedStageDeclaration& declaration)
                     continue;
                 }
                 const auto index = static_cast<std::size_t>(it - functionals.begin());
-                if (named[index] || (*channel.functional_read == systems::FunctionalValueRead::Max &&
+                if (named[index] || (readsOneIntegral(*channel.functional_read) &&
                                      !systems::isSingleIntegral(it->form))) {
                     return false;
                 }
@@ -2689,6 +2697,30 @@ const CheckStepFlags& installedEvaluationStepFlags(const systems::FESystem& syst
     return store->check_step_flags[static_cast<std::size_t>(installed - store->groups.declarations.data())][1];
 }
 
+/// The count that @p read (Count or a census read) takes of @p value: its
+/// point count, the points of its sign census above or below zero, or the
+/// rest of its points (the point count less both).  A census read of a value
+/// without a sign census (a functional of more than one integral) throws.
+std::uint64_t countRead(const systems::FunctionalFormValue& value, systems::FunctionalValueRead read)
+{
+    using systems::FunctionalValueRead;
+    if (read == FunctionalValueRead::Count) {
+        return value.point_count;
+    }
+    if (!value.sign_counts.has_value()) {
+        throw std::invalid_argument("A two-sided group reads the sign census of a functional that is not one "
+                                    "integral.");
+    }
+    const auto& signs = *value.sign_counts;
+    if (read == FunctionalValueRead::CountAbove) {
+        return signs.above;
+    }
+    if (read == FunctionalValueRead::CountBelow) {
+        return signs.below;
+    }
+    return value.point_count - signs.above - signs.below;
+}
+
 /**
  * The sums of the group of @p declaration on @p snapshot at @p state: the
  * local work of the collective sampling body.  Every rank first agrees that
@@ -2746,8 +2778,9 @@ RecordValues evaluateTwoSidedFunctionals(const systems::FESystem& system, const 
         }
         const auto components = read.forms.size();
         const auto read_member = *read.channel->functional_read;
-        if (read_member == systems::FunctionalValueRead::Count && components == 1u) {
-            sums.set(entry, values[next++].point_count);
+        if (read_member != systems::FunctionalValueRead::Sum && read_member != systems::FunctionalValueRead::Max &&
+            components == 1u) {
+            sums.set(entry, countRead(values[next++], read_member));
             continue;
         }
         std::vector<Real> reals;
@@ -2766,7 +2799,10 @@ RecordValues evaluateTwoSidedFunctionals(const systems::FESystem& system, const 
                 reals.push_back(*value.maximum);
                 break;
             case systems::FunctionalValueRead::Count:
-                reals.push_back(static_cast<Real>(value.point_count));
+            case systems::FunctionalValueRead::CountAbove:
+            case systems::FunctionalValueRead::CountBelow:
+            case systems::FunctionalValueRead::CountNeither:
+                reals.push_back(static_cast<Real>(countRead(value, read_member)));
                 break;
             }
         }
