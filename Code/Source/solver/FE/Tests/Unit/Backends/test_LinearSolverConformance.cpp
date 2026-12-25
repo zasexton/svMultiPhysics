@@ -18,8 +18,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -968,6 +970,174 @@ TEST_P(LinearSolverConformance, ConvergedKrylovSolveMeetsTheTargetOfTheOriginalS
         const Real true_relative = std::sqrt(r2) / std::sqrt(b2);
         if (rep.converged) {
             EXPECT_LE(true_relative, 1.1 * opts.rel_tol);
+        }
+    }
+}
+
+TEST_P(LinearSolverConformance, ConvergedBlockSchurSolveMeetsTheTargetOfTheOriginalSystem)
+{
+    const auto kind = GetParam();
+
+    // A saddle-point system on a chain of nodes, A = D A0 D.  A0 couples
+    // neighbouring nodes as [K G; -G^T L], with K and L 1D stiffness
+    // matrices per component and G a centred difference from each
+    // constraint component to its primary components, so that A0 + A0^T is
+    // positive definite.  D = diag(s) is constant on each node, s from 1 to
+    // 1e4, and b = A e with e the first primary component of node 0, which
+    // lies where s is small.  The scaling of the block solve removes D, so
+    // the scaled system is well conditioned, but its residual and the
+    // original one differ row by row by up to the factor 1e4.  The
+    // tolerances of SolverOptions are those of the original system: a
+    // converged report must meet them there and report that residual.
+    struct Route {
+        const char* name;
+        int primary_components;
+        int constraint_components;
+        PreconditionerType preconditioner;
+        bool coupled_outer;
+    };
+    const Route routes[] = {
+        {"scalar_constraint_diagonal", 2, 1, PreconditionerType::Diagonal, false},
+        {"scalar_constraint_row_column", 2, 1, PreconditionerType::RowColumnScaling, false},
+        {"scalar_constraint_coupled_outer", 2, 1, PreconditionerType::Diagonal, true},
+        {"two_component_constraint_diagonal", 2, 2, PreconditionerType::Diagonal, false},
+    };
+    constexpr GlobalIndex n_nodes = 40;
+    std::vector<Real> s(static_cast<std::size_t>(n_nodes), 1.0);
+    for (GlobalIndex a = 0; a < n_nodes; ++a) {
+        const double t = static_cast<double>(a) / static_cast<double>(n_nodes - 1);
+        s[static_cast<std::size_t>(a)] = static_cast<Real>(std::pow(1e4, t));
+    }
+
+    for (const auto& route : routes) {
+        SCOPED_TRACE("backend=" + tu::backendName(kind) + " route=" + route.name);
+        const int np = route.primary_components;
+        const int nc = route.constraint_components;
+        const int dof = np + nc;
+        auto factory = createFactoryOrSkip(kind, (kind == BackendKind::FSILS) ? dof : 1);
+        const GlobalIndex n = n_nodes * dof;
+
+        // Unscaled entry between component i of node a and component j of node c.
+        const auto entry0 = [&](GlobalIndex a, int i, GlobalIndex c, int j) -> Real {
+            const GlobalIndex offset = c - a;
+            if (i < np && j < np) {
+                if (i != j) return 0.0;
+                return (offset == 0) ? 2.0 : -1.0;
+            }
+            if (i >= np && j >= np) {
+                if (i != j) return 0.0;
+                return (offset == 0) ? 1.0 : -0.5;
+            }
+            if (i < np) {
+                // G: primary row i, constraint column q.
+                const int q = j - np;
+                if (i % nc != q || offset == 0) return 0.0;
+                return (offset > 0) ? 0.5 : -0.5;
+            }
+            // -G^T: constraint row q, primary column j.
+            const int q = i - np;
+            if (j % nc != q || offset == 0) return 0.0;
+            return (offset < 0) ? -0.5 : 0.5;
+        };
+        const auto entry = [&](GlobalIndex a, int i, GlobalIndex c, int j) -> Real {
+            return s[static_cast<std::size_t>(a)] * entry0(a, i, c, j) * s[static_cast<std::size_t>(c)];
+        };
+
+        sparsity::SparsityPattern pattern(n, n);
+        for (GlobalIndex a = 0; a < n_nodes; ++a) {
+            for (GlobalIndex c = std::max<GlobalIndex>(0, a - 1); c <= std::min<GlobalIndex>(n_nodes - 1, a + 1); ++c) {
+                for (int i = 0; i < dof; ++i) {
+                    for (int j = 0; j < dof; ++j) {
+                        pattern.addEntry(a * dof + i, c * dof + j);
+                    }
+                }
+            }
+        }
+        pattern.finalize();
+
+        auto A = factory->createMatrix(pattern);
+        auto b = factory->createVector(n);
+        auto x = factory->createVector(n);
+        auto Ax = factory->createVector(n);
+        auto viewA = A->createAssemblyView();
+        viewA->beginAssemblyPhase();
+        for (GlobalIndex a = 0; a < n_nodes; ++a) {
+            for (GlobalIndex c = std::max<GlobalIndex>(0, a - 1); c <= std::min<GlobalIndex>(n_nodes - 1, a + 1); ++c) {
+                for (int i = 0; i < dof; ++i) {
+                    for (int j = 0; j < dof; ++j) {
+                        viewA->addMatrixEntry(a * dof + i, c * dof + j, entry(a, i, c, j), assembly::AddMode::Insert);
+                    }
+                }
+            }
+        }
+        viewA->finalizeAssembly();
+        A->finalizeAssembly();
+        std::vector<Real> rhs(static_cast<std::size_t>(n), 0.0);
+        for (GlobalIndex a = 0; a < 2; ++a) {
+            for (int i = 0; i < dof; ++i) {
+                rhs[static_cast<std::size_t>(a * dof + i)] = entry(a, i, 0, 0);
+            }
+        }
+        tu::assembleVector(*b, rhs);
+
+        SolverOptions opts;
+        opts.method = SolverMethod::BlockSchur;
+        opts.preconditioner = route.preconditioner;
+        opts.rel_tol = 1e-8;
+        opts.abs_tol = 0.0;
+        opts.max_iter = 200;
+        opts.fsils_blockschur_use_coupled_outer_fgmres = route.coupled_outer;
+        BlockLayout layout;
+        layout.blocks.push_back({"primary", 0, np, BlockRole::PrimaryField});
+        layout.blocks.push_back({"constraint", np, nc, BlockRole::ConstraintField});
+        layout.primary_block = 0;
+        layout.constraint_block = 1;
+        opts.block_layout = layout;
+
+        SolverReport rep;
+        try {
+            auto solver = factory->createLinearSolver(opts);
+            rep = solver->solve(*A, *x, *b);
+        } catch (const NotImplementedException&) {
+            // A backend without a block solve for this layout.
+            continue;
+        } catch (const InvalidArgumentException&) {
+            continue;
+        }
+        expectReportSane(rep, opts.max_iter);
+        if (kind == BackendKind::FSILS) {
+            EXPECT_TRUE(rep.converged);
+        }
+
+        A->mult(*x, *Ax);
+        const auto ax = Ax->localSpan();
+        Real r2 = 0.0;
+        Real b2 = 0.0;
+        for (std::size_t k = 0; k < rhs.size(); ++k) {
+            const Real rk = rhs[k] - ax[k];
+            r2 += rk * rk;
+            b2 += rhs[k] * rhs[k];
+        }
+        const Real true_norm = std::sqrt(r2);
+        const Real true_relative = true_norm / std::sqrt(b2);
+        const auto scientific = [](Real value) {
+            std::ostringstream out;
+            out << std::scientific << std::setprecision(6) << value;
+            return out.str();
+        };
+        const std::string key = std::string(route.name) + "_" + tu::backendName(kind);
+        RecordProperty(key + "_true_relative", scientific(true_relative));
+        RecordProperty(key + "_reported_over_true",
+                       scientific(rep.final_residual_norm / std::max<Real>(true_norm, 1e-300)));
+        RecordProperty(key + "_iterations", std::to_string(rep.iterations));
+        if (rep.converged) {
+            EXPECT_LE(true_relative, 1.1 * opts.rel_tol)
+                << "reported final norm " << rep.final_residual_norm << ", true " << true_norm;
+            if (kind == BackendKind::FSILS) {
+                // The report is the original system's residual, not the scaled one.
+                EXPECT_LE(rep.final_residual_norm, 2.0 * true_norm);
+                EXPECT_GE(rep.final_residual_norm, 0.5 * true_norm);
+            }
         }
     }
 }

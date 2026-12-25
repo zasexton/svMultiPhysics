@@ -396,24 +396,77 @@ void allreduce_sum_in_place(fe_fsi_linear_solver::FSILS_lhsType& lhs,
   collectives.allreduce_sum(values);
 }
 
+// The row scales of the two blocks of a saddle-point system, split like its
+// residual from the scaling fsils_solve applied (every component of every
+// node, owned and ghost).  The residual of the original system is the scaled
+// one divided by them (norm.h).  Inactive when the system carries no scaling.
+struct BlockRowScaling {
+  bool active{false};
+  Array<double> primary;
+  Array<double> constraint;
+  Vector<double> constraint_scalar;
+
+  [[nodiscard]] const Array<double>* primary_scales() const noexcept { return active ? &primary : nullptr; }
+  [[nodiscard]] const Array<double>* constraint_scales() const noexcept { return active ? &constraint : nullptr; }
+  [[nodiscard]] const Vector<double>* constraint_scalar_scales() const noexcept
+  {
+    return active ? &constraint_scalar : nullptr;
+  }
+};
+
+[[nodiscard]] BlockRowScaling split_block_row_scaling(const Array<double>* row_scaling,
+                                                      int mom_start,
+                                                      int mom_ncomp,
+                                                      int con_start,
+                                                      int con_ncomp,
+                                                      fsils_int nNo)
+{
+  BlockRowScaling scaling;
+  if (row_scaling == nullptr || row_scaling->ncols() < nNo ||
+      row_scaling->nrows() < mom_start + mom_ncomp || row_scaling->nrows() < con_start + con_ncomp) {
+    return scaling;
+  }
+  scaling.active = true;
+  scaling.primary.resize(mom_ncomp, nNo);
+  scaling.constraint.resize(con_ncomp, nNo);
+  scaling.constraint_scalar.resize(nNo);
+  for (fsils_int node = 0; node < nNo; ++node) {
+    for (int comp = 0; comp < mom_ncomp; ++comp) {
+      scaling.primary(comp, node) = (*row_scaling)(mom_start + comp, node);
+    }
+    for (int comp = 0; comp < con_ncomp; ++comp) {
+      scaling.constraint(comp, node) = (*row_scaling)(con_start + comp, node);
+    }
+    scaling.constraint_scalar(node) = (*row_scaling)(con_start, node);
+  }
+  return scaling;
+}
+
+// The squared residual norm of the original system over both blocks, in one
+// reduction: each block's residual divided row by row by its scale
+// (norm::original_residual_norm_sq_local_*); without a scaling the plain norm.
 [[nodiscard]] double combined_block_norm_sq(fe_fsi_linear_solver::FSILS_lhsType& lhs,
                                             int mom_ncomp,
-                                            const Array<double>& momentum,
+                                            const Array<double>& primary,
                                             bool scalar_constraint,
                                             int con_ncomp,
                                             const Array<double>* constraint_array,
-                                            const Vector<double>* constraint_vector) noexcept
+                                            const Vector<double>* constraint_vector,
+                                            const BlockRowScaling& scaling) noexcept
 {
   double local_values[2] = {0.0, 0.0};
   if (mom_ncomp > 0) {
-    local_values[0] = norm::fsi_ls_norm_sq_local_v(mom_ncomp, lhs.mynNo, momentum);
+    local_values[0] =
+        norm::original_residual_norm_sq_local_v(mom_ncomp, lhs.mynNo, primary, scaling.primary_scales());
   }
   if (scalar_constraint) {
     if (constraint_vector != nullptr) {
-      local_values[1] = norm::fsi_ls_norm_sq_local_s(lhs.mynNo, *constraint_vector);
+      local_values[1] =
+          norm::original_residual_norm_sq_local_s(lhs.mynNo, *constraint_vector, scaling.constraint_scalar_scales());
     }
   } else if (constraint_array != nullptr) {
-    local_values[1] = norm::fsi_ls_norm_sq_local_v(con_ncomp, lhs.mynNo, *constraint_array);
+    local_values[1] = norm::original_residual_norm_sq_local_v(con_ncomp, lhs.mynNo, *constraint_array,
+                                                              scaling.constraint_scales());
   }
   double global_values[2] = {local_values[0], local_values[1]};
   const fe_fsi_linear_solver::CollectiveOps collectives(lhs.commu);
@@ -816,6 +869,8 @@ bool ns_solver_coupled_fgmres_scalar(
     const Array<double>& mG,
     const Vector<double>& mL,
     const DistributedLowRankCorrection& explicit_low_rank_correction,
+    const Array<double>* row_scaling,
+    const BlockRowScaling& block_scaling,
     Array<double>& Ri)
 {
   using namespace fe_fsi_linear_solver;
@@ -920,18 +975,22 @@ bool ns_solver_coupled_fgmres_scalar(
     }
   };
 
+  // The Arnoldi estimate (outer_*) ends the iteration on the scaled system;
+  // the true residual of the original system (true_*) decides convergence
+  // and is what the solve reports (ns_solver.h).
   x = 0.0;
   residual = rhs;
-  const double true_initial_norm = norm::fsi_ls_normv(dof, mynNo, lhs.commu, residual);
+  const double true_initial_norm =
+      norm::original_residual_norm_v(dof, mynNo, lhs.commu, residual, row_scaling);
   apply_full_coupled_outer_residual_preconditioner(lhs, dof, residual);
   const double outer_initial_norm = norm::fsi_ls_normv(dof, mynNo, lhs.commu, residual);
 
-  ls.RI.iNorm = true_initial_norm;
+  ls.RI.iNorm = norm::convergence_reference_norm(ls.RI, true_initial_norm);
   const double true_initial_norm_sq = true_initial_norm * true_initial_norm;
   ls.RI.fNorm = true_initial_norm_sq;
   ls.RI.dB = true_initial_norm_sq;
 
-  const double true_eps = std::max(ls.RI.absTol, ls.RI.relTol * true_initial_norm);
+  const double true_eps = norm::convergence_target(ls.RI, ls.RI.iNorm);
   const double outer_eps = std::max(ls.RI.absTol, ls.RI.relTol * outer_initial_norm);
   const int min_outer_iters = blockSchurMinOuterIterations(ls);
   if (true_initial_norm <= true_eps && min_outer_iters <= 0) {
@@ -988,7 +1047,7 @@ bool ns_solver_coupled_fgmres_scalar(
 
     h(i + 1, i) = norm::fsi_ls_normv(dof, mynNo, lhs.commu, vip1);
     const bool breakdown =
-        !(h(i + 1, i) > std::numeric_limits<double>::epsilon() * std::max(ls.RI.iNorm, 1.0));
+        !(h(i + 1, i) > std::numeric_limits<double>::epsilon() * std::max(outer_initial_norm, 1.0));
     if (!breakdown) {
       omp_la::omp_mul_v(dof, nNo, 1.0 / h(i + 1, i), vip1);
     } else {
@@ -1050,8 +1109,8 @@ bool ns_solver_coupled_fgmres_scalar(
   compute_true_residual(x, residual);
   split_scalar_block_vector(residual, mom_start, mom_ncomp, con_start, mom_rhs, con_rhs);
   double final_norm_locals[2] = {
-      norm::fsi_ls_norm_sq_local_v(mom_ncomp, lhs.mynNo, mom_rhs),
-      norm::fsi_ls_norm_sq_local_s(lhs.mynNo, con_rhs),
+      norm::original_residual_norm_sq_local_v(mom_ncomp, lhs.mynNo, mom_rhs, block_scaling.primary_scales()),
+      norm::original_residual_norm_sq_local_s(lhs.mynNo, con_rhs, block_scaling.constraint_scalar_scales()),
   };
   double final_norm_globals[2] = {final_norm_locals[0], final_norm_locals[1]};
   {
@@ -1221,7 +1280,8 @@ static void ns_solver_mc(fe_fsi_linear_solver::FSILS_lhsType& lhs,
                           fe_fsi_linear_solver::FSILS_lsType& ls,
                           const int dof, const Array<double>& Val, Array<double>& Ri,
                           const int mom_start, const int mom_ncomp,
-                          const int con_start, const int con_ncomp)
+                          const int con_start, const int con_ncomp,
+                          const Array<double>* row_scaling)
 {
   using namespace consts;
   using namespace fe_fsi_linear_solver;
@@ -1257,11 +1317,16 @@ static void ns_solver_mc(fe_fsi_linear_solver::FSILS_lhsType& lhs,
   Rm = Rmi;
   Rc = Rci;
 
+  // The outer residual's norm, its stopping test and the reported norms are
+  // the original system's (ns_solver.h).
+  const BlockRowScaling block_scaling =
+      split_block_row_scaling(row_scaling, mom_start, mom_ncomp, con_start, con_ncomp, nNo);
   double eps = std::sqrt(std::max(
       0.0,
-      combined_block_norm_sq(lhs, nsd, Rm, /*scalar_constraint=*/false, con_ncomp, &Rc, nullptr)));
+      combined_block_norm_sq(lhs, nsd, Rm, /*scalar_constraint=*/false, con_ncomp, &Rc, nullptr,
+                             block_scaling)));
 
-  ls.RI.iNorm = eps;
+  ls.RI.iNorm = norm::convergence_reference_norm(ls.RI, eps);
   ls.RI.fNorm = eps*eps;
 
   if (lhs.commu.masF && fsilsTraceEnabled()) {
@@ -1279,7 +1344,7 @@ static void ns_solver_mc(fe_fsi_linear_solver::FSILS_lhsType& lhs,
   ls.GM.stats.reset();
   ls.RI.stats.reset();
   ls.blockschur_stats.reset();
-  eps = std::max(ls.RI.absTol, ls.RI.relTol*eps);
+  eps = norm::convergence_target(ls.RI, ls.RI.iNorm);
   int i_count{0};
   const int min_outer_iters = blockSchurMinOuterIterations(ls);
 
@@ -1318,7 +1383,8 @@ static void ns_solver_mc(fe_fsi_linear_solver::FSILS_lhsType& lhs,
   };
 
   auto actual_outer_residual_norm_sq = [&]() {
-    return combined_block_norm_sq(lhs, nsd, Rm, /*scalar_constraint=*/false, con_ncomp, &Rc, nullptr);
+    return combined_block_norm_sq(lhs, nsd, Rm, /*scalar_constraint=*/false, con_ncomp, &Rc, nullptr,
+                                  block_scaling);
   };
 
   // Extract sub-blocks with multi-component constraint
@@ -1466,12 +1532,6 @@ static void ns_solver_mc(fe_fsi_linear_solver::FSILS_lhsType& lhs,
       break;
     }
 
-    double sum = 0.0;
-    for (int j = 0; j <= iBB; j++) {
-      sum += xB(j) * B(j);
-    }
-    const double projected_fNorm = std::max(0.0, std::pow(ls.RI.iNorm,2.0) - sum);
-    (void)projected_fNorm;
     update_outer_residual(iBB);
     ls.RI.fNorm = actual_outer_residual_norm_sq();
     ls.blockschur_stats.record_outer_iteration(
@@ -1491,7 +1551,11 @@ static void ns_solver_mc(fe_fsi_linear_solver::FSILS_lhsType& lhs,
   }
 
   ls.Resc = (ls.RI.fNorm > 0.0)
-      ? static_cast<int>(100.0 * std::pow(norm::fsi_ls_normv(con_ncomp, mynNo, lhs.commu, Rc),2.0) / ls.RI.fNorm)
+      ? static_cast<int>(100.0 *
+                         std::pow(norm::original_residual_norm_v(con_ncomp, mynNo, lhs.commu, Rc,
+                                                                 block_scaling.constraint_scales()),
+                                  2.0) /
+                         ls.RI.fNorm)
       : 0;
   ls.Resm = 100 - ls.Resc;
 
@@ -1559,7 +1623,8 @@ static void ns_solver_mc(fe_fsi_linear_solver::FSILS_lhsType& lhs,
 /// If ls.mom_ncomp == 0, falls back to legacy behavior (nsd = dof - 1).
 ///
 /// Ri (dof, lhs.nNo)
-void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::FSILS_lsType& ls, const int dof, const Array<double>& Val, Array<double>& Ri)
+void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::FSILS_lsType& ls, const int dof, const Array<double>& Val, Array<double>& Ri,
+               const Array<double>* row_scaling)
 {
   using namespace consts;
   using namespace fe_fsi_linear_solver;
@@ -1585,7 +1650,7 @@ void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::F
 
   // Multi-component constraint: delegate to dedicated solver.
   if (con_ncomp > 1) {
-    ns_solver_mc(lhs, ls, dof, Val, Ri, mom_start, mom_ncomp, con_start, con_ncomp);
+    ns_solver_mc(lhs, ls, dof, Val, Ri, mom_start, mom_ncomp, con_start, con_ncomp, row_scaling);
     return;
   }
 
@@ -1637,17 +1702,21 @@ void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::F
   Rc = Rci;
   dump_scalar_stage("initial_Rci", -1, Rci);
 
+  // The outer residual's norm, its stopping test and the reported norms are
+  // the original system's (ns_solver.h).
+  const BlockRowScaling block_scaling =
+      split_block_row_scaling(row_scaling, mom_start, mom_ncomp, con_start, con_ncomp, nNo);
   double eps = std::sqrt(std::max(
       0.0,
       combined_block_norm_sq(lhs, nsd, Rm, /*scalar_constraint=*/true,
-                             /*con_ncomp=*/1, /*constraint_array=*/nullptr, &Rc)));
+                             /*con_ncomp=*/1, /*constraint_array=*/nullptr, &Rc, block_scaling)));
   const double initial_norm = eps;
 
   #ifdef debug_ns_solver
   dmsg << "eps (Rm/Rc): " << eps;
   #endif
 
-  ls.RI.iNorm = eps;
+  ls.RI.iNorm = norm::convergence_reference_norm(ls.RI, initial_norm);
   ls.RI.fNorm = eps*eps;
 
   if (lhs.commu.masF && fsilsTraceEnabled()) {
@@ -1669,7 +1738,7 @@ void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::F
   ls.GM.stats.reset();
   ls.RI.stats.reset();
   ls.blockschur_stats.reset();
-  eps = std::max(ls.RI.absTol, ls.RI.relTol*eps);
+  eps = norm::convergence_target(ls.RI, ls.RI.iNorm);
   int i_count{0};
   const int min_outer_iters = blockSchurMinOuterIterations(ls);
 
@@ -1711,7 +1780,7 @@ void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::F
 
   auto actual_outer_residual_norm_sq = [&]() {
     return combined_block_norm_sq(lhs, nsd, Rm, /*scalar_constraint=*/true,
-                                  /*con_ncomp=*/1, /*constraint_array=*/nullptr, &Rc);
+                                  /*con_ncomp=*/1, /*constraint_array=*/nullptr, &Rc, block_scaling);
   };
   #ifdef debug_ns_solver
   dmsg << "eps: " << eps;
@@ -1827,6 +1896,7 @@ void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::F
       coupled_fgmres_succeeded = ns_solver_coupled_fgmres_scalar(lhs, ls, dof, mom_start, mom_ncomp, con_start,
                                                                  Val, mK, mD, mG, mL,
                                                                  explicit_low_rank_correction,
+                                                                 row_scaling, block_scaling,
                                                                  coupled_solution);
     } catch (const std::exception& e) {
       coupled_fgmres_threw = true;
@@ -1868,7 +1938,7 @@ void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::F
     ls.RI.stats.reset();
     ls.blockschur_stats.reset();
     bicgs::reset_schur_cache(ls.CG);
-    ls.RI.iNorm = initial_norm;
+    ls.RI.iNorm = norm::convergence_reference_norm(ls.RI, initial_norm);
     ls.RI.fNorm = initial_norm * initial_norm;
     ls.RI.dB = ls.RI.fNorm;
   }
@@ -2127,7 +2197,6 @@ void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::F
     for (int j = 0; j <= iBB; j++) {
       sum += xB(j) * B(j);
     }
-    const double projected_fNorm = std::max(0.0, std::pow(ls.RI.iNorm,2.0) - sum);
     update_outer_residual(iBB);
     ls.RI.fNorm = actual_outer_residual_norm_sq();
     ls.blockschur_stats.record_outer_iteration(
@@ -2138,8 +2207,8 @@ void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::F
     #endif
 
     if (lhs.commu.masF && fsilsTraceEnabled()) {
-      fprintf(stderr, "[NS_SOLVER] iter=%d iNorm=%e iNorm^2=%e sum=%e projected_fNorm=%e fNorm=%e\n",
-              i_count, ls.RI.iNorm, std::pow(ls.RI.iNorm,2.0), sum, projected_fNorm, ls.RI.fNorm);
+      fprintf(stderr, "[NS_SOLVER] iter=%d iNorm=%e sum=%e fNorm=%e target=%e\n",
+              i_count, ls.RI.iNorm, sum, ls.RI.fNorm, eps);
       for (int ii = 0; ii <= iBB; ii++) {
         fprintf(stderr, "[NS_SOLVER]   xB(%d)=%e B(%d)=%e product=%e\n",
                 ii, xB(ii), ii, B(ii), xB(ii)*B(ii));
@@ -2164,7 +2233,11 @@ void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::F
 
   traceSyncOrder(lhs, "before_resc_norm", ls.RI.itr, mynNo, nNo, ls.RI.fNorm);
   ls.Resc = (ls.RI.fNorm > 0.0)
-      ? static_cast<int>(100.0 * std::pow(norm::fsi_ls_norms(mynNo, lhs.commu, Rc),2.0) / ls.RI.fNorm)
+      ? static_cast<int>(100.0 *
+                         std::pow(norm::original_residual_norm_s(mynNo, lhs.commu, Rc,
+                                                                 block_scaling.constraint_scalar_scales()),
+                                  2.0) /
+                         ls.RI.fNorm)
       : 0;
   traceSyncOrder(lhs, "after_resc_norm", ls.RI.itr, mynNo, nNo, ls.RI.fNorm);
   ls.Resm = 100 - ls.Resc;

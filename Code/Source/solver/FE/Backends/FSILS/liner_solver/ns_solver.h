@@ -61,8 +61,16 @@ void depart_mc(fe_fsi_linear_solver::FSILS_lhsType& lhs,
 /// Fractional-step block Schur complement solver.
 /// Block layout is read from ls.mom_start/mom_ncomp/con_start/con_ncomp.
 /// If ls.mom_ncomp == 0, falls back to legacy behavior (nsd = dof - 1).
+///
+/// The outer iteration runs on the (scaled) system it is given.  It stops when
+/// the residual of the original system, the scaled one divided row by row by
+/// @p row_scaling (norm::original_residual_norm_v), meets
+/// max(absTol, relTol * reference), with the reference
+/// norm::convergence_reference_norm; ls.RI.iNorm and ls.RI.fNorm are those
+/// norms.  Without a scaling the original system is the scaled one.
 void ns_solver(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::FSILS_lsType& ls,
-               const int dof, const Array<double>& Val, Array<double>& Ri);
+               const int dof, const Array<double>& Val, Array<double>& Ri,
+               const Array<double>* row_scaling = nullptr);
 
 } // namespace ns_solver
 
