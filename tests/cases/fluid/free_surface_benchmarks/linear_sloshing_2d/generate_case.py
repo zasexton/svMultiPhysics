@@ -8,9 +8,10 @@ solution is compared with linear theory: the frequency and damping rate of
 the viscous standing wave, and liquid-volume conservation.
 
 The case is written for the new OOP solver: solver.xml, an affine Triangle3
-background mesh with the initial fields, the four wall face files, and
-case.json with every parameter that verify.py needs, including the reference
-frequency and damping rate.  See README.md.
+background mesh (or, with --element Quad4, the same vertices as Quad4 cells)
+with the initial fields, the four wall face files, and case.json with every
+parameter that verify.py needs, including the reference frequency and damping
+rate.  See README.md.
 """
 
 from __future__ import annotations
@@ -29,6 +30,12 @@ import numpy as np
 # the source or the reason for each one.  Units: rho = g = 1, tank length 1.
 # ---------------------------------------------------------------------------
 LEVELS = (16, 32, 64)                       # cells per tank length (L/h)
+# Background element (owner decision OD-V1-9 (d)): the protocol on Triangle3,
+# or the same tank, levels, schedule and criteria on Quad4 cells (the same
+# vertices without the diagonals).  The accepted-step kinematic reconciliation
+# accepts only affine simplices, so a Quad4 deck states it off.
+ELEMENTS = ("Triangle3", "Quad4")
+DEFAULT_ELEMENT = "Triangle3"
 DENSITY = 1.0
 GRAVITY = 1.0                               # body force (0, -g, 0)
 KINEMATIC_VISCOSITY = 5.0e-4                # nu; mu = rho * nu
@@ -230,14 +237,47 @@ def structured_triangle_mesh(level: int):
     return points, cells, faces, (nx, ny)
 
 
+def structured_quad_mesh(level: int):
+    """Tank [0, L] x [0, H_tank] split into square Quad4 cells.
+
+    The vertices are those of structured_triangle_mesh; each cell lists its
+    corners counterclockwise from the lower left one.
+    """
+    points, _, _, (nx, ny) = structured_triangle_mesh(level)
+
+    def vid(i: int, j: int) -> int:
+        return j * (nx + 1) + i
+
+    cells = np.asarray([(vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1))
+                        for j in range(ny) for i in range(nx)], dtype=np.int64)
+    faces = {
+        "wall_bottom": ([vid(i, 0) for i in range(nx + 1)], list(range(nx))),
+        "wall_top": ([vid(i, ny) for i in range(nx + 1)],
+                     [(ny - 1) * nx + i for i in range(nx)]),
+        "wall_left": ([vid(0, j) for j in range(ny + 1)], [j * nx for j in range(ny)]),
+        "wall_right": ([vid(nx, j) for j in range(ny + 1)],
+                       [j * nx + nx - 1 for j in range(ny)]),
+    }
+    return points, cells, faces, (nx, ny)
+
+
+def background_mesh(level: int, element: str = DEFAULT_ELEMENT):
+    if element not in ELEMENTS:
+        raise ValueError(f"--element must be one of {ELEMENTS}")
+    return structured_quad_mesh(level) if element == "Quad4" else structured_triangle_mesh(level)
+
+
 def _ascii(values, fmt: str) -> str:
     flat = np.asarray(values).ravel()
     return "\n".join(" ".join(fmt.format(v) for v in flat[s:s + 6])
                      for s in range(0, flat.size, 6))
 
 
+VTK_CELL_TYPE = {3: 5, 4: 9}                # corners per cell -> VTK_TRIANGLE, VTK_QUAD
+
+
 def write_vtu(path: Path, points, cells, point_data: dict, cell_data: dict) -> None:
-    n_cells = cells.shape[0]
+    n_cells, corners = cells.shape
     out = ['<?xml version="1.0"?>',
            '<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="UInt64">',
            "<UnstructuredGrid>",
@@ -257,9 +297,9 @@ def write_vtu(path: Path, points, cells, point_data: dict, cell_data: dict) -> N
             _ascii(points, "{:.17g}"), "</DataArray>", "</Points>", "<Cells>",
             '<DataArray type="Int64" Name="connectivity" format="ascii">', _ascii(cells, "{:d}"),
             "</DataArray>", '<DataArray type="Int64" Name="offsets" format="ascii">',
-            _ascii(3 * np.arange(1, n_cells + 1), "{:d}"), "</DataArray>",
+            _ascii(corners * np.arange(1, n_cells + 1), "{:d}"), "</DataArray>",
             '<DataArray type="UInt8" Name="types" format="ascii">',
-            _ascii(np.full(n_cells, 5), "{:d}"), "</DataArray>",           # VTK_TRIANGLE
+            _ascii(np.full(n_cells, VTK_CELL_TYPE[corners]), "{:d}"), "</DataArray>",
             "</Cells>", "</Piece>", "</UnstructuredGrid>", "</VTKFile>"]
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
 
@@ -423,9 +463,14 @@ def generate(level: int, output_dir: Path, *, periods: float = PERIODS,
              level_set_velocity: str = PROTOCOL_LEVEL_SET_VELOCITY,
              mean_depth: float = MEAN_DEPTH, max_steps: int | None = None,
              kinematic_reconciliation: bool = KINEMATIC_RECONCILIATION,
-             force: bool = False) -> dict:
+             element: str = DEFAULT_ELEMENT, force: bool = False) -> dict:
     if level not in LEVELS:
         raise ValueError(f"--level must be one of {LEVELS}")
+    if element not in ELEMENTS:
+        raise ValueError(f"--element must be one of {ELEMENTS}")
+    if element != "Triangle3" and kinematic_reconciliation:
+        raise ValueError(f"--element {element} needs --kinematic-reconciliation off: the "
+                         "reconciliation accepts only affine simplices")
     if not periods > 0.0:
         raise ValueError("--periods must be positive")
     if output_dir.exists() and any(output_dir.iterdir()) and not force:
@@ -446,7 +491,7 @@ def generate(level: int, output_dir: Path, *, periods: float = PERIODS,
         if max_steps < steps:
             steps, cadence, truncated = max_steps, 1, True
 
-    points, cells, faces, (nx, ny) = structured_triangle_mesh(level)
+    points, cells, faces, (nx, ny) = background_mesh(level, element)
     h = TANK_LENGTH / level
     fields = initial_fields(points, ref["wavenumber"], mean_depth)
     rows = np.arange(ny + 1) * h
@@ -482,7 +527,8 @@ def generate(level: int, output_dir: Path, *, periods: float = PERIODS,
         "tank_height": TANK_HEIGHT,
         "cells_per_side": [nx, ny],
         "n_vertices": int(n_points),
-        "n_triangles": int(cells.shape[0]),
+        "element": element,
+        "n_cells": int(cells.shape[0]),
         "density": DENSITY,
         "gravity": GRAVITY,
         "kinematic_viscosity": KINEMATIC_VISCOSITY,
@@ -545,6 +591,9 @@ def main(argv=None) -> int:
                         default="on" if KINEMATIC_RECONCILIATION else "off",
                         help="accepted-step kinematic reconciliation of the level set "
                              "(protocol: on; off reproduces the earlier decks)")
+    parser.add_argument("--element", choices=ELEMENTS, default=DEFAULT_ELEMENT,
+                        help="background cells (protocol: Triangle3; Quad4 runs the same "
+                             "criteria on quadrilaterals and needs --kinematic-reconciliation off)")
     parser.add_argument("--force", action="store_true", help="allow a non-empty output dir")
     args = parser.parse_args(argv)
     case = generate(args.level, args.output_dir, periods=args.periods,
@@ -552,9 +601,9 @@ def main(argv=None) -> int:
                     level_set_velocity=args.level_set_velocity, mean_depth=args.mean_depth,
                     max_steps=args.max_steps,
                     kinematic_reconciliation=args.kinematic_reconciliation == "on",
-                    force=args.force)
+                    element=args.element, force=args.force)
     print(f"wrote {args.output_dir}")
-    for key in ("level_cells_per_length", "n_vertices", "n_triangles", "mean_depth",
+    for key in ("level_cells_per_length", "element", "n_vertices", "n_cells", "mean_depth",
                 "omega_inviscid", "omega_reference", "damping_rate_reference",
                 "damping_rate_lamb", "dt", "steps_per_period", "steps", "output_cadence",
                 "end_time", "interface_cell_position", "interface_band_vertex_gap_over_h",

@@ -7,7 +7,9 @@ Usage:
 Each RUN_DIR is a case written by generate_case.py (it holds case.json and
 mesh/mesh-complete.mesh.vtu) in which the solver has run, leaving
 result.pvd and result_NNN.vtu (serial) or result_NNN.pvtu (MPI).  The runs
-form one refinement study; the criteria are applied across its levels.
+of one background element form one refinement study; the criteria are applied
+across its levels, for each element the protocol names (Triangle3, and Quad4
+by owner decision OD-V1-9 (d)).
 Frequency and damping come from the damped-oscillation fit of the modal
 amplitude a1(t) of cos(k x) (decision D35); the same fit of the left-wall
 probe elevation is reported as probe_*.  The observed-convergence checks of
@@ -32,8 +34,11 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-TRIANGLE = 5                      # VTK cell type
+# Background element of case.json -> (VTK cell type, corners per cell).
+CELL_TYPES = {"Triangle3": (5, 3), "Quad4": (9, 4)}
+DEFAULT_ELEMENT = "Triangle3"     # case.json files written before the Quad4 mode
 MODAL_FIT_MODES = 4               # interface fit y = sum_{n<4} a_n cos(n k x)
+GAUSS_POINTS = 20                 # Gauss-Legendre points per smooth piece of the Q1 area
 
 
 class DataError(RuntimeError):
@@ -41,7 +46,8 @@ class DataError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
-# Geometry of the P1 liquid region {phi_h < 0} on affine triangles
+# Geometry of the liquid region {phi_h < 0}: P1 on affine triangles, Q1 on
+# affine quadrilaterals
 # ---------------------------------------------------------------------------
 def _clip_negative(p: np.ndarray, f: np.ndarray) -> np.ndarray:
     out = []
@@ -55,8 +61,62 @@ def _clip_negative(p: np.ndarray, f: np.ndarray) -> np.ndarray:
     return np.asarray(out)
 
 
+def _q1_negative_fraction(f: np.ndarray) -> float:
+    """Fraction of the reference square where the bilinear interpolant of the
+    corner values f (counterclockwise from (0, 0)) is negative.
+
+    On each vertical line xi the interpolant is linear in eta, between
+    a(xi) on the bottom edge and c(xi) on the top edge, so the negative part of
+    that line has length 1, 0, a / (a - c) or c / (c - a).  That length is
+    smooth between the roots of a and c, and each piece is integrated with
+    Gauss-Legendre quadrature (exact to round-off for these smooth pieces).
+    """
+    f00, f10, f11, f01 = (float(v) for v in f)
+    cuts = [0.0, 1.0]
+    for lo, hi in ((f00, f10), (f01, f11)):
+        if (lo < 0.0) != (hi < 0.0):
+            cuts.append(lo / (lo - hi))
+    cuts = sorted(cuts)
+    nodes, weights = np.polynomial.legendre.leggauss(GAUSS_POINTS)
+    total = 0.0
+    for left, right in zip(cuts, cuts[1:]):
+        if right <= left:
+            continue
+        xi = 0.5 * (left + right) + 0.5 * (right - left) * nodes
+        a = f00 + (f10 - f00) * xi
+        c = f01 + (f11 - f01) * xi
+        length = np.where((a < 0.0) & (c < 0.0), 1.0, 0.0)
+        rising, falling = (a < 0.0) & (c >= 0.0), (a >= 0.0) & (c < 0.0)
+        length = np.where(rising, a / np.where(rising, a - c, 1.0), length)
+        length = np.where(falling, c / np.where(falling, c - a, 1.0), length)
+        total += 0.5 * (right - left) * float(np.dot(weights, length))
+    return total
+
+
+def _liquid_area_q1(points: np.ndarray, quads: np.ndarray, phi: np.ndarray) -> float:
+    """Area of {phi_h < 0} for the Q1 interpolant phi_h on affine quadrilaterals."""
+    f = phi[quads]
+    p = points[quads]
+    e1, e2 = p[:, 1] - p[:, 0], p[:, 3] - p[:, 0]
+    if not np.allclose(p[:, 2], p[:, 1] + e2, rtol=0.0, atol=1e-12 * max(1.0, float(np.ptp(points)))):
+        raise DataError("Quad4 cells must be parallelograms (affine) for the Q1 area")
+    jacobian = np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
+    full = np.all(f < 0.0, axis=1)
+    cut = ~full & np.any(f < 0.0, axis=1)
+    area = float(jacobian[full].sum())
+    for idx in np.nonzero(cut)[0]:
+        area += float(jacobian[idx]) * _q1_negative_fraction(f[idx])
+    return area
+
+
 def liquid_area(points: np.ndarray, tris: np.ndarray, phi: np.ndarray) -> float:
-    """Exact area of {phi_h < 0} for the P1 interpolant phi_h."""
+    """Exact area of {phi_h < 0} for the interpolant phi_h of the cells: P1 on
+    triangles (three corners per row), Q1 on quadrilaterals (four)."""
+    if tris.shape[1] == 4:
+        area = _liquid_area_q1(points, tris, phi)
+        if area <= 0.0:
+            raise DataError("no liquid: phi >= 0 at every vertex")
+        return area
     f = phi[tris]
     p = points[tris]
     full = np.all(f < 0.0, axis=1)
@@ -74,8 +134,13 @@ def liquid_area(points: np.ndarray, tris: np.ndarray, phi: np.ndarray) -> float:
 
 
 def interface_points(points: np.ndarray, tris: np.ndarray, phi: np.ndarray) -> np.ndarray:
-    """Zero crossings of phi_h on the mesh edges (the LinearCorner polygon vertices)."""
-    edges = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    """Zero crossings of phi_h on the mesh edges (the LinearCorner polygon vertices).
+
+    The cells' corners are listed in cyclic order (triangles or quadrilaterals),
+    so consecutive corners span the cell edges.
+    """
+    corners = tris.shape[1]
+    edges = np.concatenate([tris[:, [i, (i + 1) % corners]] for i in range(corners)])
     edges = np.unique(np.sort(edges, axis=1), axis=0)
     fa, fb = phi[edges[:, 0]], phi[edges[:, 1]]
     crossing = (fa < 0.0) != (fb < 0.0)
@@ -219,14 +284,18 @@ def _pyvista():
 def read_snapshot(path: Path, case: dict) -> dict:
     if not path.is_file():
         raise DataError(f"missing output file {path}")
+    element = case.get("element", DEFAULT_ELEMENT)
+    if element not in CELL_TYPES:
+        raise DataError(f"{path}: unknown background element {element!r}")
+    vtk_type, corners = CELL_TYPES[element]
     grid = _pyvista().read(path)
     types = np.asarray(grid.celltypes)
-    if grid.n_cells == 0 or np.any(types != TRIANGLE):
-        raise DataError(f"{path}: expected a pure Triangle3 mesh")
-    tris = np.asarray(grid.cells).reshape(-1, 4)[:, 1:].astype(np.int64)
+    if grid.n_cells == 0 or np.any(types != vtk_type):
+        raise DataError(f"{path}: expected a pure {element} mesh")
+    cells = np.asarray(grid.cells).reshape(-1, corners + 1)[:, 1:].astype(np.int64)
     if "GlobalElementID" in grid.cell_data:          # drop duplicated MPI cells
         _, first = np.unique(np.asarray(grid.cell_data["GlobalElementID"]), return_index=True)
-        tris = tris[np.sort(first)]
+        cells = cells[np.sort(first)]
     fields = {}
     for key in ("level_set_field", "velocity_field"):
         name = case[key]
@@ -236,10 +305,10 @@ def read_snapshot(path: Path, case: dict) -> dict:
     velocity = fields["velocity_field"].reshape(grid.n_points, -1)
     if velocity.shape[1] < 2:
         raise DataError(f"{path}: velocity must have at least two components")
-    data = {"points": np.asarray(grid.points, dtype=float)[:, :2], "tris": tris,
+    data = {"points": np.asarray(grid.points, dtype=float)[:, :2], "cells": cells,
             "phi": fields["level_set_field"], "velocity": velocity[:, :2]}
     for key, value in data.items():
-        if key != "tris" and not np.all(np.isfinite(value)):
+        if key != "cells" and not np.all(np.isfinite(value)):
             raise DataError(f"{path}: non-finite values in {key}")
     return data
 
@@ -313,9 +382,9 @@ def analyse_run(run: Path, *, allow_short: bool = False) -> dict:
         snap = read_snapshot(path, case)
         times.append(t)
         probe.append(probe_elevation(snap["points"], snap["phi"], case["probe_x"], h) - depth)
-        iface = interface_points(snap["points"], snap["tris"], snap["phi"])
+        iface = interface_points(snap["points"], snap["cells"], snap["phi"])
         modal.append(modal_coefficients(iface, k)[1])
-        areas.append(liquid_area(snap["points"], snap["tris"], snap["phi"]))
+        areas.append(liquid_area(snap["points"], snap["cells"], snap["phi"]))
         liquid = snap["phi"] < 0.0
         speeds.append(float(np.max(np.linalg.norm(snap["velocity"][liquid], axis=1))))
     times, probe, modal, areas = map(np.asarray, (times, probe, modal, areas))
@@ -334,6 +403,7 @@ def analyse_run(run: Path, *, allow_short: bool = False) -> dict:
     return {
         "run": str(run),
         "level": case["level_cells_per_length"],
+        "element": case.get("element", DEFAULT_ELEMENT),
         "truncated": bool(case.get("truncated", False)),
         "end_time": float(times[-1]),
         "periods_simulated": float(periods),
@@ -531,7 +601,7 @@ def main(argv=None) -> int:
     protocol = tolerances["protocol"]
     groups: dict[tuple, list] = {}
     for r in runs:
-        groups.setdefault((r["level_set_velocity"], r["mean_depth"]), []).append(r)
+        groups.setdefault((r["level_set_velocity"], r["mean_depth"], r["element"]), []).append(r)
     for key, group in groups.items():
         seen = [(r["level"], r["steps_per_period"]) for r in group]
         if len(seen) != len(set(seen)) or not {lv for lv, _ in seen} <= set(
@@ -539,17 +609,24 @@ def main(argv=None) -> int:
             print(f"ERROR: duplicate or unknown (level, steps/T) runs {seen} for {key}",
                   file=sys.stderr)
             return 2
+    # Every element the protocol names is one gated study (OD-V1-9 (d)); other
+    # transports and mean depths are comparisons.
+    protocol_elements = protocol.get("elements", [DEFAULT_ELEMENT])
     protocol_key = (protocol["level_set_velocity"], protocol["mean_depth"])
-    order = sorted(groups, key=lambda k: (k != protocol_key, k))
-    report, protocol_verdicts = [], None
+
+    def protocol_group(key: tuple) -> bool:
+        return key[:2] == protocol_key and key[2] in protocol_elements
+
+    order = sorted(groups, key=lambda k: (not protocol_group(k), k[2] != DEFAULT_ELEMENT, k))
+    report, protocol_verdicts = [], []
     for key in order:
         group = sorted(groups[key], key=lambda r: (r["level"], r["steps_per_period"]))
         time_summary = remove_time_error(group, protocol)
         verdicts = evaluate_study(group, tolerances)
-        is_protocol = key == protocol_key
+        is_protocol = protocol_group(key)
         if is_protocol:
-            protocol_verdicts = verdicts
-        print(f"\n== level-set velocity {key[0]}, H0 = {key[1]:.7g}"
+            protocol_verdicts.extend(verdicts)
+        print(f"\n== {key[2]}, level-set velocity {key[0]}, H0 = {key[1]:.7g}"
               + ("  [PROTOCOL]" if is_protocol else "  [comparison, not gated]"))
         print("modal-amplitude fit (gated, D35); probe columns are the left-wall probe fit")
         print(f"{'L/h':>4} {'steps/T':>7} {'omega':>12} {'freq err':>10} {'spatial':>10} "
@@ -586,7 +663,7 @@ def main(argv=None) -> int:
         for v in verdicts:
             tag = ("PASS" if v["passed"] else "FAIL") if is_protocol else "INFO"
             print(f"  [{tag}] {v['id']}: " + "; ".join(v["details"]))
-        report.append({"level_set_velocity": key[0], "mean_depth": key[1],
+        report.append({"level_set_velocity": key[0], "mean_depth": key[1], "element": key[2],
                        "protocol": is_protocol, "time_study": time_summary,
                        "runs": group, "criteria": verdicts})
     everything = [r for g in report for r in g["runs"]]
@@ -595,7 +672,7 @@ def main(argv=None) -> int:
               f"{everything[0]['omega_inviscid']:.10f}), gamma = "
               f"{everything[0]['damping_rate_reference']:.6e} "
               f"(Lamb 2 nu k^2 = {everything[0]['damping_rate_lamb']:.6e})")
-    if protocol_verdicts is None:
+    if not protocol_verdicts:
         print(f"\nno runs of the protocol transport {protocol_key[0]}; nothing is gated")
         all_pass = False
     else:

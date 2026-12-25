@@ -145,7 +145,7 @@ def test_generated_case_has_free_slip_walls_and_the_d10_schedule(tmp_path):
 def write_synthetic_run(run, level, omega_error, *, steps_per_period=128,
                         level_set_velocity=None, damping_scale=1.0,
                         samples_per_period=8, area_leak=0.0, drop_last=False,
-                        second_mode=0.0):
+                        second_mode=0.0, element="Triangle3"):
     """Emulate solver output: a damped standing wave with a prescribed frequency error.
 
     `second_mode` adds a symmetric cos(2 k x) mode of that fraction of the
@@ -153,8 +153,9 @@ def write_synthetic_run(run, level, omega_error, *, steps_per_period=128,
     the wall probe but not the modal amplitude of cos(k x).
     """
     case = gen.generate(level, run, steps_per_period=steps_per_period,
-                        level_set_velocity=level_set_velocity or gen.PROTOCOL_LEVEL_SET_VELOCITY)
-    points, tris, _, _ = gen.structured_triangle_mesh(level)
+                        level_set_velocity=level_set_velocity or gen.PROTOCOL_LEVEL_SET_VELOCITY,
+                        element=element, kinematic_reconciliation=element == "Triangle3")
+    points, tris, _, _ = gen.background_mesh(level, element)
     k = case["wavenumber"]
     omega = case["omega_reference"] * (1.0 + omega_error)
     gamma = case["damping_rate_reference"] * damping_scale
@@ -410,3 +411,128 @@ def test_mean_depth_diagnostic_variant(tmp_path):
     assert gen.generate(16, tmp_path / "p")["interface_cell_position"] == pytest.approx(0.125)
     with pytest.raises(ValueError):
         gen.generate(16, tmp_path / "bad", mean_depth=0.7)
+
+
+# ---------------------------------------------------------------------------
+# Quad4 mode (owner decision OD-V1-9 (d)): the same criteria on quadrilaterals
+# ---------------------------------------------------------------------------
+def test_quad4_mode_writes_the_protocol_vertices_as_quadrilaterals(tmp_path):
+    pytest.importorskip("pyvista")
+    import pyvista as pv
+    case = gen.generate(16, tmp_path / "q", element="Quad4", kinematic_reconciliation=False)
+    tri = gen.generate(16, tmp_path / "t")
+    assert case["element"] == "Quad4" and tri["element"] == "Triangle3"
+    assert case["n_cells"] == 16 * 10 and tri["n_cells"] == 2 * 16 * 10
+    for key in ("dt", "steps", "output_cadence", "end_time", "omega_reference",
+                "damping_rate_reference", "mean_depth", "study_roles", "protocol_run"):
+        assert case[key] == tri[key], key
+    grid = pv.read(tmp_path / "q/mesh/mesh-complete.mesh.vtu")
+    assert set(np.asarray(grid.celltypes)) == {9}
+    points, _, _, _ = gen.structured_triangle_mesh(16)
+    np.testing.assert_array_equal(np.asarray(grid.points), points)
+    # Every wall facet is an edge of the cell it names.
+    _, quads, faces, _ = gen.structured_quad_mesh(16)
+    for wall, (node_ids, parents) in faces.items():
+        for (a, b), parent in zip(zip(node_ids, node_ids[1:]), parents):
+            assert {a, b} <= set(quads[parent]), wall
+    # The reconciliation accepts only affine simplices: Quad4 decks state it off.
+    _, level_set = deck_keys((tmp_path / "q/solver.xml").read_text())
+    assert level_set["Enable_kinematic_reconciliation"] == "false"
+    assert case["kinematic_reconciliation"] is False
+    with pytest.raises(ValueError, match="kinematic-reconciliation off"):
+        gen.generate(16, tmp_path / "bad", element="Quad4")
+    with pytest.raises(ValueError):
+        gen.generate(16, tmp_path / "other", element="Hexa8", kinematic_reconciliation=False)
+
+
+def test_q1_liquid_area_is_exact():
+    # A straight zero contour: the bilinear interpolant of a linear function is
+    # that function, so the area is the clipped polygon's.
+    points, quads, _, _ = gen.structured_quad_mesh(16)
+    points = points[:, :2]
+    phi = points[:, 1] - 0.3 - 0.1 * points[:, 0]
+    assert ver.liquid_area(points, quads, phi) == pytest.approx(0.35, rel=1e-14)
+    # A hyperbolic zero contour on the unit square: phi = (x - 1/2)(y - 1/2) - c
+    # is its own Q1 interpolant; {phi < 0} has area 1/2 + 2 c (1 - ln(4 c)) for
+    # 0 < c < 1/4.
+    c = 0.03
+    square = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+    values = (square[:, 0] - 0.5) * (square[:, 1] - 0.5) - c
+    exact = 0.5 + 2.0 * c * (1.0 - math.log(4.0 * c))
+    assert ver.liquid_area(square, np.array([[0, 1, 2, 3]]), values) == pytest.approx(exact, rel=1e-13)
+    # The protocol's initial level set: a zero-mean cosine, so the Q1 area is L * H0.
+    k = math.pi
+    phi = points[:, 1] - gen.MEAN_DEPTH - gen.AMPLITUDE * np.cos(k * points[:, 0])
+    assert ver.liquid_area(points, quads, phi) == pytest.approx(gen.MEAN_DEPTH, rel=1e-14)
+    # A cell that is not a parallelogram is refused.
+    bent = square.copy()
+    bent[2] = [1.2, 1.1]
+    with pytest.raises(ver.DataError, match="parallelograms"):
+        ver.liquid_area(bent, np.array([[0, 1, 2, 3]]), values)
+
+
+def test_quad4_interface_points_and_probe():
+    points, quads, _, _ = gen.structured_quad_mesh(32)
+    points = points[:, :2]
+    k = math.pi
+    a = 0.004
+    phi = points[:, 1] - gen.MEAN_DEPTH - a * np.cos(k * points[:, 0])
+    iface = ver.interface_points(points, quads, phi)
+    # One crossing per vertical mesh line: the surface band holds no vertex row.
+    assert len(iface) == 33
+    np.testing.assert_allclose(np.sort(iface[:, 0]), np.linspace(0.0, 1.0, 33), atol=1e-15)
+    coef = ver.modal_coefficients(iface, k)
+    assert coef[1] == pytest.approx(a, rel=1e-12)
+    assert ver.probe_elevation(points, phi, 0.0, 1 / 32) == pytest.approx(gen.MEAN_DEPTH + a, abs=1e-15)
+
+
+def test_quad4_study_is_gated_with_the_frozen_criteria(study, tmp_path, capsys):
+    out = tmp_path / "report.json"
+    runs = study({16: 4e-3, 32: 1e-3, 64: 2.5e-4}, element="Quad4")
+    assert ver.main([*runs, "--json", str(out)]) == 0
+    report = json.loads(out.read_text())
+    (group,) = report["groups"]
+    assert group["element"] == "Quad4" and group["protocol"]
+    assert all(r["element"] == "Quad4" for r in group["runs"])
+    assert group["time_study"]["observed_temporal_order"] == pytest.approx(2.0, abs=1e-3)
+    spatial = {r["level"]: r for r in group["runs"] if r["steps_per_period"] == 128}
+    assert spatial[64]["frequency_spatial_signed_error"] == pytest.approx(2.5e-4, rel=1e-3)
+    assert spatial[64]["damping_rate_over_reference"] == pytest.approx(1.0, abs=1e-4)
+    assert spatial[64]["liquid_area_relative_drift_max"] < 1e-12
+    text = capsys.readouterr().out
+    assert "== Quad4, level-set velocity pde_harmonic_monolithic" in text and "[PROTOCOL]" in text
+    assert "[PASS] frequency" in text and "[PASS] damping" in text and "[PASS] volume_drift" in text
+
+
+def test_each_element_is_its_own_gated_study(study, tmp_path, capsys):
+    out = tmp_path / "report.json"
+    triangles = study({16: 4e-3, 32: 1e-3, 64: 2.5e-4})
+    quads = study({16: 8e-2, 32: 4e-2, 64: 2e-2}, element="Quad4")
+    assert ver.main([*triangles, *quads, "--json", str(out)]) == 1
+    groups = {g["element"]: g for g in json.loads(out.read_text())["groups"]}
+    assert groups["Triangle3"]["protocol"] and groups["Quad4"]["protocol"]
+    assert all(v["passed"] for v in groups["Triangle3"]["criteria"])
+    frequency = next(v for v in groups["Quad4"]["criteria"] if v["id"] == "frequency")
+    assert not frequency["passed"] and "L/h=64: 0.02 > 0.01" in frequency["details"]
+    text = capsys.readouterr().out
+    assert text.index("== Triangle3,") < text.index("== Quad4,")
+    # A protocol without the elements list gates Triangle3 only, as before.
+    tolerances = json.loads((ver.HERE / "tolerances.json").read_text())
+    assert tolerances["protocol"]["elements"] == ["Triangle3", "Quad4"]
+    del tolerances["protocol"]["elements"]
+    legacy = tmp_path / "triangles_only.json"
+    legacy.write_text(json.dumps(tolerances))
+    assert ver.main([*triangles, *quads, "--tolerances", str(legacy)]) == 0
+    assert "== Quad4, level-set velocity pde_harmonic_monolithic, H0 = 0.5078125  [comparison, not gated]" \
+        in capsys.readouterr().out
+
+
+def test_a_run_read_as_the_wrong_element_is_refused(tmp_path, capsys):
+    pytest.importorskip("pyvista")
+    run = tmp_path / "q"
+    write_synthetic_run(run, 16, 0.0, element="Quad4")
+    case = json.loads((run / "case.json").read_text())
+    case["element"] = "Triangle3"
+    (run / "case.json").write_text(json.dumps(case))
+    assert ver.main([str(run)]) == 2
+    assert "expected a pure Triangle3 mesh" in capsys.readouterr().err

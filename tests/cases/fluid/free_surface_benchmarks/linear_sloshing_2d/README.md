@@ -139,7 +139,7 @@ none was chosen for this case.
 
 | Input | Value | Source |
 |---|---|---|
-| Mesh | affine `Triangle3`, diagonals alternating with cell parity (mirror-symmetric about `x = L/2`), `L/h = 16, 32, 64` (187, 693, 2,665 vertices) | geometry choice |
+| Mesh | affine `Triangle3`, diagonals alternating with cell parity (mirror-symmetric about `x = L/2`), `L/h = 16, 32, 64` (187, 693, 2,665 vertices); `--element Quad4`: the same vertices as square `Quad4` cells (below) | geometry choice |
 | Free surface | `UnfittedLevelSet`, `Active_domain=LevelSetNegative`, `Active_domain_method=CutVolume`, `Generated_interface_geometry=LinearCorner`, `Surface_tension=0` | production unfitted path |
 | Cut stabilization | pressure-gradient facet penalty 1.0, `Use_cut_metadata_scale=false`, `Small_cut_aggregation=true`, no velocity extension | production defaults |
 | Level-set transport | P1, SUPG with tau scale 0.5 and transient scale 2.0; no reinitialization, no volume correction, no interface kinematic term; advected by the harmonic PDE extension of the fluid velocity with monolithic coupling (`Advection_velocity_extension_method=pde_harmonic`, `Advection_velocity_extension_coupling=monolithic`) | decision D9; see "Level-set advection velocity" |
@@ -196,6 +196,21 @@ oscillator `y' = i omega y`, the first-order generalized-alpha method with
 `gamma/omega = 5.6e-3`; the damping therefore needs no time correction.  The
 level-set Courant number is below 0.02 at every level.
 
+**Quad4 mode (owner decision OD-V1-9 (d)).** `generate_case.py --element
+Quad4` writes the same tank, levels, schedule, fields and deck on square
+`Quad4` cells: the vertices of the triangle mesh without the diagonals.  The
+accepted-step kinematic reconciliation accepts only affine simplices, so a
+Quad4 deck must state `--kinematic-reconciliation off` (the generator refuses
+it otherwise); everything else is the protocol.  `verify.py` reads the element
+from `case.json` and judges each element as its own study with the same
+criteria (`tolerances.json`, `protocol.elements`).  On a Quad4 run the interface
+points are the zero crossings of `phi_h` on the cell edges, and the liquid area
+is that of `{phi_h < 0}` for the Q1 (bilinear) interpolant: on each line of
+constant first reference coordinate the interpolant is linear in the second,
+and the length of its negative part is integrated with Gauss-Legendre
+quadrature between the roots on the bottom and top edges.  Benchmark set study
+`F_sloshing_quad4` runs the five protocol runs.
+
 ## Metrics (`verify.py`)
 
 All quantities come from the solver's VTU/PVTU point data (`phi`,
@@ -208,14 +223,14 @@ All quantities come from the solver's VTU/PVTU point data (`phi`,
 | `frequency_relative_error` | `abs(omega - omega_ref)/omega_ref` (signed value reported) |
 | `frequency_spatial_error` | `abs(omega/omega_ref - 1 - e_time)` on the spatial study, `e_time` from the time-step study with the same fit (D10) |
 | `damping_rate_relative_error` | `abs(gamma - gamma_ref)/gamma_ref` |
-| `liquid_area_relative_drift_max` | max over outputs of `abs(A(t) - A(0))/A(0)`, `A` the exact area of `{phi_h < 0}` (cut triangles clipped by the linear `phi_h`) |
+| `liquid_area_relative_drift_max` | max over outputs of `abs(A(t) - A(0))/A(0)`, `A` the exact area of `{phi_h < 0}` (cut triangles clipped by the linear `phi_h`; on Quad4, the bilinear `phi_h`'s negative set) |
 | probe elevation `eta_p(t)` (reported only) | height of the lowest upward zero crossing of `phi_h` on the left wall `x = 0` (a mesh line, so `phi_h` is linear between its vertices), minus `H0`; the same fit gives `probe_omega`, `probe_frequency_signed_error`, `probe_damping_rate` and `probe_damping_rate_over_reference`.  The symmetric `cos(2 k x)` mode and a slow mean-level change enter the probe but not `a1(t)`, which is why the gates use `a1(t)` (D35) |
 | Reported only | signed frequency error; error against `omega0`; `gamma/(2 nu k^2)`; fitted amplitude over `A`; fit residual; the probe fit; maximum liquid speed; the histories; from `solver_run.log(.gz)` if present: outer passes and Newton iterations per step, the largest final residual, and the wall time |
 
 Observed orders are least-squares slopes of `log(error)` against `log(L/h)`;
 pairwise orders are printed too. `verify.py` exits with status 2 on missing
 or inconsistent data (no `case.json`, no output, missing arrays, a mesh that
-is not pure `Triangle3`, non-finite values, a run that stopped before its end
+is not purely of the case's element, non-finite values, a run that stopped before its end
 time, no crossing on the probe line) and on `--max-steps` smoke runs unless
 `--allow-truncated` is given.
 
@@ -247,6 +262,9 @@ done
 #   mpiexec -n 1 --bind-to none /path/to/svmultiphysics solver.xml 2>&1 | gzip -1 > solver_run.log.gz
 python3 $B/verify.py $OUT/L*_T* --json $OUT/verify.json
 ```
+
+The Quad4 study is the same five runs with `--element Quad4
+--kinematic-reconciliation off` (benchmark set study `F_sloshing_quad4`).
 
 Other options of `generate_case.py`; `verify.py` reports such runs beside the
 protocol runs but never gates them:
