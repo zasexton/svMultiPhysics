@@ -16749,9 +16749,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
 // energy law for the first attempt, which prints one not_evaluated_attempt
 // record with its reason at its start, holds no law and no integration, and
 // stages nothing at its observed stage.  The attempt of the next step, on
-// equal steps, holds the law and the step integration the source issues and
-// prints nothing at its start.  (A run that stages and accepts the residual
-// work of every attempt on equal steps:
+// equal steps, holds the law and the step integration the source issues,
+// prints nothing at its start and stages its residual work at its observed
+// stage (the issued interior-stage level, with the carried start rate in the
+// history slot the stage's stencil reads), for acceptance with that step's
+// attempt.  (A run that stages and accepts the residual work of every attempt
+// on equal steps:
 // OpenVesselExamples.CodeBuiltDropStagesAndAcceptsTheWorkOfEveryStepUnderAnInteriorStageLaw.)
 TEST(ApplicationDriverLevelSetWorkflows,
      EnergyParticipantEvaluatesTheAttemptsOfARestartWithAnotherStepFromTheSecond)
@@ -16808,6 +16811,29 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_TRUE(energy.attempt_integration.has_value());
   EXPECT_NE(energy.attempt_integration->integrator, nullptr);
   EXPECT_TRUE(energy.attempt_integration->sample_integrators.empty());
+  // Its observed stage, as the time loop hands a converged interior-stage
+  // attempt to the candidate stage: the stencil read the carried start rate in
+  // history slot 2.
+  const auto attempt = energy_golden::historyAttempt(h, 5, 0);
+  auto observed = ts::test::issuedObservation(ts::test::issuedParameterLevel(0.5, attempt), {}, &h.u(),
+                                              &h.uDot(), stamp);
+  observed.start_rate_vector = &h.uDot();
+  observed.start_rate_history_slot = 2;
+  const auto staged_lines = linesFromDefaultPrecision([&] { energy.onCandidateStage(observed); });
+  ASSERT_TRUE(energy.pending_residual_work.has_value());
+  const auto& staged = *energy.pending_residual_work;
+  EXPECT_EQ(staged.step, 5u);
+  EXPECT_EQ(staged.attempt_index, 0);
+  EXPECT_EQ(staged.time, attempt.end);
+  EXPECT_EQ(staged.dt, attempt.dt);
+  EXPECT_EQ(staged.time_level, observed.time_level);
+  EXPECT_EQ(std::count_if(staged_lines.begin(), staged_lines.end(),
+                          [](const std::string& line) {
+                            return line.find(" status=staged step=5 attempt_index=0 ") != std::string::npos;
+                          }),
+            1);
+  EXPECT_NO_THROW(energy.requireStagedResidualWorkForAcceptance(h, 1u));
+  energy.discardCandidate();
 #endif
 }
 
