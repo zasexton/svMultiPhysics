@@ -1959,42 +1959,63 @@ makeMomentCertificateFromSamples(
     return hash == 0u ? 1u : hash;
 }
 
-// Double-precision rejection pre-check for the tetrahedron branch of
-// representedSimplexCoordinates().  Returns true only when that branch
-// (computed in long double) certainly returns false for `point`, so that the
-// caller may return false without it; any doubt returns false ("no skip").
+// Double-precision rejection pre-check for representedSimplexCoordinates().
+// Returns true only when that function's extended-precision solve (long
+// double) certainly returns false for `point` and the simplex of the first
+// `dimension` + 1 `vertices` (a segment, triangle or tetrahedron with
+// three-component vertices), so that the caller may return false without it;
+// any doubt returns false ("no skip").
 //
-// Both computations evaluate, from the same double inputs, the determinant
-// D = ab.(ac x ad) and the numerators N_b = ap.(ac x ad), N_c = ab.(ap x ad),
-// N_d = ab.(ac x ap) (differences of the vertices and the point), then the
-// barycentric coordinates b = N_b/D, c = N_c/D, d = N_d/D, a = 1 - b - c - d,
-// and reject when D is zero or non-finite or a coordinate lies outside
-// [-t, 1 + t] (t = coordinate_tolerance).
+// Both computations solve, from the same double inputs (the differences of
+// the other vertices and of the point from vertex a), the same Cramer system
+// for the barycentric coordinates, with determinant D and numerators N:
+//   dimension 3: D = ab.(ac x ad), N_b = ap.(ac x ad), N_c = ab.(ap x ad),
+//                N_d = ab.(ac x ap);
+//   dimension 2: D = (ab x ac)_k, N_b = (ap x ac)_k, N_c = (ab x ap)_k, on
+//                the component k of largest magnitude of the normal ab x ac
+//                (the solve on the coordinate plane that drops k);
+//   dimension 1: D = ab_k, N_b = ap_k, on the component k of largest
+//                magnitude of ab;
+// then b = N_b/D, ..., a = 1 - b - ..., and reject when D is zero or
+// non-finite or a coordinate lies outside [-t, 1 + t] (t =
+// coordinate_tolerance).  In dimensions 1 and 2 the solve also rejects a
+// point too far from the segment's line or the triangle's plane, which only
+// rejects more.  The solve takes as k the first component of largest
+// magnitude; the pre-check goes on only when its k is certainly that one.
 //
 // Bound.  Let u_D = 2^-53 (double) and u_W the unit roundoff of long double:
 // 2^-113 (binary128, arm64), 2^-64 (x87, x86-64) or 2^-53 (long double ==
-// double); in every case u_W <= u_D.  A triple product x.(y x z) evaluated
-// in floating point, including the rounding of the three input differences,
-// accumulates at most 8 roundings per term, so (standard dot-product bound)
-//   |T_computed - T_exact| <= gamma_8 * A,  A = sum over the six terms of
-//   |x_i y_j z_k| (the triple product of the absolute values),
+// double); in every case u_W <= u_D.  A determinant above (a triple product
+// x.(y x z), a component x_i y_j - x_j y_i of a cross product, or one
+// component x_k) evaluated in floating point, including the rounding of its
+// input differences, accumulates at most 8 roundings per term (4 and 1 for
+// the last two), so (standard dot-product bound)
+//   |T_computed - T_exact| <= gamma_8 * A,  A = the sum over its terms of the
+//   magnitudes of their factors' products (the determinant of the absolute
+//   values),
 // with gamma_8 = 8u/(1 - 8u).  Hence the double and long-double values of D
 // and of each N differ by at most 9 (u_D + u_W) A <= 18 u_D A; A computed in
 // double from the rounded differences is within a factor 1 + 9u_D of the
 // exact one.  E = 32 u_D A + 64 denorm_min bounds that difference; the
 // absolute term covers gradual underflow, and every nonzero difference
 // component is required to lie in [2^-300, 2^300], so no product of three
-// overflows or underflows below the normal range.  If |D_double| >= 4 E_D,
-// both D values have the same sign, |D_long| >= 0.75 |D_double| > 0 and the
-// long-double branch passes its determinant check; then, with w = N/D,
+// overflows or underflows below the normal range.  For dimensions 1 and 2,
+// with n_j the three candidate denominators and E_j their bounds: rounding to
+// nearest is monotone, so |n_k| - E_k > |n_j| + E_j computed in double holds
+// exactly, and then the long-double |n_k| exceeds every other long-double
+// |n_j|: the solve takes the same k.  If |D_double| >= 4 E_D, both D values
+// have the same sign, |D_long| >= 0.75 |D_double| > 0 and the long-double
+// solve passes its determinant check; then, with w = N/D,
 //   |w_long - w_double| <= (4/3)(E_N + |w| E_D)/|D_double| + (u_D + u_W)|w|
 //                       <= r = 2 (E_N + |w| E_D)/|D_double| + 4 u_D |w|,
-// and for a = 1 - b - c - d, r_a = r_b + r_c + r_d + 8 u_D (1 + |b| + |c| + |d|)
-// (both evaluations of a round three times).  A coordinate is certainly out
-// of range in long double when w + 4r < -(t + 4u_D) or w - 4r > 1 + t + 8u_D:
-// the doubled margins absorb the rounding of these comparisons (r >= 4u_D|w|).
-[[nodiscard]] bool tetrahedronCertainlyRejectsPoint(
+// and for a = 1 - b - ..., r_a = r_b + ... + 8 u_D (1 + |b| + ...) (both
+// evaluations of a round at most three times).  A coordinate is certainly
+// out of range in long double when w + 4r < -(t + 4u_D) or
+// w - 4r > 1 + t + 8u_D: the doubled margins absorb the rounding of these
+// comparisons (r >= 4u_D|w|).
+[[nodiscard]] bool simplexCertainlyRejectsPoint(
     const std::array<std::array<Real, 3>, 4>& vertices,
+    int dimension,
     const std::array<Real, 3>& point,
     Real coordinate_tolerance) noexcept
 {
@@ -2003,20 +2024,24 @@ makeMomentCertificateFromSamples(
     constexpr Real tiny = std::numeric_limits<Real>::denorm_min();
     const Real lower_component = std::ldexp(Real{1.0}, -300);
     const Real upper_component = std::ldexp(Real{1.0}, 300);
-    if (!std::isfinite(coordinate_tolerance) ||
+    if (dimension < 1 || dimension > 3 ||
+        !std::isfinite(coordinate_tolerance) ||
         !(coordinate_tolerance >= Real{0.0})) {
         return false;
     }
+    const auto edges = static_cast<std::size_t>(dimension);
     const auto subtract = [](const Vec& lhs, const Vec& rhs) {
         return Vec{{lhs[0] - rhs[0], lhs[1] - rhs[1], lhs[2] - rhs[2]}};
     };
     const auto& a = vertices[0];
-    const std::array<Vec, 4> differences{{subtract(vertices[1], a),
-                                          subtract(vertices[2], a),
-                                          subtract(vertices[3], a),
-                                          subtract(point, a)}};
-    for (const auto& difference : differences) {
-        for (const auto component : difference) {
+    // The edges from vertex a, then the point's difference.
+    std::array<Vec, 4> differences{};
+    for (std::size_t i = 0u; i < edges; ++i) {
+        differences[i] = subtract(vertices[i + 1u], a);
+    }
+    differences[edges] = subtract(point, a);
+    for (std::size_t i = 0u; i <= edges; ++i) {
+        for (const auto component : differences[i]) {
             const Real magnitude = std::abs(component);
             if (!std::isfinite(component) ||
                 (magnitude != Real{0.0} &&
@@ -2026,41 +2051,120 @@ makeMomentCertificateFromSamples(
             }
         }
     }
+    const auto error_bound = [u, tiny](Real absolute_determinant) {
+        return Real{32.0} * u * absolute_determinant + Real{64.0} * tiny;
+    };
+    // The k-th component of x x y and the bound of its error.
+    const auto cross_component = [](const Vec& x, const Vec& y,
+                                    std::size_t k) {
+        const std::size_t i = (k + 1u) % 3u;
+        const std::size_t j = (k + 2u) % 3u;
+        return x[i] * y[j] - x[j] * y[i];
+    };
+    const auto cross_component_bound = [&error_bound](const Vec& x,
+                                                      const Vec& y,
+                                                      std::size_t k) {
+        const std::size_t i = (k + 1u) % 3u;
+        const std::size_t j = (k + 2u) % 3u;
+        return error_bound(std::abs(x[i]) * std::abs(y[j]) +
+                           std::abs(x[j]) * std::abs(y[i]));
+    };
+    // The component the solve divides by, when it is certainly the first of
+    // largest magnitude; three otherwise.
+    const auto certain_dominant = [](const std::array<Real, 3>& values,
+                                     const std::array<Real, 3>& bounds) {
+        std::size_t dominant = 0u;
+        for (std::size_t component = 1u; component < 3u; ++component) {
+            if (std::abs(values[component]) > std::abs(values[dominant])) {
+                dominant = component;
+            }
+        }
+        for (std::size_t component = 0u; component < 3u; ++component) {
+            if (!std::isfinite(values[component]) ||
+                !std::isfinite(bounds[component])) {
+                return std::size_t{3u};
+            }
+            if (component != dominant &&
+                !(std::abs(values[dominant]) - bounds[dominant] >
+                  std::abs(values[component]) + bounds[component])) {
+                return std::size_t{3u};
+            }
+        }
+        return dominant;
+    };
     const auto& ab = differences[0];
-    const auto& ac = differences[1];
-    const auto& ad = differences[2];
-    const auto& ap = differences[3];
-    const auto triple = [](const Vec& x, const Vec& y, const Vec& z) {
-        const Real c0 = y[1] * z[2] - y[2] * z[1];
-        const Real c1 = y[2] * z[0] - y[0] * z[2];
-        const Real c2 = y[0] * z[1] - y[1] * z[0];
-        return x[0] * c0 + x[1] * c1 + x[2] * c2;
-    };
-    const auto bound = [u, tiny](const Vec& x, const Vec& y, const Vec& z) {
-        const Real absolute_triple =
-            std::abs(x[0]) * (std::abs(y[1]) * std::abs(z[2]) +
-                              std::abs(y[2]) * std::abs(z[1])) +
-            std::abs(x[1]) * (std::abs(y[2]) * std::abs(z[0]) +
-                              std::abs(y[0]) * std::abs(z[2])) +
-            std::abs(x[2]) * (std::abs(y[0]) * std::abs(z[1]) +
-                              std::abs(y[1]) * std::abs(z[0]));
-        return Real{32.0} * u * absolute_triple + Real{64.0} * tiny;
-    };
-    const Real determinant = triple(ab, ac, ad);
-    const Real determinant_bound = bound(ab, ac, ad);
+    const auto& ap = differences[edges];
+    Real determinant{0.0};
+    Real determinant_bound{0.0};
+    std::array<Real, 3> numerators{};
+    std::array<Real, 3> numerator_bounds{};
+    if (dimension == 3) {
+        const auto& ac = differences[1];
+        const auto& ad = differences[2];
+        const auto triple = [](const Vec& x, const Vec& y, const Vec& z) {
+            const Real c0 = y[1] * z[2] - y[2] * z[1];
+            const Real c1 = y[2] * z[0] - y[0] * z[2];
+            const Real c2 = y[0] * z[1] - y[1] * z[0];
+            return x[0] * c0 + x[1] * c1 + x[2] * c2;
+        };
+        const auto bound = [&error_bound](const Vec& x, const Vec& y,
+                                          const Vec& z) {
+            return error_bound(
+                std::abs(x[0]) * (std::abs(y[1]) * std::abs(z[2]) +
+                                  std::abs(y[2]) * std::abs(z[1])) +
+                std::abs(x[1]) * (std::abs(y[2]) * std::abs(z[0]) +
+                                  std::abs(y[0]) * std::abs(z[2])) +
+                std::abs(x[2]) * (std::abs(y[0]) * std::abs(z[1]) +
+                                  std::abs(y[1]) * std::abs(z[0])));
+        };
+        determinant = triple(ab, ac, ad);
+        determinant_bound = bound(ab, ac, ad);
+        numerators = {{triple(ap, ac, ad), triple(ab, ap, ad),
+                       triple(ab, ac, ap)}};
+        numerator_bounds = {{bound(ap, ac, ad), bound(ab, ap, ad),
+                             bound(ab, ac, ap)}};
+    } else if (dimension == 2) {
+        const auto& ac = differences[1];
+        std::array<Real, 3> normal{};
+        std::array<Real, 3> normal_bounds{};
+        for (std::size_t k = 0u; k < 3u; ++k) {
+            normal[k] = cross_component(ab, ac, k);
+            normal_bounds[k] = cross_component_bound(ab, ac, k);
+        }
+        const std::size_t k = certain_dominant(normal, normal_bounds);
+        if (k == 3u) {
+            return false;
+        }
+        determinant = normal[k];
+        determinant_bound = normal_bounds[k];
+        numerators = {{cross_component(ap, ac, k),
+                       cross_component(ab, ap, k), Real{0.0}}};
+        numerator_bounds = {{cross_component_bound(ap, ac, k),
+                             cross_component_bound(ab, ap, k), Real{0.0}}};
+    } else {
+        std::array<Real, 3> bounds{};
+        for (std::size_t k = 0u; k < 3u; ++k) {
+            bounds[k] = error_bound(std::abs(ab[k]));
+        }
+        const std::size_t k = certain_dominant(ab, bounds);
+        if (k == 3u) {
+            return false;
+        }
+        determinant = ab[k];
+        determinant_bound = bounds[k];
+        numerators = {{ap[k], Real{0.0}, Real{0.0}}};
+        numerator_bounds = {{error_bound(std::abs(ap[k])), Real{0.0},
+                             Real{0.0}}};
+    }
     if (!std::isfinite(determinant) || !std::isfinite(determinant_bound) ||
         !(std::abs(determinant) >= Real{4.0} * determinant_bound)) {
         return false;
     }
-    const std::array<Real, 3> numerators{{triple(ap, ac, ad),
-                                          triple(ab, ap, ad),
-                                          triple(ab, ac, ap)}};
-    const std::array<Real, 3> numerator_bounds{{bound(ap, ac, ad),
-                                                bound(ab, ap, ad),
-                                                bound(ab, ac, ap)}};
     std::array<Real, 4> coordinate{};
     std::array<Real, 4> radius{};
-    for (std::size_t i = 0u; i < 3u; ++i) {
+    coordinate[0] = Real{1.0};
+    Real magnitudes = Real{1.0};
+    for (std::size_t i = 0u; i < edges; ++i) {
         coordinate[i + 1u] = numerators[i] / determinant;
         radius[i + 1u] =
             Real{2.0} *
@@ -2068,21 +2172,19 @@ makeMomentCertificateFromSamples(
                  std::abs(coordinate[i + 1u]) * determinant_bound) /
                 std::abs(determinant) +
             Real{4.0} * u * std::abs(coordinate[i + 1u]);
+        coordinate[0] -= coordinate[i + 1u];
+        radius[0] += radius[i + 1u];
+        magnitudes += std::abs(coordinate[i + 1u]);
     }
-    coordinate[0] =
-        Real{1.0} - coordinate[1] - coordinate[2] - coordinate[3];
-    radius[0] = radius[1] + radius[2] + radius[3] +
-                Real{8.0} * u *
-                    (Real{1.0} + std::abs(coordinate[1]) +
-                     std::abs(coordinate[2]) + std::abs(coordinate[3]));
+    radius[0] += Real{8.0} * u * magnitudes;
     const Real below = -(coordinate_tolerance + Real{4.0} * u);
     const Real above = Real{1.0} + coordinate_tolerance + Real{8.0} * u;
-    for (std::size_t i = 0u; i < 4u; ++i) {
+    for (std::size_t i = 0u; i <= edges; ++i) {
         if (!std::isfinite(coordinate[i]) || !std::isfinite(radius[i])) {
             return false;
         }
     }
-    for (std::size_t i = 0u; i < 4u; ++i) {
+    for (std::size_t i = 0u; i <= edges; ++i) {
         if (coordinate[i] + Real{4.0} * radius[i] < below ||
             coordinate[i] - Real{4.0} * radius[i] > above) {
             return true;
@@ -2106,12 +2208,13 @@ makeMomentCertificateFromSamples(
         static_cast<std::uint8_t>(ambient_dimension + 1)) {
         return false;
     }
-    // Most (point, subcell) pairs of a 3D containment search are far from
+    // Most (point, subcell) pairs of a containment search are far from
     // containment; reject those without the extended-precision solve (on
     // arm64 long double is software binary128).
-    if (allow_shortcuts && ambient_dimension == 3 &&
-        tetrahedronCertainlyRejectsPoint(
+    if (allow_shortcuts &&
+        simplexCertainlyRejectsPoint(
             simplex.vertices,
+            ambient_dimension,
             point,
             std::max(tolerance,
                      Real{128.0} * std::numeric_limits<Real>::epsilon()))) {
@@ -4115,13 +4218,14 @@ bool representedSimplexCoordinates(
                                                      allow_shortcuts);
 }
 
-bool tetrahedronCertainlyRejectsPoint(
+bool simplexCertainlyRejectsPoint(
     const std::array<std::array<Real, 3>, 4>& vertices,
+    int dimension,
     const std::array<Real, 3>& point,
     Real coordinate_tolerance) noexcept
 {
-    return interfaces::tetrahedronCertainlyRejectsPoint(
-        vertices, point, coordinate_tolerance);
+    return interfaces::simplexCertainlyRejectsPoint(
+        vertices, dimension, point, coordinate_tolerance);
 }
 
 void validateVolumePartition(

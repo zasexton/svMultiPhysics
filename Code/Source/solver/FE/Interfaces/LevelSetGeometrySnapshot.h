@@ -596,11 +596,11 @@ namespace snapshot_detail {
 /// the barycentric coordinates of `point`, when `point` lies in `simplex`
 /// (every coordinate within [-t, 1 + t], t = max(tolerance, 128 eps)).
 /// The snapshot always lets a double-precision pre-check reject points that
-/// the extended-precision solve certainly rejects (tetrahedra), and skips the
-/// distance norms of a point on a segment's line or in a triangle's plane
-/// (zero distance, which no tolerance rejects); `allow_shortcuts` = false
-/// disables both, so that a test can show the certificate is the same either
-/// way.
+/// the extended-precision solve certainly rejects (segments, triangles and
+/// tetrahedra), and skips the distance norms of a point on a segment's line
+/// or in a triangle's plane (zero distance, which no tolerance rejects);
+/// `allow_shortcuts` = false disables both, so that a test can show the
+/// certificate is the same either way.
 [[nodiscard]] bool representedSimplexCoordinates(
     const CutInterfaceReferenceSimplex& simplex,
     const std::array<Real, 3>& point,
@@ -609,10 +609,12 @@ namespace snapshot_detail {
     std::array<Real, 4>& coordinates,
     bool allow_shortcuts) noexcept;
 
-/// The pre-check itself, for a tetrahedron: true only when the
-/// extended-precision solve rejects `point` for `coordinate_tolerance`.
-[[nodiscard]] bool tetrahedronCertainlyRejectsPoint(
+/// The pre-check itself, for the simplex of the first `dimension` + 1
+/// `vertices` (dimension 1, 2 or 3): true only when the extended-precision
+/// solve rejects `point` for `coordinate_tolerance`.
+[[nodiscard]] bool simplexCertainlyRejectsPoint(
     const std::array<std::array<Real, 3>, 4>& vertices,
+    int dimension,
     const std::array<Real, 3>& point,
     Real coordinate_tolerance) noexcept;
 

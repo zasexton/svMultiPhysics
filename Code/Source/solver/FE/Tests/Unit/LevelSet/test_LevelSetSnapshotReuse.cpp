@@ -987,7 +987,8 @@ TEST(LevelSetSnapshotReuse, GeneratedGeometryIsIndependentOfTheThreadCount)
 // a certificate.  Adversarial tetrahedra (reference, skewed, inverted, sliver,
 // near-flat, flat, tiny, large) and points (vertices, edge midpoints, face
 // points and points within rounding distance of a face on either side, far
-// points, non-finite points) are tested with every tolerance class.
+// points, non-finite points) are tested with every tolerance class; so are
+// triangles and segments, below.
 // ---------------------------------------------------------------------------
 
 using Tetrahedron = std::array<std::array<FE::Real, 3>, 4>;
@@ -1135,8 +1136,8 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTetrahedronCertificate)
                 const FE::Real coordinate_tolerance = std::max(
                     tolerance,
                     FE::Real{128.0} * std::numeric_limits<FE::Real>::epsilon());
-                if (interfaces::snapshot_detail::tetrahedronCertainlyRejectsPoint(
-                        tet, point, coordinate_tolerance)) {
+                if (interfaces::snapshot_detail::simplexCertainlyRejectsPoint(
+                        tet, 3, point, coordinate_tolerance)) {
                     ++prechecked_rejections;
                     EXPECT_FALSE(accepted_without)
                         << "pre-check rejected a point the solve accepts";
@@ -1149,13 +1150,15 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTetrahedronCertificate)
     EXPECT_GT(prechecked_rejections, 5000u);
 }
 
-// The zero-distance shortcut of the triangle and segment certificates (a
-// point in the triangle's plane or on the segment's line needs no distance
-// norm) must never change a certificate either.  Triangles in a coordinate
-// plane, where every in-plane point has a zero offset, and tilted ones, where
-// the norms are taken; segments along an axis and tilted ones; the points of
-// the tetrahedron test above around each simplex (with an apex off its
-// plane), and the same points dropped into the plane.
+// The pre-check and the zero-distance shortcut of the triangle and segment
+// certificates (a point in the triangle's plane or on the segment's line
+// needs no distance norm) must never change a certificate either.  Triangles
+// in a coordinate plane, where every in-plane point has a zero offset, and
+// tilted ones, where the norms are taken; segments along an axis and tilted
+// ones; simplices whose largest normal (or edge) components tie or nearly
+// tie, so that the solve's projection is in doubt; the points of the
+// tetrahedron test above around each simplex (with an apex off its plane),
+// and the same points dropped into the plane.
 TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTriangleAndSegmentCertificate)
 {
     using R = FE::Real;
@@ -1174,6 +1177,13 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTriangleAndSegmentCertificat
         {{{R{0.1}, R{0.2}, R{0.05}}, {R{0.9}, R{0.15}, R{0.1}},
           {R{0.3}, R{0.8}, R{0.2}}}},
         {{{0, 0, 0}, {0, 1, 0}, {0, 0, 1}}},
+        {{{R{0.5}, R{0.1}, R{0.2}}, {R{0.5}, R{0.9}, R{0.3}},
+          {R{0.5}, R{0.2}, R{0.8}}}},
+        // Normal (-1, -1, 0): its two largest components tie.
+        {{{0, 0, 0}, {1, -1, 0}, {0, 0, 1}}},
+        {{{0, 0, 0}, {1, R{-1.0} - R{4.0e-16}, 0}, {0, 0, 1}}},
+        {{{0, 0, 0}, {1, R{-1.0} - R{1.0e-12}, 0}, {0, 0, 1}}},
+        {{{0, 0, 0}, {1, 1, 0}, {R{-1.0}, 1, R{1.0e-300}}}},
     };
     const std::vector<std::array<P, 2>> segments{
         {{{0, 0, 0}, {1, 0, 0}}},
@@ -1182,8 +1192,13 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTriangleAndSegmentCertificat
         {{{R{0.1}, R{0.2}, 0}, {R{0.9}, R{0.15}, 0}}},
         {{{R{0.1}, R{0.2}, R{0.05}}, {R{0.9}, R{0.15}, R{0.1}}}},
         {{{0, 0, 0}, {R{1.0e-9}, 0, 0}}},
+        // Edge components that tie or nearly tie.
+        {{{0, 0, 0}, {1, 1, 0}}},
+        {{{0, 0, 0}, {1, R{1.0} + R{2.3e-16}, 0}}},
+        {{{R{0.3}, R{0.3}, R{0.3}}, {R{-0.3}, R{-0.3}, R{-0.3}}}},
     };
     std::size_t accepted = 0;
+    std::size_t prechecked_rejections = 0;
     std::size_t zero_offset_points = 0;
     std::uint64_t seed = 54321u;
     const auto check = [&](const interfaces::CutInterfaceReferenceSimplex& simplex,
@@ -1222,6 +1237,15 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTriangleAndSegmentCertificat
                     ++accepted;
                     EXPECT_TRUE(sameCoordinateBits(with, without));
                 }
+                const R coordinate_tolerance = std::max(
+                    tolerance, R{128.0} * std::numeric_limits<R>::epsilon());
+                if (interfaces::snapshot_detail::simplexCertainlyRejectsPoint(
+                        simplex.vertices, dimension, point,
+                        coordinate_tolerance)) {
+                    ++prechecked_rejections;
+                    EXPECT_FALSE(accepted_without)
+                        << "pre-check rejected a point the solve accepts";
+                }
             }
         }
     };
@@ -1252,10 +1276,60 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsEveryTriangleAndSegmentCertificat
         check(simplex, 1, Tetrahedron{{segment[0], segment[1], off, up}},
               [](const P&) { return false; });
     }
-    // Both outcomes occur, and the shortcut's case (a finite in-plane point
-    // of a planar triangle) is common.
+    // Both outcomes occur, the pre-check rejects often, and the shortcut's
+    // case (a finite in-plane point of a planar triangle) is common.
     EXPECT_GT(accepted, 1000u);
+    EXPECT_GT(prechecked_rejections, 5000u);
     EXPECT_GT(zero_offset_points, 1000u);
+}
+
+// The solve of a triangle (segment) divides on the first component of
+// largest magnitude of its normal (edge).  Where two of them tie, or nearly
+// tie within the rounding of the double evaluation, the pre-check cannot
+// know the solve's projection and must not reject, however far the point;
+// once one component certainly dominates, it rejects the same far point.
+TEST(LevelSetSnapshotContainmentPreCheck, RejectsOnlyOnTheSolvesProjection)
+{
+    using R = FE::Real;
+    using P = std::array<R, 3>;
+    using Vertices = std::array<P, 4>;
+    const R t = R{128.0} * std::numeric_limits<R>::epsilon();
+    const auto rejects = [t](const Vertices& vertices, int dimension,
+                             const P& point) {
+        return interfaces::snapshot_detail::simplexCertainlyRejectsPoint(
+            vertices, dimension, point, t);
+    };
+    const P far_point{{R{-7.0}, R{9.0}, R{5.0}}};
+    // Triangle normals (-1, -1, 0), within rounding of that, and beyond it.
+    EXPECT_FALSE(rejects(Vertices{{{0, 0, 0}, {1, -1, 0}, {0, 0, 1}, {}}}, 2,
+                         far_point));
+    EXPECT_FALSE(rejects(
+        Vertices{{{0, 0, 0}, {1, R{-1.0} - R{4.0e-16}, 0}, {0, 0, 1}, {}}}, 2,
+        far_point));
+    EXPECT_TRUE(rejects(
+        Vertices{{{0, 0, 0}, {1, R{-1.0} - R{1.0e-12}, 0}, {0, 0, 1}, {}}}, 2,
+        far_point));
+    EXPECT_TRUE(rejects(Vertices{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {}}}, 2,
+                        far_point));
+    // Segment edges (1, 1, 0), within rounding of that, and beyond it.
+    EXPECT_FALSE(rejects(Vertices{{{0, 0, 0}, {1, 1, 0}, {}, {}}}, 1,
+                         far_point));
+    EXPECT_FALSE(rejects(
+        Vertices{{{0, 0, 0}, {1, R{1.0} + R{2.3e-16}, 0}, {}, {}}}, 1,
+        far_point));
+    EXPECT_TRUE(rejects(
+        Vertices{{{0, 0, 0}, {1, R{1.0} + R{1.0e-12}, 0}, {}, {}}}, 1,
+        far_point));
+    // A point inside, a degenerate simplex and an unsupported dimension are
+    // never rejected.
+    EXPECT_FALSE(rejects(Vertices{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {}}}, 2,
+                         P{{R{0.25}, R{0.25}, 0}}));
+    EXPECT_FALSE(rejects(Vertices{{{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {}}}, 2,
+                         far_point));
+    EXPECT_FALSE(rejects(Vertices{{{0, 0, 0}, {1, 0, 0}, {}, {}}}, 0,
+                         far_point));
+    EXPECT_FALSE(rejects(Vertices{{{0, 0, 0}, {1, 0, 0}, {}, {}}}, 4,
+                         far_point));
 }
 
 // The containment search of the represented-phase check takes the first
@@ -1324,6 +1398,99 @@ TEST(LevelSetSnapshotContainmentPreCheck, KeepsTheMatchedSubcellOfASearch)
         }
     }
     EXPECT_GT(matched, 1000u);
+}
+
+// The same for triangles (Kuhn decomposition of a rectangle) and segments
+// (an interval split in three), with points on and near shared edges and
+// vertices.
+TEST(LevelSetSnapshotContainmentPreCheck, KeepsTheMatchedTriangleOrSegmentOfASearch)
+{
+    using R = FE::Real;
+    const auto search = [](const std::vector<interfaces::CutInterfaceReferenceSimplex>& subcells,
+                           int dimension,
+                           const std::array<R, 3>& point,
+                           R tolerance,
+                           bool allow_shortcuts,
+                           std::array<R, 4>& coordinates) {
+        for (std::size_t s = 0; s < subcells.size(); ++s) {
+            std::array<R, 4> candidate{};
+            if (interfaces::snapshot_detail::representedSimplexCoordinates(
+                    subcells[s], point, dimension, tolerance, candidate,
+                    allow_shortcuts)) {
+                coordinates = candidate;
+                return static_cast<int>(s);
+            }
+        }
+        return -1;
+    };
+    const R perturbations[] = {R{0.0}, R{1.0e-16}, R{-1.0e-16}, R{1.0e-13},
+                               R{-1.0e-13}, R{1.0e-9}, R{-1.0e-9}};
+    std::size_t matched = 0;
+    std::size_t unmatched = 0;
+    const auto compare = [&](const std::vector<interfaces::CutInterfaceReferenceSimplex>& subcells,
+                             int dimension,
+                             const std::array<R, 3>& point) {
+        for (const R tolerance : {R{0.0}, R{1.0e-12}}) {
+            std::array<R, 4> with{};
+            std::array<R, 4> without{};
+            const int match_with =
+                search(subcells, dimension, point, tolerance, true, with);
+            const int match_without =
+                search(subcells, dimension, point, tolerance, false, without);
+            ASSERT_EQ(match_with, match_without)
+                << "dimension " << dimension << " point (" << point[0] << ", "
+                << point[1] << ", " << point[2] << ")";
+            if (match_without >= 0) {
+                ++matched;
+                EXPECT_TRUE(sameCoordinateBits(with, without));
+            } else {
+                ++unmatched;
+            }
+        }
+    };
+    std::vector<interfaces::CutInterfaceReferenceSimplex> triangles;
+    const std::array<R, 2> size{{R{1.0}, R{0.7}}};
+    for (const auto& permutation : {std::array<std::size_t, 2>{{0u, 1u}},
+                                    std::array<std::size_t, 2>{{1u, 0u}}}) {
+        interfaces::CutInterfaceReferenceSimplex simplex;
+        simplex.vertex_count = 3u;
+        std::array<R, 3> corner{{0, 0, 0}};
+        simplex.vertices[0] = corner;
+        for (std::size_t step = 0; step < 2u; ++step) {
+            corner[permutation[step]] = size[permutation[step]];
+            simplex.vertices[step + 1u] = corner;
+        }
+        triangles.push_back(simplex);
+    }
+    for (int i = -1; i <= 9; ++i) {
+        for (int j = -1; j <= 9; ++j) {
+            for (const R perturbation : perturbations) {
+                compare(triangles, 2,
+                        {{size[0] * static_cast<R>(i) / R{8} + perturbation,
+                          size[1] * static_cast<R>(j) / R{8} - perturbation,
+                          R{0.0}}});
+            }
+        }
+    }
+    std::vector<interfaces::CutInterfaceReferenceSimplex> segments;
+    const R knots[] = {R{0.0}, R{0.3}, R{0.55}, R{1.0}};
+    for (std::size_t k = 0; k + 1u < std::size(knots); ++k) {
+        interfaces::CutInterfaceReferenceSimplex simplex;
+        simplex.vertex_count = 2u;
+        simplex.vertices[0] = {{knots[k], 0, 0}};
+        simplex.vertices[1] = {{knots[k + 1u], 0, 0}};
+        segments.push_back(simplex);
+    }
+    for (int i = -2; i <= 18; ++i) {
+        for (const R perturbation : perturbations) {
+            compare(segments, 1,
+                    {{static_cast<R>(i) / R{16} + perturbation, R{0.0}, R{0.0}}});
+        }
+        compare(segments, 1, {{R{0.3}, R{0.0}, R{0.0}}});
+        compare(segments, 1, {{R{0.55}, R{0.0}, R{0.0}}});
+    }
+    EXPECT_GT(matched, 1000u);
+    EXPECT_GT(unmatched, 100u);
 }
 
 } // namespace
