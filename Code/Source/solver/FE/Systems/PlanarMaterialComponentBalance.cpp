@@ -324,7 +324,7 @@ PlanarMaterialFieldBalance measurePlanarMaterialFieldBalance(
     const Cut& accepted, const Layout& source, const Cut& arriving, const Layout& target,
     std::span<const interfaces::PlanarMaterialTriangle> owned_motion, const assembly::IMeshAccess& source_mesh,
     const assembly::IMeshAccess& target_mesh, Real elapsed, const PlanarMaterialTransferFields& fields,
-    const CollectiveCommunicator& comm)
+    const CollectiveCommunicator& comm, std::span<const interfaces::PlanarMaterialTriangle> accepted_sources)
 {
     Words identity, words, departures;
     std::exception_ptr failure;
@@ -352,7 +352,7 @@ PlanarMaterialFieldBalance measurePlanarMaterialFieldBalance(
     FieldSums sums;
     Words field_words;
     try {
-        Builder::validateBalanceDepartures(accepted, source_mesh, departures);
+        Builder::validateBalanceDepartures(accepted, source_mesh, departures, accepted_sources);
         const auto records = unpack(words);
         ledger.geometry = combine(records, source, target);
         if (fields.channels) {
@@ -385,7 +385,7 @@ PlanarMaterialFieldBalance measurePlanarMaterialFieldBalance(
     std::span<const interfaces::PlanarMaterialTriangle> owned_motion, const assembly::IMeshAccess& source_mesh,
     const assembly::IMeshAccess& target_mesh, Real start, Real end, Real elapsed,
     const PlanarMaterialTransferFields& fields, const PlanarMaterialFieldBalanceTexts& texts,
-    const CollectiveCommunicator& comm)
+    const CollectiveCommunicator& comm, std::span<const interfaces::PlanarMaterialTriangle> accepted_sources)
 {
     // The agreement comes first, so every rank evaluates the checks on the same words.
     const std::array parameters{std::bit_cast<std::uint64_t>(start), std::bit_cast<std::uint64_t>(end),
@@ -394,7 +394,7 @@ PlanarMaterialFieldBalance measurePlanarMaterialFieldBalance(
         !std::isfinite(end) || end < start || !std::isfinite(fields.scale) || fields.scale <= 0)
         throw std::invalid_argument(std::string(texts.inconsistent));
     auto balance = measurePlanarMaterialFieldBalance(accepted, source, arriving, target, owned_motion, source_mesh,
-                                                     target_mesh, elapsed, fields, comm);
+                                                     target_mesh, elapsed, fields, comm, accepted_sources);
     balance.start_time = start;
     balance.end_time = end;
     balance.map_elapsed = elapsed;

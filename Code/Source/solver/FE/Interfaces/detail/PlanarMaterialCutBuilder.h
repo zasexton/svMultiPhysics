@@ -72,8 +72,11 @@ struct PlanarMaterialCutBuilder {
     static std::vector<PlanarMaterialRegionMeasures> ownedRegionMeasures(const PlanarMaterialCut& cut,
                                                                         const assembly::IMeshAccess& mesh);
     static std::vector<PlanarMaterialOverlapMeasures> ownedOverlapMeasures(const PlanarMaterialCut& cut);
+    /// Each departure lies in its accepted region's exact form, or in the union of that region's
+    /// accepted_sources (the representable form the motion departs from), and claims it once.
     static void validateBalanceDepartures(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
-                                         std::span<const std::uint64_t> departure_words);
+                                         std::span<const std::uint64_t> departure_words,
+                                         std::span<const PlanarMaterialTriangle> accepted_sources = {});
     /// Verify the mesh charts used to build this layout and return the signature
     /// of the wet owner charts for the existing layout ownership exchange.
     static std::vector<std::uint64_t> ownedContactTraces(const PlanarMaterialCut& cut,

@@ -4084,13 +4084,29 @@ detail::PlanarMaterialChartMeasures detail::PlanarMaterialCutBuilder::chartMeasu
 }
 
 void detail::PlanarMaterialCutBuilder::validateBalanceDepartures(const PlanarMaterialCut& cut,
-    const assembly::IMeshAccess& mesh, std::span<const std::uint64_t> words)
+    const assembly::IMeshAccess& mesh, std::span<const std::uint64_t> words,
+    std::span<const PlanarMaterialTriangle> accepted_sources)
 {
     if (words.empty()) return;
     std::map<GlobalIndex, MeshIndex> owned;
     mesh.forEachOwnedCell([&](GlobalIndex local) {
         owned.emplace(mesh.getCellGlobalId(local), static_cast<MeshIndex>(local));
     });
+    // The caller's sources of each owned region, in the owner's parent chart: the representable form the
+    // motion departs from.
+    std::map<std::pair<GlobalIndex, std::uint64_t>, std::vector<Polygon>> sources;
+    for (const auto& t : accepted_sources) {
+        const auto owner = owned.find(t.source_parent_global_id);
+        if (owner == owned.end()) continue;
+        const auto parent = exactTriangle(cut.geometry_->cells.at(owner->second).chart.coordinates);
+        auto xi = exactTriangle(t.source_coordinates);
+        auto departure = exactTriangle(t.departure), arrival = exactTriangle(t.arrival);
+        restoreChart(t, xi, departure, arrival);
+        Polygon polygon{inversePoint(parent, departure[0]), inversePoint(parent, departure[1]),
+                        inversePoint(parent, departure[2])};
+        if (doubleArea(polygon) < 0) std::swap(polygon[1], polygon[2]);
+        sources[{t.source_parent_global_id, t.source_region}].push_back(std::move(polygon));
+    }
     std::map<std::pair<MeshIndex, std::uint64_t>, std::vector<Polygon>> claimed;
     while (!words.empty()) {
         const auto size = words[0];
@@ -4123,11 +4139,18 @@ void detail::PlanarMaterialCutBuilder::validateBalanceDepartures(const PlanarMat
             !(in_publisher_chart && std::is_permutation(declared_parent.begin(), declared_parent.end(), parent.begin())))
             throw std::invalid_argument("planar departure chart differs from its accepted physical parent");
         if (doubleArea(departure) < 0) std::swap(departure[1], departure[2]);
+        const auto area = doubleArea(departure);
         Rational covered = 0;
         for (std::size_t j = 0; j < cell.material.size(); ++j)
             if (cell.regions[j] == region)
                 covered += doubleArea(intersect(departure, cell.material[j]));
-        if (covered != doubleArea(departure))
+        if (covered != area) {
+            const auto represented = sources.find({owner->first, region});
+            covered = 0;
+            if (represented != sources.end())
+                for (const auto& p : represented->second) covered += doubleArea(intersect(departure, p));
+        }
+        if (covered != area)
             throw std::invalid_argument("planar departure chart extends outside its accepted wet region");
         auto& previous = claimed[{owner->second, region}];
         for (const auto& p : previous)

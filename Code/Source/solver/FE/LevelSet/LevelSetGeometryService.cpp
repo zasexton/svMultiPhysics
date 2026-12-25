@@ -5969,7 +5969,8 @@ void PlanarMaterialStepParticipant::onStepCommitReady(svmp::FE::timestepping::Ti
   a.balances.clear();
   a.balances.push_back(sys::measurePlanarMaterialFieldBalance(
       *iv.source, *iv.source_layout, *a.arriving, *a.stage.layout, a.trial, mesh, mesh, iv.start_time, first_end,
-      iv.path.elapsed, {2, iv.region->transfer_weight, from_source, from_first}, iv.region->texts.balance, c));
+      iv.path.elapsed, {2, iv.region->transfer_weight, from_source, from_first}, iv.region->texts.balance, c,
+      iv.images));
   if (transferred) {
     const auto at_end = [&](auto row, auto d) { return endpoint.at(2 * static_cast<std::size_t>(row) + d); };
     a.balances.push_back(sys::measurePlanarMaterialFieldBalance(
