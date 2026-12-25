@@ -64,6 +64,11 @@ struct PlanarMaterialCutBuilder {
     static std::shared_ptr<PlanarMaterialSourcePartition> prepareConformingSources(
         const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh, std::vector<std::uint64_t>& rim_words,
         bool all_sources_covered);
+    /// One synchronized round of the facets kept exact on both sides. Reads the facet records of the
+    /// gathered words; when some are new, represents again the owned parents on those facets and writes the
+    /// next round's words. Returns false, leaving the partition final, when no gathered record is new.
+    static bool representWithExactFacets(PlanarMaterialSourcePartition& partition,
+        std::span<const std::uint64_t> gathered, std::vector<std::uint64_t>& rim_words);
     static std::vector<PlanarMaterialTriangle> conformingSources(
         PlanarMaterialSourcePartition& partition, std::span<const std::uint64_t> rim_words);
     /// Keep balance integrals and departure chart witnesses exact across owners.

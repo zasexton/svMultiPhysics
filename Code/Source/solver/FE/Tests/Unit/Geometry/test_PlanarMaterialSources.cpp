@@ -1074,6 +1074,23 @@ FaceTouch faceTouch(const std::vector<Triangle>& sources, GlobalIndex parent, co
     return result;
 }
 
+// The sources over all ranks, each as a digest of its parent, region and exact physical triangle up to rotation.
+std::multiset<std::uint64_t> sourceSet(const std::vector<Triangle>& sources, const CollectiveCommunicator& comm)
+{
+    std::vector<std::uint64_t> words;
+    for (const auto& t : sources) {
+        const auto x = exactDeparture(t);
+        std::array<std::string, 3> v;
+        for (std::size_t i = 0; i < 3; ++i) v[i] = x[i][0].str() + "," + x[i][1].str();
+        const auto first = static_cast<std::size_t>(std::min_element(v.begin(), v.end()) - v.begin());
+        std::string text = std::to_string(t.source_parent_global_id) + ":" + std::to_string(t.source_region);
+        for (std::size_t i = 0; i < 3; ++i) text += ";" + v[(first + i) % 3];
+        words.push_back(std::hash<std::string>{}(text));
+    }
+    const auto all = collectiveGatherWords(words, comm, "test source set");
+    return {all.begin(), all.end()};
+}
+
 bool hasExactVertex(const std::vector<Triangle>& sources, GlobalIndex parent, const ExactPoint& p)
 {
     for (const auto& t : sources) {
@@ -1213,6 +1230,46 @@ TEST(PlanarMaterialSources, KeepsTheInteriorExactWhereCaptureWouldAddAFaceContac
     }
 }
 
+TEST(PlanarMaterialSources, AStripWithNoRepresentableFormKeepsItsFacetsExactOnBothSidesOnEveryLayout)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    // Parent 1's material, moved 2^-60 toward parent 0, leaves there a strip along the whole face whose four
+    // vertices all lie on parent 0's facets, each within one grid step of a corner. Every representable form of
+    // the strip vanishes, so parent 0 keeps it exactly and its facets are kept exact on both sides: parent 1's
+    // point (1 - 2^-60, 2^-60) on the face stays exact. The sources on two ranks equal those on one.
+    const Real delta = std::ldexp(1., -60);
+    const ExactPoint on_face{Rational(1) - Rational(delta), Rational(delta)};
+    const auto run = [&](const CollectiveCommunicator& c, bool reverse) {
+        const auto native = square(c, reverse);
+        const assembly::MeshAccess mesh(*native);
+        std::vector<Triangle> seeds;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            if (mesh.getCellGlobalId(cell) == 1)
+                seeds.push_back(seedIn(1, 0, {{{1, 0, 0}, {1, 1, 0}, {0, 1, 0}}}, {61, 62, 63}));
+        });
+        for (auto& t : seeds) {
+            Coordinates motion;
+            motion.fill({-delta, 0, 0});
+            t = t.withVertexDisplacements(motion);
+        }
+        const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, seeds, c);
+        auto sources = conformingPlanarMaterialSources(cut, mesh, c);
+        expectNoDegenerateSource(sources);
+        EXPECT_TRUE(hasExactVertexAnywhere(sources, 0, on_face, c));
+        EXPECT_TRUE(hasExactVertexAnywhere(sources, 1, on_face, c));
+        EXPECT_TRUE(hasExactVertexAnywhere(sources, 0, {Rational(1) - Rational(delta), Rational(0)}, c));
+        const auto next = buildDistributedPlanarMaterialCut(request(2), mesh, sources, c);
+        (void)next;
+        return sourceSet(sources, c);
+    };
+    for (const bool reverse : {false, true}) {
+        SCOPED_TRACE(reverse);
+        const auto reference = run(CollectiveCommunicator{}, false);
+        EXPECT_EQ(run(comm, reverse), reference);
+    }
+}
+
 // Three parents in a row, P | g | R | h | Q: P = (0,0),(1,0),(0,1), R = (1,0),(1,1),(0,1), Q = (1,0),(2,0),(1,1);
 // g is the face x + y = 1 of P and R, h the face x = 1 of R and Q. owners gives each parent's rank (zero halo);
 // reverse numbers the local vertices and cells backwards.
@@ -1314,6 +1371,64 @@ TEST(PlanarMaterialSources, AVertexAboveAFaceContactIsCapturedAtItsFootAndBothSi
         const auto next = buildDistributedPlanarMaterialCut(request(2), mesh, sources, comm);
         expectSupport(next, comm, .232421875, {91, 92, 93, 94, 95, 96, 97, 98});
     }
+}
+
+TEST(PlanarMaterialSources, FacetsKeptExactInSynchronizedRoundsDoNotDependOnTheLayout)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    // P's triangle stands on the contact [u, w] with R across g, an interval shorter than one grid step at
+    // parameters off the grid. R's triangle has its third vertex x1 on h, at a parameter off the grid, where Q's
+    // triangle touches it. Every vertex of P and R lies on a facet. Against no kept facets u and w merge, so P and
+    // R vanish: P asks for g, R for g and h. Against g alone R would pass and never ask for h, so a rule that
+    // applied P's request at once would leave h to the order of evaluation. In synchronized rounds h is kept exact
+    // on every layout: R and Q keep x1 exactly.
+    const Real e = std::ldexp(1., -53);
+    const Point u{.5 + e, .5 - e, 0}, w{.5 - e, .5 + e, 0}, apex{.25, .25, 0};
+    const Point x1{1, .5 - std::ldexp(1., -54), 0}, q1{1.25, .375, 0}, q2{1.25, .625, 0};
+    const auto run = [&](const CollectiveCommunicator& c, std::array<int, 3> owners, bool reverse) {
+        const auto native = row(c, owners, reverse);
+        const assembly::MeshAccess mesh(*native);
+        std::vector<Triangle> seeds;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            switch (mesh.getCellGlobalId(cell)) {
+            case 0: seeds.push_back(seedIn(0, 0, {u, w, apex}, {0, 71, 72}, true)); break;
+            case 1: seeds.push_back(seedIn(1, 0, {u, x1, w}, {73, 74, 0}, true)); break;
+            default: seeds.push_back(seedIn(2, 0, {x1, q1, q2}, {75, 76, 77}, true)); break;
+            }
+        });
+        SCOPED_TRACE("seeds");
+        const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, seeds, c);
+        SCOPED_TRACE("sources");
+        const auto sources = conformingPlanarMaterialSources(cut, mesh, c);
+        expectNoDegenerateSource(sources);
+        EXPECT_TRUE(hasExactVertexAnywhere(sources, 1, exactPoint(x1), c));
+        EXPECT_TRUE(hasExactVertexAnywhere(sources, 2, exactPoint(x1), c));
+        for (const auto& p : {u, w}) {
+            EXPECT_TRUE(hasExactVertexAnywhere(sources, 0, exactPoint(p), c));
+            EXPECT_TRUE(hasExactVertexAnywhere(sources, 1, exactPoint(p), c));
+        }
+        SCOPED_TRACE("next");
+        const auto next = buildDistributedPlanarMaterialCut(request(2), mesh, sources, c);
+        (void)next;
+        return sourceSet(sources, c);
+    };
+    const auto guarded = [&](const CollectiveCommunicator& c, std::array<int, 3> owners, bool reverse) {
+        try {
+            return run(c, owners, reverse);
+        } catch (const std::exception& error) {
+            ADD_FAILURE() << error.what();
+        }
+        return std::multiset<std::uint64_t>{};
+    };
+    const auto reference = guarded(CollectiveCommunicator{}, {0, 0, 0}, false);
+    EXPECT_EQ(guarded(CollectiveCommunicator{}, {0, 0, 0}, true), reference);
+    if (comm.isParallel())
+        for (const auto& owners : {std::array{0, 1, 1}, std::array{1, 0, 0}, std::array{0, 0, 1}, std::array{1, 1, 0}})
+            for (const bool reverse : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << owners[0] << owners[1] << owners[2] << " reverse " << reverse);
+                EXPECT_EQ(guarded(comm, owners, reverse), reference);
+            }
 }
 
 TEST(PlanarMaterialSources, TheExactChartsOfTheSourcesStayBoundedUnderRepeatedNonuniformMotion)

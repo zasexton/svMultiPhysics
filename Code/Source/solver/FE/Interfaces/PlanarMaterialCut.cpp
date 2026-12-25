@@ -3474,6 +3474,9 @@ class SharedEdgeVertices
         for (const auto& [edge, endpoints] : rim) {
             const auto knots = points_.find(edge);
             if (knots == points_.end()) continue;
+            // A record opens with a vertex identifier, so it cannot open with material_facet_record.
+            if (edge.first < 0 || edge.second < 0)
+                throw std::invalid_argument("material source edges require nonnegative vertex identifiers");
             words.push_back(static_cast<std::uint64_t>(edge.first));
             words.push_back(static_cast<std::uint64_t>(edge.second));
             const auto length = words.size();
@@ -3486,10 +3489,19 @@ class SharedEdgeVertices
         }
     }
 
-    void mergeRim(const RimEdgeCharts& rim, std::span<const std::uint64_t> words)
+    // Merge the knot records of the rim edges. A facet record (material_facet_record and the two vertex
+    // identifiers, smaller first) names a facet kept exact on both sides; report it when asked.
+    void mergeRim(const RimEdgeCharts& rim, std::span<const std::uint64_t> words, ExactFacetSet* facets = nullptr)
     {
         constexpr std::size_t header = 9; // two vertex IDs, knot payload size, two ordered xyz endpoints
         while (!words.empty()) {
+            if (words[0] == material_facet_record) {
+                if (words.size() < 3 || words[1] > words[2])
+                    throw std::invalid_argument("truncated or unordered material facet record");
+                if (facets) facets->emplace(static_cast<GlobalIndex>(words[1]), static_cast<GlobalIndex>(words[2]));
+                words = words.subspan(3);
+                continue;
+            }
             if (words.size() < header || words[2] > words.size() - header)
                 throw std::invalid_argument("truncated material source edge");
             const EdgeNodes edge{static_cast<GlobalIndex>(words[0]), static_cast<GlobalIndex>(words[1])};
@@ -3750,7 +3762,7 @@ namespace
 // every point lies in it; I1 each region is a valid triangulation of its represented boundary; I2 the
 // contacts of each region with each facet are the facet images of its exact contacts; I3 no two regions
 // join; I4 no region vanishes. A parent that fails keeps its interior exact (level 1); one that still fails
-// keeps all of its exact geometry (level 2).
+// keeps all of its exact geometry and asks for its facets to be kept exact on both sides (level 2).
 struct SourcePiece {
     Triangle vertices;
     std::array<std::uint64_t, 3> tags;
@@ -4186,6 +4198,19 @@ void representParent(RepresentablePartition& parent, const ExactFacetSet& marks,
     parent.level = 2;
 }
 
+// The facets that hold a vertex of the parent's exact triangles (a corner lies on two).
+ExactFacetSet touchedFacets(const RepresentablePartition& parent)
+{
+    ExactFacetSet facets;
+    for (const auto& [id, pieces] : parent.exact)
+        for (const auto& t : pieces)
+            for (const auto& v : t.vertices) {
+                const auto w = barycentric(v);
+                for (std::size_t f = 0; f < 3; ++f)
+                    if (w[facetWeight(f)] == 0) facets.insert(std::minmax(parent.nodes[f], parent.nodes[(f + 1) % 3]));
+            }
+    return facets;
+}
 } // namespace
 
 namespace detail
@@ -4204,7 +4229,7 @@ struct PlanarMaterialSourcePartition {
     SharedEdgeVertices faces;
     RimEdgeCharts rim;
     // Each owned parent's exact and represented triangles, by global identifier; the facets kept exact on
-    // both sides; the capture distance (the cut request's tolerance).
+    // both sides (the marks of the gathers so far); the capture distance (the cut request's tolerance).
     std::map<GlobalIndex, RepresentablePartition> parents;
     ExactFacetSet exact_facets;
     Rational capture;
@@ -4214,7 +4239,8 @@ struct PlanarMaterialSourcePartition {
 namespace
 {
 // The represented triangles of every owned parent enter their regions, their vertices the region knots and
-// their facet edges the face knots, all from empty sets. The rim knots follow.
+// their facet edges the face knots, all from empty sets. The rim knots follow, then one facet record for each
+// facet that a parent kept exact touches and that is not yet kept exact on both sides.
 void stageRepresentedSources(detail::PlanarMaterialSourcePartition& partition, std::vector<std::uint64_t>& words)
 {
     partition.faces = SharedEdgeVertices{};
@@ -4222,6 +4248,7 @@ void stageRepresentedSources(detail::PlanarMaterialSourcePartition& partition, s
         region.pieces.clear();
         region.knots.clear();
     }
+    ExactFacetSet requested;
     for (const auto& [global, parent] : partition.parents) {
         for (const auto& [id, pieces] : parent.represented) {
             auto& region = partition.regions.at(id);
@@ -4240,8 +4267,13 @@ void stageRepresentedSources(detail::PlanarMaterialSourcePartition& partition, s
                 region.pieces.push_back(piece);
             }
         }
+        if (parent.level == 2)
+            for (const auto& facet : touchedFacets(parent))
+                if (!partition.exact_facets.contains(facet)) requested.insert(facet);
     }
     partition.faces.packRim(partition.rim, words);
+    for (const auto& [lo, hi] : requested)
+        words.insert(words.end(), {material_facet_record, static_cast<std::uint64_t>(lo), static_cast<std::uint64_t>(hi)});
 }
 } // namespace
 
@@ -4423,6 +4455,28 @@ detail::PlanarMaterialCutBuilder::prepareConformingSources(const PlanarMaterialC
         representParent(parent, partition->exact_facets, partition->capture);
     stageRepresentedSources(*partition, rim_words);
     return partition;
+}
+
+bool detail::PlanarMaterialCutBuilder::representWithExactFacets(PlanarMaterialSourcePartition& partition,
+    std::span<const std::uint64_t> gathered, std::vector<std::uint64_t>& rim_words)
+{
+    // Every rank reads the same gathered words and holds the same facets kept exact, so all take the same
+    // branch. A mark takes effect only once it has come back through a gather, on its own rank as on any other.
+    ExactFacetSet marks;
+    partition.faces.mergeRim(partition.rim, gathered, &marks);
+    ExactFacetSet added;
+    std::set_difference(marks.begin(), marks.end(), partition.exact_facets.begin(), partition.exact_facets.end(),
+                        std::inserter(added, added.end()));
+    if (added.empty()) return false;
+    partition.exact_facets.insert(added.begin(), added.end());
+    for (auto& [global, parent] : partition.parents) {
+        bool touched = false;
+        for (std::size_t f = 0; f < 3; ++f)
+            touched |= added.contains(std::minmax(parent.nodes[f], parent.nodes[(f + 1) % 3]));
+        if (touched) representParent(parent, partition.exact_facets, partition.capture);
+    }
+    stageRepresentedSources(partition, rim_words);
+    return true;
 }
 
 std::vector<PlanarMaterialTriangle> detail::PlanarMaterialCutBuilder::conformingSources(

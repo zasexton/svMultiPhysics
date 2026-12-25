@@ -613,11 +613,18 @@ std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interf
             if (has_seams) partition = Builder::prepareConformingSources(cut, mesh, local, covered);
         });
     }
-    const auto knots = collectiveGatherWords(local, comm, "exchange material source edge knots");
+    // A parent with no representable form asks for its facets to be kept exact on both sides. Those requests
+    // travel with the knots, so every rank decides from the same words whether another round follows.
+    auto knots = collectiveGatherWords(local, comm, "exchange material source edge knots");
     std::vector<PlanarMaterialTriangle> result;
-    collectivePreparation(comm, "split conforming material sources", [&] {
-        result = Builder::conformingSources(*partition, knots);
-    });
+    for (bool another = true; another;) {
+        collectivePreparation(comm, "split conforming material sources", [&] {
+            local.clear();
+            another = Builder::representWithExactFacets(*partition, knots, local);
+            if (!another) result = Builder::conformingSources(*partition, knots);
+        });
+        if (another) knots = collectiveGatherWords(local, comm, "exchange material source edge knots");
+    }
     return result;
 }
 
