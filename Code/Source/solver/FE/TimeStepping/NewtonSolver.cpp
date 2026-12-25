@@ -1902,18 +1902,20 @@ void logJacobianCheckTopMismatchEntries(const systems::FESystem& sys,
 
 // INFO diagnostics that need reductions run when the logger of any rank of
 // the system communicator prints INFO, so that every rank enters the same
-// collectives whatever its own FE_LOG_LEVEL.
+// collectives whatever its own FE_LOG_LEVEL.  A Newton solve decides it once.
 [[nodiscard]] bool infoLogEnabledOnAnyRank(const systems::FESystem& sys)
 {
     return systems::collectiveAnyTrue(Logger::instance().get_level() <= LogLevel::INFO,
                                       systems::activeCollectiveCommunicator(sys));
 }
 
-void logVectorComponentNorms(const systems::FESystem& sys,
+/// @p printed is infoLogEnabledOnAnyRank(sys), decided once per solve.
+void logVectorComponentNorms(bool printed,
+                             const systems::FESystem& sys,
                              backends::GenericVector& vec,
                              std::string_view label)
 {
-    if (!infoLogEnabledOnAnyRank(sys)) {
+    if (!printed) {
         return;
     }
     const auto& fmap = sys.fieldMap();
@@ -6627,6 +6629,9 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
 
     const auto& sys = transient.system();
     const auto system_communicator = systems::activeCollectiveCommunicator(sys);
+    // Whether any rank prints the INFO norm lines, decided once for the solve
+    // (each line's reductions are entered by every rank or by none).
+    const bool info_norm_lines = infoLogEnabledOnAnyRank(sys);
     struct FieldResidualConvergenceState {
         NewtonOptions::FieldResidualCriterion criterion{};
         FieldResidualNormDefinition definition{};
@@ -6788,11 +6793,11 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
     FE_THROW_IF(!std::isfinite(solve_time), InvalidArgumentException, "NewtonSolver: solve_time must be finite");
     transient.system().updateConstraints(solve_time, history.dt());
     if (oopTraceEnabled()) {
-        logVectorComponentNorms(transient.system(), history.u(), "before_newton_sync");
+        logVectorComponentNorms(info_norm_lines, transient.system(), history.u(), "before_newton_sync");
     }
     syncHistoryState();
     if (oopTraceEnabled()) {
-        logVectorComponentNorms(transient.system(), history.u(), "after_newton_sync");
+        logVectorComponentNorms(info_norm_lines, transient.system(), history.u(), "after_newton_sync");
     }
 
     auto base_state_holder = makeNewtonState(history, solve_time);
@@ -7216,12 +7221,12 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
             << " conv_norm=" << computeResidualNorm()
             << " constrained_dofs=" << constrained_dofs.size();
         traceLog(oss.str());
-        logVectorComponentNorms(transient.system(), r, "residual debug");
+        logVectorComponentNorms(info_norm_lines, transient.system(), r, "residual debug");
     };
 
     auto traceResidualComponents = [&](const char* phase) {
         // INFO diagnostic: the norms below exist only for these lines.
-        if (!infoLogEnabledOnAnyRank(transient.system())) {
+        if (!info_norm_lines) {
             return;
         }
         const auto components = computeResidualComponents();
@@ -7235,8 +7240,8 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
             << " aux=" << components.auxiliary
             << " combined=" << components.combined();
         FE_LOG_INFO(oss.str());
-        logVectorComponentNorms(transient.system(), r, "residual_block_norms");
-        logVectorComponentNorms(transient.system(), history.u(), "solution_state");
+        logVectorComponentNorms(info_norm_lines, transient.system(), r, "residual_block_norms");
+        logVectorComponentNorms(info_norm_lines, transient.system(), history.u(), "solution_state");
     };
 
     const bool ptc_enabled = options_.pseudo_transient.enabled;
@@ -10159,7 +10164,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
             log_linear_solve_memory("before_linear_solve");
             if (linearProbeDumpEnabled() && !linear_probe_dumped && it == 0 && ptc_retries == 0) {
                 linear_probe_dumped = true;
-                logVectorComponentNorms(transient.system(), *linear_rhs, "linear rhs");
+                logVectorComponentNorms(info_norm_lines, transient.system(), *linear_rhs, "linear rhs");
                 logVectorTopEntries(transient.system(), *linear_rhs, "linear rhs", 8u);
 
                 u_backup.set(static_cast<Real>(1.0));
@@ -10181,9 +10186,9 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                         residual_base,
                         system_communicator);
                 }
-                logVectorComponentNorms(transient.system(), u_backup, "linear probe x");
+                logVectorComponentNorms(info_norm_lines, transient.system(), u_backup, "linear probe x");
                 logVectorTopEntries(transient.system(), u_backup, "linear probe x", 8u);
-                logVectorComponentNorms(transient.system(), residual_base, "linear probe Jx");
+                logVectorComponentNorms(info_norm_lines, transient.system(), residual_base, "linear probe Jx");
                 logVectorTopEntries(transient.system(), residual_base, "linear probe Jx", 8u);
 
                 for (std::size_t ridx = 0; ridx < effective_rank_one_updates.size(); ++ridx) {
@@ -10224,9 +10229,9 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                         "rank-one probe x[" + std::to_string(ridx) + "]";
                     const auto label_jx =
                         "rank-one probe Jx[" + std::to_string(ridx) + "]";
-                    logVectorComponentNorms(transient.system(), u_backup, label_x);
+                    logVectorComponentNorms(info_norm_lines, transient.system(), u_backup, label_x);
                     logVectorTopEntries(transient.system(), u_backup, label_x, 8u);
-                    logVectorComponentNorms(transient.system(), residual_base, label_jx);
+                    logVectorComponentNorms(info_norm_lines, transient.system(), residual_base, label_jx);
                     logVectorTopEntries(transient.system(), residual_base, label_jx, 8u);
                 }
 
@@ -10274,11 +10279,11 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                         residual_base.zero();
                         J.mult(u_backup, residual_base);
                         logVectorComponentNorms(
-                            transient.system(), u_backup, "constraint-only probe x");
+                            info_norm_lines, transient.system(), u_backup, "constraint-only probe x");
                         logVectorTopEntries(
                             transient.system(), u_backup, "constraint-only probe x", 8u);
                         logVectorComponentNorms(
-                            transient.system(), residual_base, "constraint-only probe Jx");
+                            info_norm_lines, transient.system(), residual_base, "constraint-only probe Jx");
                         logVectorTopEntries(
                             transient.system(), residual_base, "constraint-only probe Jx", 8u);
                     }
@@ -10397,7 +10402,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                 if (max_newton_it < 0 || it <= max_newton_it) {
                     const std::string label =
                         "du after linear solve [newton_it=" + std::to_string(it) + "]";
-                    logVectorComponentNorms(transient.system(), du, label);
+                    logVectorComponentNorms(info_norm_lines, transient.system(), du, label);
                 }
             }
             if (newtonDirectionCheckEnabled() && cell_condensation != nullptr && oopTraceEnabled()) {
@@ -11341,7 +11346,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
 
 
         if (oopTraceEnabled()) {
-            logVectorComponentNorms(transient.system(), du, "du");
+            logVectorComponentNorms(info_norm_lines, transient.system(), du, "du");
             logVectorTopEntries(transient.system(), du, "du", 8u);
         }
 
