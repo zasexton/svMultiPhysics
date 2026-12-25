@@ -2050,7 +2050,30 @@ AssemblyContext::Matrix3x3 physicalBasisHessian(
     bool zero_mapping_hessian_terms);
 
 /**
- * @brief Test-only switch for the signed-zero rule of the two functions above.
+ * @brief Whether the signed-zero rule applies to affineBasisHessian() with
+ *        this J_inv: the rule is on and the leading dim block of J_inv is
+ *        finite (the check inverseMappingSecondDerivatives() makes beside the
+ *        zero mapping Hessian).  One check serves every basis function
+ *        transformed with the same J_inv.
+ */
+bool affineBasisHessianZeroRuleApplies(const AssemblyContext::Matrix3x3& J_inv, int dim) noexcept;
+
+/**
+ * @brief Physical Hessian of one scalar basis function on an affine cell:
+ *        J_inv^T H_ref J_inv (leading dim block; the other entries +0.0).
+ *
+ * `zero_rule_applies` is affineBasisHessianZeroRuleApplies() for the same
+ * J_inv; with it, an H_ref whose leading dim block is zero gives +0.0
+ * entries, exactly what the sum gives.
+ */
+AssemblyContext::Matrix3x3 affineBasisHessian(
+    const AssemblyContext::Matrix3x3& J_inv,
+    const AssemblyContext::Matrix3x3& H_ref,
+    int dim,
+    bool zero_rule_applies);
+
+/**
+ * @brief Test-only switch for the signed-zero rule of the functions above.
  *
  * With `false` they always evaluate the sums (the reference the rule must
  * reproduce bit for bit).  The default is `true`.  Process-wide; tests only.

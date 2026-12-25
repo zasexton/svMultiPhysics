@@ -2011,7 +2011,9 @@ void setResolvedVectorLookupMemoForTesting(bool enabled) noexcept
 // signed zero and nothing can overflow before the zero is applied.  Every
 // accumulator starts from the literal +0.0 (`Real sum = 0.0;`) and only adds,
 // and +0.0 + (+/-0.0) is +0.0 in round to nearest, so each sum is +0.0, the
-// d2xi_dx2 entry is its negation -0.0, and the Hessian entry is +0.0.
+// d2xi_dx2 entry is its negation -0.0, and the Hessian entry is +0.0.  The
+// affine transform (affineBasisHessian) is the first of the two Hessian sums
+// alone, so the same argument gives +0.0 there.
 
 bool inverseMappingSecondDerivatives(
     const AssemblyContext::Matrix3x3& J_inv,
@@ -2079,6 +2081,38 @@ AssemblyContext::Matrix3x3 physicalBasisHessian(
             for (int a = 0; a < dim; ++a) {
                 sum += grad_ref[static_cast<std::size_t>(a)] *
                        d2xi_dx2[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)][static_cast<std::size_t>(c)];
+            }
+            H_phys[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = sum;
+        }
+    }
+    return H_phys;
+}
+
+bool affineBasisHessianZeroRuleApplies(const AssemblyContext::Matrix3x3& J_inv, int dim) noexcept
+{
+    return g_zero_hessian_terms_shortcut_enabled.load(std::memory_order_relaxed) &&
+           leadingBlockFinite(J_inv, dim);
+}
+
+AssemblyContext::Matrix3x3 affineBasisHessian(
+    const AssemblyContext::Matrix3x3& J_inv,
+    const AssemblyContext::Matrix3x3& H_ref,
+    int dim,
+    bool zero_rule_applies)
+{
+    AssemblyContext::Matrix3x3 H_phys{};
+    if (zero_rule_applies && leadingBlockZero(H_ref, dim)) {
+        return H_phys;
+    }
+    for (int r = 0; r < dim; ++r) {
+        for (int c = 0; c < dim; ++c) {
+            Real sum = 0.0;
+            for (int a = 0; a < dim; ++a) {
+                for (int b = 0; b < dim; ++b) {
+                    sum += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)] *
+                           H_ref[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] *
+                           J_inv[static_cast<std::size_t>(b)][static_cast<std::size_t>(c)];
+                }
             }
             H_phys[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = sum;
         }
@@ -8053,24 +8087,36 @@ void StandardAssembler::prepareBasis(
                                                   const std::vector<AssemblyContext::Matrix3x3>& ref_hess,
                                                   AssemblyContext::Matrix3x3* __restrict__ out,
                                                   const AssemblyContext::Matrix3x3& J_inv) {
+            const bool zero_rule_applies = detail::affineBasisHessianZeroRuleApplies(J_inv, dim);
             for (LocalIndex i = 0; i < n_dofs; ++i) {
                 for (LocalIndex q = 0; q < n_qpts; ++q) {
                     const std::size_t ref_idx = static_cast<std::size_t>(i * n_qpts + q);
                     const std::size_t qpt_idx = static_cast<std::size_t>(q * n_dofs + i);
-                    const auto& Hr = ref_hess[ref_idx];
-                    AssemblyContext::Matrix3x3 Hp{};
-                    for (int r = 0; r < dim; ++r) {
-                        for (int c = 0; c < dim; ++c) {
-                            Real s = 0.0;
-                            for (int a = 0; a < dim; ++a)
-                                for (int b = 0; b < dim; ++b)
-                                    s += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)] *
-                                         Hr[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] *
-                                         J_inv[static_cast<std::size_t>(b)][static_cast<std::size_t>(c)];
-                            Hp[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = s;
-                        }
-                    }
-                    out[qpt_idx] = Hp;
+                    out[qpt_idx] = detail::affineBasisHessian(J_inv, ref_hess[ref_idx], dim, zero_rule_applies);
+                }
+            }
+        };
+
+        // Non-affine cell: J^-T H_ref J^-1 plus the mapping curvature of each
+        // point, by the signed-zero rule's two functions (the general path's).
+        auto transformHessiansMappedDirect = [&](LocalIndex n_dofs,
+                                                  const std::vector<AssemblyContext::Matrix3x3>& ref_hess,
+                                                  const std::vector<AssemblyContext::Vector3D>& ref_grads,
+                                                  AssemblyContext::Matrix3x3* __restrict__ out) {
+            const auto& mapping = cached_mapping_;
+            const auto ctx_quad_pts_r = context.quadraturePoints();
+            for (LocalIndex q = 0; q < n_qpts; ++q) {
+                const auto& J_inv = ctx_inv_jacs_r[q];
+                const auto& qp = ctx_quad_pts_r[q];
+                const math::Vector<Real, 3> xi{qp[0], qp[1], qp[2]};
+                std::array<AssemblyContext::Matrix3x3, 3> d2xi_dx2{};
+                const bool zero_mapping_hessian_terms = detail::inverseMappingSecondDerivatives(
+                    J_inv, mapping->mapping_hessian(xi), dim, d2xi_dx2);
+                for (LocalIndex i = 0; i < n_dofs; ++i) {
+                    const std::size_t ref_idx = static_cast<std::size_t>(i * n_qpts + q);
+                    const std::size_t qpt_idx = static_cast<std::size_t>(q * n_dofs + i);
+                    out[qpt_idx] = detail::physicalBasisHessian(J_inv, ref_hess[ref_idx], ref_grads[ref_idx],
+                                                                d2xi_dx2, dim, zero_mapping_hessian_terms);
                 }
             }
         };
@@ -8087,50 +8133,8 @@ void StandardAssembler::prepareBasis(
             if (cached_mapping_affine_) {
                 transformHessiansAffineDirect(n_test_dofs, scratch_ref_hessians_, test_hess_ptr, J_inv0);
             } else {
-                const auto& mapping = cached_mapping_;
-                const auto ctx_quad_pts_r = context.quadraturePoints();
-                for (LocalIndex q = 0; q < n_qpts; ++q) {
-                    const auto& J_inv = ctx_inv_jacs_r[q];
-                    const auto& qp = ctx_quad_pts_r[q];
-                    const math::Vector<Real, 3> xi{qp[0], qp[1], qp[2]};
-                    std::array<AssemblyContext::Matrix3x3, 3> d2xi_dx2{};
-                    const auto map_hess = mapping->mapping_hessian(xi);
-                    for (int a = 0; a < dim; ++a)
-                        for (int ii = 0; ii < dim; ++ii)
-                            for (int jj = 0; jj < dim; ++jj) {
-                                Real s = 0.0;
-                                for (int m = 0; m < dim; ++m)
-                                    for (int p = 0; p < dim; ++p)
-                                        for (int rr = 0; rr < dim; ++rr)
-                                            s += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(m)] *
-                                                 map_hess[static_cast<std::size_t>(m)](
-                                                     static_cast<std::size_t>(p), static_cast<std::size_t>(rr)) *
-                                                 J_inv[static_cast<std::size_t>(p)][static_cast<std::size_t>(ii)] *
-                                                 J_inv[static_cast<std::size_t>(rr)][static_cast<std::size_t>(jj)];
-                                d2xi_dx2[static_cast<std::size_t>(a)][static_cast<std::size_t>(ii)][static_cast<std::size_t>(jj)] = -s;
-                            }
-                    for (LocalIndex i = 0; i < n_test_dofs; ++i) {
-                        const std::size_t ref_idx = static_cast<std::size_t>(i * n_qpts + q);
-                        const std::size_t qpt_idx = static_cast<std::size_t>(q * n_test_dofs + i);
-                        const auto& Hr = scratch_ref_hessians_[ref_idx];
-                        const auto& gr = scratch_ref_gradients_[ref_idx];
-                        AssemblyContext::Matrix3x3 Hp{};
-                        for (int r = 0; r < dim; ++r)
-                            for (int c = 0; c < dim; ++c) {
-                                Real s = 0.0;
-                                for (int a = 0; a < dim; ++a)
-                                    for (int b = 0; b < dim; ++b)
-                                        s += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)] *
-                                             Hr[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] *
-                                             J_inv[static_cast<std::size_t>(b)][static_cast<std::size_t>(c)];
-                                for (int a = 0; a < dim; ++a)
-                                    s += gr[static_cast<std::size_t>(a)] *
-                                         d2xi_dx2[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)][static_cast<std::size_t>(c)];
-                                Hp[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = s;
-                            }
-                        test_hess_ptr[qpt_idx] = Hp;
-                    }
-                }
+                transformHessiansMappedDirect(n_test_dofs, scratch_ref_hessians_, scratch_ref_gradients_,
+                                              test_hess_ptr);
             }
         }
 
@@ -8145,51 +8149,8 @@ void StandardAssembler::prepareBasis(
                 if (cached_mapping_affine_) {
                     transformHessiansAffineDirect(n_trial_dofs, scratch_trial_ref_hessians_, trial_hess_ptr, J_inv0);
                 } else {
-                    // Non-affine trial hessians: same d2xi_dx2 logic as test
-                    const auto& mapping = cached_mapping_;
-                    const auto ctx_quad_pts_r = context.quadraturePoints();
-                    for (LocalIndex q = 0; q < n_qpts; ++q) {
-                        const auto& J_inv = ctx_inv_jacs_r[q];
-                        const auto& qp = ctx_quad_pts_r[q];
-                        const math::Vector<Real, 3> xi{qp[0], qp[1], qp[2]};
-                        std::array<AssemblyContext::Matrix3x3, 3> d2xi_dx2{};
-                        const auto map_hess = mapping->mapping_hessian(xi);
-                        for (int a = 0; a < dim; ++a)
-                            for (int ii = 0; ii < dim; ++ii)
-                                for (int jj = 0; jj < dim; ++jj) {
-                                    Real s = 0.0;
-                                    for (int m = 0; m < dim; ++m)
-                                        for (int p = 0; p < dim; ++p)
-                                            for (int rr = 0; rr < dim; ++rr)
-                                                s += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(m)] *
-                                                     map_hess[static_cast<std::size_t>(m)](
-                                                         static_cast<std::size_t>(p), static_cast<std::size_t>(rr)) *
-                                                     J_inv[static_cast<std::size_t>(p)][static_cast<std::size_t>(ii)] *
-                                                     J_inv[static_cast<std::size_t>(rr)][static_cast<std::size_t>(jj)];
-                                    d2xi_dx2[static_cast<std::size_t>(a)][static_cast<std::size_t>(ii)][static_cast<std::size_t>(jj)] = -s;
-                                }
-                        for (LocalIndex i = 0; i < n_trial_dofs; ++i) {
-                            const std::size_t ref_idx = static_cast<std::size_t>(i * n_qpts + q);
-                            const std::size_t qpt_idx = static_cast<std::size_t>(q * n_trial_dofs + i);
-                            const auto& Hr = scratch_trial_ref_hessians_[ref_idx];
-                            const auto& gr = scratch_trial_ref_gradients_[ref_idx];
-                            AssemblyContext::Matrix3x3 Hp{};
-                            for (int r = 0; r < dim; ++r)
-                                for (int c = 0; c < dim; ++c) {
-                                    Real s = 0.0;
-                                    for (int a = 0; a < dim; ++a)
-                                        for (int b = 0; b < dim; ++b)
-                                            s += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)] *
-                                                 Hr[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] *
-                                                 J_inv[static_cast<std::size_t>(b)][static_cast<std::size_t>(c)];
-                                    for (int a = 0; a < dim; ++a)
-                                        s += gr[static_cast<std::size_t>(a)] *
-                                             d2xi_dx2[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)][static_cast<std::size_t>(c)];
-                                    Hp[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = s;
-                                }
-                            trial_hess_ptr[qpt_idx] = Hp;
-                        }
-                    }
+                    transformHessiansMappedDirect(n_trial_dofs, scratch_trial_ref_hessians_,
+                                                  scratch_trial_ref_gradients_, trial_hess_ptr);
                 }
             }
         }
@@ -12597,24 +12558,12 @@ void StandardAssembler::assembleMonolithicCellBatch(const MonolithicBatchLoop& l
             }
 
             if (need_hess) {
+                const bool zero_rule_applies = detail::affineBasisHessianZeroRuleApplies(J_inv, dim);
                 for (LocalIndex si = 0; si < ns; ++si) {
                     for (LocalIndex q = 0; q < nq; ++q) {
                         const auto ref_idx = static_cast<std::size_t>(si * nq + q);
-                        const auto& Hr = coupled_scalar_ref_hess_[ref_idx];
-                        auto& Hp = slotc.phys_hess[q * ns + si];
-                        for (int r = 0; r < dim; ++r) {
-                            for (int c = 0; c < dim; ++c) {
-                                Real s = 0.0;
-                                for (int a = 0; a < dim; ++a) {
-                                    for (int b = 0; b < dim; ++b) {
-                                        s += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)] *
-                                             Hr[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] *
-                                             J_inv[static_cast<std::size_t>(b)][static_cast<std::size_t>(c)];
-                                    }
-                                }
-                                Hp[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = s;
-                            }
-                        }
+                        slotc.phys_hess[q * ns + si] = detail::affineBasisHessian(
+                            J_inv, coupled_scalar_ref_hess_[ref_idx], dim, zero_rule_applies);
                     }
                 }
             }
@@ -16109,23 +16058,19 @@ AssemblyResult StandardAssembler::assembleCellsFused(
                             }
 
                             if (need_hess) {
-                                for (LocalIndex si = 0; si < ns; ++si) {
-                                    for (LocalIndex q = 0; q < nq; ++q) {
-                                        const auto& J_inv = ctx_inv_jacs[q];
+                                // Each entry is its own sum, so taking the
+                                // points first (one rule check per J_inv)
+                                // changes no result.
+                                for (LocalIndex q = 0; q < nq; ++q) {
+                                    const auto& J_inv = ctx_inv_jacs[q];
+                                    const bool zero_rule_applies =
+                                        detail::affineBasisHessianZeroRuleApplies(J_inv, dim);
+                                    for (LocalIndex si = 0; si < ns; ++si) {
                                         const auto ri = static_cast<std::size_t>(
                                             si * nq + q);
-                                        const auto& Hr = ref_hess[ri];
                                         auto& Hp = slot_phys.phys_hess[q * ns + si];
-                                        for (int r = 0; r < dim; ++r)
-                                            for (int c_d = 0; c_d < dim; ++c_d) {
-                                                Real s = 0.0;
-                                                for (int a = 0; a < dim; ++a)
-                                                    for (int b = 0; b < dim; ++b)
-                                                        s += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)] *
-                                                             Hr[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] *
-                                                             J_inv[static_cast<std::size_t>(b)][static_cast<std::size_t>(c_d)];
-                                                Hp[static_cast<std::size_t>(r)][static_cast<std::size_t>(c_d)] = s;
-                                            }
+                                        Hp = detail::affineBasisHessian(J_inv, ref_hess[ri], dim,
+                                                                        zero_rule_applies);
                                         if (!curvature.empty()) {
                                             addMappingCurvature(Hp, ref_grads[ri], curvature[q], dim);
                                         }
@@ -16568,21 +16513,13 @@ AssemblyResult StandardAssembler::assembleCellsFused(
                         // Transform ref hessians → physical hessians (affine only)
                         // H_phys = J_inv^T * H_ref * J_inv
                         if (need_hess) {
+                            const bool zero_rule_applies =
+                                detail::affineBasisHessianZeroRuleApplies(J_inv, dim);
                             for (LocalIndex si = 0; si < ns; ++si) {
                                 for (LocalIndex q = 0; q < nq; ++q) {
                                     const auto ref_idx = static_cast<std::size_t>(si * nq + q);
-                                    const auto& Hr = coupled_scalar_ref_hess_[ref_idx];
-                                    auto& Hp = slotc.phys_hess[q * ns + si];
-                                    for (int r = 0; r < dim; ++r)
-                                        for (int c = 0; c < dim; ++c) {
-                                            Real s = 0.0;
-                                            for (int a = 0; a < dim; ++a)
-                                                for (int b = 0; b < dim; ++b)
-                                                    s += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)] *
-                                                         Hr[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] *
-                                                         J_inv[static_cast<std::size_t>(b)][static_cast<std::size_t>(c)];
-                                            Hp[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = s;
-                                        }
+                                    slotc.phys_hess[q * ns + si] = detail::affineBasisHessian(
+                                        J_inv, coupled_scalar_ref_hess_[ref_idx], dim, zero_rule_applies);
                                 }
                             }
                         }

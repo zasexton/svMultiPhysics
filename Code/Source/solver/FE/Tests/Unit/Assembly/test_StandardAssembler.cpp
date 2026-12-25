@@ -4206,10 +4206,12 @@ void checkMixedBlockIntegrals(int spatial_dim, CellShape shape,
                               const std::vector<Real>& expected_load,
                               const std::vector<Real>& expected_derivative,
                               const std::vector<Real>& expected_hessian,
-                              bool moving_surface = false, int threads = 2)
+                              bool moving_surface = false, int threads = 2,
+                              std::vector<Real>* assembled_vector = nullptr)
 {
     // Each cell is translated in y and has its own DOFs. This lets the colored
     // mixed-block path assemble many cells of the same color concurrently.
+    // `assembled_vector`, when given, receives the assembled global vector.
     constexpr GlobalIndex cells = 256;
     const auto n = static_cast<LocalIndex>(vertices.size());
     const GlobalIndex count = cells * n;
@@ -4308,6 +4310,12 @@ void checkMixedBlockIntegrals(int spatial_dim, CellShape shape,
     omp_set_num_threads(previous_threads);
 #endif
     ASSERT_TRUE(assembled.success);
+    if (assembled_vector != nullptr) {
+        assembled_vector->resize(kernels.size() * static_cast<std::size_t>(count));
+        for (std::size_t k = 0; k < assembled_vector->size(); ++k) {
+            (*assembled_vector)[k] = result.getVectorEntry(static_cast<GlobalIndex>(k));
+        }
+    }
     std::array<Real, 4> max_error{};
     for (GlobalIndex i = 0; i < count; ++i) {
         // On the reference triangle the x^4 moments are 1/35 of its area
@@ -9899,6 +9907,8 @@ TEST(StandardAssemblerHessianTransforms, ZeroRuleMatchesTheSumsBitwise)
         M{{{-0.0, 0.0, -0.0}, {0.0, -0.0, 0.0}, {-0.0, 0.0, -0.0}}},
         M{{{0.0, 4.0, 0.0}, {4.0, 0.0, 0.0}, {0.0, 0.0, -1.0}}},
         M{{{nan, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}}},
+        // Zero leading 2 x 2 block only: zero for dim 1 and 2, not for dim 3.
+        M{{{0.0, -0.0, 5.0}, {0.0, 0.0, -2.0}, {5.0, -2.0, 7.0}}},
     };
     const std::vector<V> reference_gradients{
         V{-1.0, 1.0, 0.5},
@@ -9910,9 +9920,78 @@ TEST(StandardAssemblerHessianTransforms, ZeroRuleMatchesTheSumsBitwise)
 
     std::size_t rule_taken = 0;
     std::size_t hessian_rule_taken = 0;
+    std::size_t affine_rule_taken = 0;
     std::size_t compared = 0;
     for (int dim = 1; dim <= 3; ++dim) {
         for (const auto& J_inv : inverse_jacobians) {
+            // The affine transform J_inv^T H_ref J_inv: rule on, rule off, and
+            // the sum as the assembler's affine loops formed it before.
+            bool affine_on = false;
+            bool affine_off = true;
+            {
+                ZeroHessianRuleGuard guard(true);
+                affine_on = detail::affineBasisHessianZeroRuleApplies(J_inv, dim);
+            }
+            {
+                ZeroHessianRuleGuard guard(false);
+                affine_off = detail::affineBasisHessianZeroRuleApplies(J_inv, dim);
+            }
+            EXPECT_FALSE(affine_off);
+            bool finite_inverse = true;
+            for (int r = 0; r < dim; ++r) {
+                for (int c = 0; c < dim; ++c) {
+                    finite_inverse = finite_inverse &&
+                                     std::isfinite(J_inv[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)]);
+                }
+            }
+            EXPECT_EQ(affine_on, finite_inverse) << "dim " << dim;
+            for (const auto& H_ref : reference_hessians) {
+                M a_on{};
+                M a_off{};
+                {
+                    ZeroHessianRuleGuard guard(true);
+                    a_on = detail::affineBasisHessian(J_inv, H_ref, dim, affine_on);
+                }
+                {
+                    ZeroHessianRuleGuard guard(false);
+                    a_off = detail::affineBasisHessian(J_inv, H_ref, dim, affine_off);
+                }
+                M a_sum{};
+                bool leading_zero = true;
+                for (int r = 0; r < dim; ++r) {
+                    for (int c = 0; c < dim; ++c) {
+                        Real sum = 0.0;
+                        for (int a = 0; a < dim; ++a) {
+                            for (int b = 0; b < dim; ++b) {
+                                sum += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)] *
+                                       H_ref[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] *
+                                       J_inv[static_cast<std::size_t>(b)][static_cast<std::size_t>(c)];
+                            }
+                        }
+                        a_sum[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = sum;
+                        leading_zero = leading_zero &&
+                                       H_ref[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] == 0.0;
+                    }
+                }
+                affine_rule_taken += (affine_on && leading_zero) ? 1u : 0u;
+                for (std::size_t r = 0; r < 3; ++r) {
+                    for (std::size_t c = 0; c < 3; ++c) {
+                        ++compared;
+                        EXPECT_EQ(hessianBits(a_on[r][c]), hessianBits(a_off[r][c]))
+                            << "dim " << dim << " affine H, rule on against off " << r << c;
+                        // A NaN sum is compared as NaN.  Which NaN an invalid
+                        // product or a sum of two NaNs returns (its sign and
+                        // payload) follows the operand order the compiler emits,
+                        // so the separately compiled sum above may carry another.
+                        if (std::isnan(a_sum[r][c])) {
+                            EXPECT_TRUE(std::isnan(a_off[r][c])) << "dim " << dim << " affine H " << r << c;
+                        } else {
+                            EXPECT_EQ(hessianBits(a_off[r][c]), hessianBits(a_sum[r][c]))
+                                << "dim " << dim << " affine H " << r << c;
+                        }
+                    }
+                }
+            }
             for (const auto& map_hess : mapping_hessians) {
                 std::array<M, 3> d2xi_on{};
                 std::array<M, 3> d2xi_off{};
@@ -9966,6 +10045,7 @@ TEST(StandardAssemblerHessianTransforms, ZeroRuleMatchesTheSumsBitwise)
     }
     EXPECT_GT(rule_taken, 0u);
     EXPECT_GT(hessian_rule_taken, 0u);
+    EXPECT_GT(affine_rule_taken, 0u);
     EXPECT_GT(compared, 10000u);
 }
 
@@ -10032,6 +10112,109 @@ TEST(StandardAssemblerHessianTransforms, ZeroRuleKeepsCellAndFaceBasisHessiansBi
     quad_case(affine_quad, "affine quad Q1");
     SingleQuadMeshAccess skewed_quad;
     quad_case(skewed_quad, "non-affine quad Q1");
+
+    // Two cells: the second reuses the first cell's reference tables
+    // (prepareBasis's cell-to-cell path) and transforms them with its own
+    // J_inv.  Affine tetrahedra and triangles, where P1 Hessians are zero and P2
+    // Hessians are not, and two cubes, whose Q1 Hessians are not zero.
+    const auto two_cell_case = [&](const IMeshAccess& mesh, const spaces::FunctionSpace& test,
+                                   const spaces::FunctionSpace& trial, const char* label) {
+        SCOPED_TRACE(label);
+        const auto n_test = static_cast<GlobalIndex>(test.dofs_per_element());
+        const auto n_trial = static_cast<GlobalIndex>(trial.dofs_per_element());
+        auto row_map = createTwoCellDisjointDofMap(n_test);
+        auto col_map = createTwoCellDisjointDofMap(n_trial);
+        run_both([&] {
+            StandardAssembler assembler;
+            if (&test == &trial) {
+                assembler.setDofMap(row_map);
+                assembler.initialize();
+            } else {
+                assembler.setRowDofMap(row_map, /*row_offset=*/0);
+                assembler.setColDofMap(col_map, /*col_offset=*/0);
+            }
+            BasisHessianRecordingKernel kernel;
+            DenseMatrixView A(2 * n_test, 2 * n_trial);
+            (void)assembler.assembleMatrix(mesh, test, trial, kernel, A);
+            return kernel.recorded;
+        });
+    };
+    {
+        MockMeshAccess tetrahedra;
+        auto p1 = std::make_shared<spaces::H1Space>(ElementType::Tetra4, /*order=*/1);
+        auto p2 = std::make_shared<spaces::H1Space>(ElementType::Tetra4, /*order=*/2);
+        spaces::ProductSpace p1_vector(p1, /*components=*/3);
+        two_cell_case(tetrahedra, *p1, *p1, "two tetrahedra P1");
+        two_cell_case(tetrahedra, *p2, *p2, "two tetrahedra P2");
+        two_cell_case(tetrahedra, *p1, *p2, "two tetrahedra P1 x P2");
+        two_cell_case(tetrahedra, p1_vector, p1_vector, "two tetrahedra P1^3");
+        two_cell_case(tetrahedra, p1_vector, *p1, "two tetrahedra P1^3 x P1");
+        two_cell_case(tetrahedra, *p1, p1_vector, "two tetrahedra P1 x P1^3");
+    }
+    {
+        TwoTriangleSquareMeshAccess triangles;
+        auto p1 = std::make_shared<spaces::H1Space>(ElementType::Triangle3, /*order=*/1);
+        auto p2 = std::make_shared<spaces::H1Space>(ElementType::Triangle3, /*order=*/2);
+        spaces::ProductSpace p1_vector(p1, /*components=*/2);
+        two_cell_case(triangles, *p1, *p1, "two triangles P1");
+        two_cell_case(triangles, *p2, *p2, "two triangles P2");
+        two_cell_case(triangles, p1_vector, p1_vector, "two triangles P1^2");
+    }
+    {
+        TwoHexStackedMeshAccess cubes;
+        auto q1 = std::make_shared<spaces::H1Space>(ElementType::Hex8, /*order=*/1);
+        spaces::ProductSpace q1_vector(q1, /*components=*/3);
+        two_cell_case(cubes, *q1, *q1, "two cubes Q1");
+        two_cell_case(cubes, q1_vector, q1_vector, "two cubes Q1^3");
+    }
+
+    // The coupled cell loops of assembleCellsFused, 256 cells of a mixed-block
+    // kernel whose third block integrates a basis Hessian: on one OpenMP thread
+    // the serial batch (its batch transform on the affine triangles,
+    // prepareBasis on the non-affine trapezoids) and on two the colored
+    // branch, which adds the trapezoids' mapping curvature itself; and the
+    // monolithic batch.  The assembled vectors are compared bit for bit.
+    const auto vector_bits = [](const std::vector<Real>& values) {
+        std::vector<std::uint64_t> bits;
+        bits.reserve(values.size());
+        for (const Real v : values) bits.push_back(hessianBits(v));
+        return bits;
+    };
+    for (const int threads : {1, 2}) {
+        SCOPED_TRACE(threads == 1 ? "one OpenMP thread" : "two OpenMP threads");
+        const Real scale = std::sqrt(2.0);
+        run_both([&] {
+            SCOPED_TRACE("mixed blocks, tilted triangles");
+            std::vector<Real> assembled;
+            checkMixedBlockIntegrals(3, {CellFamily::Triangle, 3, 1}, {{-1, -1}, {1, -1}, {-1, 1}},
+                                     {2 * scale / 3, 2 * scale / 3, 2 * scale / 3},
+                                     {-1 / scale, 1 / scale, 0}, {0, 0, 0}, false, threads, &assembled);
+            return vector_bits(assembled);
+        });
+        for (const int spatial_dim : {2, 3}) {
+            const Real s = spatial_dim == 3 ? scale : 1.0;
+            run_both([&] {
+                SCOPED_TRACE(spatial_dim == 2 ? "mixed blocks, trapezoids" : "mixed blocks, tilted trapezoids");
+                std::vector<Real> assembled;
+                checkMixedBlockIntegrals(spatial_dim, {CellFamily::Quad, 4, 1},
+                                         {{-1, -0.5}, {1, -1.5}, {1, 1.5}, {-1, 0.5}},
+                                         {5 * s / 6, 7 * s / 6, 7 * s / 6, 5 * s / 6},
+                                         {-1 / s, 1 / s, 1 / s, -1 / s},
+                                         {1.5 / s, -0.5 / s, 0.5 / s, -1.5 / s}, false, threads, &assembled);
+                return vector_bits(assembled);
+            });
+        }
+        const Real stretch = std::sqrt(5.0);
+        run_both([&] {
+            SCOPED_TRACE("monolithic kernel, moving triangles");
+            std::vector<Real> assembled;
+            checkMixedBlockIntegrals<forms::MonolithicCellKernel>(
+                3, {CellFamily::Triangle, 3, 1}, {{-1, -1}, {1, -1}, {-1, 1}},
+                {2 * stretch / 3, 2 * stretch / 3, 2 * stretch / 3},
+                {-2 / stretch, 2 / stretch, 0}, {0, 0, 0}, true, threads, &assembled);
+            return vector_bits(assembled);
+        });
+    }
 
     // Boundary faces of a tetrahedron (prepareContextFace), P1 and P2 bases.
     for (const int order : {1, 2}) {
