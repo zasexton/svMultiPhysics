@@ -92,35 +92,22 @@ namespace {
 
 /// Runtime assembly timing control: set SVMP_ASSEMBLY_TIMING=1 to enable.
 /// When disabled (default), TP() returns 0.0 with a well-predicted branch.
+/// The timing names are read with the registry's flag rule, so a value of
+/// 0, false, off, no or an empty value is off for the whole family.
 [[nodiscard]] inline bool assemblyTimingEnabled() noexcept {
-    static const bool enabled = [] {
-        const char* env = environment::value("SVMP_ASSEMBLY_TIMING");
-        return env && std::string_view(env) != "0";
-    }();
+    static const bool enabled = environment::enabled("SVMP_ASSEMBLY_TIMING");
     return enabled;
 }
 
 [[nodiscard]] inline bool cutVolumeTimingEnabled() noexcept {
-    static const bool enabled = [] {
-        const char* cut_env = environment::value("SVMP_CUT_VOLUME_TIMING");
-        if (cut_env && std::string_view(cut_env) != "0") {
-            return true;
-        }
-        const char* assembly_env = environment::value("SVMP_ASSEMBLY_TIMING");
-        return assembly_env && std::string_view(assembly_env) != "0";
-    }();
+    static const bool enabled =
+        environment::enabled("SVMP_CUT_VOLUME_TIMING") || assemblyTimingEnabled();
     return enabled;
 }
 
 [[nodiscard]] inline bool interiorFaceTimingEnabled() noexcept {
-    static const bool enabled = [] {
-        const char* face_env = environment::value("SVMP_INTERIOR_FACE_TIMING");
-        if (face_env && std::string_view(face_env) != "0") {
-            return true;
-        }
-        const char* assembly_env = environment::value("SVMP_ASSEMBLY_TIMING");
-        return assembly_env && std::string_view(assembly_env) != "0";
-    }();
+    static const bool enabled =
+        environment::enabled("SVMP_INTERIOR_FACE_TIMING") || assemblyTimingEnabled();
     return enabled;
 }
 
