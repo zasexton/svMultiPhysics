@@ -1250,9 +1250,15 @@ void appendTriangle(CutInterfaceVolumeRegion& region, const Triangle& vertices, 
     CutInterfaceReferenceSimplex simplex;
     simplex.vertex_count = 3;
     simplex.reference_jacobian = jacobian;
+    // Each subcell is an exact piece of the region's side, so the sign of that
+    // side classifies it. The snapshot certifies the phase of the region's rule
+    // from these values and compares the evaluator with them.
+    simplex.has_represented_signed_values = true;
+    const Real side_sign = region.side == Side::Negative ? -1 : 1;
     for (std::size_t i = 0; i < 3; ++i) {
         simplex.vertices[i] = referencePoint(vertices[i]);
         simplex.parent_facet_masks[i] = parentFacetMask(vertices[i]);
+        simplex.represented_signed_values[i] = side_sign;
     }
     region.reference_subcells.push_back(simplex);
     const auto& a = simplex.vertices[0];

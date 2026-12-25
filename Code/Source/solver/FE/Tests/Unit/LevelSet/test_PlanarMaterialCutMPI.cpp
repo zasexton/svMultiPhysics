@@ -279,6 +279,7 @@ TEST(PlanarMaterialCutMPI, SnapshotCertifiesTheSameSubUlpSliverOnItsOwnerAndHalo
                     r.reference_rule.full_cell_equivalent) continue;
                 ++visible;
                 if (r.locally_owned) ++owned_slivers;
+                EXPECT_TRUE(r.moment_certificate.phase_sign_certified);
                 EXPECT_DOUBLE_EQ(r.reference_rule.measure, delta / 2);
                 for (const auto& moment : r.moment_certificate.moments)
                     if (moment.exponents == std::array{1, 0, 0}) {

@@ -523,8 +523,10 @@ struct CutInterfaceQuadraturePoint {
  * segment has two vertices, a triangle three, and a tetrahedron four.
  * measure_scale records an explicit conservative normalization applied by the
  * backend after constructing the geometric decomposition.  When available,
- * represented_signed_values retain the affine level-set values that classify
- * this source simplex independently of a higher-order source field.
+ * the signs of represented_signed_values classify this source simplex
+ * independently of a higher-order source field: they are the affine level-set
+ * values for a level-set producer, or the sign of its side (-1 or +1) for a
+ * producer of exact pieces of one side.
  */
 struct CutInterfaceReferenceSimplex {
     std::uint8_t vertex_count{0u};

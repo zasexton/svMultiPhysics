@@ -5,10 +5,12 @@
 
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
+#include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialTransport.h"
 #include "Systems/PlanarMaterialP1VertexTrace.h"
+#include "Systems/SystemCollectives.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 
 #include <algorithm>
@@ -852,15 +854,52 @@ std::string describeTraces(const interfaces::PlanarMaterialCut& cut, GlobalIndex
     return os.str();
 }
 
+// A rectangle of material across the common face x + y = 1 of the two parents, with the vertex v of its top side
+// on that face, seeded by the owner of each parent.
+const Point face_vertex{.75, .25, 0};
+std::vector<Triangle> faceVertexRectangle(const assembly::MeshAccess& mesh)
+{
+    const Point bl{.25, .125, 0}, p{.875, .125, 0}, br{.9375, .125, 0}, tr{.9375, .25, 0}, tl{.25, .25, 0};
+    const auto& v = face_vertex;
+    std::vector<Triangle> seeds;
+    mesh.forEachOwnedCell([&](GlobalIndex cell) {
+        if (mesh.getCellGlobalId(cell) == 0) {
+            seeds.push_back(seed(0, 0, {bl, v, tl}, {0, 31, 32}));
+            seeds.push_back(seed(0, 1, {bl, p, v}, {33, 0, 0}));
+        } else {
+            seeds.push_back(seed(1, 0, {p, br, v}, {34, 0, 0}));
+            seeds.push_back(seed(1, 1, {br, tr, v}, {35, 36, 0}));
+        }
+    });
+    return seeds;
+}
+
+// One step of the production path: the conforming sources of the accepted cut, a displacement dx along x of the
+// face vertex, and the distributed build.
+interfaces::PlanarMaterialCut moveFaceVertex(const interfaces::PlanarMaterialCut& from, const assembly::MeshAccess& mesh,
+                                             const CollectiveCommunicator& comm, Real dx, unsigned revision)
+{
+    auto sources = conformingPlanarMaterialSources(from, mesh, comm);
+    std::size_t moved_vertices = 0;
+    for (auto& t : sources) {
+        Coordinates motion{};
+        for (std::size_t i = 0; i < 3; ++i)
+            if (t.departure[i] == face_vertex) {
+                motion[i] = {dx, 0, 0};
+                ++moved_vertices;
+            }
+        t = t.withVertexDisplacements(motion);
+    }
+    EXPECT_GT(collectiveSumSize(moved_vertices, comm), 0u);
+    return buildDistributedPlanarMaterialCut(request(revision), mesh, sources, comm);
+}
+
 TEST(PlanarMaterialSources, ATraceShorterThanTheRoundingOfItsEndPointsIsAnEdgeTouchWithoutAFragment)
 {
     const auto comm = communicator();
     if (comm.size() > 2) GTEST_SKIP();
-    // A rectangle of material across the common face x + y = 1 of the two parents, with the vertex v of its
-    // top side on that face. A step that moves v by 2^-60 into parent 0 leaves there the piece of the top
-    // side from the face to v: a trace of exact length 2^-60 whose end points round to one point.
-    const Point bl{.25, .125, 0}, p{.875, .125, 0}, br{.9375, .125, 0}, tr{.9375, .25, 0}, tl{.25, .25, 0};
-    const Point v{.75, .25, 0};
+    // A step that moves the face vertex v by 2^-60 into parent 0 leaves there the piece of the top side from the
+    // face to v: a trace of exact length 2^-60 whose end points round to one point.
     const std::set<std::uint64_t> boundary{31, 32, 33, 34, 35, 36};
     const Real area = 11. / 128;
     for (const bool reverse : {false, true}) {
@@ -868,33 +907,11 @@ TEST(PlanarMaterialSources, ATraceShorterThanTheRoundingOfItsEndPointsIsAnEdgeTo
             SCOPED_TRACE(::testing::Message() << "reverse " << reverse << " shift " << shift);
             const auto native = square(comm, reverse);
             const assembly::MeshAccess mesh(*native);
-            std::vector<Triangle> seeds;
-            mesh.forEachOwnedCell([&](GlobalIndex cell) {
-                if (mesh.getCellGlobalId(cell) == 0) {
-                    seeds.push_back(seed(0, 0, {bl, v, tl}, {0, 31, 32}));
-                    seeds.push_back(seed(0, 1, {bl, p, v}, {33, 0, 0}));
-                } else {
-                    seeds.push_back(seed(1, 0, {p, br, v}, {34, 0, 0}));
-                    seeds.push_back(seed(1, 1, {br, tr, v}, {35, 36, 0}));
-                }
-            });
-            const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, seeds, comm);
+            const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, faceVertexRectangle(mesh), comm);
             expectSupport(cut, comm, area, boundary);
             const auto seeded = tracesByParent(cut, comm);
             auto step = [&](const interfaces::PlanarMaterialCut& from, Real dx, unsigned revision) {
-                auto sources = conformingPlanarMaterialSources(from, mesh, comm);
-                std::size_t moved_vertices = 0;
-                for (auto& t : sources) {
-                    Coordinates motion{};
-                    for (std::size_t i = 0; i < 3; ++i)
-                        if (t.departure[i] == v) {
-                            motion[i] = {dx, 0, 0};
-                            ++moved_vertices;
-                        }
-                    t = t.withVertexDisplacements(motion);
-                }
-                EXPECT_GT(collectiveSumSize(moved_vertices, comm), 0u);
-                return buildDistributedPlanarMaterialCut(request(revision), mesh, sources, comm);
+                return moveFaceVertex(from, mesh, comm, dx, revision);
             };
             // The same step without the move is the reference: its partition already splits some sides.
             const auto still = step(cut, 0, 2);
@@ -912,6 +929,54 @@ TEST(PlanarMaterialSources, ATraceShorterThanTheRoundingOfItsEndPointsIsAnEdgeTo
             // The next step starts from that support and returns v to the face.
             const auto back = step(moved, -shift, 3);
             expectSupport(back, comm, area, boundary);
+        }
+    }
+}
+
+TEST(PlanarMaterialSources, ASubcellNarrowerThanTheRoundingOfItsPointsIsCertifiedByTheSignOfItsSide)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    // Moving the face vertex v by 2^-60 into parent 0 makes parent 1's material poke across the face into parent 0:
+    // a strip between the face and the edge from p to v that is narrower than the rounding of its own vertices.
+    // Its rounded vertices are collinear, and its quadrature points, computed in doubles, round across the face,
+    // where the evaluator reads the distance to the nearest trace. The snapshot refused them before the subcells
+    // declared their side; it now certifies the phase of every clipped rule and counts the disagreements.
+    const auto scaled_tolerance = Real(128) * interfaces::LevelSetGeometrySnapshotPolicy{}.tolerance;
+    for (const bool reverse : {false, true}) {
+        for (const Real shift : {-std::ldexp(1., -60), std::ldexp(1., -60)}) {
+            SCOPED_TRACE(::testing::Message() << "reverse " << reverse << " shift " << shift);
+            const auto native = square(comm, reverse);
+            const assembly::MeshAccess mesh(*native);
+            const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, faceVertexRectangle(mesh), comm);
+            const auto moved = moveFaceVertex(cut, mesh, comm, shift, 2);
+            bool collinear = false;
+            for (const auto& r : moved.domain.volumeRegions()) {
+                if (r.parent_cell_global_id != 0 || r.side != geometry::CutIntegrationSide::Negative) continue;
+                for (const auto& s : r.reference_subcells) {
+                    const auto& a = s.vertices[0];
+                    const auto& b = s.vertices[1];
+                    const auto& c = s.vertices[2];
+                    collinear |= (b[0] - a[0]) * (c[1] - a[1]) == (c[0] - a[0]) * (b[1] - a[1]);
+                }
+            }
+            const auto snapshot = interfaces::buildLevelSetGeometrySnapshot(
+                moved.domain, {}, {}, mesh, {}, moved.evaluator, request(2).generated_domain_id,
+                ownershipCollective(comm));
+            for (const auto& r : snapshot->rules()) {
+                if (r.reference_rule.kind == geometry::CutQuadratureKind::Volume &&
+                    !r.reference_rule.full_cell_equivalent) {
+                    EXPECT_TRUE(r.moment_certificate.phase_sign_certified) << r.topology_id;
+                }
+            }
+            const auto& ledger = snapshot->ledger();
+            EXPECT_EQ(collectiveSumSize(ledger.invalid_phase_point_count, comm), 0u);
+            EXPECT_GT(collectiveSumSize(ledger.represented_phase_point_count, comm), 0u);
+            if (shift < 0) {
+                EXPECT_TRUE(collectiveAnyTrue(collinear, comm));
+                EXPECT_GT(collectiveSumSize(ledger.represented_phase_disagreement_count, comm), 0u);
+                EXPECT_GT(collectiveMaxDouble(ledger.maximum_represented_phase_disagreement, comm), scaled_tolerance);
+            }
         }
     }
 }

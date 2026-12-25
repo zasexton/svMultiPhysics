@@ -332,6 +332,11 @@ TEST(PlanarMaterialCut, SnapshotCertifiesASubUlpDrySliverOnItsOwnMeasureScale)
                r.reference_rule.side == Side::Positive;
     });
     ASSERT_NE(saved, rules.end());
+    // Two rounded vertices of the sliver coincide; its phase is still certified by its side.
+    EXPECT_TRUE(std::any_of(dry->reference_subcells.begin(), dry->reference_subcells.end(), [](const auto& s) {
+        return s.vertices[0] == s.vertices[1] || s.vertices[1] == s.vertices[2] || s.vertices[2] == s.vertices[0];
+    }));
+    EXPECT_TRUE(saved->moment_certificate.phase_sign_certified);
     const auto& moments = saved->moment_certificate.moments;
     for (const auto& [powers, normalized] : std::vector<std::pair<std::array<int, 3>, double>>{
              {{0, 0, 0}, 1.}, {{1, 0, 0}, 1./3}, {{0, 1, 0}, (2.-delta)/3}, {{2, 0, 0}, 1./6}}) {
@@ -354,6 +359,39 @@ TEST(PlanarMaterialCut, SnapshotCertifiesASubUlpDrySliverOnItsOwnMeasureScale)
     } catch (const std::invalid_argument& error) {
         EXPECT_NE(std::string_view(error.what()).find("polynomial-moment certificate"), std::string_view::npos) << error.what();
     }
+}
+
+TEST(PlanarMaterialCut, EachSubcellDeclaresTheSignOfItsSideAndCertifiesThePhaseOfItsRule)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto upper = material({{{.125, .25, 0}, {.5, .375, 0}, {.125, .5, 0}}}, 11);
+    const auto lower = material({{{.40625, .34375, 0}, {.21875, .28125, 0}, {.3125, .125, 0}}}, 29);
+    const auto tip = material({{{.125, .5, 0}, {.125, .625, 0}, {.0625, .5, 0}}}, 31);
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, std::array{upper, lower, tip});
+    std::size_t subcells = 0;
+    for (const auto& r : cut.domain.volumeRegions()) {
+        const double sign = r.side == Side::Negative ? -1. : 1.;
+        for (const auto& s : r.reference_subcells) {
+            ++subcells;
+            EXPECT_TRUE(s.has_represented_signed_values) << r.topology_id;
+            EXPECT_EQ(s.represented_signed_values, (std::array<FE::Real, 4>{sign, sign, sign, 0.})) << r.topology_id;
+        }
+    }
+    EXPECT_GT(subcells, 3u);
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    std::size_t rules = 0, points = 0;
+    for (const auto& r : snapshot->rules()) {
+        if (r.reference_rule.kind != FE::geometry::CutQuadratureKind::Volume) continue;
+        ++rules;
+        EXPECT_TRUE(r.moment_certificate.phase_sign_certified) << r.topology_id;
+        points += r.reference_rule.points.size();
+    }
+    EXPECT_GE(rules, 3u);
+    const auto& ledger = snapshot->ledger();
+    EXPECT_EQ(ledger.represented_phase_point_count, points);
+    EXPECT_EQ(ledger.represented_phase_disagreement_count, 0u);
+    EXPECT_EQ(ledger.maximum_represented_phase_disagreement, 0.);
+    EXPECT_EQ(ledger.invalid_phase_point_count, 0u);
 }
 
 TEST(PlanarMaterialCut, CertifiesATinyTriangleWithinALargerWetRegionIndependently)
@@ -1071,6 +1109,49 @@ std::shared_ptr<svmp::Mesh> square()
     base->build_from_arrays(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6}, {0, 1, 2, 1, 3, 2}, {triangle, triangle});
     base->finalize();
     return svmp::create_mesh(std::move(base));
+}
+
+// A full-cell rule keeps the parent cell's certificate, and its phase is still checked with the evaluator. The
+// values of its subcell depend only on its side, so the record is reused under a new value revision.
+TEST(PlanarMaterialCut, ReusesTheFullCellRecordOfARegionWhoseSubcellsDeclareTheirSide)
+{
+    const auto native = square();
+    FE::assembly::MeshAccess mesh(*native);
+    const auto full = material({{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}}, 5);
+    auto moved = material({{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}}, 7);
+    for (auto& x : moved.arrival) {
+        x[0] += .5;
+        x[1] += .5;
+    }
+    I::LevelSetGeometrySnapshotReuseCache cache;
+    // The previous snapshot stays alive, as the solver keeps it.
+    std::shared_ptr<const I::LevelSetGeometrySnapshot> previous;
+    for (const std::uint64_t revision : {2u, 3u}) {
+        SCOPED_TRACE(revision);
+        auto req = request();
+        req.source.value_revision = revision;
+        const auto cut = I::buildPlanarMaterialCut(req, mesh, std::array{full, moved});
+        auto reused = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator,
+                                                       req.generated_domain_id, {}, &cache);
+        const auto fresh =
+            I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator, req.generated_domain_id);
+        EXPECT_EQ(I::compareLevelSetGeometrySnapshots(*reused, *fresh), "");
+        EXPECT_EQ(cache.lastBuild().full_cell_records_reused, revision == 3u ? 1u : 0u);
+        std::size_t full_cells = 0, clipped = 0;
+        for (const auto& r : reused->rules()) {
+            if (r.reference_rule.kind != FE::geometry::CutQuadratureKind::Volume) continue;
+            const bool full_cell = r.reference_rule.full_cell_equivalent;
+            ++(full_cell ? full_cells : clipped);
+            EXPECT_EQ(r.moment_certificate.phase_sign_certified, !full_cell) << r.topology_id;
+        }
+        EXPECT_EQ(full_cells, 1u);
+        EXPECT_GE(clipped, 2u);
+        const auto& ledger = reused->ledger();
+        EXPECT_GT(ledger.represented_phase_point_count, 0u);
+        EXPECT_EQ(ledger.represented_phase_disagreement_count, 0u);
+        EXPECT_EQ(ledger.invalid_phase_point_count, 0u);
+        previous = std::move(reused);
+    }
 }
 
 TEST(PlanarMaterialCut, SeparatesOriginalVertexConvergenceFromInternalConvergence)
