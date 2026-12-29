@@ -12,6 +12,10 @@
 #include "Forms/Vocabulary.h"
 #include "Spaces/H1Space.h"
 
+#include <array>
+#include <cmath>
+#include <vector>
+
 namespace svmp {
 namespace FE {
 namespace forms {
@@ -83,6 +87,39 @@ TEST(PointEvaluatorTest, RejectsTestTrialFunctions)
     ctx.time = 0.0;
 
     EXPECT_THROW((void)evaluateScalarAt(v, ctx), std::invalid_argument);
+}
+
+// The dual evaluator keeps the operand of a unary scalar function alive while the function reads it: the value and
+// the derivative of each function of a seeded integral are their closed forms.
+TEST(PointEvaluatorTest, DualUnaryScalarFunctionsReadALiveOperand)
+{
+    const auto x = FormExpr::boundaryIntegralRef(0);
+    const std::array<Real, 1> integrals{0.64};
+    PointEvalContext ctx;
+    ctx.coupled_integrals = integrals;
+    DualWorkspace ws;
+    PointDualSeedContext seeds;
+    seeds.deriv_dim = 1;
+    struct Case {
+        const char* name;
+        FormExpr expr;
+        Real value;
+        Real derivative;
+    };
+    const std::vector<Case> cases = {
+        {"sqrt", sqrt(x), std::sqrt(0.64), 0.5 / std::sqrt(0.64)},
+        {"exp", exp(x), std::exp(0.64), std::exp(0.64)},
+        {"log", log(x), std::log(0.64), 1.0 / 0.64},
+        {"abs of a negative operand", abs(-x), 0.64, 1.0},
+        {"sign", sign(x), 1.0, 0.0},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const auto d = evaluateScalarAtDual(c.expr, ctx, ws, seeds);
+        EXPECT_DOUBLE_EQ(d.value, c.value);
+        ASSERT_EQ(d.deriv.size(), 1u);
+        EXPECT_DOUBLE_EQ(d.deriv[0], c.derivative);
+    }
 }
 
 } // namespace test

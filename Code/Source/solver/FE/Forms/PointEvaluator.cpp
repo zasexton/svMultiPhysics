@@ -134,7 +134,10 @@ struct DualValue {
     if (kids.size() != 1u || !kids[0]) {
         throw std::invalid_argument("PointEvaluator: unary node must have exactly 1 child");
     }
-    const auto& a = requireScalar(evalDual(*kids[0], ctx, ws, seeds), "PointEvaluatorDual");
+    // Name the DualValue: requireScalar returns a reference to a member of its argument, so the operand of a
+    // temporary would be destroyed before f reads it (as in evalBinaryScalarDual).
+    const auto av = evalDual(*kids[0], ctx, ws, seeds);
+    const auto& a = requireScalar(av, "PointEvaluatorDual");
     Dual out = makeDualConstant(0.0, ws.alloc());
     return scalar(f(a, out));
 }
