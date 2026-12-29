@@ -94,6 +94,43 @@ TEST(FormSpatialDerivativesTest, GradCompositeMatchesFiniteDifferences)
     EXPECT_LT(err_int, 1e-12);
 }
 
+// The spatial jet of acos(u): grad = -grad(u)/sqrt(1 - u^2) and, for a linear u, H = -u grad(u) grad(u)^T /
+// (1 - u^2)^(3/2), against their closed forms.  u is built from the coordinate, whose jet is exact (a coefficient's
+// would be a finite difference).
+TEST(FormSpatialDerivativesTest, GradAndHessianOfArcCosineMatchTheirClosedForms)
+{
+    const std::array<Real, 3> slope{0.2, -0.3, 0.1};
+    ScalarCoefficient u_fn = [=](Real x, Real y, Real z) {
+        return 0.1 + slope[0] * x + slope[1] * y + slope[2] * z;
+    };
+    const auto X = FormExpr::coordinate();
+    const auto u = FormExpr::constant(0.1) + FormExpr::constant(slope[0]) * component(X, 0) +
+                   FormExpr::constant(slope[1]) * component(X, 1) + FormExpr::constant(slope[2]) * component(X, 2);
+    const auto g = acos(u);
+
+    VectorCoefficient grad_fn = [=](Real x, Real y, Real z) {
+        const Real uu = u_fn(x, y, z);
+        const Real root = std::sqrt(1.0 - uu * uu);
+        return std::array<Real, 3>{-slope[0] / root, -slope[1] / root, -slope[2] / root};
+    };
+    MatrixCoefficient hess_fn = [=](Real x, Real y, Real z) {
+        const Real uu = u_fn(x, y, z);
+        const Real scale = -uu / std::pow(1.0 - uu * uu, 1.5);
+        std::array<std::array<Real, 3>, 3> H{};
+        for (std::size_t i = 0; i < 3; ++i) {
+            for (std::size_t j = 0; j < 3; ++j) {
+                H[i][j] = scale * slope[i] * slope[j];
+            }
+        }
+        return H;
+    };
+    const auto grad_diff = grad(g) - FormExpr::coefficient("grad_acos", grad_fn);
+    const auto hess_diff = g.hessian() - FormExpr::coefficient("hess_acos", hess_fn);
+
+    EXPECT_LT(assembleErrorIntegral(inner(grad_diff, grad_diff)), 1e-26);
+    EXPECT_LT(assembleErrorIntegral(inner(hess_diff, hess_diff)), 1e-26);
+}
+
 TEST(FormSpatialDerivativesTest, GradPowCompositeMatchesFiniteDifferences)
 {
     constexpr Real h = 1e-7;

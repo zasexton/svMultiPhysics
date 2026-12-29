@@ -685,6 +685,35 @@ TEST(FormVocabularyTest, ScalarOpsIntegrateConstantsOverCell)
     }
 }
 
+// The interpreter computes acos(a) with std::acos's bits (the helper compiled kernels call): at every point
+// acos(a) - std::acos(a) is exactly zero, so its integral is 0; outside [-1, 1] the value is NaN.  The operand is a
+// runtime constant, so nothing folds it.
+TEST(FormVocabularyTest, InverseCosineIsInterpretedWithTheBitsOfStdAcos)
+{
+    SingleTetraMeshAccess mesh;
+    auto dof_map = createSingleTetraDofMap();
+    spaces::H1Space space(ElementType::Tetra4, 1);
+    assembly::FunctionalAssembler assembler;
+    assembler.setMesh(mesh);
+    assembler.setDofMap(dof_map);
+    assembler.setSpace(space);
+
+    const auto a = FormExpr::parameterRef(0);
+    auto value = makeFunctionalFormKernel(acos(a), FunctionalFormKernel::Domain::Cell);
+    for (const Real v : {-1.0, -0.5, -0.0, 0.0, 0.5, 1.0}) {
+        SCOPED_TRACE(::testing::Message() << "a=" << v);
+        const std::array<Real, 1> constants{v};
+        assembler.setJITConstants(constants);
+        auto difference =
+            makeFunctionalFormKernel(acos(a) - FormExpr::constant(std::acos(v)), FunctionalFormKernel::Domain::Cell);
+        EXPECT_EQ(assembler.assembleScalar(*difference), 0.0);
+        EXPECT_NEAR(assembler.assembleScalar(*value), std::acos(v) * singleTetraVolume(), 1e-15);
+    }
+    const std::array<Real, 1> outside{2.0};
+    assembler.setJITConstants(outside);
+    EXPECT_TRUE(std::isnan(assembler.assembleScalar(*value)));
+}
+
 TEST(FormVocabularyTest, EntityMeasureTerminalsWorkOnCellAndFace)
 {
     {

@@ -14,6 +14,10 @@
 
 #include "Forms/Dual.h"
 
+#include <bit>
+#include <cmath>
+#include <cstdint>
+
 namespace svmp {
 namespace FE {
 namespace forms {
@@ -79,6 +83,41 @@ TEST(DualTest, PowerKeepsEachIndependentSeed)
     EXPECT_DOUBLE_EQ(result.deriv[1], 0.0);
     exponent.value = 0.0;
     EXPECT_DOUBLE_EQ(pow(base, exponent, out).deriv[0], 0.0);
+}
+
+// acos: the value is std::acos's, the derivative -da/sqrt(1 - a^2) inside (-1, 1); at a = +-1 the root is 0 and the
+// denominator is 1 (sqrt's guard), so the derivative is -da; outside [-1, 1] both are NaN.
+TEST(DualTest, ArcCosineTakesTheSqrtZeroGuardAtTheEndsOfItsDomain)
+{
+    const auto bits = [](Real value) { return std::bit_cast<std::uint64_t>(value); };
+    DualWorkspace ws;
+    ws.reset(2);
+    auto a = makeDualConstant(0.0, ws.alloc());
+    a.deriv[0] = 0.75;
+    a.deriv[1] = -2.0;
+    auto out = makeDualConstant(0.0, ws.alloc());
+    for (const Real x : {-0.9, -0.5, 0.0, 0.3, 0.99}) {
+        SCOPED_TRACE(x);
+        a.value = x;
+        const auto r = acos(a, out);
+        EXPECT_EQ(bits(r.value), bits(std::acos(x)));
+        const Real root = std::sqrt(1.0 - x * x);
+        EXPECT_EQ(bits(r.deriv[0]), bits(-0.75 / root));
+        EXPECT_EQ(bits(r.deriv[1]), bits(2.0 / root));
+    }
+    for (const Real x : {-1.0, 1.0}) {
+        SCOPED_TRACE(x);
+        a.value = x;
+        const auto r = acos(a, out);
+        EXPECT_EQ(bits(r.value), bits(std::acos(x)));
+        EXPECT_EQ(r.deriv[0], -0.75);
+        EXPECT_EQ(r.deriv[1], 2.0);
+    }
+    a.value = 1.5;
+    const auto r = acos(a, out);
+    EXPECT_TRUE(std::isnan(r.value));
+    EXPECT_TRUE(std::isnan(r.deriv[0]));
+    EXPECT_TRUE(std::isnan(r.deriv[1]));
 }
 
 } // namespace test

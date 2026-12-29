@@ -333,6 +333,18 @@ forms::FormExpr diffWrt(const forms::FormExpr& expr,
         return smartDiv(da, a);
     }
 
+    case FT::ArcCosine: {
+        // d(acos(a))/dx = -da / sqrt(1 - a^2)
+        // Guard: where the root is 0 (|a| = 1), use denom=1, as for sqrt.
+        auto a = child(0);
+        auto da = D(a);
+        if (isStructurallyZero(da))
+            return forms::FormExpr::constant(0.0);
+        auto root = (forms::FormExpr::constant(1.0) - a * a).sqrt();
+        auto is_zero = forms::eq(root, forms::FormExpr::constant(0.0));
+        return smartNeg(da) / (root + is_zero);
+    }
+
     // =================================================================
     //  Piecewise / comparison operations
     // =================================================================
@@ -652,7 +664,7 @@ forms::FormExpr diffWrt(const forms::FormExpr& expr,
             std::to_string(static_cast<int>(type)) +
             " in expression '" + node.toString() +
             "'.  Symbolic differentiation for auxiliary state models "
-            "supports arithmetic, transcendental (pow, sqrt, exp, log), "
+            "supports arithmetic, transcendental (pow, sqrt, exp, log, acos), "
             "piecewise (abs, sign, min, max, conditional), smooth "
             "approximations, scalar tensor ops (inner, trace, det, inv, "
             "norm), and history operators.  Use FiniteDifference or "

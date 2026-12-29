@@ -307,6 +307,8 @@ struct DualValue {
             return evalUnaryScalar(node, ctx, [](Real a) { return std::exp(a); });
         case FormExprType::Log:
             return evalUnaryScalar(node, ctx, [](Real a) { return std::log(a); });
+        case FormExprType::ArcCosine:
+            return evalUnaryScalar(node, ctx, [](Real a) { return std::acos(a); });
 
         case FormExprType::Less:
             return evalBinaryScalar(node, ctx, [](Real a, Real b) { return (a < b) ? 1.0 : 0.0; });
@@ -651,6 +653,8 @@ struct DualValue {
             return evalUnaryScalarDual(node, ctx, ws, seeds, [](const Dual& a, Dual out) { return exp(a, out); });
         case FormExprType::Log:
             return evalUnaryScalarDual(node, ctx, ws, seeds, [](const Dual& a, Dual out) { return log(a, out); });
+        case FormExprType::ArcCosine:
+            return evalUnaryScalarDual(node, ctx, ws, seeds, [](const Dual& a, Dual out) { return acos(a, out); });
 
         case FormExprType::Less:
         case FormExprType::LessEqual:

@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <memory>
+#include <utility>
 #include <vector>
 
 using svmp::FE::Real;
@@ -872,6 +873,36 @@ TEST(AuxiliaryDerivativeProvider, Symbolic_Sqrt)
 
     // dF/dx = -1/(2*sqrt(4)) = -1/4 = -0.25
     EXPECT_NEAR(dFdx[0], -0.25, 1e-10);
+}
+
+TEST(AuxiliaryDerivativeProvider, Symbolic_ArcCosine)
+{
+    using namespace svmp::FE::systems;
+
+    // dx/dt = acos(x) -> F = xdot - acos(x)
+    // dF/dx = 1 / sqrt(1 - x^2); at x = 1 the root is 0 and the denominator is 1 (sqrt's guard): dF/dx = 1.
+    auto model = AuxiliaryModelBuilder("acos_model")
+        .state("x")
+        .ode("x", modelState("x").acos())
+        .build();
+
+    AuxiliaryDerivativeProvider provider;
+    provider.setup(*model, {});
+    EXPECT_EQ(provider.resolvedSource(), AuxiliaryDerivativeSource::Symbolic);
+
+    const std::pair<Real, Real> cases[] = {{0.6, 1.25}, {1.0, 1.0}};
+    for (const auto& [value, expected] : cases) {
+        std::vector<Real> x = {value};
+        std::vector<Real> xdot = {0.0};
+        AuxiliaryLocalContext ctx;
+        ctx.x = x; ctx.xdot = xdot; ctx.time = 0.0; ctx.dt = 0.1;
+
+        std::vector<Real> dFdx(1);
+        AuxiliaryJacobianRequest req;
+        req.dF_dx = dFdx; req.n = 1;
+        provider.evaluateJacobian(*model, ctx, req);
+        EXPECT_NEAR(dFdx[0], expected, 1e-12) << "x=" << value;
+    }
 }
 
 TEST(AuxiliaryDerivativeProvider, Symbolic_Min_Max)

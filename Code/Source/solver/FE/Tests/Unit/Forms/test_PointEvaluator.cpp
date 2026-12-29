@@ -13,7 +13,9 @@
 #include "Spaces/H1Space.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace svmp {
@@ -120,6 +122,44 @@ TEST(PointEvaluatorTest, DualUnaryScalarFunctionsReadALiveOperand)
         ASSERT_EQ(d.deriv.size(), 1u);
         EXPECT_DOUBLE_EQ(d.deriv[0], c.derivative);
     }
+}
+
+// acos(a) has the bits of std::acos at every point and is NaN outside [-1, 1]; its point derivative is
+// -a'/sqrt(1 - a^2) with sqrt's zero guard, so it is -a' at a = +-1.
+TEST(PointEvaluatorTest, InverseCosineHasTheBitsOfStdAcosAndAGuardedDerivative)
+{
+    const auto bits = [](Real value) { return std::bit_cast<std::uint64_t>(value); };
+    const auto x = FormExpr::coefficient("x", [](Real X, Real, Real) { return X; });
+    const auto integral = FormExpr::boundaryIntegralRef(0);
+
+    PointEvalContext ctx;
+    DualWorkspace ws;
+    PointDualSeedContext seeds;
+    seeds.deriv_dim = 1;
+    for (const Real a : {-1.0, -0.5, -0.0, 0.0, 0.25, 1.0}) {
+        SCOPED_TRACE(::testing::Message() << "a=" << a);
+        ctx.x = {a, 0.0, 0.0};
+        EXPECT_EQ(bits(evaluateScalarAt(acos(x), ctx)), bits(std::acos(a)));
+
+        const std::array<Real, 1> integrals{a};
+        ctx.coupled_integrals = integrals;
+        ws.reset(1);
+        const auto d = evaluateScalarAtDual(acos(integral), ctx, ws, seeds);
+        EXPECT_EQ(bits(d.value), bits(std::acos(a)));
+        const Real root = std::sqrt(1.0 - a * a);
+        ASSERT_EQ(d.deriv.size(), 1u);
+        EXPECT_EQ(bits(d.deriv[0]), bits(-1.0 / (root != 0.0 ? root : 1.0)));
+    }
+    EXPECT_EQ(bits(evaluateScalarAt(acos(FormExpr::constant(1.0)), ctx)), bits(0.0));
+
+    ctx.x = {2.0, 0.0, 0.0};
+    EXPECT_TRUE(std::isnan(evaluateScalarAt(acos(x), ctx)));
+    const std::array<Real, 1> outside{2.0};
+    ctx.coupled_integrals = outside;
+    ws.reset(1);
+    const auto d = evaluateScalarAtDual(acos(integral), ctx, ws, seeds);
+    EXPECT_TRUE(std::isnan(d.value));
+    EXPECT_TRUE(std::isnan(d.deriv[0]));
 }
 
 } // namespace test

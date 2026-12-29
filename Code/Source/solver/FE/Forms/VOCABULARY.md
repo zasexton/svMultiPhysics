@@ -552,6 +552,7 @@ Status: `implemented/public`.
 | `outer(a, b)`, `cross(a, b)` | Vector/tensor products |
 | `doubleContraction(A, B)` | Rank-2 Frobenius contraction and rank-4/rank-2 contraction |
 | `pow(a, b)`, `sqrt(a)`, `exp(a)`, `log(a)` | Scalar math; `pow(x, Real)` builds `pow(x, constant(p))` |
+| `acos(a)`, `a.acos()` | Inverse cosine of a scalar, in [0, pi]; NaN outside [-1, 1]. Its value is `svmp_fe_jit_scalar_acos_v1` (`JIT/ExternalCalls.h`); its derivative -a'/sqrt(1 - a^2) takes `sqrt`'s zero guard, so it is -a' at a = +-1 |
 | `abs(a)`, `sign(a)` | Nonsmooth scalar operators |
 | `min(a, b)`, `max(a, b)` | Nonsmooth min/max operators; either argument may be a `Real` |
 | `lt`, `le`, `gt`, `ge`, `eq`, `ne` | Predicate nodes returning scalar 0/1 values; either argument may be a `Real` |

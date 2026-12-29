@@ -1504,3 +1504,8 @@ extern "C" void svmp::FE::forms::jit::svmp_fe_jit_spectral_decomp_dd_3x3_v1(cons
         }
     }
 }
+
+extern "C" double svmp::FE::forms::jit::svmp_fe_jit_scalar_acos_v1(double x) noexcept
+{
+    return std::acos(x);
+}

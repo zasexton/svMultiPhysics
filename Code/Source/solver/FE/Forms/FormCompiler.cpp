@@ -450,6 +450,7 @@ const FormExprNode* findTestNonlinearity(const FormExprNode& node,
         case FormExprType::Sqrt:
         case FormExprType::Exp:
         case FormExprType::Log:
+        case FormExprType::ArcCosine:
         case FormExprType::Norm:
         case FormExprType::Normalize:
         case FormExprType::Determinant:
@@ -1094,6 +1095,7 @@ int analyzeTimeDerivativeOrder(const FormExprNode& node, FormKind kind)
                 case FormExprType::Sqrt:
                 case FormExprType::Exp:
                 case FormExprType::Log:
+                case FormExprType::ArcCosine:
                 case FormExprType::MatrixExponential:
                 case FormExprType::MatrixLogarithm:
                 case FormExprType::MatrixSqrt:

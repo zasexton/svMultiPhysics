@@ -510,6 +510,7 @@ void GlobalRowKernel::validatePointIntegrand(const forms::FormExpr& integrand,
         case FormExprType::Sqrt:
         case FormExprType::Exp:
         case FormExprType::Log:
+        case FormExprType::ArcCosine:
             break;
         case FormExprType::TestFunction:
         case FormExprType::StateField:

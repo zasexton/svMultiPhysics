@@ -67,6 +67,7 @@ struct DeltaInfo {
         case FormExprType::Sqrt:
         case FormExprType::Exp:
         case FormExprType::Log:
+        case FormExprType::ArcCosine:
             return true;
 
         case FormExprType::InnerProduct:

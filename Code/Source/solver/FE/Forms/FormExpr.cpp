@@ -871,6 +871,14 @@ public:
     [[nodiscard]] std::string toString() const override { return "log(" + child_->toString() + ")"; }
 };
 
+class ArcCosineNode final : public UnaryNode {
+public:
+    using UnaryNode::UnaryNode;
+
+    [[nodiscard]] FormExprType type() const noexcept override { return FormExprType::ArcCosine; }
+    [[nodiscard]] std::string toString() const override { return "acos(" + child_->toString() + ")"; }
+};
+
 class MatrixExponentialNode final : public UnaryNode {
 public:
     using UnaryNode::UnaryNode;
@@ -3417,6 +3425,12 @@ FormExpr FormExpr::log() const
     return FormExpr(std::make_shared<LogNode>(node_));
 }
 
+FormExpr FormExpr::acos() const
+{
+    if (!node_) return {};
+    return FormExpr(std::make_shared<ArcCosineNode>(node_));
+}
+
 FormExpr FormExpr::matrixExp() const
 {
     if (!node_) return {};
@@ -3803,6 +3817,7 @@ std::shared_ptr<FormExprNode> rebuildNodeWithChildren(
         case FormExprType::Sqrt: return std::make_shared<SqrtNode>(new_kids[0]);
         case FormExprType::Exp: return std::make_shared<ExpNode>(new_kids[0]);
         case FormExprType::Log: return std::make_shared<LogNode>(new_kids[0]);
+        case FormExprType::ArcCosine: return std::make_shared<ArcCosineNode>(new_kids[0]);
         case FormExprType::MatrixExponential: return std::make_shared<MatrixExponentialNode>(new_kids[0]);
         case FormExprType::MatrixLogarithm: return std::make_shared<MatrixLogarithmNode>(new_kids[0]);
         case FormExprType::MatrixSqrt: return std::make_shared<MatrixSqrtNode>(new_kids[0]);

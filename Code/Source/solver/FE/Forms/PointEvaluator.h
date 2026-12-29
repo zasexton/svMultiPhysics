@@ -20,7 +20,7 @@
  * - Constant, Coefficient (spatial + time-aware), Coordinate (via component access),
  *   Time, TimeStep, EffectiveTimeStep
  * - Scalar algebra: +, -, *, /, pow, min/max
- * - Scalar functions: abs, sign, sqrt, exp, log
+ * - Scalar functions: abs, sign, sqrt, exp, log, acos
  * - Comparisons + conditional (returns 1.0/0.0 for comparisons)
  *
  * - DiscreteField/StateField (when field_values populated in context)

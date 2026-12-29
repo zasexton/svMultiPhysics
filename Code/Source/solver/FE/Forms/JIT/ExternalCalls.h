@@ -187,6 +187,11 @@ extern "C" void svmp_fe_jit_eigvec_sym_dd_3x3_v1(const double* A, const double* 
 extern "C" void svmp_fe_jit_spectral_decomp_dd_2x2_v1(const double* A, const double* dA, double* dQ4) noexcept;
 extern "C" void svmp_fe_jit_spectral_decomp_dd_3x3_v1(const double* A, const double* dA, double* dQ9) noexcept;
 
+// Scalar functions the code generator has no intrinsic for.  The interpreter calls the same symbol, so both paths
+// compute the value with one function.
+// - acos(x) in [0, pi]; NaN outside [-1, 1].
+extern "C" double svmp_fe_jit_scalar_acos_v1(double x) noexcept;
+
 } // namespace jit
 } // namespace forms
 } // namespace FE

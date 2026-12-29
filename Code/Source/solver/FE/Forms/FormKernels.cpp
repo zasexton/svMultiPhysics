@@ -1486,6 +1486,18 @@ Scalar s_log(const Scalar& a, const Env& env)
     }
 }
 
+// The real value is the helper compiled kernels call, so both paths compute it with one function.
+template<typename Scalar, typename Env>
+Scalar s_acos(const Scalar& a, const Env& env)
+{
+    if constexpr (std::is_same_v<Scalar, Real>) {
+        (void)env;
+        return jit::svmp_fe_jit_scalar_acos_v1(a);
+    } else {
+        return acos(a, makeDualConstant(0.0, env.ws->alloc()));
+    }
+}
+
 template<typename Scalar, typename Env>
 Scalar s_pow(const Scalar& a, const Scalar& b, const Env& env)
 {
@@ -4628,6 +4640,38 @@ SpatialJet<Scalar> evalSpatialJet(const FormExprNode& node,
 
             return out;
         }
+        case FormExprType::ArcCosine: {
+            const auto kids = node.childrenShared();
+            if (kids.size() != 1u || !kids[0]) {
+                throw std::logic_error("Forms: acos must have 1 child (jet)");
+            }
+            const auto u = evalSpatialJet<Scalar>(*kids[0], env, side, q, order);
+            if (!isScalarKind<Scalar>(u.value.kind)) {
+                throw FEException("Forms: acos() in spatial jets expects a scalar operand",
+                                  __FILE__, __LINE__, __func__, FEStatus::InvalidArgument);
+            }
+
+            out.value.kind = EvalValue<Scalar>::Kind::Scalar;
+            out.value.s = s_acos(u.value.s, env);
+
+            if (out.has_grad || out.has_hess) {
+                // f'(u) = -1 / sqrt(1 - u^2) and f''(u) = u f'(u)^3.  The root takes sqrt's zero guard (1 where it
+                // is 0), as the dual and the symbolic derivative do.
+                const auto one = makeScalarConstant<Scalar>(1.0, env);
+                auto root = s_sqrt(s_sub(one, s_mul(u.value.s, u.value.s, env), env), env);
+                if (scalarNumericValue(root) == 0.0) {
+                    root = one;
+                }
+                const Scalar first = s_neg(s_div(one, root, env), env);
+                Scalar second = first;
+                if (out.has_hess) {
+                    second = s_mul(u.value.s, s_mul(s_mul(first, first, env), first, env), env);
+                }
+                composeScalarJet(out, u, first, second, env);
+            }
+
+            return out;
+        }
         case FormExprType::Norm: {
             const auto kids = node.childrenShared();
             if (kids.size() != 1u || !kids[0]) {
@@ -5370,7 +5414,7 @@ EvalValue<Real> evalConstitutiveOutputReal(const FormExprNode& call_node,
 
 using EvalRealDispatchFn = EvalValue<Real> (*)(const FormExprNode&, const EvalEnvReal&, Side, LocalIndex);
 constexpr std::size_t kFormExprDispatchSize =
-    static_cast<std::size_t>(FormExprType::CutSurfaceVariation) + 1u;
+    static_cast<std::size_t>(FormExprType::ArcCosine) + 1u;
 
 EvalValue<Real> evalRealSwitchImpl(const FormExprNode& node,
                                    const EvalEnvReal& env,
@@ -7678,6 +7722,14 @@ EvalValue<Real> evalRealSwitchImpl(const FormExprNode& node,
                          : (node.type() == FormExprType::Exp)  ? std::exp(a.s)
                                                               : std::log(a.s);
             return EvalValue<Real>{EvalValue<Real>::Kind::Scalar, v};
+        }
+        case FormExprType::ArcCosine: {
+            const auto a = evalRealUnary(node, env, side, q);
+            if (a.kind != EvalValue<Real>::Kind::Scalar) {
+                throw FEException("Forms: acos() expects a scalar",
+                                  __FILE__, __LINE__, __func__, FEStatus::InvalidArgument);
+            }
+            return EvalValue<Real>{EvalValue<Real>::Kind::Scalar, jit::svmp_fe_jit_scalar_acos_v1(a.s)};
         }
 
         case FormExprType::MatrixExponential:
@@ -12253,6 +12305,17 @@ EvalValue<Dual> evalDualSwitchImpl(const FormExprNode& node,
             else out.s = log(a.s, makeDualConstant(0.0, env.ws->alloc()));
             return out;
         }
+        case FormExprType::ArcCosine: {
+            const auto a = evalDualUnary(node, env, side, q);
+            if (a.kind != EvalValue<Dual>::Kind::Scalar) {
+                throw FEException("Forms: acos() expects a scalar (dual)",
+                                  __FILE__, __LINE__, __func__, FEStatus::InvalidArgument);
+            }
+            EvalValue<Dual> out;
+            out.kind = EvalValue<Dual>::Kind::Scalar;
+            out.s = acos(a.s, makeDualConstant(0.0, env.ws->alloc()));
+            return out;
+        }
 
         case FormExprType::SymmetricEigenvalue: {
             const auto a = evalDualUnary(node, env, side, q);
@@ -14182,6 +14245,7 @@ namespace {
         case FormExprType::Sqrt:
         case FormExprType::Exp:
         case FormExprType::Log:
+        case FormExprType::ArcCosine:
         case FormExprType::AsVector:
         case FormExprType::AsTensor:
         case FormExprType::Component:

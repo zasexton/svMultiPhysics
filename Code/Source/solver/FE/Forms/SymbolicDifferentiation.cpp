@@ -250,6 +250,7 @@ template<class DerivativeOf>
         case FormExprType::Sqrt:
         case FormExprType::Exp:
         case FormExprType::Log:
+        case FormExprType::ArcCosine:
         case FormExprType::AbsoluteValue:
         case FormExprType::Sign:
         case FormExprType::TimeDerivative: {
@@ -912,6 +913,17 @@ FormExpr simplify(const FormExpr& expr)
                                                                      : std::log(v);
                     changed = true;
                     return FormExpr::constant(out);
+                }
+                return std::nullopt;
+            }
+
+            // acos folds only inside its domain [-1, 1]; outside, the node stays and gives NaN when evaluated.
+            if (n.type() == FormExprType::ArcCosine) {
+                if (kids.size() != 1u || !kids[0]) return std::nullopt;
+                Real v = 0.0;
+                if (isConstantScalar(*kids[0], v) && v >= -1.0 && v <= 1.0) {
+                    changed = true;
+                    return FormExpr::constant(std::acos(v));
                 }
                 return std::nullopt;
             }
@@ -2253,6 +2265,16 @@ FormExpr differentiateResidualImpl(const FormExpr& residual_form,
                 out.deriv = a.deriv / a.primal;
                 break;
             }
+            case FormExprType::ArcCosine: {
+                const auto a = diff1(0);
+                out.primal = a.primal.acos();
+                // Match Dual acos behavior: -da / sqrt(1 - a^2), with sqrt's zero guard (denom=1 where the root
+                // is 0).
+                const auto root = (FormExpr::constant(1.0) - a.primal * a.primal).sqrt();
+                const auto is_zero = eq(root, FormExpr::constant(0.0)); // 0/1
+                out.deriv = (-a.deriv) / (root + is_zero);
+                break;
+            }
 
             case FormExprType::MatrixExponential: {
                 const auto a = diff1(0);
@@ -3175,6 +3197,16 @@ FormExpr directionalDerivativeWrtField(const FormExpr& expr,
                 const auto a = diff1(0);
                 out.primal = a.primal.log();
                 out.deriv = a.deriv / a.primal;
+                break;
+            }
+            case FormExprType::ArcCosine: {
+                const auto a = diff1(0);
+                out.primal = a.primal.acos();
+                // Match Dual acos behavior: -da / sqrt(1 - a^2), with sqrt's zero guard (denom=1 where the root
+                // is 0).
+                const auto root = (FormExpr::constant(1.0) - a.primal * a.primal).sqrt();
+                const auto is_zero = eq(root, FormExpr::constant(0.0)); // 0/1
+                out.deriv = (-a.deriv) / (root + is_zero);
                 break;
             }
 

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -510,4 +511,19 @@ TEST(ExternalCallsNewPhysics, SpectralDecompDD3x3MatchesFiniteDifferenceWithSign
     svmp::FE::forms::jit::svmp_fe_jit_spectral_decomp_dd_3x3_v1(A.data(), dA.data(), dd.data());
 
     expectNear<3>(fd, dd, 5e-5);
+}
+
+// The scalar acos helper (the one function both the interpreter and compiled kernels compute acos with) returns
+// std::acos's bits, including both ends of [-1, 1] and signed zero, and NaN outside the domain.
+TEST(ExternalCallsNewPhysics, ScalarAcosReturnsTheBitsOfStdAcos)
+{
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    for (const double x : {-1.0, -0.5, -0.0, 0.0, 0.5, 1.0}) {
+        SCOPED_TRACE(::testing::Message() << "x=" << x);
+        EXPECT_EQ(bits(svmp::FE::forms::jit::svmp_fe_jit_scalar_acos_v1(x)), bits(std::acos(x)));
+    }
+    EXPECT_EQ(svmp::FE::forms::jit::svmp_fe_jit_scalar_acos_v1(1.0), 0.0);
+    EXPECT_TRUE(std::isnan(svmp::FE::forms::jit::svmp_fe_jit_scalar_acos_v1(2.0)));
+    EXPECT_TRUE(std::isnan(svmp::FE::forms::jit::svmp_fe_jit_scalar_acos_v1(-1.0 - 1e-15)));
+    EXPECT_TRUE(std::isnan(svmp::FE::forms::jit::svmp_fe_jit_scalar_acos_v1(std::numeric_limits<double>::quiet_NaN())));
 }

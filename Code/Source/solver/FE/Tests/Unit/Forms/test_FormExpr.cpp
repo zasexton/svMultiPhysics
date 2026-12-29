@@ -250,6 +250,35 @@ TEST(FormExprTest, TimeDerivativeNode)
     EXPECT_EQ(dtu.node()->timeDerivativeOrder().value_or(0), 2);
 }
 
+// acos is a scalar function node like sqrt, exp and log, appended after every existing node so that no existing
+// FormExprType value (and so no kernel or manifest hash) moves.
+TEST(FormExprTest, InverseCosineIsAnAppendedScalarFunctionNode)
+{
+    static_assert(static_cast<int>(FormExprType::ArcCosine) ==
+                  static_cast<int>(FormExprType::CutSurfaceVariation) + 1);
+
+    spaces::H1Space space(ElementType::Tetra4, 1);
+    const auto u = FormExpr::trialFunction(space, "u");
+    const auto a = acos(FormExpr::constant(2.0) * u);
+    ASSERT_TRUE(a.isValid());
+    EXPECT_EQ(a.node()->type(), FormExprType::ArcCosine);
+    EXPECT_EQ(u.acos().node()->type(), FormExprType::ArcCosine);
+    EXPECT_EQ(a.toString(), "acos(" + (FormExpr::constant(2.0) * u).toString() + ")");
+    EXPECT_TRUE(a.hasTrial());
+    EXPECT_FALSE(FormExpr{}.acos().isValid());
+
+    // transformNodes rebuilds the node around its new child.
+    const auto rebuilt = a.transformNodes([](const FormExprNode& node) -> std::optional<FormExpr> {
+        if (node.type() == FormExprType::Constant && node.constantValue().value_or(0.0) == 2.0) {
+            return FormExpr::constant(0.5);
+        }
+        return std::nullopt;
+    });
+    ASSERT_TRUE(rebuilt.isValid());
+    EXPECT_EQ(rebuilt.node()->type(), FormExprType::ArcCosine);
+    EXPECT_EQ(rebuilt.toString(), "acos(" + (FormExpr::constant(0.5) * u).toString() + ")");
+}
+
 } // namespace test
 } // namespace forms
 } // namespace FE

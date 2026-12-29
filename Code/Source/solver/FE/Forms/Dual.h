@@ -290,6 +290,21 @@ inline Dual log(const Dual& a, Dual out)
     return out;
 }
 
+/// d acos(a) = -da / sqrt(1 - a^2).  Where the root is 0 (|a| = 1) the denominator is 1, as in sqrt above, so the
+/// derivative there is -da; outside [-1, 1] the value and the derivative are NaN.
+inline Dual acos(const Dual& a, Dual out)
+{
+    out.value = std::acos(a.value);
+    const Real root = std::sqrt(1.0 - a.value * a.value);
+    const Real denom = (root != 0.0) ? root : 1.0;
+    const std::size_t n = out.deriv.size();
+    SVMP_DUAL_VECTORIZE
+    for (std::size_t k = 0; k < n; ++k) {
+        out.deriv[k] = -a.deriv[k] / denom;
+    }
+    return out;
+}
+
 inline Dual pow(const Dual& a, Real b, Dual out)
 {
     out.value = std::pow(a.value, b);

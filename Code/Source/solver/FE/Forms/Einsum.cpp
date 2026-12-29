@@ -252,6 +252,7 @@ FormExpr rebuildWithIndexSubstitution(const std::shared_ptr<FormExprNode>& node,
     if (t == FormExprType::Sqrt) return rebuildUnary(node, assignment).sqrt();
     if (t == FormExprType::Exp) return rebuildUnary(node, assignment).exp();
     if (t == FormExprType::Log) return rebuildUnary(node, assignment).log();
+    if (t == FormExprType::ArcCosine) return rebuildUnary(node, assignment).acos();
 
     if (t == FormExprType::TimeDerivative) {
         const int order = node->timeDerivativeOrder().value_or(1);

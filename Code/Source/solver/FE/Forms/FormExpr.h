@@ -608,6 +608,9 @@ enum class FormExprType : std::uint16_t {
         CellVolumeVariation,   ///< Derivative of vol() in the active mesh-displacement trial function
         FacetAreaVariation,    ///< Derivative of area() in the active mesh-displacement trial function
         CutSurfaceVariation,    ///< Component of a differentiated generated-interface sample
+
+        // Inverse cosine of a scalar.  Appended for the same reason.
+        ArcCosine,              ///< acos(a) in [0, pi]; NaN outside [-1, 1]
 		};
 
 class FormExpr;
@@ -906,6 +909,7 @@ public:
     [[nodiscard]] FormExpr sqrt() const;
     [[nodiscard]] FormExpr exp() const;
     [[nodiscard]] FormExpr log() const;
+    [[nodiscard]] FormExpr acos() const;
 
 	    // ---- Matrix functions (small dense matrices) ----
 	    [[nodiscard]] FormExpr matrixExp() const;
@@ -1103,6 +1107,7 @@ inline FormExpr sign(const FormExpr& a) { return a.sign(); }
 inline FormExpr sqrt(const FormExpr& a) { return a.sqrt(); }
 inline FormExpr exp(const FormExpr& a) { return a.exp(); }
 inline FormExpr log(const FormExpr& a) { return a.log(); }
+inline FormExpr acos(const FormExpr& a) { return a.acos(); }
 inline FormExpr expm(const FormExpr& A) { return A.matrixExp(); }
 inline FormExpr logm(const FormExpr& A) { return A.matrixLog(); }
 inline FormExpr sqrtm(const FormExpr& A) { return A.matrixSqrt(); }

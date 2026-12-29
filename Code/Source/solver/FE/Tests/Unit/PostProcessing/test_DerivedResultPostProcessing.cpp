@@ -23,6 +23,7 @@
 #include "Spaces/H1Space.h"
 #include "Systems/FESystem.h"
 
+#include <cmath>
 #include <memory>
 #include <set>
 #include <span>
@@ -522,6 +523,37 @@ TEST(FESystemDerivedResults, EvaluatesCellConstantExpression)
     ASSERT_NE(data, nullptr);
     ASSERT_EQ(mesh->local_mesh().field_entity_count(handle), 1u);
     EXPECT_NEAR(data[0], 2.5, 1e-12);
+}
+
+// The expression evaluator (cell centroid) evaluates acos: on the unit quad the centroid's
+// x is 0.5, so acos(x - 0.25) is acos(0.25).
+TEST(FESystemDerivedResults, EvaluatesTheInverseCosineOfACellCentroidExpression)
+{
+    auto mesh = buildSingleQuadMesh();
+    auto space = quadH1Space();
+    FESystem system(mesh);
+    const auto pressure = system.addField(FieldSpec{.name = "Pressure", .space = space, .components = 1});
+    system.addOperator("mass");
+    system.addCellKernel("mass", pressure, std::make_shared<svmp::FE::assembly::MassKernel>(1.0));
+    system.setup();
+
+    const auto x0 = svmp::FE::forms::component(FormExpr::coordinate(), 0);
+    system.addDerivedResult(DerivedResultBuilder("centroid_acos")
+                                .scope(DerivedResultScope::Cell)
+                                .policy(DerivedResultPolicy::CellCentroid)
+                                .shape(FEQuantityShape::scalar())
+                                .expression(svmp::FE::forms::acos(x0 - FormExpr::constant(0.25)))
+                                .build());
+
+    std::vector<Real> u(static_cast<std::size_t>(system.dofHandler().getNumDofs()), 0.0);
+    SystemStateView state;
+    state.u = std::span<const Real>(u.data(), u.size());
+    system.appendDerivedResultFields(mesh->local_mesh(), state);
+
+    const auto handle = mesh->local_mesh().field_handle(EntityKind::Volume, "centroid_acos");
+    const auto* data = mesh->local_mesh().field_data_as<double>(handle);
+    ASSERT_NE(data, nullptr);
+    EXPECT_DOUBLE_EQ(data[0], std::acos(0.25));
 }
 
 // deltat_eff() is 1/|a0| of the stencil in both evaluation paths, the

@@ -1056,6 +1056,8 @@ public:
             return scalar(std::exp(requireScalar(evalUnary(node, q), "exp")));
         case FT::Log:
             return scalar(std::log(requireScalar(evalUnary(node, q), "log")));
+        case FT::ArcCosine:
+            return scalar(std::acos(requireScalar(evalUnary(node, q), "acos")));
         default:
             FE_THROW(NotImplementedException,
                      "DerivedResultEvaluator: unsupported expression node '" + node.toString() + "'");

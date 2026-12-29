@@ -31,6 +31,9 @@
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 
 #include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
 #include <ctime>
 #include <iostream>
 #include <memory>
@@ -678,6 +681,102 @@ TEST(SymbolicNonlinearFormKernelTest, ScalarFunctionRulesMatchAD)
 
     const std::vector<Real> U = {0.6, -0.4, 0.2, -0.3};
     compareADAndSymbolic(mesh, dof_map, space, space, residual, U);
+}
+
+// acos's forward rule (differentiateResidual) is -a'/sqrt(1 - a^2) with sqrt's zero guard, as the dual rule is.
+// Inside (-1, 1) the symbolic and the dual tangent agree on P1; on P0 the operand is a degree of freedom times a basis
+// function of value 1, so it is exactly +-1 at the ends and both tangents take the guard: -1 per unit measure.
+TEST(SymbolicNonlinearFormKernelTest, ArcCosineRuleMatchesADInsideAndAtTheEndsOfItsDomain)
+{
+    SingleTetraMeshAccess mesh;
+    {
+        auto dof_map = createSingleTetraDofMap();
+        spaces::H1Space space(ElementType::Tetra4, 1);
+        const auto u = FormExpr::trialFunction(space, "u");
+        const auto v = FormExpr::testFunction(space, "v");
+        const auto residual = (acos(FormExpr::constant(0.8) * u + FormExpr::constant(0.05)) * v).dx();
+        compareADAndSymbolic(mesh, dof_map, space, space, residual, {0.6, -0.4, 0.2, -0.9});
+    }
+
+    auto dof_map = makeSingleCellDofMap(1);
+    spaces::L2Space space(ElementType::Tetra4, 0);
+    const auto u = FormExpr::trialFunction(space, "u");
+    const auto v = FormExpr::testFunction(space, "v");
+    const auto residual = (acos(u) * v).dx();
+    for (const Real end : {-1.0, 1.0}) {
+        SCOPED_TRACE(::testing::Message() << "u=" << end);
+        const std::vector<Real> U = {end};
+        compareADAndSymbolic(mesh, dof_map, space, space, residual, U);
+
+        FormCompiler compiler;
+        SymbolicNonlinearFormKernel kernel(compiler.compileResidual(residual), NonlinearKernelOutput::Both);
+        kernel.resolveInlinableConstitutives();
+        assembly::StandardAssembler assembler;
+        assembler.setDofMap(dof_map);
+        assembler.setCurrentSolution(U);
+        assembly::DenseMatrixView J(1);
+        assembly::DenseVectorView R(1);
+        J.zero();
+        R.zero();
+        (void)assembler.assembleBoth(mesh, space, space, kernel, J, R);
+        const Real volume = 1.0 / 6.0;
+        EXPECT_NEAR(R.getVectorEntry(0), std::acos(end) * volume, 1e-15);
+        EXPECT_NEAR(J.getMatrixEntry(0, 0), -volume, 1e-15);
+    }
+}
+
+// The second forward rule (directionalDerivativeWrtField) is the same: -w/sqrt(1 - a^2) along w, -w where the root is
+// 0, NaN outside [-1, 1].
+TEST(SymbolicDifferentiationImplContract, DirectionalDerivativeOfArcCosineTakesTheSqrtZeroGuard)
+{
+    spaces::H1Space space(ElementType::Tetra4, 1);
+    constexpr FieldId field = 31;
+    const auto state = FormExpr::stateField(field, space, "a");
+    const auto d = directionalDerivativeWrtField(acos(state), field, FormExpr::constant(2.0));
+
+    PointEvalContext ctx;
+    FieldValueEntry entry;
+    entry.field = field;
+    entry.n_components = 1;
+    for (const Real a : {-0.75, 0.0, 0.6}) {
+        SCOPED_TRACE(::testing::Message() << "a=" << a);
+        entry.components[0] = a;
+        const std::array<FieldValueEntry, 1> entries{entry};
+        ctx.field_values = entries;
+        EXPECT_DOUBLE_EQ(evaluateScalarAt(d, ctx), -2.0 / std::sqrt(1.0 - a * a));
+    }
+    for (const Real a : {-1.0, 1.0}) {
+        SCOPED_TRACE(::testing::Message() << "a=" << a);
+        entry.components[0] = a;
+        const std::array<FieldValueEntry, 1> entries{entry};
+        ctx.field_values = entries;
+        EXPECT_EQ(evaluateScalarAt(d, ctx), -2.0);
+    }
+    entry.components[0] = 1.25;
+    const std::array<FieldValueEntry, 1> entries{entry};
+    ctx.field_values = entries;
+    EXPECT_TRUE(std::isnan(evaluateScalarAt(d, ctx)));
+}
+
+// simplify folds acos of a constant inside [-1, 1] (with std::acos's bits) and leaves it outside, where it is NaN
+// when evaluated.
+TEST(SymbolicDifferentiationImplContract, SimplifyFoldsArcCosineOfAConstantOnlyInsideItsDomain)
+{
+    for (const Real c : {-1.0, -0.25, 0.0, 0.5, 1.0}) {
+        SCOPED_TRACE(::testing::Message() << "c=" << c);
+        const auto folded = simplify(acos(FormExpr::constant(c)));
+        ASSERT_TRUE(folded.isValid());
+        ASSERT_EQ(folded.node()->type(), FormExprType::Constant);
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(folded.node()->constantValue().value_or(0.0)),
+                  std::bit_cast<std::uint64_t>(std::acos(c)));
+    }
+    for (const Real c : {-1.5, 2.0}) {
+        SCOPED_TRACE(::testing::Message() << "c=" << c);
+        const auto kept = simplify(acos(FormExpr::constant(c)));
+        ASSERT_TRUE(kept.isValid());
+        EXPECT_EQ(kept.node()->type(), FormExprType::ArcCosine);
+        EXPECT_TRUE(std::isnan(evaluateScalarAt(kept, PointEvalContext{})));
+    }
 }
 
 TEST(SymbolicNonlinearFormKernelTest, PowerExponentZeroMatchesAD)

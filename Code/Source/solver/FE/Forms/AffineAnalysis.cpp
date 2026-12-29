@@ -335,6 +335,7 @@ bool decomposeAffineInTrial(const FormExpr& expr, Decomp& out, std::string* reas
         case FormExprType::Sqrt:
         case FormExprType::Exp:
         case FormExprType::Log:
+        case FormExprType::ArcCosine:
         case FormExprType::Constitutive:
         case FormExprType::ConstitutiveOutput:
         case FormExprType::CellIntegral:
