@@ -10263,7 +10263,8 @@ TEST(StandardAssemblerHessianTransforms, ZeroRuleKeepsCellAndFaceBasisHessiansBi
     // the serial batch (its batch transform on the affine triangles,
     // prepareBasis on the non-affine trapezoids) and on two the colored
     // branch, which adds the trapezoids' mapping curvature itself; and the
-    // monolithic batch.  The assembled vectors are compared bit for bit.
+    // monolithic kernel's vector-only cell loop, which calls prepareBasis per
+    // block.  The assembled vectors are compared bit for bit.
     const auto vector_bits = [](const std::vector<Real>& values) {
         std::vector<std::uint64_t> bits;
         bits.reserve(values.size());
@@ -10304,6 +10305,50 @@ TEST(StandardAssemblerHessianTransforms, ZeroRuleKeepsCellAndFaceBasisHessiansBi
                 {-2 / stretch, 2 / stretch, 0}, {0, 0, 0}, true, threads, &assembled);
             return vector_bits(assembled);
         });
+    }
+
+    // The monolithic batch (assembleMonolithicCellBatch): a monolithic kernel
+    // that assembles a matrix, with two blocks on one scalar basis over
+    // affine cells, transforms the per-cell scalar tables once per batch and
+    // expands them into each block.  Both blocks' kernels record what they
+    // receive.
+    const auto monolithic_case = [&](const IMeshAccess& mesh, const spaces::FunctionSpace& space,
+                                     const char* label) {
+        SCOPED_TRACE(label);
+        const auto n = static_cast<GlobalIndex>(space.dofs_per_element());
+        auto map = createTwoCellDisjointDofMap(n);
+        run_both([&] {
+            StandardAssembler assembler;
+            assembler.setDofMap(map);
+            assembler.initialize();
+            const auto first = std::make_shared<BasisHessianRecordingKernel>();
+            const auto second = std::make_shared<BasisHessianRecordingKernel>();
+            // assembleDiagonalMonolithic puts block b's DOFs at offset b * n.
+            TestDenseSystemView out(3 * n);
+            out.zero();
+            const auto result = assembleDiagonalMonolithic(assembler, mesh, space, map, {first, second}, out);
+            EXPECT_TRUE(result.success);
+            EXPECT_EQ(first->shapes.size(), 2u);
+            EXPECT_EQ(second->shapes.size(), 2u);
+            auto recorded = first->recorded;
+            recorded.insert(recorded.end(), second->recorded.begin(), second->recorded.end());
+            return recorded;
+        });
+    };
+    {
+        MockMeshAccess tetrahedra;
+        auto p1 = std::make_shared<spaces::H1Space>(ElementType::Tetra4, /*order=*/1);
+        spaces::H1Space p2(ElementType::Tetra4, /*order=*/2);
+        spaces::ProductSpace p1_vector(p1, /*components=*/3);
+        monolithic_case(tetrahedra, *p1, "monolithic batch, two tetrahedra P1");
+        monolithic_case(tetrahedra, p2, "monolithic batch, two tetrahedra P2");
+        monolithic_case(tetrahedra, p1_vector, "monolithic batch, two tetrahedra P1^3");
+        TwoTriangleSquareMeshAccess triangles;
+        spaces::H1Space triangle_p1(ElementType::Triangle3, /*order=*/1);
+        monolithic_case(triangles, triangle_p1, "monolithic batch, two triangles P1");
+        TwoHexStackedMeshAccess cubes;
+        spaces::H1Space q1(ElementType::Hex8, /*order=*/1);
+        monolithic_case(cubes, q1, "monolithic batch, two cubes Q1");
     }
 
     // Boundary faces of a tetrahedron (prepareContextFace), P1 and P2 bases.
