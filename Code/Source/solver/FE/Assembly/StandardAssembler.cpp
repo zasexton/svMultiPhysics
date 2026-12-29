@@ -16411,6 +16411,19 @@ AssemblyResult StandardAssembler::assembleCellsFused(
         // SERIAL BATCH PATH (original)
         // =================================================================
 
+        // The first block that assembles something: a batch whose basis comes
+        // from prepareBasis evaluates the cells' fields (shared by all blocks)
+        // with it.
+        std::size_t first_active_block = n_blocks;
+        for (std::size_t bi = 0; bi < n_blocks && first_active_block == n_blocks; ++bi) {
+            const auto& bs = mixed_block_kernel->blockSpec(bi);
+            if (bs.fallback_kernel && bs.fallback_kernel->hasCell() &&
+                ((parent_term.assemble_matrix && bs.want_matrix) ||
+                 (parent_term.assemble_vector && bs.want_vector))) {
+                first_active_block = bi;
+            }
+        }
+
         for (std::size_t begin = 0; begin < gids.size(); begin += B_eff) {
             const std::size_t active = std::min(B_eff, gids.size() - begin);
 
@@ -16669,7 +16682,7 @@ AssemblyResult StandardAssembler::assembleCellsFused(
                         }
                         if (!omp_slot_parallel) tp_fb_basis += TP() - tp0;
 
-                        if (bi == 0 && any_need_field_solutions && !use_batch_basis) {
+                        if (bi == first_active_block && any_need_field_solutions && !use_batch_basis) {
                             tp0 = TP();
                             populateFieldSolutionData(ctx, mesh, cell_id, union_field_reqs);
                             tp_fb_field += TP() - tp0;
