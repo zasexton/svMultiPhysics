@@ -16,7 +16,8 @@
  * many contributions and any change of summation order would show up, and
  * compare the matrix and vector bit for bit. They also cover the serial
  * continuation after lazy work deferred from a thread, constrained insertion,
- * and the thread pool itself.
+ * and the thread pool itself. The mixed-block cell loop is also threaded by
+ * OpenMP threads; its test sets them explicitly.
  */
 
 #include <gtest/gtest.h>
@@ -25,6 +26,7 @@
 #include "Assembly/ConcurrentCompute.h"
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/GlobalSystemView.h"
+#include "Assembly/MeshAccess.h"
 #include "Assembly/StandardAssembler.h"
 #include "Constraints/AffineConstraints.h"
 #include "Core/DeterministicParallel.h"
@@ -33,19 +35,28 @@
 #include "Forms/FormCompiler.h"
 #include "Forms/FormExpr.h"
 #include "Forms/FormKernels.h"
+#include "Forms/JIT/JITCompiler.h"
 #include "Forms/JIT/JITKernelWrapper.h"
+#include "Forms/MixedBlockKernelSet.h"
 #include "Forms/MonolithicCellKernel.h"
+#include "Forms/Vocabulary.h"
+#include "Mesh/Mesh.h"
 #include "Spaces/H1Space.h"
 #include "Spaces/ProductSpace.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #ifdef _OPENMP
@@ -280,18 +291,20 @@ private:
 
 // DOF map with `components` components per vertex: component c of vertex v is
 // global DOF offset + c * n_nodes + v, element DOFs ordered component-major.
-dofs::DofMap makeVertexDofMap(const StructuredTetMesh& mesh, int components)
+dofs::DofMap makeVertexDofMap(const IMeshAccess& mesh, GlobalIndex n_nodes, int components)
 {
-    const auto n_nodes = mesh.numNodes();
-    const auto per_cell = static_cast<LocalIndex>(4 * components);
+    std::vector<GlobalIndex> nodes;
+    mesh.getCellNodes(0, nodes);
+    const auto n_vertices = static_cast<int>(nodes.size());
+    const auto per_cell = static_cast<LocalIndex>(n_vertices * components);
     dofs::DofMap dof_map(mesh.numCells(), n_nodes * components, per_cell);
     std::vector<GlobalIndex> dofs(static_cast<std::size_t>(per_cell));
     for (GlobalIndex c = 0; c < mesh.numCells(); ++c) {
-        const auto& t = mesh.cell(c);
+        mesh.getCellNodes(c, nodes);
         for (int comp = 0; comp < components; ++comp) {
-            for (int v = 0; v < 4; ++v) {
-                dofs[static_cast<std::size_t>(comp * 4 + v)] =
-                    static_cast<GlobalIndex>(comp) * n_nodes + t[static_cast<std::size_t>(v)];
+            for (int v = 0; v < n_vertices; ++v) {
+                dofs[static_cast<std::size_t>(comp * n_vertices + v)] =
+                    static_cast<GlobalIndex>(comp) * n_nodes + nodes[static_cast<std::size_t>(v)];
             }
         }
         dof_map.setCellDofs(c, dofs);
@@ -300,6 +313,11 @@ dofs::DofMap makeVertexDofMap(const StructuredTetMesh& mesh, int components)
     dof_map.setNumLocalDofs(n_nodes * components);
     dof_map.finalize();
     return dof_map;
+}
+
+dofs::DofMap makeVertexDofMap(const StructuredTetMesh& mesh, int components)
+{
+    return makeVertexDofMap(mesh, mesh.numNodes(), components);
 }
 
 // One partial cut-volume rule per cell, with points and weights that vary
@@ -357,16 +375,23 @@ CutIntegrationContext makeCutContext(const StructuredTetMesh& mesh, int marker)
 // Uses values, gradients and Hessians of test and trial bases, the solution
 // coefficients and entity measures; `weight` makes the four blocks differ.
 // With `defer_cell` >= 0 the kernel asks for serial work on that cell when it
-// runs on an assembly thread (as a JIT compile would).
+// runs on an assembly thread (as a JIT compile would). Without `hessians` it
+// requests no basis Hessians; with a `field` it also reads that field's values
+// and gradients.
 class ProbeKernel final : public AssemblyKernel {
 public:
-    explicit ProbeKernel(Real weight, GlobalIndex defer_cell = -1, GlobalIndex throw_cell = -1)
-        : weight_(weight), defer_cell_(defer_cell), throw_cell_(throw_cell)
+    explicit ProbeKernel(Real weight, GlobalIndex defer_cell = -1, GlobalIndex throw_cell = -1,
+                         bool hessians = true, FieldId field = INVALID_FIELD_ID)
+        : weight_(weight), defer_cell_(defer_cell), throw_cell_(throw_cell),
+          hessians_(hessians), field_(field)
     {
     }
 
     void computeCell(const AssemblyContext& ctx, KernelOutput& output) override
     {
+        if (concurrentComputeActive()) {
+            threaded_cells_.fetch_add(1, std::memory_order_relaxed);
+        }
         if (defer_cell_ >= 0 && ctx.cellId() == defer_cell_) {
             deferral_checks_.fetch_add(1, std::memory_order_relaxed);
             requireSerial("unit-test deferred cell");
@@ -389,12 +414,17 @@ public:
             for (LocalIndex j = 0; j < n_trial && static_cast<std::size_t>(j) < coeffs.size(); ++j) {
                 u += coeffs[static_cast<std::size_t>(j)] * ctx.trialBasisValue(j, q);
             }
+            Real f = 0.0;
+            if (field_ != INVALID_FIELD_ID) {
+                const auto fg = ctx.fieldGradient(field_, q);
+                f = ctx.fieldValue(field_, q) + Real{0.1} * fg[0] - Real{0.2} * fg[1];
+            }
             for (LocalIndex i = 0; i < n_test; ++i) {
                 const Real phi = ctx.basisValue(i, q);
                 const auto g = ctx.physicalGradient(i, q);
-                const auto H = ctx.physicalHessian(i, q);
+                const Real h00 = hessians_ ? ctx.physicalHessian(i, q)[0][0] : Real{0.0};
                 output.local_vector[static_cast<std::size_t>(i)] +=
-                    w * (phi * (Real{1.0} + u * u + H[0][0]) +
+                    w * (phi * (Real{1.0} + u * u + h00 + f) +
                          Real{0.2} * (g[0] - g[1] + g[2]) + Real{0.01} * h * phi);
                 for (LocalIndex j = 0; j < n_trial; ++j) {
                     const Real psi = ctx.trialBasisValue(j, q);
@@ -412,21 +442,37 @@ public:
 
     [[nodiscard]] RequiredData getRequiredData() const override
     {
-        return RequiredData::BasisValues | RequiredData::PhysicalGradients |
-               RequiredData::BasisHessians | RequiredData::IntegrationWeights |
-               RequiredData::EntityMeasures | RequiredData::SolutionCoefficients;
+        const auto data = RequiredData::BasisValues | RequiredData::PhysicalGradients |
+                          RequiredData::IntegrationWeights | RequiredData::EntityMeasures |
+                          RequiredData::SolutionCoefficients;
+        return hessians_ ? data | RequiredData::BasisHessians : data;
+    }
+
+    [[nodiscard]] std::vector<FieldRequirement> fieldRequirements() const override
+    {
+        if (field_ == INVALID_FIELD_ID) {
+            return {};
+        }
+        return {FieldRequirement{.field = field_,
+                                 .required = RequiredData::SolutionValues |
+                                             RequiredData::SolutionGradients}};
     }
 
     [[nodiscard]] int deferralChecks() const { return deferral_checks_.load(); }
     /// Cells well after defer_cell computed on an assembly thread.
     [[nodiscard]] int threadedAfterDeferral() const { return threaded_after_deferral_.load(); }
+    /// Cells computed on an assembly thread.
+    [[nodiscard]] int threadedCells() const { return threaded_cells_.load(); }
 
 private:
     Real weight_;
     GlobalIndex defer_cell_;
     GlobalIndex throw_cell_;
+    bool hessians_;
+    FieldId field_;
     std::atomic<int> deferral_checks_{0};
     std::atomic<int> threaded_after_deferral_{0};
+    std::atomic<int> threaded_cells_{0};
 };
 
 // Interior-face kernel coupling both sides (all four blocks and both vectors).
@@ -607,6 +653,433 @@ void assembleFused(FusedSetup& s, int threads, std::array<ProbeKernel*, 4> kerne
         s.mesh, s.cut_context, FusedSetup::marker, geometry::CutIntegrationSide::Negative, second_terms);
     ASSERT_TRUE(result.success);
     EXPECT_EQ(result.elements_assembled, s.mesh.numCells());
+}
+
+// Structured mesh of the unit square (Quad4, dimension 2) or cube (Hex8,
+// dimension 3) with n[0] x n[1] (x n[2]) cells, numbered x fastest.
+// Interior vertices of the vertex rows j in [warp_rows.first,
+// warp_rows.second] (the y index) are moved by a smooth amount that varies
+// from vertex to vertex, so the cells next to them are not parallelograms
+// (their Jacobian varies over the cell); the other cells stay rectangles.
+struct TensorMesh {
+    std::shared_ptr<Mesh> mesh;
+    std::unique_ptr<MeshAccess> access;
+    GlobalIndex n_nodes{0};
+};
+
+TensorMesh makeTensorMesh(int dim, std::array<int, 3> n, std::pair<int, int> warp_rows)
+{
+    const int px = n[0] + 1;
+    const int py = n[1] + 1;
+    const int pz = dim == 3 ? n[2] + 1 : 1;
+    const auto node = [&](int i, int j, int k) {
+        return static_cast<index_t>(i + px * (j + py * k));
+    };
+    std::vector<real_t> coords;
+    for (int k = 0; k < pz; ++k) {
+        for (int j = 0; j < py; ++j) {
+            for (int i = 0; i < px; ++i) {
+                std::array<Real, 3> x{Real(i) / n[0], Real(j) / n[1], dim == 3 ? Real(k) / n[2] : Real{0}};
+                const bool interior = i > 0 && i < n[0] && j > 0 && j < n[1] &&
+                                      (dim == 2 || (k > 0 && k < n[2]));
+                if (interior && j >= warp_rows.first && j <= warp_rows.second) {
+                    x[0] += Real{0.12} / n[0] * std::sin(Real{1.3} * i + Real{0.7} * j + Real{0.4} * k);
+                    x[1] += Real{0.10} / n[1] * std::cos(Real{0.6} * i + Real{1.1} * j + Real{0.9} * k);
+                    if (dim == 3) {
+                        x[2] += Real{0.08} / n[2] * std::sin(Real{0.8} * i + Real{0.3} * j + Real{1.5} * k);
+                    }
+                }
+                for (int d = 0; d < dim; ++d) {
+                    coords.push_back(static_cast<real_t>(x[static_cast<std::size_t>(d)]));
+                }
+            }
+        }
+    }
+    std::vector<index_t> connectivity;
+    std::vector<offset_t> offsets{0};
+    const int nz = dim == 3 ? n[2] : 1;
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < n[1]; ++j) {
+            for (int i = 0; i < n[0]; ++i) {
+                for (int layer = 0; layer < (dim == 3 ? 2 : 1); ++layer) {
+                    const int kk = k + layer;
+                    for (const auto& [di, dj] : {std::pair{0, 0}, {1, 0}, {1, 1}, {0, 1}}) {
+                        connectivity.push_back(node(i + di, j + dj, dim == 3 ? kk : 0));
+                    }
+                }
+                offsets.push_back(static_cast<offset_t>(connectivity.size()));
+            }
+        }
+    }
+    const CellShape shape = dim == 3 ? CellShape{CellFamily::Hex, 8, 1} : CellShape{CellFamily::Quad, 4, 1};
+    auto base = std::make_shared<MeshBase>();
+    base->build_from_arrays(dim, coords, offsets, connectivity,
+                            std::vector<CellShape>(offsets.size() - 1u, shape));
+    base->finalize();
+    TensorMesh result;
+    result.n_nodes = static_cast<GlobalIndex>(px) * py * pz;
+    result.mesh = create_mesh(std::move(base));
+    result.access = std::make_unique<MeshAccess>(*result.mesh);
+    return result;
+}
+
+// Threads of one assembly: OpenMP threads of the calling thread and the
+// assembler's assembly threads.
+struct ThreadSetting {
+    int openmp{1};
+    int assembly{1};
+};
+
+std::string describe(const ThreadSetting& t)
+{
+    return "OpenMP threads " + std::to_string(t.openmp) + ", assembly threads " +
+           std::to_string(t.assembly);
+}
+
+// Sets the OpenMP thread count of the calling thread for a scope; this test
+// binary runs with one otherwise.
+class ScopedOpenMPThreads {
+public:
+    explicit ScopedOpenMPThreads(int threads)
+    {
+#ifdef _OPENMP
+        omp_set_num_threads(threads);
+#else
+        (void)threads;
+#endif
+    }
+    ~ScopedOpenMPThreads()
+    {
+#ifdef _OPENMP
+        omp_set_num_threads(1);
+#endif
+    }
+    ScopedOpenMPThreads(const ScopedOpenMPThreads&) = delete;
+    ScopedOpenMPThreads& operator=(const ScopedOpenMPThreads&) = delete;
+};
+
+// A dense system whose matrix also exposes a layout, so the cell loops take
+// their resolved-slot insertion paths (the default slots fall back to the
+// plain insertion).
+class ResolvedDenseSystemView final : public DenseSystemView {
+public:
+    using DenseSystemView::DenseSystemView;
+    [[nodiscard]] const void* matrixLayoutHandle() const noexcept override { return this; }
+};
+
+std::size_t countBitDifferences(std::span<const Real> a, std::span<const Real> b)
+{
+    std::size_t differences = a.size() == b.size() ? 0u : std::max(a.size(), b.size());
+    for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+        differences += std::memcmp(&a[i], &b[i], sizeof(Real)) != 0 ? 1u : 0u;
+    }
+    return differences;
+}
+
+enum class MixedMode { MatrixVector, MatrixOnly, VectorOnly, Constrained };
+constexpr std::array<MixedMode, 4> kMixedModes{MixedMode::MatrixVector, MixedMode::MatrixOnly,
+                                               MixedMode::VectorOnly, MixedMode::Constrained};
+// One thread first: the reference of the others.
+constexpr std::array<ThreadSetting, 5> kThreadSettings{{{1, 1}, {2, 1}, {4, 1}, {1, 2}, {1, 4}}};
+
+// A mixed-block cell kernel of a vector field u (dim components) and a
+// scalar field p on one scalar basis: probe blocks (u,u) with basis Hessians
+// and a prescribed field, (u,p) and (p,u) without Hessians, (p,p) with
+// Hessians, and a second (u,u) block that only adds to the vector.
+struct MixedProbeProblem {
+    static constexpr FieldId kField = 17;
+
+    MixedProbeProblem(std::string label, const IMeshAccess& m, GlobalIndex n_nodes, ElementType type, int dim)
+        : name(std::move(label)),
+          mesh(m),
+          scalar(std::make_shared<spaces::H1Space>(type, 1)),
+          velocity(scalar, dim),
+          u_map(makeVertexDofMap(m, n_nodes, dim)),
+          p_map(makeVertexDofMap(m, n_nodes, 1)),
+          n_u(u_map.getNumDofs()),
+          n(n_u + p_map.getNumDofs()),
+          solution(makeSolution(n)),
+          field_values(static_cast<std::size_t>(n_nodes))
+    {
+        for (std::size_t i = 0; i < field_values.size(); ++i) {
+            field_values[i] = Real{0.5} + Real{0.25} * std::cos(Real{0.29} * static_cast<Real>(i));
+        }
+        field_access = FieldSolutionAccess{
+            .field = kField,
+            .space = scalar.get(),
+            .dof_map = &p_map,
+            .coefficient_source = FieldSolutionAccess::CoefficientSource::PrescribedData,
+            .prescribed_coefficients = field_values};
+        for (GlobalIndex d = 0; d < 5; ++d) {
+            constraints.addDirichlet(3 * d, Real{0.2});
+            constraints.addDirichlet(n_u + 2 * d + 1, Real{-0.1});
+        }
+        constraints.close();
+    }
+    MixedProbeProblem(const MixedProbeProblem&) = delete;
+    MixedProbeProblem& operator=(const MixedProbeProblem&) = delete;
+
+    [[nodiscard]] std::array<ResolvedDenseSystemView, 2> makeSystems() const
+    {
+        return {ResolvedDenseSystemView(n), ResolvedDenseSystemView(n)};
+    }
+
+    // Assembles the system twice (into systems[0], then systems[1]) with one
+    // assembler and fresh kernels; returns the cells computed on threads.
+    int assemble(const ThreadSetting& t, MixedMode mode, std::array<ResolvedDenseSystemView, 2>& systems) const
+    {
+        const std::array<std::shared_ptr<ProbeKernel>, 5> kernels{
+            std::make_shared<ProbeKernel>(Real{1.0}, -1, -1, true, kField),
+            std::make_shared<ProbeKernel>(Real{-0.3}, -1, -1, false),
+            std::make_shared<ProbeKernel>(Real{0.4}, -1, -1, false),
+            std::make_shared<ProbeKernel>(Real{0.6}, -1, -1, true),
+            std::make_shared<ProbeKernel>(Real{0.2}, -1, -1, false)};
+        const auto block = [&](const std::shared_ptr<ProbeKernel>& kernel, bool test_u, bool trial_u,
+                               bool want_matrix) {
+            forms::MixedBlockKernelSet::BlockSpec b;
+            b.test_field = test_u ? 0 : 1;
+            b.trial_field = trial_u ? 0 : 1;
+            b.want_matrix = want_matrix;
+            b.want_vector = true;
+            b.fallback_kernel = kernel;
+            b.test_space = test_u ? static_cast<const spaces::FunctionSpace*>(&velocity) : scalar.get();
+            b.trial_space = trial_u ? static_cast<const spaces::FunctionSpace*>(&velocity) : scalar.get();
+            b.row_dof_map = test_u ? &u_map : &p_map;
+            b.col_dof_map = trial_u ? &u_map : &p_map;
+            b.row_dof_offset = test_u ? GlobalIndex{0} : n_u;
+            b.col_dof_offset = trial_u ? GlobalIndex{0} : n_u;
+            return b;
+        };
+        std::vector<forms::MixedBlockKernelSet::BlockSpec> blocks;
+        blocks.push_back(block(kernels[0], true, true, true));
+        blocks.push_back(block(kernels[1], true, false, true));
+        blocks.push_back(block(kernels[2], false, true, true));
+        blocks.push_back(block(kernels[3], false, false, true));
+        blocks.push_back(block(kernels[4], true, true, false));
+        forms::MixedBlockKernelSet kernel(std::move(blocks), nullptr, forms::JITOptions{});
+        kernel.setResolved();
+        const ScopedOpenMPThreads openmp(t.openmp);
+        StandardAssembler assembler(threadOptions(t.assembly));
+        assembler.setDofMap(u_map);
+        if (mode == MixedMode::Constrained) {
+            assembler.setConstraints(&constraints);
+        }
+        assembler.setCurrentSolution(solution);
+        assembler.setFieldSolutionAccess(std::span(&field_access, 1));
+        const bool matrix = mode != MixedMode::VectorOnly;
+        const bool vector = mode != MixedMode::MatrixOnly;
+        for (auto& system : systems) {
+            const FusedCellTerm term{.test_space = &velocity,
+                                     .trial_space = &velocity,
+                                     .kernel = &kernel,
+                                     .row_dof_map = &u_map,
+                                     .col_dof_map = &u_map,
+                                     .matrix_view = matrix ? &system : nullptr,
+                                     .vector_view = vector ? &system : nullptr,
+                                     .assemble_matrix = matrix,
+                                     .assemble_vector = vector};
+            const auto result = assembler.assembleCellsFused(mesh, std::span(&term, 1));
+            EXPECT_TRUE(result.success);
+        }
+        int threaded = 0;
+        for (const auto& k : kernels) {
+            threaded += k->threadedCells();
+        }
+        return threaded;
+    }
+
+    std::string name;
+    const IMeshAccess& mesh;
+    std::shared_ptr<spaces::H1Space> scalar;
+    spaces::ProductSpace velocity;
+    dofs::DofMap u_map;
+    dofs::DofMap p_map;
+    GlobalIndex n_u;
+    GlobalIndex n;
+    std::vector<Real> solution;
+    std::vector<Real> field_values;
+    FieldSolutionAccess field_access{};
+    constraints::AffineConstraints constraints{};
+};
+
+// A compressed-row system whose pattern couples every pair of DOFs of a cell
+// (all fields), with resolved-slot insertion of the matrix: the insertion
+// cost of a sparse backend, for the timing probe below.
+class CsrSystemView final : public GlobalSystemView {
+public:
+    CsrSystemView(GlobalIndex n, const IMeshAccess& mesh, const std::vector<const dofs::DofMap*>& maps,
+                  const std::vector<GlobalIndex>& offsets)
+        : n_(n), row_ptr_(static_cast<std::size_t>(n) + 1u, 0), vector_(static_cast<std::size_t>(n), 0.0)
+    {
+        std::vector<std::vector<GlobalIndex>> rows(static_cast<std::size_t>(n));
+        std::vector<GlobalIndex> cell;
+        for (GlobalIndex c = 0; c < mesh.numCells(); ++c) {
+            cell.clear();
+            for (std::size_t f = 0; f < maps.size(); ++f) {
+                for (const auto d : maps[f]->getCellDofs(c)) {
+                    cell.push_back(d + offsets[f]);
+                }
+            }
+            for (const auto r : cell) {
+                auto& row = rows[static_cast<std::size_t>(r)];
+                row.insert(row.end(), cell.begin(), cell.end());
+            }
+        }
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            auto& row = rows[r];
+            std::sort(row.begin(), row.end());
+            row.erase(std::unique(row.begin(), row.end()), row.end());
+            row_ptr_[r + 1u] = row_ptr_[r] + static_cast<GlobalIndex>(row.size());
+            cols_.insert(cols_.end(), row.begin(), row.end());
+        }
+        values_.assign(cols_.size(), 0.0);
+    }
+
+    [[nodiscard]] InsertionCapabilities insertionCapabilities() const noexcept override
+    {
+        return InsertionCapabilities{.resolved_matrix_entries = true,
+                                     .resolved_vector_entries = true,
+                                     .contiguous_combined_matrix_insert = true,
+                                     .exact_rank_one_updates = false};
+    }
+    [[nodiscard]] const void* matrixLayoutHandle() const noexcept override { return this; }
+
+    void resolveMatrixEntries(std::span<const GlobalIndex> row_dofs,
+                              std::span<const GlobalIndex> col_dofs,
+                              std::span<GlobalIndex> resolved) const override
+    {
+        std::size_t k = 0;
+        for (const auto r : row_dofs) {
+            for (const auto c : col_dofs) {
+                resolved[k++] = slot(r, c);
+            }
+        }
+    }
+    void addMatrixEntriesResolved(std::span<const GlobalIndex>, std::span<const GlobalIndex>,
+                                  std::span<const GlobalIndex> resolved, std::span<const Real> local_matrix,
+                                  AddMode = AddMode::Add) override
+    {
+        for (std::size_t k = 0; k < resolved.size(); ++k) {
+            values_[static_cast<std::size_t>(resolved[k])] += local_matrix[k];
+        }
+    }
+    void addMatrixEntries(std::span<const GlobalIndex> dofs, std::span<const Real> local_matrix,
+                          AddMode mode = AddMode::Add) override
+    {
+        addMatrixEntries(dofs, dofs, local_matrix, mode);
+    }
+    void addMatrixEntries(std::span<const GlobalIndex> row_dofs, std::span<const GlobalIndex> col_dofs,
+                          std::span<const Real> local_matrix, AddMode = AddMode::Add) override
+    {
+        std::size_t k = 0;
+        for (const auto r : row_dofs) {
+            for (const auto c : col_dofs) {
+                const Real v = local_matrix[k++];
+                if (r >= 0 && c >= 0) {
+                    values_[static_cast<std::size_t>(slot(r, c))] += v;
+                }
+            }
+        }
+    }
+    void addMatrixEntry(GlobalIndex row, GlobalIndex col, Real value, AddMode = AddMode::Add) override
+    {
+        values_[static_cast<std::size_t>(slot(row, col))] += value;
+    }
+    void setDiagonal(std::span<const GlobalIndex> dofs, std::span<const Real> values) override
+    {
+        for (std::size_t i = 0; i < dofs.size(); ++i) setDiagonal(dofs[i], values[i]);
+    }
+    void setDiagonal(GlobalIndex dof, Real value) override
+    {
+        values_[static_cast<std::size_t>(slot(dof, dof))] = value;
+    }
+    void zeroRows(std::span<const GlobalIndex> rows, bool set_diagonal = true) override
+    {
+        for (const auto r : rows) {
+            for (auto k = row_ptr_[static_cast<std::size_t>(r)]; k < row_ptr_[static_cast<std::size_t>(r) + 1u]; ++k) {
+                values_[static_cast<std::size_t>(k)] = 0.0;
+            }
+            if (set_diagonal) setDiagonal(r, 1.0);
+        }
+    }
+    void addVectorEntries(std::span<const GlobalIndex> dofs, std::span<const Real> local_vector,
+                          AddMode = AddMode::Add) override
+    {
+        for (std::size_t i = 0; i < dofs.size(); ++i) {
+            if (dofs[i] >= 0) vector_[static_cast<std::size_t>(dofs[i])] += local_vector[i];
+        }
+    }
+    void addVectorEntry(GlobalIndex dof, Real value, AddMode = AddMode::Add) override
+    {
+        vector_[static_cast<std::size_t>(dof)] += value;
+    }
+    void setVectorEntries(std::span<const GlobalIndex> dofs, std::span<const Real> values) override
+    {
+        for (std::size_t i = 0; i < dofs.size(); ++i) vector_[static_cast<std::size_t>(dofs[i])] = values[i];
+    }
+    void zeroVectorEntries(std::span<const GlobalIndex> dofs) override
+    {
+        for (const auto d : dofs) vector_[static_cast<std::size_t>(d)] = 0.0;
+    }
+    [[nodiscard]] Real getVectorEntry(GlobalIndex dof) const override
+    {
+        return vector_[static_cast<std::size_t>(dof)];
+    }
+    void beginAssemblyPhase() override { phase_ = AssemblyPhase::Building; }
+    void endAssemblyPhase() override { phase_ = AssemblyPhase::Flushing; }
+    void finalizeAssembly() override { phase_ = AssemblyPhase::Finalized; }
+    [[nodiscard]] AssemblyPhase getPhase() const noexcept override { return phase_; }
+    [[nodiscard]] bool hasMatrix() const noexcept override { return true; }
+    [[nodiscard]] bool hasVector() const noexcept override { return true; }
+    [[nodiscard]] GlobalIndex numRows() const noexcept override { return n_; }
+    [[nodiscard]] GlobalIndex numCols() const noexcept override { return n_; }
+    [[nodiscard]] std::string backendName() const override { return "CsrSystem"; }
+    void zero() override
+    {
+        std::fill(values_.begin(), values_.end(), 0.0);
+        std::fill(vector_.begin(), vector_.end(), 0.0);
+    }
+    [[nodiscard]] Real getMatrixEntry(GlobalIndex row, GlobalIndex col) const override
+    {
+        return values_[static_cast<std::size_t>(slot(row, col))];
+    }
+    [[nodiscard]] std::span<const Real> matrixData() const noexcept { return values_; }
+    [[nodiscard]] std::span<const Real> vectorData() const noexcept { return vector_; }
+
+private:
+    [[nodiscard]] GlobalIndex slot(GlobalIndex row, GlobalIndex col) const
+    {
+        const auto first = cols_.begin() + row_ptr_[static_cast<std::size_t>(row)];
+        const auto last = cols_.begin() + row_ptr_[static_cast<std::size_t>(row) + 1u];
+        const auto it = std::lower_bound(first, last, col);
+        if (it == last || *it != col) {
+            throw std::out_of_range("CsrSystemView: entry outside the pattern");
+        }
+        return static_cast<GlobalIndex>(it - cols_.begin());
+    }
+
+    GlobalIndex n_;
+    std::vector<GlobalIndex> row_ptr_;
+    std::vector<GlobalIndex> cols_{};
+    std::vector<Real> values_{};
+    std::vector<Real> vector_;
+    AssemblyPhase phase_{AssemblyPhase::NotStarted};
+};
+
+// FNV-1a digest of the bytes of a matrix and a vector.
+std::uint64_t systemDigest(std::span<const Real> matrix, std::span<const Real> vector)
+{
+    std::uint64_t h = 1469598103934665603ull;
+    for (const auto values : {matrix, vector}) {
+        for (const Real v : values) {
+            unsigned char bytes[sizeof(Real)];
+            std::memcpy(bytes, &v, sizeof(Real));
+            for (const unsigned char c : bytes) {
+                h = (h ^ c) * 1099511628211ull;
+            }
+        }
+    }
+    return h;
 }
 
 } // namespace
@@ -979,6 +1452,363 @@ TEST(ThreadedAssembly, MonolithicCellLoopsBitwiseEqualForAnyThreadCount)
         }
     }
 }
+
+TEST(ThreadedAssembly, MixedBlockCellLoopBitwiseEqualForAnyThreadCount)
+{
+    // A mixed-block cell kernel (vector field u, scalar field p, one scalar
+    // basis) on meshes whose vertices are shared by many cells: perturbed
+    // tetrahedra (affine), Quad4 cells with a band of non-parallelograms
+    // between rectangles (affine and non-affine batches), and Hex8 cells that
+    // are all non-affine. The blocks differ in their basis-Hessian requests
+    // and one reads a prescribed field, so a batch that prepares its basis
+    // per cell changes how the later batches evaluate that field. Each
+    // system is assembled with one thread and with 2 and 4 OpenMP threads or
+    // assembly threads, two calls each (the first meets the cold caches), and
+    // compared bit for bit: matrix and vector (combined insertion), matrix
+    // only (per-block insertion with resolved slots), vector only, and with
+    // constraints (constrained insertion).
+    StructuredTetMesh tets(5);
+    const auto quads = makeTensorMesh(2, {20, 16, 0}, {6, 9});
+    const auto hexes = makeTensorMesh(3, {7, 7, 6}, {0, 7});
+    const MixedProbeProblem problems[] = {
+        {"Tetra4", tets, tets.numNodes(), ElementType::Tetra4, 3},
+        {"Quad4 band", *quads.access, quads.n_nodes, ElementType::Quad4, 2},
+        {"Hex8", *hexes.access, hexes.n_nodes, ElementType::Hex8, 3},
+    };
+    for (const auto& problem : problems) {
+        SCOPED_TRACE(problem.name);
+        ASSERT_GE(problem.mesh.numCells(), 256);
+        for (const MixedMode mode : kMixedModes) {
+            SCOPED_TRACE(static_cast<int>(mode));
+            auto reference = problem.makeSystems();
+            problem.assemble(kThreadSettings[0], mode, reference);
+            bool any_nonzero = false;
+            for (const auto value : reference[1].matrixData()) any_nonzero = any_nonzero || value != 0.0;
+            for (const auto value : reference[1].vectorData()) any_nonzero = any_nonzero || value != 0.0;
+            EXPECT_TRUE(any_nonzero);
+            for (std::size_t s = 1; s < kThreadSettings.size(); ++s) {
+                SCOPED_TRACE(describe(kThreadSettings[s]));
+                auto systems = problem.makeSystems();
+                const int threaded = problem.assemble(kThreadSettings[s], mode, systems);
+                for (std::size_t call = 0; call < systems.size(); ++call) {
+                    SCOPED_TRACE(call == 0 ? "first call" : "second call");
+                    EXPECT_EQ(countBitDifferences(systems[call].matrixData(), reference[call].matrixData()), 0u);
+                    EXPECT_EQ(countBitDifferences(systems[call].vectorData(), reference[call].vectorData()), 0u);
+                }
+#ifdef _OPENMP
+                // The threads computed cells: the comparison is not of two serial runs.
+                EXPECT_GT(threaded, 0);
+#else
+                (void)threaded;
+#endif
+            }
+        }
+    }
+}
+
+TEST(ThreadedAssembly, MixedBlockCellLoopProbe)
+{
+    // Measurement probe, run only with SVMP_FE_RUN_PERF_TESTS=1: prints the
+    // digest of every system of MixedBlockCellLoopBitwiseEqualForAnyThreadCount
+    // (to compare builds) and the wall time of the mixed-block loop with
+    // JIT-compiled blocks of a vector and a scalar field on larger meshes, for
+    // 1 to 8 OpenMP threads and 2 to 8 assembly threads.
+    const char* enabled = std::getenv("SVMP_FE_RUN_PERF_TESTS");
+    if (enabled == nullptr || std::string(enabled) != "1") {
+        GTEST_SKIP() << "Set SVMP_FE_RUN_PERF_TESTS=1 to enable";
+    }
+    {
+        StructuredTetMesh tets(5);
+        const auto quads = makeTensorMesh(2, {20, 16, 0}, {6, 9});
+        const auto hexes = makeTensorMesh(3, {7, 7, 6}, {0, 7});
+        const MixedProbeProblem problems[] = {
+            {"Tetra4", tets, tets.numNodes(), ElementType::Tetra4, 3},
+            {"Quad4_band", *quads.access, quads.n_nodes, ElementType::Quad4, 2},
+            {"Hex8", *hexes.access, hexes.n_nodes, ElementType::Hex8, 3},
+        };
+        for (const auto& problem : problems) {
+            for (const MixedMode mode : kMixedModes) {
+                for (const auto& t : kThreadSettings) {
+                    auto systems = problem.makeSystems();
+                    (void)problem.assemble(t, mode, systems);
+                    for (std::size_t call = 0; call < systems.size(); ++call) {
+                        std::printf("[MIXED_BLOCK_DIGEST] %s mode=%d openmp=%d assembly=%d call=%zu digest=%016llx\n",
+                                    problem.name.c_str(), static_cast<int>(mode), t.openmp, t.assembly, call,
+                                    static_cast<unsigned long long>(
+                                        systemDigest(systems[call].matrixData(), systems[call].vectorData())));
+                    }
+                }
+            }
+        }
+    }
+#if defined(SVMP_FE_ENABLE_LLVM_JIT) && SVMP_FE_ENABLE_LLVM_JIT
+    StructuredTetMesh tets(16);
+    const auto quads = makeTensorMesh(2, {160, 160, 0}, {40, 120});
+    const auto hexes = makeTensorMesh(3, {28, 28, 28}, {0, 28});
+    struct TimedMesh {
+        const char* name;
+        const IMeshAccess& mesh;
+        GlobalIndex n_nodes;
+        ElementType type;
+        int dim;
+    };
+    const TimedMesh meshes[] = {
+        {"Tetra4", tets, tets.numNodes(), ElementType::Tetra4, 3},
+        {"Quad4_band", *quads.access, quads.n_nodes, ElementType::Quad4, 2},
+        {"Hex8", *hexes.access, hexes.n_nodes, ElementType::Hex8, 3},
+    };
+    const std::array<ThreadSetting, 7> settings{{{1, 1}, {2, 1}, {4, 1}, {8, 1}, {1, 2}, {1, 4}, {1, 8}}};
+    constexpr FieldId field = 17;
+    constexpr int repeats = 5;
+    for (const auto& m : meshes) {
+        auto scalar = std::make_shared<spaces::H1Space>(m.type, 1);
+        spaces::ProductSpace velocity(scalar, m.dim);
+        const auto u_map = makeVertexDofMap(m.mesh, m.n_nodes, m.dim);
+        const auto p_map = makeVertexDofMap(m.mesh, m.n_nodes, 1);
+        const GlobalIndex n_u = u_map.getNumDofs();
+        const GlobalIndex n = n_u + p_map.getNumDofs();
+        const auto solution = makeSolution(n);
+        std::vector<Real> field_values(static_cast<std::size_t>(m.n_nodes));
+        for (std::size_t i = 0; i < field_values.size(); ++i) {
+            field_values[i] = Real{0.5} + Real{0.25} * std::cos(Real{0.29} * static_cast<Real>(i));
+        }
+        const FieldSolutionAccess field_access{
+            .field = field,
+            .space = scalar.get(),
+            .dof_map = &p_map,
+            .coefficient_source = FieldSolutionAccess::CoefficientSource::PrescribedData,
+            .prescribed_coefficients = field_values};
+        CsrSystemView system(n, m.mesh, {&u_map, &p_map}, {0, n_u});
+        std::uint64_t reference_digest = 0;
+        for (const auto& t : settings) {
+            forms::SymbolicOptions sym_opts;
+            sym_opts.jit.enable = true;
+            forms::FormCompiler compiler(sym_opts);
+            forms::JITOptions jit;
+            jit.enable = true;
+            const auto u = forms::TrialFunction(velocity, "u");
+            const auto v = forms::TestFunction(velocity, "v");
+            const auto p = forms::TrialFunction(*scalar, "p");
+            const auto q = forms::TestFunction(*scalar, "q");
+            const auto y = forms::FormExpr::discreteField(field, *scalar, "y");
+            const auto wrap = [&](auto ir) {
+                return std::make_shared<forms::jit::JITKernelWrapper>(
+                    std::make_shared<forms::FormKernel>(std::move(ir)), jit);
+            };
+            const auto block = [&](std::shared_ptr<AssemblyKernel> kernel, bool test_u, bool trial_u,
+                                   bool want_matrix) {
+                forms::MixedBlockKernelSet::BlockSpec b;
+                b.test_field = test_u ? 0 : 1;
+                b.trial_field = trial_u ? 0 : 1;
+                b.want_matrix = want_matrix;
+                b.want_vector = !want_matrix;
+                b.fallback_kernel = std::move(kernel);
+                b.test_space = test_u ? static_cast<const spaces::FunctionSpace*>(&velocity) : scalar.get();
+                b.trial_space = trial_u ? static_cast<const spaces::FunctionSpace*>(&velocity) : scalar.get();
+                b.row_dof_map = test_u ? &u_map : &p_map;
+                b.col_dof_map = trial_u ? &u_map : &p_map;
+                b.row_dof_offset = test_u ? GlobalIndex{0} : n_u;
+                b.col_dof_offset = trial_u ? GlobalIndex{0} : n_u;
+                return b;
+            };
+            std::vector<forms::MixedBlockKernelSet::BlockSpec> blocks;
+            blocks.push_back(block(wrap(compiler.compileBilinear(
+                                       (forms::inner(forms::grad(u), forms::grad(v)) +
+                                        0.1 * forms::inner(u, v)).dx())),
+                                   true, true, true));
+            blocks.push_back(block(wrap(compiler.compileBilinear((-1.0 * p * forms::div(v)).dx())),
+                                   true, false, true));
+            blocks.push_back(block(wrap(compiler.compileBilinear((q * forms::div(u)).dx())),
+                                   false, true, true));
+            blocks.push_back(block(wrap(compiler.compileBilinear(
+                                       (0.01 * forms::inner(forms::grad(p), forms::grad(q))).dx())),
+                                   false, false, true));
+            blocks.push_back(block(wrap(compiler.compileLinear((forms::inner(forms::grad(y), v)).dx())),
+                                   true, true, false));
+            blocks.push_back(block(wrap(compiler.compileLinear((y * q).dx())), false, false, false));
+            forms::MixedBlockKernelSet kernel(std::move(blocks), forms::jit::JITCompiler::getOrCreate(jit), jit);
+            kernel.setResolved();
+            const ScopedOpenMPThreads openmp(t.openmp);
+            StandardAssembler assembler(threadOptions(t.assembly));
+            assembler.setDofMap(u_map);
+            assembler.setCurrentSolution(solution);
+            assembler.setFieldSolutionAccess(std::span(&field_access, 1));
+            const FusedCellTerm term{.test_space = &velocity,
+                                     .trial_space = &velocity,
+                                     .kernel = &kernel,
+                                     .row_dof_map = &u_map,
+                                     .col_dof_map = &u_map,
+                                     .matrix_view = &system,
+                                     .vector_view = &system,
+                                     .assemble_matrix = true,
+                                     .assemble_vector = true};
+            std::vector<double> seconds;
+            for (int r = 0; r <= repeats; ++r) {
+                system.zero();
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto result = assembler.assembleCellsFused(m.mesh, std::span(&term, 1));
+                const auto t1 = std::chrono::steady_clock::now();
+                ASSERT_TRUE(result.success);
+                if (r > 0) {
+                    seconds.push_back(std::chrono::duration<double>(t1 - t0).count());
+                }
+            }
+            std::sort(seconds.begin(), seconds.end());
+            const auto digest = systemDigest(system.matrixData(), system.vectorData());
+            if (t.openmp == 1 && t.assembly == 1) {
+                reference_digest = digest;
+            }
+            std::printf("[MIXED_BLOCK_TIME] %s cells=%lld openmp=%d assembly=%d median=%.6f min=%.6f "
+                        "max=%.6f digest=%016llx same_as_one_thread=%d\n",
+                        m.name, static_cast<long long>(m.mesh.numCells()), t.openmp, t.assembly,
+                        seconds[seconds.size() / 2], seconds.front(), seconds.back(),
+                        static_cast<unsigned long long>(digest), digest == reference_digest ? 1 : 0);
+            std::fflush(stdout);
+        }
+    }
+#endif
+}
+
+#if defined(SVMP_FE_ENABLE_LLVM_JIT) && SVMP_FE_ENABLE_LLVM_JIT
+TEST(ThreadedAssembly, JITMixedBlockCellLoopBitwiseEqualForAnyThreadCount)
+{
+    // JIT-compiled form blocks of two scalar fields a and b (one basis), with
+    // a basis Hessian in one block and a prescribed field in the loads, on
+    // the perturbed tetrahedra and the Quad4 band mesh, with 1, 2 and 4
+    // OpenMP threads and 2 and 4 assembly threads: the kernels compile on the
+    // first threaded call (deferred to the serial order), and both calls give
+    // the one-thread system bit for bit. Assembling only the vector leaves the
+    // first block (a matrix block) idle: the cells' field values still come
+    // from the first block that assembles, so the vector equals the one of a
+    // kernel made of the two load blocks alone.
+    constexpr FieldId field = 17;
+    StructuredTetMesh tets(5);
+    const auto quads = makeTensorMesh(2, {20, 16, 0}, {6, 9});
+    struct MeshCase {
+        std::string name;
+        const IMeshAccess* mesh;
+        GlobalIndex n_nodes;
+        ElementType type;
+    };
+    const std::vector<MeshCase> meshes{
+        {"Tetra4", &tets, tets.numNodes(), ElementType::Tetra4},
+        {"Quad4 band", quads.access.get(), quads.n_nodes, ElementType::Quad4},
+    };
+    const auto& settings = kThreadSettings;
+    for (const auto& m : meshes) {
+        SCOPED_TRACE(m.name);
+        spaces::H1Space space(m.type, 1);
+        const auto map = makeVertexDofMap(*m.mesh, m.n_nodes, 1);
+        const GlobalIndex n1 = map.getNumDofs();
+        const auto solution = makeSolution(2 * n1);
+        std::vector<Real> field_values(static_cast<std::size_t>(m.n_nodes));
+        for (std::size_t i = 0; i < field_values.size(); ++i) {
+            field_values[i] = Real{0.5} + Real{0.25} * std::cos(Real{0.29} * static_cast<Real>(i));
+        }
+        const FieldSolutionAccess field_access{
+            .field = field,
+            .space = &space,
+            .dof_map = &map,
+            .coefficient_source = FieldSolutionAccess::CoefficientSource::PrescribedData,
+            .prescribed_coefficients = field_values};
+        const auto assemble = [&](const ThreadSetting& t, bool matrix,
+                                  std::array<ResolvedDenseSystemView, 2>& systems, bool loads_only = false) {
+            forms::SymbolicOptions sym_opts;
+            sym_opts.jit.enable = true;
+            forms::FormCompiler compiler(sym_opts);
+            forms::JITOptions jit;
+            jit.enable = true;
+            const auto u = forms::TrialFunction(space, "u");
+            const auto v = forms::TestFunction(space, "v");
+            const auto y = forms::FormExpr::discreteField(field, space, "y");
+            const auto w = forms::FormExpr::constant(1) + 0.5 * forms::x().component(0);
+            const auto wrap = [&](auto ir) {
+                return std::make_shared<forms::jit::JITKernelWrapper>(
+                    std::make_shared<forms::FormKernel>(std::move(ir)), jit);
+            };
+            const auto block = [&](std::shared_ptr<AssemblyKernel> kernel, int test, int trial,
+                                   bool want_matrix) {
+                forms::MixedBlockKernelSet::BlockSpec b;
+                b.test_field = static_cast<FieldId>(test);
+                b.trial_field = static_cast<FieldId>(trial);
+                b.want_matrix = want_matrix;
+                b.want_vector = !want_matrix;
+                b.fallback_kernel = std::move(kernel);
+                b.test_space = b.trial_space = &space;
+                b.row_dof_map = b.col_dof_map = &map;
+                b.row_dof_offset = test == 0 ? GlobalIndex{0} : n1;
+                b.col_dof_offset = trial == 0 ? GlobalIndex{0} : n1;
+                return b;
+            };
+            std::vector<forms::MixedBlockKernelSet::BlockSpec> blocks;
+            if (!loads_only) {
+                blocks.push_back(block(wrap(compiler.compileBilinear(
+                                           (forms::inner(forms::grad(u), forms::grad(v)) + u * v).dx())),
+                                       0, 0, true));
+                blocks.push_back(block(wrap(compiler.compileBilinear((w * u * v).dx())), 0, 1, true));
+                blocks.push_back(block(wrap(compiler.compileBilinear(
+                                           (0.3 * forms::inner(forms::grad(u), forms::grad(v))).dx())),
+                                       1, 0, true));
+                blocks.push_back(block(wrap(compiler.compileBilinear(
+                                           (u * v + 0.1 * forms::hessian(v).component(0, 1) * u).dx())),
+                                       1, 1, true));
+            }
+            blocks.push_back(block(wrap(compiler.compileLinear(
+                                       (v * (forms::FormExpr::constant(1) + y)).dx())),
+                                   0, 0, false));
+            blocks.push_back(block(wrap(compiler.compileLinear(
+                                       (w * forms::inner(forms::grad(y), forms::grad(v))).dx())),
+                                   1, 1, false));
+            forms::MixedBlockKernelSet kernel(std::move(blocks), forms::jit::JITCompiler::getOrCreate(jit), jit);
+            kernel.setResolved();
+            const ScopedOpenMPThreads openmp(t.openmp);
+            StandardAssembler assembler(threadOptions(t.assembly));
+            assembler.setDofMap(map);
+            assembler.setCurrentSolution(solution);
+            assembler.setFieldSolutionAccess(std::span(&field_access, 1));
+            for (auto& system : systems) {
+                const FusedCellTerm term{.test_space = &space,
+                                         .trial_space = &space,
+                                         .kernel = &kernel,
+                                         .row_dof_map = &map,
+                                         .col_dof_map = &map,
+                                         .matrix_view = matrix ? &system : nullptr,
+                                         .vector_view = &system,
+                                         .assemble_matrix = matrix,
+                                         .assemble_vector = true};
+                const auto result = assembler.assembleCellsFused(*m.mesh, std::span(&term, 1));
+                ASSERT_TRUE(result.success);
+            }
+        };
+        for (const bool matrix : {true, false}) {
+            SCOPED_TRACE(matrix ? "matrix and vector" : "vector only");
+            std::array<ResolvedDenseSystemView, 2> reference{ResolvedDenseSystemView(2 * n1),
+                                                             ResolvedDenseSystemView(2 * n1)};
+            assemble(settings[0], matrix, reference);
+            if (!matrix) {
+                std::array<ResolvedDenseSystemView, 2> loads{ResolvedDenseSystemView(2 * n1),
+                                                             ResolvedDenseSystemView(2 * n1)};
+                assemble(settings[0], false, loads, /*loads_only=*/true);
+                for (std::size_t call = 0; call < loads.size(); ++call) {
+                    SCOPED_TRACE(call == 0 ? "loads only, first call" : "loads only, second call");
+                    EXPECT_EQ(countBitDifferences(loads[call].vectorData(), reference[call].vectorData()), 0u);
+                }
+            }
+            for (std::size_t s = 1; s < settings.size(); ++s) {
+                SCOPED_TRACE(describe(settings[s]));
+                std::array<ResolvedDenseSystemView, 2> systems{ResolvedDenseSystemView(2 * n1),
+                                                               ResolvedDenseSystemView(2 * n1)};
+                assemble(settings[s], matrix, systems);
+                for (std::size_t call = 0; call < systems.size(); ++call) {
+                    SCOPED_TRACE(call == 0 ? "first call" : "second call");
+                    EXPECT_EQ(countBitDifferences(systems[call].matrixData(), reference[call].matrixData()), 0u);
+                    EXPECT_EQ(countBitDifferences(systems[call].vectorData(), reference[call].vectorData()), 0u);
+                }
+            }
+        }
+    }
+}
+#endif
 
 #if defined(SVMP_FE_ENABLE_LLVM_JIT) && SVMP_FE_ENABLE_LLVM_JIT
 TEST(ThreadedAssembly, JITKernelDefersCompilesAndMatchesSerialBitwise)

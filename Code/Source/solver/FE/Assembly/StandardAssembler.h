@@ -522,59 +522,6 @@ private:
         bool assemble_vector{false};
     };
 
-    /**
-     * @brief Per-thread mutable state for prepareGeometry in colored parallel assembly.
-     *
-     * When passed to prepareGeometry, the function uses these fields instead of
-     * member variables, making it safe for concurrent calls from multiple threads.
-     */
-    struct GeometryWorkspace {
-        std::vector<std::array<Real, 3>> cell_coords;
-        std::vector<math::Vector<Real, 3>> node_coords;
-        std::shared_ptr<geometry::GeometryMapping> mapping;
-        ElementType mapping_type{ElementType::Unknown};
-        int mapping_order{-1};
-        bool mapping_affine{false};
-        Real geom_h{0.0};
-        Real geom_volume{0.0};
-        AssemblyContext::CellDiameterNodes geom_diameter_nodes{};
-        basis::BasisCacheHandle geom_bcache_handle{};
-        const basis::BasisCacheEntry* geom_bcache{nullptr};
-    };
-
-    /**
-     * @brief Per-thread mutable scratch for populateFieldSolutionData in colored
-     *        parallel assembly.
-     */
-    struct FieldSolutionWorkspace {
-        struct BasisCacheEntryRef {
-            const basis::BasisFunction* basis{nullptr};
-            const quadrature::QuadratureRule* quad{nullptr};
-            bool gradients{false};
-            bool hessians{false};
-            basis::BasisCacheHandle handle{};
-            const basis::BasisCacheEntry* entry{nullptr};
-        };
-
-        std::vector<Real> scalar_values_at_pt;
-        std::vector<basis::Gradient> scalar_gradients_at_pt;
-        std::vector<basis::Hessian> scalar_hessians_at_pt;
-        std::vector<Real> field_local_coeffs;
-        std::vector<Real> fsd_scalar_values;
-        std::vector<AssemblyContext::Vector3D> fsd_scalar_gradients;
-        std::vector<AssemblyContext::Matrix3x3> fsd_scalar_hessians;
-        std::vector<Real> fsd_scalar_laplacians;
-        std::vector<AssemblyContext::Vector3D> fsd_vector_values;
-        std::vector<AssemblyContext::Matrix3x3> fsd_vector_jacobians;
-        std::vector<AssemblyContext::Matrix3x3> fsd_vector_comp_hessians;
-        std::vector<Real> fsd_vector_comp_laplacians;
-        std::vector<math::Vector<Real, 3>> vec_values_at_pt;
-        std::vector<basis::VectorJacobian> vec_jacobians_at_pt;
-        std::vector<math::Vector<Real, 3>> vec_curls_at_pt;
-        std::vector<Real> vec_divs_at_pt;
-        std::vector<BasisCacheEntryRef> basis_cache_entries;
-    };
-
     // =========================================================================
     // Internal Implementation
     // =========================================================================
@@ -639,20 +586,6 @@ private:
         const quadrature::QuadratureRule& quad_rule);
 
     /**
-     * @brief Thread-safe variant of prepareGeometry using explicit workspace.
-     *
-     * When ws is non-null, all mutable state (cell_coords, node_coords,
-     * mapping, geom_h, geom_volume) is read/written through the workspace
-     * instead of member variables.
-     */
-    void prepareGeometry(
-        AssemblyContext& context,
-        const IMeshAccess& mesh,
-        GlobalIndex cell_id,
-        const quadrature::QuadratureRule& quad_rule,
-        GeometryWorkspace& ws);
-
-    /**
      * @brief Prepare basis data and configure context for test/trial spaces
      *
      * Evaluates test/trial basis functions at QPs, transforms gradients using
@@ -667,6 +600,15 @@ private:
         const spaces::FunctionSpace& trial_space,
         RequiredData required_data,
         const quadrature::QuadratureRule& quad_rule);
+
+    /// Whether prepareBasis with this rule and basis-Hessian request starts
+    /// from fresh basis tabulations, which also ends the use of the cached
+    /// field-evaluation recipes (populateFieldSolutionDataFast) until they are
+    /// built again.
+    [[nodiscard]] bool prepareBasisResetsTabulations(const quadrature::QuadratureRule& quad_rule,
+                                                     bool need_basis_hessians) const noexcept;
+    /// The reset prepareBasis makes in that case.
+    void resetBasisTabulations(const quadrature::QuadratureRule& quad_rule, bool need_basis_hessians);
 
     struct FrameGeometryScratch {
         std::vector<AssemblyContext::Point3D> points{};
@@ -780,16 +722,6 @@ private:
         const IMeshAccess& mesh,
         GlobalIndex cell_id,
         const std::vector<FieldRequirement>& requirements);
-
-    /**
-     * @brief Thread-safe variant using explicit field solution workspace.
-     */
-    void populateFieldSolutionData(
-        AssemblyContext& context,
-        const IMeshAccess& mesh,
-        GlobalIndex cell_id,
-        const std::vector<FieldRequirement>& requirements,
-        FieldSolutionWorkspace& ws);
 
     /**
      * @brief Insert local contributions into global system
@@ -966,6 +898,16 @@ private:
                                       std::size_t item,
                                       InsertSink& sink,
                                       AssemblyResult& result);
+    /// Shared, read-only state of one mixed-block cell loop.
+    struct MixedBlockBatchLoop;
+    /// Per-thread mutable state of one mixed-block cell loop.
+    struct MixedBlockBatchThreadState;
+    /// One batch of the mixed-block cell loop of assembleCellsFused.
+    void assembleMixedBlockCellBatch(const MixedBlockBatchLoop& loop,
+                                     MixedBlockBatchThreadState& state,
+                                     std::size_t item,
+                                     InsertSink& sink,
+                                     AssemblyResult& result);
     /// Sizes this assembler's batch scratch for the monolithic cell loop.
     void prepareMonolithicBatchScratch(std::size_t monolithic_batch_size,
                                        LocalIndex max_dofs,
@@ -981,6 +923,11 @@ private:
     /// Thread count for this assembler's threaded loops: options_.num_threads
     /// (at least 1), or 1 on a worker or inside an assembly thread.
     [[nodiscard]] int threadedAssemblyThreadCount() const noexcept;
+
+    /// Thread count of the threaded loops that also serve OpenMP threads: the
+    /// assembly thread count, or with one assembly thread the OpenMP thread
+    /// count (1 on a worker, inside an assembly thread or an OpenMP region).
+    [[nodiscard]] int threadedLoopThreadCountWithOpenMP() const noexcept;
 
     /// Worker assemblers 0..n-1, configured from this assembler.
     void prepareThreadWorkers(int n);
@@ -1714,20 +1661,6 @@ private:
     bool cell_constrained_flags_valid_{false};
     std::uint64_t cell_constrained_flags_constraint_revision_{0};
     std::vector<std::pair<const dofs::DofMap*, std::uint64_t>> cell_constrained_flags_dof_revisions_;
-
-    // Graph coloring for parallel assembly (computed once, persists across Newton iterations)
-    void ensureColoring(const IMeshAccess& mesh,
-                        std::span<const dofs::DofMap* const> extra_dof_maps = {});
-    std::vector<int> coloring_colors_;                        // color per element
-    std::vector<std::vector<GlobalIndex>> coloring_cells_by_color_; // cells grouped by color
-    int coloring_num_colors_{0};
-    bool coloring_valid_{false};
-    const IMeshAccess* coloring_mesh_{nullptr};
-    bool coloring_mesh_revisions_valid_{false};
-    std::uint64_t coloring_topology_revision_{0};
-    std::uint64_t coloring_ownership_revision_{0};
-    std::uint64_t coloring_numbering_revision_{0};
-    std::vector<std::pair<const dofs::DofMap*, std::uint64_t>> coloring_dof_revisions_;
 
     // Coupled scalar basis cache: caches the n_scalar_dofs reference
     // gradients/hessians (e.g. 4 for P1 Tet4) so that block transitions

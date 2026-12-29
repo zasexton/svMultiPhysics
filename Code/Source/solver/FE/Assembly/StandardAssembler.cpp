@@ -37,7 +37,6 @@
 #include "Basis/VectorBasis.h"
 #include "Assembly/JIT/KernelArgs.h"
 #include "Core/KernelTrace.h"
-#include "Coloring.h"
 #include "Forms/CutCellForms.h"
 #include "Forms/CutSurfaceGeometry.h"
 #include "Forms/FormKernels.h"
@@ -2203,8 +2202,8 @@ constexpr std::size_t kThreadedAssemblyMinItems = 64u;
 constexpr std::size_t kThreadedAssemblyBlockSize = 32u;
 /// Blocks per thread in one wave (bounds the recorded outputs).
 constexpr std::size_t kThreadedAssemblyWaveBlocksPerThread = 16u;
-/// Batches of the batched monolithic cell loop per block.
-constexpr std::size_t kThreadedAssemblyMonolithicBatchesPerBlock = 2u;
+/// Batches of the batched cell loops (monolithic, mixed blocks) per block.
+constexpr std::size_t kThreadedAssemblyCellBatchesPerBlock = 2u;
 
 /// Wall time of one item loop, printed with SVMP_ASSEMBLY_THREAD_TIMING=1 for
 /// serial and threaded runs alike (diagnostics only).
@@ -2363,7 +2362,6 @@ public:
                                      target.assemble_matrix, target.assemble_vector);
     }
 
-
     void matrixEntries(GlobalSystemView* matrix_view,
                        std::span<const GlobalIndex> row_dofs,
                        std::span<const GlobalIndex> col_dofs,
@@ -2389,10 +2387,10 @@ int StandardAssembler::threadedAssemblyThreadCount() const noexcept
     }
     const int requested = std::max(1, options_.num_threads);
 #ifdef _OPENMP
-    // With OpenMP threads the serial loops split cell batches across them
-    // (and may use the coloured cell path), while assembly threads run one
-    // OpenMP thread each: the results would then depend on the assembly
-    // thread count. Assembly threads are used with one OpenMP thread only.
+    // With OpenMP threads the serial loops split cell batches across them,
+    // while assembly threads run one OpenMP thread each: the results would
+    // then depend on the assembly thread count. Assembly threads are used
+    // with one OpenMP thread only.
     if (requested > 1 && omp_get_max_threads() > 1) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true)) {
@@ -2405,6 +2403,24 @@ int StandardAssembler::threadedAssemblyThreadCount() const noexcept
     }
 #endif
     return requested;
+}
+
+int StandardAssembler::threadedLoopThreadCountWithOpenMP() const noexcept
+{
+    const int assembly_threads = threadedAssemblyThreadCount();
+    if (assembly_threads > 1 || table_owner_ != nullptr ||
+        AssemblyThreadPool::insideParallelRegion()) {
+        return assembly_threads;
+    }
+#ifdef _OPENMP
+    // With one assembly thread the OpenMP thread count applies (the
+    // application's default when OMP_NUM_THREADS is unset: cores per rank).
+    // The loop's threads keep OpenMP at one thread each.
+    if (omp_in_parallel() == 0) {
+        return std::max(1, omp_get_max_threads());
+    }
+#endif
+    return 1;
 }
 
 bool StandardAssembler::hasConstraintDistributorForInsert() const noexcept
@@ -2899,7 +2915,6 @@ void StandardAssembler::setDofMap(const dofs::DofMap& dof_map)
     field_access_plans_.clear();
     ++field_access_plans_revision_;
     cell_constrained_flags_valid_ = false;
-    coloring_valid_ = false;
 }
 
 void StandardAssembler::setRowDofMap(const dofs::DofMap& dof_map,
@@ -2910,7 +2925,6 @@ void StandardAssembler::setRowDofMap(const dofs::DofMap& dof_map,
     row_dof_offset_ = row_offset;
     row_dof_scope_ = row_scope;
     cell_constrained_flags_valid_ = false;
-    coloring_valid_ = false;
     // NOTE: Do NOT clear cell_dof_tables_, cell_resolved_*_tables_, or
     // field_access_plans_ here.  These caches are keyed by (dof_map_ptr, offset)
     // and remain valid when the assembler's "default" DOF maps change.
@@ -2926,7 +2940,6 @@ void StandardAssembler::setColDofMap(const dofs::DofMap& dof_map,
     col_dof_offset_ = col_offset;
     col_dof_scope_ = col_scope;
     cell_constrained_flags_valid_ = false;
-    coloring_valid_ = false;
     // See setRowDofMap note above.
 }
 
@@ -2948,7 +2961,6 @@ void StandardAssembler::setDofHandler(const dofs::DofHandler& dof_handler)
     field_access_plans_.clear();
     ++field_access_plans_revision_;
     cell_constrained_flags_valid_ = false;
-    coloring_valid_ = false;
 }
 
 void StandardAssembler::setConstraints(const constraints::AffineConstraints* constraints)
@@ -3683,13 +3695,6 @@ void StandardAssembler::reset()
     cell_constrained_flags_valid_ = false;
     cell_constrained_flags_constraint_revision_ = 0;
     cell_constrained_flags_dof_revisions_.clear();
-    coloring_valid_ = false;
-    coloring_mesh_ = nullptr;
-    coloring_mesh_revisions_valid_ = false;
-    coloring_topology_revision_ = 0;
-    coloring_ownership_revision_ = 0;
-    coloring_numbering_revision_ = 0;
-    coloring_dof_revisions_.clear();
     clearCutVolumeBasisCache();
     clearCutVolumeGeometryCache();
     cut_volume_epoch_cache_.clear();
@@ -3769,12 +3774,10 @@ void StandardAssembler::ensureCellDofTables(const IMeshAccess& mesh)
         field_access_plans_.clear();
         ++field_access_plans_revision_;
         cell_constrained_flags_valid_ = false;
-        coloring_valid_ = false;
     } else if (attached_fields_changed) {
-        // The coloring and the fused insertion scratch start again on such a
-        // change, as they did before the tables were kept.
+        // The fused insertion scratch starts again on such a change, as it
+        // did before the tables were kept.
         clearFusedResolvedScratch();
-        coloring_valid_ = false;
     }
 }
 
@@ -3828,7 +3831,6 @@ const StandardAssembler::CellDofTable& StandardAssembler::getCellDofTable(
         field_access_plans_.clear();
         ++field_access_plans_revision_;
         cell_constrained_flags_valid_ = false;
-        coloring_valid_ = false;
     }
 
     // NOTE: Do NOT clear cell_resolved_*_tables_ here.  Resolved tables are
@@ -7402,93 +7404,6 @@ std::shared_ptr<const quadrature::QuadratureRule> StandardAssembler::resolveQuad
         cell_type, getElement(test_space, cell_id, cell_type), minimum_order);
 }
 
-void StandardAssembler::ensureColoring(const IMeshAccess& mesh,
-                                       std::span<const dofs::DofMap* const> extra_dof_maps)
-{
-    std::vector<const dofs::DofMap*> all_maps;
-    all_maps.reserve(1 + extra_dof_maps.size());
-    all_maps.push_back(row_dof_map_);
-    for (const auto* dm : extra_dof_maps) {
-        if (dm != nullptr && dm != row_dof_map_) {
-            bool found = false;
-            for (const auto* existing : all_maps) {
-                if (existing == dm) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                all_maps.push_back(dm);
-            }
-        }
-    }
-
-    std::vector<std::pair<const dofs::DofMap*, std::uint64_t>> dof_revisions;
-    dof_revisions.reserve(all_maps.size());
-    for (const auto* map : all_maps) {
-        dof_revisions.emplace_back(map, dofLayoutRevision(map));
-    }
-
-    bool mesh_revisions_current = true;
-    std::uint64_t topology_revision = 0;
-    std::uint64_t ownership_revision = 0;
-    std::uint64_t numbering_revision = 0;
-    const bool mesh_revisions_available = mesh.revisionTrackingAvailable();
-    if (mesh_revisions_available) {
-        topology_revision = mesh.topologyRevision();
-        ownership_revision = mesh.ownershipRevision();
-        numbering_revision = mesh.numberingRevision();
-        mesh_revisions_current =
-            coloring_mesh_revisions_valid_ &&
-            coloring_topology_revision_ == topology_revision &&
-            coloring_ownership_revision_ == ownership_revision &&
-            coloring_numbering_revision_ == numbering_revision;
-    }
-
-    // Check if coloring is already valid for this mesh
-    if (coloring_valid_ &&
-        coloring_mesh_ == &mesh &&
-        mesh_revisions_current &&
-        coloring_dof_revisions_ == dof_revisions) {
-        return;
-    }
-
-    // Build element connectivity graph from all DOF maps.
-    // For coupled multi-field assembly, different blocks use different DOF maps
-    // (e.g., velocity vs pressure). The coloring must ensure no two same-color
-    // elements share a DOF in ANY map.
-    ElementGraph graph;
-    if (extra_dof_maps.empty()) {
-        graph.build(mesh, *row_dof_map_);
-    } else {
-        graph.build(mesh, all_maps);
-    }
-
-    // Color the graph using greedy algorithm
-    coloring_num_colors_ = colorGraph(graph, ColoringAlgorithm::Greedy, coloring_colors_);
-
-    // Verify coloring in debug builds
-    FE_THROW_IF(!verifyColoring(graph, coloring_colors_), FEException,
-                "ensureColoring: graph coloring verification failed");
-
-    // Build per-color cell lists
-    coloring_cells_by_color_.clear();
-    coloring_cells_by_color_.resize(coloring_num_colors_);
-    mesh.forEachOwnedCell([&](GlobalIndex cell_id) {
-        const int color = coloring_colors_[cell_id];
-        coloring_cells_by_color_[color].push_back(cell_id);
-    });
-
-    // Mark cache as valid
-    coloring_valid_ = true;
-    coloring_mesh_ = &mesh;
-    coloring_mesh_revisions_valid_ = mesh_revisions_available;
-    coloring_topology_revision_ = topology_revision;
-    coloring_ownership_revision_ = ownership_revision;
-    coloring_numbering_revision_ = numbering_revision;
-    coloring_dof_revisions_ = std::move(dof_revisions);
-}
-
 bool StandardAssembler::flatCoordsRevisionsCurrent(const FlatCellCoords& flat,
                                                    const IMeshAccess& mesh)
 {
@@ -7823,200 +7738,31 @@ void StandardAssembler::prepareGeometry(
     }
 }
 
-void StandardAssembler::prepareGeometry(
-    AssemblyContext& context,
-    const IMeshAccess& mesh,
-    GlobalIndex cell_id,
-    const quadrature::QuadratureRule& quad_rule,
-    GeometryWorkspace& ws)
+bool StandardAssembler::prepareBasisResetsTabulations(const quadrature::QuadratureRule& quad_rule,
+                                                      bool need_basis_hessians) const noexcept
 {
-    const ElementType cell_type = mesh.getCellType(cell_id);
+    return isTransientCutVolumeQuadratureRule(quad_rule) ||
+           &quad_rule != cached_quad_rule_ptr_ ||
+           need_basis_hessians != cached_need_hessians_;
+}
 
-    mesh.getCellCoordinates(cell_id, ws.cell_coords);
-    const auto n_nodes = ws.cell_coords.size();
-
-    ws.node_coords.resize(n_nodes);
-    for (std::size_t i = 0; i < n_nodes; ++i) {
-        ws.node_coords[i] = math::Vector<Real, 3>{
-            ws.cell_coords[i][0], ws.cell_coords[i][1], ws.cell_coords[i][2]};
-    }
-
-    const int geom_order = mesh.getCellGeometryOrder(cell_id);
-    const bool use_affine = (geom_order <= 1);
-
-    if (cell_type != ws.mapping_type ||
-        geom_order != ws.mapping_order ||
-        !ws.mapping) {
-        geometry::MappingRequest map_request;
-        map_request.element_type = cell_type;
-        map_request.geometry_order = geom_order;
-        map_request.use_affine = use_affine;
-        ws.mapping = geometry::MappingFactory::create(map_request, ws.node_coords);
-        ws.mapping_type = cell_type;
-        ws.mapping_order = geom_order;
-        ws.geom_bcache_handle = basis::BasisCacheHandle{};
-        ws.geom_bcache = nullptr;
-    } else {
-        ws.mapping->resetNodes(ws.node_coords);
-    }
-    // This is node-dependent for tensor-product/isoparametric cells; geometry
-    // order alone is not enough to classify the actual mapping as affine.
-    ws.mapping_affine = ws.mapping->isAffine();
-    const auto& mapping = ws.mapping;
-
-    const auto n_qpts = static_cast<LocalIndex>(quad_rule.num_points());
-    context.prepareGeometryStorage(n_qpts);
-    auto ctx_quad_pts = context.quadPointsWritable();
-    auto ctx_quad_wts = context.quadWeightsWritable();
-    auto ctx_phys_pts = context.physicalPointsWritable();
-    auto ctx_jacs = context.jacobiansWritable();
-    auto ctx_inv_jacs = context.inverseJacobiansWritable();
-    auto ctx_jac_dets = context.jacobianDetsWritable();
-    auto ctx_int_wts = context.integrationWeightsWritable();
-
-    const auto& quad_points = quad_rule.points();
-    const auto& quad_weights = quad_rule.weights();
-
-    if (!ws.geom_bcache) {
-        ws.geom_bcache_handle = basis::BasisCache::instance().prewarm_handle(
-            mapping->geometryBasis(), quad_rule, /*gradients=*/true, /*hessians=*/false);
-        ws.geom_bcache = &ws.geom_bcache_handle.entry();
-    }
-    const auto& geom_bcache = *ws.geom_bcache;
-    // Only reference directions supply tangent columns, even on a higher-dimensional mesh.
-    const int reference_dim = mapping->dimension();
-    const auto& geom_nodes = mapping->nodes();
-    const auto n_geom_dofs = geom_bcache.num_dofs;
-
-    if (mapping->isAffine()) {
-        math::Matrix<Real, 3, 3> J{};
-        for (std::size_t a = 0; a < n_geom_dofs; ++a) {
-            for (int j = 0; j < reference_dim; ++j)
-                for (int i = 0; i < 3; ++i)
-                    J(i, j) += geom_nodes[a][i] *
-                               geom_bcache.gradientValue(a, static_cast<std::size_t>(j), 0u);
-        }
-
-        if (reference_dim == 1) {
-            const math::Vector<Real, 3> t{J(0, 0), J(1, 0), J(2, 0)};
-            math::Vector<Real, 3> n1{}, n2{};
-            geometry::detail::complete_curve_frame(t, n1, n2);
-            J(0, 1) = n1[0]; J(1, 1) = n1[1]; J(2, 1) = n1[2];
-            J(0, 2) = n2[0]; J(1, 2) = n2[1]; J(2, 2) = n2[2];
-        } else if (reference_dim == 2) {
-            const math::Vector<Real, 3> tu{J(0, 0), J(1, 0), J(2, 0)};
-            const math::Vector<Real, 3> tv{J(0, 1), J(1, 1), J(2, 1)};
-            math::Vector<Real, 3> nv_unit{};
-            if (!geometry::detail::complete_surface_frame(tu, tv, nv_unit)) {
-                J(0, 2) = Real(0); J(1, 2) = Real(0); J(2, 2) = Real(0);
-            } else {
-                J(0, 2) = nv_unit[0]; J(1, 2) = nv_unit[1]; J(2, 2) = nv_unit[2];
-            }
-        }
-
-        const auto J_inv = geometry::scaleConditionedJacobianInverse(J);
-        const Real det_J = J.determinant();
-        const Real abs_det_J = std::abs(det_J);
-
-        AssemblyContext::Matrix3x3 J_arr{}, J_inv_arr{};
-        for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 3; ++j) {
-                J_arr[i][j] = J(i, j);
-                J_inv_arr[i][j] = J_inv(i, j);
-            }
-
-        for (LocalIndex q = 0; q < n_qpts; ++q) {
-            const auto& qpt = quad_points[q];
-            ctx_quad_pts[q] = {qpt[0], qpt[1], qpt[2]};
-            ctx_quad_wts[q] = quad_weights[q];
-            const auto qidx = static_cast<std::size_t>(q);
-            Real x0 = 0, x1 = 0, x2 = 0;
-            for (std::size_t a = 0; a < n_geom_dofs; ++a) {
-                const Real N_a = geom_bcache.scalarValue(a, qidx);
-                x0 += geom_nodes[a][0] * N_a;
-                x1 += geom_nodes[a][1] * N_a;
-                x2 += geom_nodes[a][2] * N_a;
-            }
-            ctx_phys_pts[q] = {x0, x1, x2};
-            ctx_jacs[q] = J_arr;
-            ctx_inv_jacs[q] = J_inv_arr;
-            ctx_jac_dets[q] = det_J;
-            ctx_int_wts[q] = quad_weights[q] * abs_det_J;
-        }
-    } else {
-        for (LocalIndex q = 0; q < n_qpts; ++q) {
-            const auto& qpt = quad_points[q];
-            ctx_quad_pts[q] = {qpt[0], qpt[1], qpt[2]};
-            ctx_quad_wts[q] = quad_weights[q];
-            const auto qidx = static_cast<std::size_t>(q);
-            Real x0 = 0, x1 = 0, x2 = 0;
-            for (std::size_t a = 0; a < n_geom_dofs; ++a) {
-                const Real N_a = geom_bcache.scalarValue(a, qidx);
-                x0 += geom_nodes[a][0] * N_a;
-                x1 += geom_nodes[a][1] * N_a;
-                x2 += geom_nodes[a][2] * N_a;
-            }
-            ctx_phys_pts[q] = {x0, x1, x2};
-            math::Matrix<Real, 3, 3> J{};
-            for (std::size_t a = 0; a < n_geom_dofs; ++a) {
-                for (int j = 0; j < reference_dim; ++j)
-                    for (int i = 0; i < 3; ++i)
-                        J(i, j) += geom_nodes[a][i] *
-                                   geom_bcache.gradientValue(a, static_cast<std::size_t>(j), qidx);
-            }
-            if (reference_dim == 1) {
-                const math::Vector<Real, 3> t{J(0, 0), J(1, 0), J(2, 0)};
-                math::Vector<Real, 3> n1{}, n2{};
-                geometry::detail::complete_curve_frame(t, n1, n2);
-                J(0, 1) = n1[0]; J(1, 1) = n1[1]; J(2, 1) = n1[2];
-                J(0, 2) = n2[0]; J(1, 2) = n2[1]; J(2, 2) = n2[2];
-            } else if (reference_dim == 2) {
-                const math::Vector<Real, 3> tu{J(0, 0), J(1, 0), J(2, 0)};
-                const math::Vector<Real, 3> tv{J(0, 1), J(1, 1), J(2, 1)};
-                math::Vector<Real, 3> nv_unit{};
-                if (!geometry::detail::complete_surface_frame(tu, tv, nv_unit)) {
-                    J(0, 2) = Real(0); J(1, 2) = Real(0); J(2, 2) = Real(0);
-                } else {
-                    J(0, 2) = nv_unit[0]; J(1, 2) = nv_unit[1]; J(2, 2) = nv_unit[2];
-                }
-            }
-            const auto J_inv = geometry::scaleConditionedJacobianInverse(J);
-            const Real det_J = J.determinant();
-            for (int i = 0; i < 3; ++i)
-                for (int j = 0; j < 3; ++j) {
-                    ctx_jacs[q][i][j] = J(i, j);
-                    ctx_inv_jacs[q][i][j] = J_inv(i, j);
-                }
-            ctx_jac_dets[q] = det_J;
-            ctx_int_wts[q] = quad_weights[q] * std::abs(det_J);
-        }
-    }
-
-    // Entity measures
-    {
-        Real cell_volume = 0.0;
-        for (LocalIndex q = 0; q < n_qpts; ++q)
-            cell_volume += ctx_int_wts[q];
-        Real h = 0.0;
-        std::size_t h_first = 0, h_second = 0;
-        for (std::size_t a = 0; a < n_nodes; ++a)
-            for (std::size_t b = a + 1; b < n_nodes; ++b) {
-                const Real dx = ws.node_coords[a][0] - ws.node_coords[b][0];
-                const Real dy = ws.node_coords[a][1] - ws.node_coords[b][1];
-                const Real dz = ws.node_coords[a][2] - ws.node_coords[b][2];
-                const Real dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-                if (dist > h) {
-                    h = dist;
-                    h_first = a;
-                    h_second = b;
-                }
-            }
-        ws.geom_h = h;
-        ws.geom_volume = cell_volume;
-        ws.geom_diameter_nodes = cellDiameterNodePair(ws.node_coords, h_first, h_second, h);
-    }
-
-    context.markGeometryDirty();
+void StandardAssembler::resetBasisTabulations(const quadrature::QuadratureRule& quad_rule,
+                                              bool need_basis_hessians)
+{
+    cached_geom_bcache_handle_ = basis::BasisCacheHandle{};
+    cached_test_bcache_handle_ = basis::BasisCacheHandle{};
+    cached_trial_bcache_handle_ = basis::BasisCacheHandle{};
+    cached_geom_bcache_ = nullptr;
+    cached_test_bcache_ = nullptr;
+    cached_trial_bcache_ = nullptr;
+    cached_field_bcache_.clear();
+    cached_field_recipes_valid_ = false;
+    cached_quad_rule_ptr_ = isTransientCutVolumeQuadratureRule(quad_rule) ? nullptr : &quad_rule;
+    cached_need_hessians_ = need_basis_hessians;
+    basis_scratch_valid_ = false;
+    cached_qpt_test_valid_ = false;
+    cached_qpt_trial_valid_ = false;
+    cached_qpt_major_valid_ = false;
 }
 
 void StandardAssembler::prepareBasis(
@@ -8078,23 +7824,8 @@ void StandardAssembler::prepareBasis(
     const bool transient_cut_quad_rule = isTransientCutVolumeQuadratureRule(quad_rule);
 
     // Invalidate cached BasisCacheEntry pointers when quad rule or hessian requirement changes.
-    if (transient_cut_quad_rule ||
-        &quad_rule != cached_quad_rule_ptr_ ||
-        need_basis_hessians != cached_need_hessians_) {
-        cached_geom_bcache_handle_ = basis::BasisCacheHandle{};
-        cached_test_bcache_handle_ = basis::BasisCacheHandle{};
-        cached_trial_bcache_handle_ = basis::BasisCacheHandle{};
-        cached_geom_bcache_ = nullptr;
-        cached_test_bcache_ = nullptr;
-        cached_trial_bcache_ = nullptr;
-        cached_field_bcache_.clear();
-        cached_field_recipes_valid_ = false;
-        cached_quad_rule_ptr_ = transient_cut_quad_rule ? nullptr : &quad_rule;
-        cached_need_hessians_ = need_basis_hessians;
-        basis_scratch_valid_ = false;
-        cached_qpt_test_valid_ = false;
-        cached_qpt_trial_valid_ = false;
-        cached_qpt_major_valid_ = false;
+    if (prepareBasisResetsTabulations(quad_rule, need_basis_hessians)) {
+        resetBasisTabulations(quad_rule, need_basis_hessians);
     }
 
     const auto& test_basis = test_element.basis();
@@ -13426,6 +13157,612 @@ void StandardAssembler::assembleMonolithicVectorCell(const MonolithicVectorLoop&
 // Fused Multi-Term Cell Assembly
 // ============================================================================
 
+// Shared, read-only state of one mixed-block cell loop of assembleCellsFused.
+struct StandardAssembler::MixedBlockBatchLoop {
+    const IMeshAccess& mesh;
+    const forms::MixedBlockKernelSet& kernel;
+    const FusedCellTerm& parent_term;
+    bool parent_needs_solution;
+    /// Batch k holds cells [k * batch_size, (k + 1) * batch_size) of cell_ids.
+    std::span<const GlobalIndex> cell_ids;
+    std::size_t batch_size;
+    std::size_t n_blocks;
+    const std::shared_ptr<const quadrature::QuadratureRule>& fused_quad_rule;
+    bool use_coupled_scalar_cache;
+    bool any_need_field_solutions;
+    const std::vector<FieldRequirement>& union_field_reqs;
+    const std::vector<int>& trial_group_of;
+    int n_trial_groups;
+    bool use_coeffs_only;
+    bool use_resolved_insert;
+    bool use_fused_insert;
+    int fused_combined_n;
+    int fused_total_comps;
+    const std::vector<CombinedInsertBlockInfo>& fused_info;
+    /// (matrix, vector) insertion target of every block.
+    const std::vector<std::pair<GlobalSystemView*, GlobalSystemView*>>& block_insert_targets;
+    /// The first block that assembles something: a batch whose basis comes
+    /// from prepareBasis evaluates the cells' fields (shared by all blocks)
+    /// with it.
+    std::size_t first_active_block;
+    /// Whether the first batch whose basis comes from prepareBasis ends the
+    /// use of the cached field recipes for the later batches.
+    bool basis_changes_field_route;
+};
+
+// Per-thread mutable state of one mixed-block cell loop.
+// Cache-line aligned: the states of different threads are adjacent in a vector.
+struct alignas(64) StandardAssembler::MixedBlockBatchThreadState {
+    /// Column DOFs and gathered solution of one trial group in one slot.
+    struct TrialGroupSlotCache {
+        std::span<const GlobalIndex> col_dofs{};
+        std::vector<Real> sol_coeffs;
+        std::vector<std::vector<Real>> prev_sol_coeffs;
+        bool uses_vector_basis{false};
+        bool gathered{false};
+    };
+    /// Indexed as [group * batch_size + slot]; gathered flags are reset per batch.
+    std::vector<TrialGroupSlotCache> tg_cache{};
+    /// Whether a batch of this state prepared its basis per cell (prepareBasis).
+    bool prepared_basis_per_cell{false};
+
+    double tp_fb_geom{0.0};
+    double tp_fb_save{0.0};
+    double tp_fb_restore{0.0};
+    double tp_fb_basis{0.0};
+    double tp_fb_field{0.0};
+    double tp_fb_dof{0.0};
+    double tp_fb_sol{0.0};
+    double tp_fb_setters{0.0};
+    double tp_fb_kernel{0.0};
+    double tp_fb_insert{0.0};
+    double tp_fb_scatter{0.0};
+
+    void init(const MixedBlockBatchLoop& loop)
+    {
+        tg_cache.assign(static_cast<std::size_t>(loop.n_trial_groups) * loop.batch_size, {});
+    }
+
+    void addTiming(const MixedBlockBatchThreadState& o) noexcept
+    {
+        tp_fb_geom += o.tp_fb_geom;
+        tp_fb_save += o.tp_fb_save;
+        tp_fb_restore += o.tp_fb_restore;
+        tp_fb_basis += o.tp_fb_basis;
+        tp_fb_field += o.tp_fb_field;
+        tp_fb_dof += o.tp_fb_dof;
+        tp_fb_sol += o.tp_fb_sol;
+        tp_fb_setters += o.tp_fb_setters;
+        tp_fb_kernel += o.tp_fb_kernel;
+        tp_fb_insert += o.tp_fb_insert;
+        tp_fb_scatter += o.tp_fb_scatter;
+    }
+};
+
+void StandardAssembler::assembleMixedBlockCellBatch(const MixedBlockBatchLoop& loop,
+                                                    MixedBlockBatchThreadState& state,
+                                                    std::size_t item,
+                                                    InsertSink& sink,
+                                                    AssemblyResult& result)
+{
+    // One batch of the mixed-block cell loop of assembleCellsFused. It runs
+    // on the calling assembler (serial) or on a worker assembler (threads).
+    // The names below alias the call's shared and per-thread state.
+    const IMeshAccess& mesh = loop.mesh;
+    const auto* mixed_block_kernel = &loop.kernel;
+    const auto& parent_term = loop.parent_term;
+    const bool parent_needs_solution = loop.parent_needs_solution;
+    const auto gids = loop.cell_ids;
+    const std::size_t B_eff = loop.batch_size;
+    const std::size_t n_blocks = loop.n_blocks;
+    const auto& fused_quad_rule = loop.fused_quad_rule;
+    const bool use_coupled_scalar_cache = loop.use_coupled_scalar_cache;
+    const bool any_need_field_solutions = loop.any_need_field_solutions;
+    const auto& union_field_reqs = loop.union_field_reqs;
+    const auto& trial_group_of = loop.trial_group_of;
+    const auto n_tg = static_cast<std::size_t>(loop.n_trial_groups);
+    const bool use_coeffs_only = loop.use_coeffs_only;
+    const bool use_resolved_insert = loop.use_resolved_insert;
+    const bool use_fused_insert = loop.use_fused_insert;
+    const int fused_combined_n = loop.fused_combined_n;
+    const int fused_total_comps = loop.fused_total_comps;
+    const auto& fused_info = loop.fused_info;
+    auto& batch_contexts = scratch_batch_contexts_;
+    auto& batch_outputs = scratch_batch_outputs_;
+    auto& batch_context_ptrs = scratch_batch_context_ptrs_;
+    auto& saved_node_coords = scratch_saved_node_coords_;
+    auto& batch_dofs = scratch_batch_dofs_;
+    auto& tg_cache = state.tg_cache;
+    double& tp_fb_geom = state.tp_fb_geom;
+    double& tp_fb_save = state.tp_fb_save;
+    double& tp_fb_restore = state.tp_fb_restore;
+    double& tp_fb_basis = state.tp_fb_basis;
+    double& tp_fb_field = state.tp_fb_field;
+    double& tp_fb_dof = state.tp_fb_dof;
+    double& tp_fb_sol = state.tp_fb_sol;
+    double& tp_fb_setters = state.tp_fb_setters;
+    double& tp_fb_kernel = state.tp_fb_kernel;
+    double& tp_fb_insert = state.tp_fb_insert;
+    double& tp_fb_scatter = state.tp_fb_scatter;
+    auto TP = assemblyTimeNow;
+    const std::size_t begin = item * B_eff;
+    const std::size_t active = std::min(B_eff, gids.size() - begin);
+
+    if (table_owner_ != nullptr && any_need_field_solutions) {
+        // The serial loop's field evaluation at this batch is the calling
+        // assembler's: it runs every batch that changes it.
+        cached_field_recipes_valid_ = table_owner_->cached_field_recipes_valid_;
+    }
+
+    // Reset trial group gathered flags for this batch
+    for (std::size_t gi = 0; gi < n_tg * B_eff; ++gi)
+        tg_cache[gi].gathered = false;
+
+    // Zero-initialize fused combined matrices/vectors for this batch
+    if (use_fused_insert) {
+        zeroCombinedInsertScratch(active, fused_combined_n);
+    }
+
+    // === Prepare geometry + context for all cells in batch (ONCE) ===
+    // Whether every cell of the batch has a constant Jacobian.
+    bool batch_affine = true;
+    for (std::size_t slot = 0; slot < active; ++slot) {
+        const auto cell_id = gids[begin + slot];
+        auto& ctx = batch_contexts[slot];
+
+        double tp0 = TP();
+        prepareGeometry(ctx, mesh, cell_id, *fused_quad_rule);
+        tp_fb_geom += TP() - tp0;
+
+        tp0 = TP();
+        saved_node_coords[slot].node_coords = scratch_node_coords_;
+        saved_node_coords[slot].entity_h = cached_geom_h_;
+        saved_node_coords[slot].entity_volume = cached_geom_volume_;
+        saved_node_coords[slot].entity_diameter_nodes = cached_geom_diameter_nodes_;
+        saved_node_coords[slot].mapping_affine = cached_mapping_affine_;
+        batch_affine = batch_affine && cached_mapping_affine_;
+        tp_fb_save += TP() - tp0;
+
+        tp0 = TP();
+        ctx.setMaterialState(nullptr, nullptr, 0u, 0u);
+        ctx.setTimeIntegrationContext(time_integration_);
+        ctx.setHistoryWeights(history_weights_);
+        ctx.setTime(time_);
+        ctx.setTimeStep(dt_);
+        ctx.setRealParameterGetter(get_real_param_);
+        ctx.setParameterGetter(get_param_);
+        ctx.setUserData(user_data_);
+        ctx.setJITConstants(jit_constants_);
+        ctx.setAuxiliaryValues(auxiliary_inputs_, auxiliary_state_, auxiliary_outputs_);
+        ctx.setLegacyCoupledValues(coupled_integrals_, coupled_aux_state_);
+        ctx.setAuxiliaryOutputBindings(auxiliary_output_bindings_);
+        ctx.clearAllPreviousSolutionData();
+        tp_fb_setters += TP() - tp0;
+    }
+
+    // === Batch field solutions + gradient transform ===
+    // When coupled scalar cache is active on affine elements, we can
+    // compute field solutions and scalar physical gradients/hessians
+    // for all slots BEFORE the block loop, eliminating per-cell
+    // prepareBasis calls entirely.
+    const bool use_batch_basis =
+        use_coupled_scalar_cache && batch_affine;
+    if (!use_batch_basis && loop.basis_changes_field_route && table_owner_ != nullptr &&
+        table_owner_->cached_field_recipes_valid_) {
+        // prepareBasis below ends the use of the cached field recipes,
+        // and every later batch of the serial loop then evaluates its
+        // fields by the general routine: the calling assembler runs
+        // this batch, so its state follows the serial loop.
+        requireSerial("mixed-block batch that changes the field evaluation of later batches");
+    }
+    if (!use_batch_basis) {
+        state.prepared_basis_per_cell = true;
+    }
+
+    if (use_batch_basis) {
+        // Phase A: field solutions (serial — uses member scratch)
+        if (any_need_field_solutions) {
+            for (std::size_t slot = 0; slot < active; ++slot) {
+                const auto cell_id = gids[begin + slot];
+                auto& ctx = batch_contexts[slot];
+                double tp0 = TP();
+                populateFieldSolutionDataFast(ctx, mesh, cell_id, union_field_reqs);
+                tp_fb_field += TP() - tp0;
+            }
+        }
+
+        // Phase B: batch gradient transform — compute scalar physical
+        // gradients/hessians from cached ref data + per-slot J_inv.
+        // Replaces 75K per-cell prepareBasis calls with a tight loop.
+        {
+            const auto nq = coupled_scalar_n_qpts_;
+            const auto ns = coupled_scalar_n_dofs_;
+            const bool need_hess = coupled_scalar_has_hessians_;
+            const int dim = mesh.dimension();
+
+            for (std::size_t slot = 0; slot < active; ++slot) {
+                auto& ctx = batch_contexts[slot];
+                const auto ctx_inv_jacs = ctx.inverseJacobians();
+                const auto& J_inv = ctx_inv_jacs[0]; // constant for affine
+
+                auto& slotc = coupled_slot_phys_cache_[slot];
+
+                // Transform ref gradients → physical gradients
+                // grad_phys = J_inv^T * grad_ref
+                for (LocalIndex si = 0; si < ns; ++si) {
+                    for (LocalIndex q = 0; q < nq; ++q) {
+                        const auto ref_idx = static_cast<std::size_t>(si * nq + q);
+                        const auto& gr = coupled_scalar_ref_grads_[ref_idx];
+                        auto& gp = slotc.phys_grads[q * ns + si];
+                        if (dim == 3) {
+                            gp[0] = J_inv[0][0]*gr[0] + J_inv[1][0]*gr[1] + J_inv[2][0]*gr[2];
+                            gp[1] = J_inv[0][1]*gr[0] + J_inv[1][1]*gr[1] + J_inv[2][1]*gr[2];
+                            gp[2] = J_inv[0][2]*gr[0] + J_inv[1][2]*gr[1] + J_inv[2][2]*gr[2];
+                        } else if (dim == 2) {
+                            gp[0] = J_inv[0][0]*gr[0] + J_inv[1][0]*gr[1];
+                            gp[1] = J_inv[0][1]*gr[0] + J_inv[1][1]*gr[1];
+                            gp[2] = 0.0;
+                        } else {
+                            gp[0] = J_inv[0][0]*gr[0];
+                            gp[1] = 0.0;
+                            gp[2] = 0.0;
+                        }
+                    }
+                }
+
+                // Transform ref hessians → physical hessians (affine only)
+                // H_phys = J_inv^T * H_ref * J_inv
+                if (need_hess) {
+                    const bool zero_rule_applies =
+                        detail::affineBasisHessianZeroRuleApplies(J_inv, dim);
+                    for (LocalIndex si = 0; si < ns; ++si) {
+                        for (LocalIndex q = 0; q < nq; ++q) {
+                            const auto ref_idx = static_cast<std::size_t>(si * nq + q);
+                            slotc.phys_hess[q * ns + si] = detail::affineBasisHessian(
+                                J_inv, coupled_scalar_ref_hess_[ref_idx], dim, zero_rule_applies);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (std::size_t bi = 0; bi < n_blocks; ++bi) {
+        const auto& bs = mixed_block_kernel->blockSpec(bi);
+        if (!bs.fallback_kernel || !bs.fallback_kernel->hasCell()) continue;
+        const bool block_want_matrix = parent_term.assemble_matrix && bs.want_matrix;
+        const bool block_want_vector = parent_term.assemble_vector && bs.want_vector;
+        if (!block_want_matrix && !block_want_vector) continue;
+
+        const int tg = trial_group_of[bi];
+
+        // Use pre-computed metadata for this block to skip virtual calls.
+        active_coupled_block_meta_ = &cached_coupled_block_meta_[bi];
+
+        // When use_batch_basis is active, ALL blocks use the expansion
+        // path (physical gradients were pre-computed in the batch
+        // gradient transform above).  Otherwise, only blocks 1+ use it.
+        const bool use_expansion_this_block =
+            use_batch_basis ||
+            (use_coupled_scalar_cache && batch_affine && bi > 0);
+
+        // When all conditions are met, the expansion slot loop can be
+        // parallelized: each slot writes only to independent per-slot
+        // data (ctx, batch_dofs, tg_cache, output).  Requires:
+        //  - Expansion path active (no prepareBasis needed)
+        //  - Affine elements (no mapping resetNodes needed)
+        //  - bi > 0 (block 0 needs serial populateFieldSolutionData
+        //    when !use_batch_basis; when use_batch_basis, field sols
+        //    are already done)
+        const bool omp_slot_parallel =
+            use_expansion_this_block && batch_affine &&
+            (use_batch_basis || bi > 0);
+
+        // One slot's basis, DOFs and gathered solution. A worker assembler
+        // runs its slots in order: it has one OpenMP thread, and a deferral
+        // to the calling assembler must not leave an OpenMP region.
+        const auto prepare_slot = [&](std::size_t slot) {
+            const auto cell_id = gids[begin + slot];
+            auto& ctx = batch_contexts[slot];
+
+            // Per-slot entity measures from saved geometry.
+            const double slot_h = saved_node_coords[slot].entity_h;
+            const double slot_vol = saved_node_coords[slot].entity_volume;
+
+            // tp0 used for all sub-phase timing; guarded for parallel safety.
+            double tp0 = 0;
+
+            if (!omp_slot_parallel) {
+                tp0 = TP();
+                // Restore cached entity measures (serial only — member vars not thread-safe)
+                cached_geom_h_ = slot_h;
+                cached_geom_volume_ = slot_vol;
+                cached_geom_diameter_nodes_ = saved_node_coords[slot].entity_diameter_nodes;
+                if (!cached_mapping_affine_ || !saved_node_coords[slot].mapping_affine) {
+                    scratch_node_coords_ = saved_node_coords[slot].node_coords;
+                    cached_mapping_->resetNodes(scratch_node_coords_);
+                    cached_mapping_affine_ = saved_node_coords[slot].mapping_affine;
+                }
+                tp_fb_restore += TP() - tp0;
+            }
+
+            tp0 = TP();
+            if (use_expansion_this_block) {
+                // ===================================================
+                // COUPLED SCALAR FAST PATH: expand from per-slot
+                // cached scalar physical gradients/hessians.
+                // Avoids full prepareBasis (no slow-path fallback,
+                // no redundant gradient/hessian transforms).
+                // ===================================================
+                const auto& meta = cached_coupled_block_meta_[bi];
+                ctx.configureForCoupledBlock(
+                    cell_id, mesh.getCellDomainId(cell_id), meta);
+
+                const auto n_test = meta.n_test_dofs;
+                const auto n_trial = meta.n_trial_dofs;
+                const bool same_sp = meta.trial_is_test;
+                const auto& slotc = coupled_slot_phys_cache_[slot];
+
+                // Expand the scalar physical data to the block's DOF layout.
+                expandScalarBasisIntoBlock(ctx, meta, coupled_scalar_n_qpts_,
+                                           coupled_scalar_n_dofs_, slotc.phys_grads.data(),
+                                           slotc.phys_hess.data());
+
+                // Basis values from pre-built qpt-major cache (generic N-space lookup)
+                if (const auto* tc = findCoupledQptCache(n_test)) {
+                    ctx.setTestBasisValuesOnlyQptMajor(n_test, *tc);
+                }
+                if (!same_sp) {
+                    if (const auto* trc = findCoupledQptCache(n_trial)) {
+                        ctx.setTrialBasisValuesOnlyQptMajor(n_trial, *trc);
+                    }
+                }
+
+                if (hasFlag(meta.required_data, RequiredData::EntityMeasures)) {
+                    ctx.setEntityMeasures(slot_h, slot_vol, 0.0);
+                    if (hasFlag(meta.required_data, RequiredData::EntityMeasureDerivatives)) {
+                        ctx.setCellDiameterNodes(saved_node_coords[slot].entity_diameter_nodes);
+                    }
+                }
+
+            } else {
+                prepareBasis(ctx, mesh, cell_id, *bs.test_space, *bs.trial_space,
+                             bs.fallback_kernel->getRequiredData(), *fused_quad_rule);
+
+                // After block 0's prepareBasis, cache scalar physical data
+                // so subsequent blocks can use the expansion path.
+                if (use_coupled_scalar_cache && bi == 0) {
+                    const auto nq = coupled_scalar_n_qpts_;
+                    const auto ns = coupled_scalar_n_dofs_;
+                    const auto n_test = static_cast<LocalIndex>(
+                        bs.test_space->dofs_per_element());
+                    const bool need_hess = hasFlag(
+                        bs.fallback_kernel->getRequiredData(),
+                        RequiredData::BasisHessians);
+
+                    auto& slotc = coupled_slot_phys_cache_[slot];
+                    const auto tg_raw = ctx.testPhysicalGradientsRaw();
+                    for (LocalIndex q = 0; q < nq; ++q)
+                        for (LocalIndex si = 0; si < ns; ++si)
+                            slotc.phys_grads[q * ns + si] =
+                                tg_raw[static_cast<std::size_t>(q * n_test + si)];
+
+                    if (need_hess) {
+                        const auto th_raw = ctx.testPhysicalHessiansRaw();
+                        for (LocalIndex q = 0; q < nq; ++q)
+                            for (LocalIndex si = 0; si < ns; ++si)
+                                slotc.phys_hess[q * ns + si] =
+                                    th_raw[static_cast<std::size_t>(q * n_test + si)];
+                    }
+
+                }
+            }
+            if (!omp_slot_parallel) tp_fb_basis += TP() - tp0;
+
+            if (bi == loop.first_active_block && any_need_field_solutions && !use_batch_basis) {
+                tp0 = TP();
+                populateFieldSolutionData(ctx, mesh, cell_id, union_field_reqs);
+                tp_fb_field += TP() - tp0;
+            }
+
+            // Row DOFs are always per-block (different test spaces)
+            if (!omp_slot_parallel) tp0 = TP();
+            {
+                auto& rd = batch_dofs[bi][slot].row_dofs;
+                rd = getCellDofsCached(mesh, cell_id, bs.row_dof_map, bs.row_dof_offset);
+            }
+
+            // Column DOFs + solution gather: deduplicate by trial group
+            auto& gc = tg_cache[static_cast<std::size_t>(tg) * B_eff + slot];
+            if (!gc.gathered) {
+                // First block in this trial group for this slot: do full gather
+                gc.col_dofs = getCellDofsCached(mesh, cell_id, bs.col_dof_map, bs.col_dof_offset);
+                batch_dofs[bi][slot].col_dofs = gc.col_dofs;
+                if (!omp_slot_parallel) tp_fb_dof += TP() - tp0;
+
+                if (!omp_slot_parallel) tp0 = TP();
+                if (parent_needs_solution) {
+                    const auto& cd = gc.col_dofs;
+                    gatherCellVectorCoefficients(cell_id, bs.col_dof_map,
+                                                 bs.col_dof_offset,
+                                                 std::span<const GlobalIndex>(cd),
+                                                 current_solution_view_,
+                                                 current_solution_,
+                                                 gc.sol_coeffs,
+                                                 "assembleCellsFused", false);
+                    gc.uses_vector_basis = ctx.trialUsesVectorBasis();
+                    if (gc.uses_vector_basis)
+                        applyVectorBasisGlobalToLocal(mesh, cell_id, *bs.trial_space,
+                                                      std::span<Real>(gc.sol_coeffs));
+                    if (use_coeffs_only)
+                        ctx.setSolutionCoefficientsOnly(
+                            std::span<const Real>(gc.sol_coeffs));
+                    else
+                        ctx.setSolutionCoefficients(
+                            std::span<const Real>(gc.sol_coeffs));
+
+                    if (time_integration_ != nullptr) {
+                        const int required =
+                            requiredHistoryStates(time_integration_);
+                        if (required > 0) {
+                            gc.prev_sol_coeffs.resize(
+                                static_cast<std::size_t>(required));
+                            for (int k = 1; k <= required; ++k) {
+                                const auto& pdata =
+                                    previous_solutions_[static_cast<std::size_t>(k - 1)];
+                                const auto* pview =
+                                    (static_cast<std::size_t>(k - 1) < previous_solution_views_.size())
+                                        ? previous_solution_views_[static_cast<std::size_t>(k - 1)]
+                                        : nullptr;
+                                auto& lp = gc.prev_sol_coeffs[
+                                    static_cast<std::size_t>(k - 1)];
+                                gatherCellVectorCoefficients(cell_id, bs.col_dof_map,
+                                                             bs.col_dof_offset,
+                                                             std::span<const GlobalIndex>(cd),
+                                                             pview, pdata, lp,
+                                                             "assembleCellsFused", false);
+                                if (gc.uses_vector_basis)
+                                    applyVectorBasisGlobalToLocal(
+                                        mesh, cell_id, *bs.trial_space,
+                                        std::span<Real>(lp));
+                                if (use_coeffs_only)
+                                    ctx.setPreviousSolutionCoefficientsOnlyK(k, lp);
+                                else
+                                    ctx.setPreviousSolutionCoefficientsK(k, lp);
+                            }
+                        }
+                    }
+                }
+                gc.gathered = true;
+            } else {
+                // Reuse cached col_dofs and solution coefficients
+                batch_dofs[bi][slot].col_dofs = gc.col_dofs;
+                if (!omp_slot_parallel) tp_fb_dof += TP() - tp0;
+
+                if (!omp_slot_parallel) tp0 = TP();
+                if (parent_needs_solution) {
+                    if (use_coeffs_only) {
+                        ctx.setSolutionCoefficientsOnly(
+                            std::span<const Real>(gc.sol_coeffs));
+                        for (std::size_t k = 0; k < gc.prev_sol_coeffs.size(); ++k) {
+                            ctx.setPreviousSolutionCoefficientsOnlyK(
+                                static_cast<int>(k + 1), gc.prev_sol_coeffs[k]);
+                        }
+                    } else {
+                        ctx.setSolutionCoefficients(
+                            std::span<const Real>(gc.sol_coeffs));
+                        for (std::size_t k = 0; k < gc.prev_sol_coeffs.size(); ++k) {
+                            ctx.setPreviousSolutionCoefficientsK(
+                                static_cast<int>(k + 1), gc.prev_sol_coeffs[k]);
+                        }
+                    }
+                }
+            }
+            if (!omp_slot_parallel) tp_fb_sol += TP() - tp0;
+
+            auto& output = batch_outputs[slot];
+            output.n_test_dofs =
+                static_cast<LocalIndex>(batch_dofs[bi][slot].row_dofs.size());
+            output.n_trial_dofs =
+                static_cast<LocalIndex>(batch_dofs[bi][slot].col_dofs.size());
+            output.reserveNoZero(
+                output.n_test_dofs,
+                output.n_trial_dofs,
+                block_want_matrix,
+                block_want_vector);
+            output.has_matrix = block_want_matrix;
+            output.has_vector = block_want_vector;
+            output.clear();
+            batch_context_ptrs[slot] = &ctx;
+        };
+#ifdef _OPENMP
+        if (omp_slot_parallel && active >= 4 && table_owner_ == nullptr) {
+#pragma omp parallel for schedule(static)
+            for (std::size_t slot = 0; slot < active; ++slot) {
+                prepare_slot(slot);
+            }
+        } else
+#endif
+        {
+            for (std::size_t slot = 0; slot < active; ++slot) {
+                prepare_slot(slot);
+            }
+        }
+
+        active_coupled_block_meta_ = nullptr;
+
+        double tp0 = TP();
+        bs.fallback_kernel->computeCellBatch(
+            std::span<const AssemblyContext* const>(batch_context_ptrs.data(), active),
+            std::span<KernelOutput>(batch_outputs.data(), active));
+        tp_fb_kernel += TP() - tp0;
+
+        double tp0_scatter = TP();
+        for (std::size_t slot = 0; slot < active; ++slot) {
+            const auto cid = gids[begin + slot];
+            auto& ctx = batch_contexts[slot];
+            auto& output = batch_outputs[slot];
+            if (ctx.testUsesVectorBasis() || ctx.trialUsesVectorBasis())
+                applyVectorBasisOutputOrientation(mesh, cid, *bs.test_space,
+                                                  cid, *bs.trial_space, output);
+
+            if (use_fused_insert) {
+                scatterCombinedInsertBlockOutput(
+                    slot, output,
+                    batch_dofs[bi][slot].row_dofs,
+                    batch_dofs[bi][slot].col_dofs,
+                    fused_info[bi], fused_total_comps, fused_combined_n,
+                    block_want_matrix, block_want_vector);
+            } else {
+                // Per-block insertion (with optional pre-resolved CSR slots)
+                // into the term's views or the block's owned-row views.
+                const auto& rd = batch_dofs[bi][slot].row_dofs;
+                const auto& cd = batch_dofs[bi][slot].col_dofs;
+                GlobalSystemView* ins_mat = loop.block_insert_targets[bi].first;
+                GlobalSystemView* ins_vec = loop.block_insert_targets[bi].second;
+                if (options_.use_constraints && hasConstraintDistributorForInsert()) {
+                    sink.constrained(output, rd, cd, ins_mat, ins_vec);
+                } else if (use_resolved_insert && block_want_matrix) {
+                    const auto resolved = getResolvedCellMatrixEntries(
+                        cid, bs.row_dof_map, bs.row_dof_offset,
+                        bs.col_dof_map, bs.col_dof_offset,
+                        parent_term.matrix_view);
+                    sink.localResolved(output, rd, cd, ins_mat, ins_vec, resolved);
+                } else {
+                    sink.local(output, rd, cd, ins_mat, ins_vec);
+                }
+            }
+
+            result.elements_assembled++;
+            if (output.has_matrix)
+                result.matrix_entries_inserted += static_cast<GlobalIndex>(
+                    batch_dofs[bi][slot].row_dofs.size() * batch_dofs[bi][slot].col_dofs.size());
+            if (output.has_vector)
+                result.vector_entries_inserted += static_cast<GlobalIndex>(
+                    batch_dofs[bi][slot].row_dofs.size());
+        }
+        tp_fb_scatter += TP() - tp0_scatter;
+    }
+
+    // === Fused combined insertion (after all blocks) ===
+    if (use_fused_insert) {
+        double tp0 = TP();
+        sink.combinedCells(
+            gids.subspan(begin, active),
+            fused_combined_n,
+            scratch_fused_dofs_,
+            scratch_fused_matrices_,
+            scratch_fused_vectors_,
+            CombinedInsertTarget{
+                .matrix_view = parent_term.matrix_view,
+                .vector_view = parent_term.vector_view,
+                .assemble_matrix = parent_term.assemble_matrix,
+                .assemble_vector = parent_term.assemble_vector,
+            });
+        tp_fb_insert += TP() - tp0;
+    }
+}
+
 AssemblyResult StandardAssembler::assembleCellsFused(
     const IMeshAccess& mesh,
     std::span<const FusedCellTerm> terms)
@@ -13537,7 +13874,7 @@ AssemblyResult StandardAssembler::assembleCellsFused(
 
     // Pre-compute per-cell constrained flags (built once, persists across
     // Newton iterations). Avoids per-cell hasConstrainedDofs lookups in
-    // insertLocalForCell and the colored parallel insertion path.
+    // insertLocalForCell.
     ensureCellConstrainedFlags(mesh);
 
     // Check if any term actually has work to do
@@ -14602,7 +14939,7 @@ AssemblyResult StandardAssembler::assembleCellsFused(
                 InsertSink owner_sink(*this);
                 serial_begin = runThreadedItems(
                     "cells_monolithic_batch", batches.size(), n_threads,
-                    kThreadedAssemblyMonolithicBatchesPerBlock,
+                    kThreadedAssemblyCellBatchesPerBlock,
                     [&](StandardAssembler& worker, int thread, std::size_t item, InsertSink& sink,
                         AssemblyResult& item_result) {
                         worker.assembleMonolithicCellBatch(
@@ -15473,14 +15810,6 @@ AssemblyResult StandardAssembler::assembleCellsFused(
         // trial_group_of[bi] = group index for block bi.
         // Blocks share a group iff col_dof_map ptr AND col_dof_offset match.
         // E.g., in a 2-field system: blocks with the same trial field share a group.
-        struct TrialGroupSlotCache {
-            std::span<const GlobalIndex> col_dofs{};
-            std::vector<Real> sol_coeffs;
-            std::vector<std::vector<Real>> prev_sol_coeffs;
-            bool uses_vector_basis{false};
-            bool gathered{false};
-        };
-
         std::vector<int> trial_group_of(n_blocks, -1);
         int n_trial_groups = 0;
         for (std::size_t bi = 0; bi < n_blocks; ++bi) {
@@ -15497,11 +15826,6 @@ AssemblyResult StandardAssembler::assembleCellsFused(
             }
             ++n_trial_groups;
         }
-
-        // Per-group, per-slot cache.  Indexed as [group * B_eff + slot].
-        // Allocated once and reused across batches; gathered flags are reset per batch.
-        const auto n_tg = static_cast<std::size_t>(n_trial_groups);
-        std::vector<TrialGroupSlotCache> tg_cache(n_tg * B_eff);
 
         // --- Fused insertion setup (once per assembly call) ---
         // When all blocks are active and unconstrained, combine per-block
@@ -15671,11 +15995,8 @@ AssemblyResult StandardAssembler::assembleCellsFused(
             use_resolved_insert = true;
         }
 
-        // Pre-resolve vector insertion slots for the output vector view.
-        // This is critical for thread-safe parallel assembly: the workers only
-        // read the resolved tables, so they are built here, before the
-        // parallel region.
-        bool use_resolved_vector_insert = false;
+        // Pre-resolve vector insertion slots for the output vector view, so
+        // that no table is built while the loop runs.
         if (parent_term.assemble_vector && parent_term.vector_view &&
             parent_term.vector_view->insertionCapabilities().resolved_vector_entries) {
             for (std::size_t bi = 0; bi < n_blocks; ++bi) {
@@ -15685,7 +16006,6 @@ AssemblyResult StandardAssembler::assembleCellsFused(
                                               parent_term.vector_view);
                 }
             }
-            use_resolved_vector_insert = true;
         }
 
         // Build fused-insert resolved slot table.
@@ -15804,7 +16124,6 @@ AssemblyResult StandardAssembler::assembleCellsFused(
         // ---------------------------------------------------------------
         bool use_coupled_scalar_cache = false;
         LocalIndex coupled_n_scalar = 0;
-        int coupled_dim = mesh.dimension();
         if (n_blocks >= 2 && !gids.empty()) {
             use_coupled_scalar_cache = true;
             const auto first_ct = mesh.getCellType(gids[0]);
@@ -15930,963 +16249,171 @@ AssemblyResult StandardAssembler::assembleCellsFused(
         }
 
         // =================================================================
-        // COLORED PARALLEL ASSEMBLY PATH
+        // Cell batches, serial or threaded (FE/Docs/ThreadedAssembly.md)
         // =================================================================
-        // When conditions are met, use graph coloring to partition elements
-        // so that same-colored elements share no DOFs.  This makes CSR
-        // insertion race-free within each color, enabling OMP parallelism
-        // across cells within a color.
-        //
-        // Conditions:
-        //  - coupled_kernel + use_coupled_scalar_cache (all blocks share basis)
-        //  - a first-order geometry group (tensor-product maps can be non-affine)
-        //  - OMP available with > 1 thread
-        //  - enough cells to amortize coloring/OMP overhead
-        //  - not using monolithic/pairwise JIT (those have own parallelism)
-        //  - not using constraints (insertLocalConstrained is not thread-safe)
-        // =================================================================
-        const bool first_order_geometry = !gids.empty() &&
-            (mesh.getCellGeometryOrder(gids[0]) <= 1);
+        // With more than one thread (assembly threads, or with one assembly
+        // thread the OpenMP threads), worker assemblers compute whole batches
+        // with this loop's own code while the calling thread inserts the
+        // batches in order: every global entry receives its contributions in
+        // the serial order, so the system does not depend on the thread
+        // count.
 
-        int max_omp_threads = 1;
-#ifdef _OPENMP
-        max_omp_threads = omp_get_max_threads();
-#endif
-        const bool has_active_constraints =
-            options_.use_constraints && constraint_distributor_ && constraints_;
-        const bool use_colored_parallel =
-            use_coupled_scalar_cache && first_order_geometry &&
-            max_omp_threads > 1 &&
-            gids.size() >= 256 &&
-            !has_active_constraints;
-
-        if (use_colored_parallel) {
-            // --- Build per-color cell lists from gids ---
-            // Collect all block DOF maps for union-connectivity coloring.
-            std::vector<const dofs::DofMap*> block_dof_maps;
-            if (mixed_block_kernel) {
-                for (std::size_t bi = 0; bi < n_blocks; ++bi) {
-                    const auto& bs = mixed_block_kernel->blockSpec(bi);
-                    if (bs.row_dof_map) block_dof_maps.push_back(bs.row_dof_map);
-                    if (bs.col_dof_map) block_dof_maps.push_back(bs.col_dof_map);
-                }
-            }
-            ensureColoring(mesh, block_dof_maps);
-
-            // Diagnostic: can be enabled via SVMP_ASSEMBLY_TIMING=1
-            if (assemblyTimingEnabled()) {
-                static bool diag_printed = false;
-                if (!diag_printed) {
-                    std::fprintf(stderr, "[COLORED_PARALLEL] active: %d colors, %zu cells, %d threads\n",
-                        coloring_num_colors_, gids.size(), max_omp_threads);
-                    diag_printed = true;
-                }
-            }
-            std::vector<std::vector<GlobalIndex>> color_cells(
-                static_cast<std::size_t>(coloring_num_colors_));
-            for (const auto cid : gids) {
-                const int c = coloring_colors_[static_cast<std::size_t>(cid)];
-                color_cells[static_cast<std::size_t>(c)].push_back(cid);
-            }
-
-            // Pre-populate field access plans + basis cache (serial, before parallel)
-            if (any_need_field_solutions)
-                ensureFieldAccessPlans(mesh);
-
-            // Shared read-only state aliases
-            const auto& ref_grads = coupled_scalar_ref_grads_;
-            const auto& ref_hess = coupled_scalar_ref_hess_;
-            const auto nq = coupled_scalar_n_qpts_;
-            const auto ns = coupled_scalar_n_dofs_;
-            const bool need_hess = coupled_scalar_has_hessians_;
-            const int dim = mesh.dimension();
-
-            const auto& parent_term = terms[0];
-            const auto& parent_td = term_data[0];
-
-            // Thread-safe result accumulators
-            std::atomic<GlobalIndex> atomic_elements_assembled{0};
-            std::atomic<GlobalIndex> atomic_matrix_entries{0};
-            std::atomic<GlobalIndex> atomic_vector_entries{0};
-
-            // Thread-safety invariants: resolved insertion tables MUST be
-            // pre-built before entering the parallel region. Without them,
-            // the fallback paths would build tables (state the threads share)
-            // from the workers.
-            FE_THROW_IF(parent_term.assemble_matrix && !use_resolved_insert, FEException,
-                        "Colored parallel assembly requires pre-resolved matrix insertion tables");
-            FE_THROW_IF(parent_term.assemble_vector && !use_resolved_vector_insert, FEException,
-                        "Colored parallel assembly requires pre-resolved vector insertion tables");
-
-            // Single persistent thread team for all colors.
-            // The implicit barrier at end of each 'omp for' ensures
-            // color-to-color synchronization without fork/join overhead.
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-            {
-                // Per-thread state — allocated once, reused across colors
-                AssemblyContext thread_ctx;
-                thread_ctx.reserve(max_dofs, max_qpts, dim);
-                GeometryWorkspace geom_ws;
-                FieldSolutionWorkspace field_ws;
-                CoupledSlotPhysCache slot_phys;
-                KernelOutput thread_output;
-                slot_phys.resize(
-                    static_cast<std::size_t>(ns) * static_cast<std::size_t>(nq),
-                    need_hess);
-
-                // Per-trial-group solution cache for this thread
-                struct ThreadTrialCache {
-                    std::span<const GlobalIndex> col_dofs{};
-                    std::vector<Real> sol_coeffs;
-                    std::vector<std::vector<Real>> prev_sol_coeffs;
-                    bool uses_vector_basis{false};
-                    bool gathered{false};
-                };
-                std::vector<ThreadTrialCache> thread_tg(
-                    static_cast<std::size_t>(n_trial_groups));
-
-                // Per-thread counters
-                GlobalIndex local_elems = 0;
-                GlobalIndex local_mat_entries = 0;
-                GlobalIndex local_vec_entries = 0;
-
-            for (std::size_t ci = 0; ci < color_cells.size(); ++ci) {
-                const auto& cells_this_color = color_cells[ci];
-                // NOTE: no 'continue' on empty — all threads must reach omp for
-
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-                    for (std::size_t ci_cell = 0;
-                         ci_cell < cells_this_color.size(); ++ci_cell) {
-                        const auto cell_id = cells_this_color[ci_cell];
-
-                        // --- 1. Prepare geometry (thread-safe workspace version) ---
-                        prepareGeometry(thread_ctx, mesh, cell_id,
-                                        *fused_quad_rule, geom_ws);
-
-                        // --- 2. Set context properties ---
-                        thread_ctx.setMaterialState(nullptr, nullptr, 0u, 0u);
-                        thread_ctx.setTimeIntegrationContext(time_integration_);
-                        thread_ctx.setHistoryWeights(history_weights_);
-                        thread_ctx.setTime(time_);
-                        thread_ctx.setTimeStep(dt_);
-                        thread_ctx.setRealParameterGetter(get_real_param_);
-                        thread_ctx.setParameterGetter(get_param_);
-                        thread_ctx.setUserData(user_data_);
-                        thread_ctx.setJITConstants(jit_constants_);
-                        thread_ctx.setAuxiliaryValues(auxiliary_inputs_,
-                                                    auxiliary_state_, auxiliary_outputs_);
-                        thread_ctx.setLegacyCoupledValues(coupled_integrals_, coupled_aux_state_);
-                        thread_ctx.setAuxiliaryOutputBindings(auxiliary_output_bindings_);
-                        thread_ctx.clearAllPreviousSolutionData();
-
-                        // --- 3. Field solutions (thread-safe workspace version) ---
-                        if (any_need_field_solutions)
-                            populateFieldSolutionData(thread_ctx, mesh, cell_id,
-                                                      union_field_reqs, field_ws);
-
-                        // --- 4. Gradient transform (ref → physical) ---
-                        {
-                            const auto ctx_inv_jacs = thread_ctx.inverseJacobians();
-                            const auto curvature = need_hess && !geom_ws.mapping_affine
-                                ? mappingCurvatureAtQuadrature(*geom_ws.mapping, thread_ctx)
-                                : std::vector<MappingCurvature>{};
-
-                            for (LocalIndex si = 0; si < ns; ++si) {
-                                for (LocalIndex q = 0; q < nq; ++q) {
-                                    const auto& J_inv = ctx_inv_jacs[q];
-                                    const auto ri = static_cast<std::size_t>(
-                                        si * nq + q);
-                                    const auto& gr = ref_grads[ri];
-                                    auto& gp = slot_phys.phys_grads[q * ns + si];
-                                    if (dim == 3) {
-                                        gp[0] = J_inv[0][0]*gr[0] + J_inv[1][0]*gr[1] + J_inv[2][0]*gr[2];
-                                        gp[1] = J_inv[0][1]*gr[0] + J_inv[1][1]*gr[1] + J_inv[2][1]*gr[2];
-                                        gp[2] = J_inv[0][2]*gr[0] + J_inv[1][2]*gr[1] + J_inv[2][2]*gr[2];
-                                    } else if (dim == 2) {
-                                        gp[0] = J_inv[0][0]*gr[0] + J_inv[1][0]*gr[1];
-                                        gp[1] = J_inv[0][1]*gr[0] + J_inv[1][1]*gr[1];
-                                        gp[2] = 0.0;
-                                    } else {
-                                        gp[0] = J_inv[0][0]*gr[0];
-                                        gp[1] = 0.0;
-                                        gp[2] = 0.0;
-                                    }
-                                }
-                            }
-
-                            if (need_hess) {
-                                // Each entry is its own sum, so taking the
-                                // points first (one rule check per J_inv)
-                                // changes no result.
-                                for (LocalIndex q = 0; q < nq; ++q) {
-                                    const auto& J_inv = ctx_inv_jacs[q];
-                                    const bool zero_rule_applies =
-                                        detail::affineBasisHessianZeroRuleApplies(J_inv, dim);
-                                    for (LocalIndex si = 0; si < ns; ++si) {
-                                        const auto ri = static_cast<std::size_t>(
-                                            si * nq + q);
-                                        auto& Hp = slot_phys.phys_hess[q * ns + si];
-                                        Hp = detail::affineBasisHessian(J_inv, ref_hess[ri], dim,
-                                                                        zero_rule_applies);
-                                        if (!curvature.empty()) {
-                                            addMappingCurvature(Hp, ref_grads[ri], curvature[q], dim);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // --- 5. Per-block: expand, DOF, sol, kernel, insert ---
-                        // Reset trial group gathered flags
-                        for (auto& tg : thread_tg) tg.gathered = false;
-
-                        for (std::size_t bi = 0; bi < n_blocks; ++bi) {
-                            const auto& bs = mixed_block_kernel->blockSpec(bi);
-                            if (!bs.fallback_kernel || !bs.fallback_kernel->hasCell())
-                                continue;
-                            const bool block_want_matrix =
-                                parent_term.assemble_matrix && bs.want_matrix;
-                            const bool block_want_vector =
-                                parent_term.assemble_vector && bs.want_vector;
-                            if (!block_want_matrix && !block_want_vector) continue;
-
-                            const int tg_idx = trial_group_of[bi];
-
-                            // Expand coupled scalar cache → context
-                            const auto& meta = cached_coupled_block_meta_[bi];
-                            thread_ctx.configureForCoupledBlock(
-                                cell_id, mesh.getCellDomainId(cell_id), meta);
-
-                            const auto n_test = meta.n_test_dofs;
-                            const auto n_trial = meta.n_trial_dofs;
-                            const bool same_sp = meta.trial_is_test;
-                            expandScalarBasisIntoBlock(thread_ctx, meta, nq, ns,
-                                                       slot_phys.phys_grads.data(),
-                                                       slot_phys.phys_hess.data());
-
-                            // Basis values from pre-built qpt-major cache (generic N-space lookup)
-                            if (const auto* tc = findCoupledQptCache(n_test)) {
-                                thread_ctx.setTestBasisValuesOnlyQptMajor(n_test, *tc);
-                            }
-                            if (!same_sp) {
-                                if (const auto* trc = findCoupledQptCache(n_trial)) {
-                                    thread_ctx.setTrialBasisValuesOnlyQptMajor(n_trial, *trc);
-                                }
-                            }
-
-                            if (hasFlag(meta.required_data,
-                                        RequiredData::EntityMeasures)) {
-                                thread_ctx.setEntityMeasures(
-                                    geom_ws.geom_h, geom_ws.geom_volume, 0.0);
-                                if (hasFlag(meta.required_data,
-                                            RequiredData::EntityMeasureDerivatives)) {
-                                    thread_ctx.setCellDiameterNodes(geom_ws.geom_diameter_nodes);
-                                }
-                            }
-
-                            // Row DOFs
-                            auto row_dofs = getCellDofsCached(
-                                mesh, cell_id, bs.row_dof_map, bs.row_dof_offset);
-
-                            // Column DOFs + solution gather (trial group dedup)
-                            auto& gc = thread_tg[static_cast<std::size_t>(tg_idx)];
-                            if (!gc.gathered) {
-                                gc.col_dofs = getCellDofsCached(
-                                    mesh, cell_id, bs.col_dof_map,
-                                    bs.col_dof_offset);
-                                if (parent_td.need_solution) {
-                                    gatherCellVectorCoefficients(
-                                        cell_id, bs.col_dof_map,
-                                        bs.col_dof_offset,
-                                        gc.col_dofs,
-                                        current_solution_view_,
-                                        current_solution_,
-                                        gc.sol_coeffs,
-                                        "assembleCellsFused", false);
-                                    gc.uses_vector_basis =
-                                        thread_ctx.trialUsesVectorBasis();
-                                    if (gc.uses_vector_basis)
-                                        applyVectorBasisGlobalToLocal(
-                                            mesh, cell_id, *bs.trial_space,
-                                            std::span<Real>(gc.sol_coeffs));
-                                    if (use_coeffs_only)
-                                        thread_ctx.setSolutionCoefficientsOnly(
-                                            std::span<const Real>(gc.sol_coeffs));
-                                    else
-                                        thread_ctx.setSolutionCoefficients(
-                                            std::span<const Real>(gc.sol_coeffs));
-
-                                    if (time_integration_ != nullptr) {
-                                        const int req_hist =
-                                            requiredHistoryStates(
-                                                time_integration_);
-                                        if (req_hist > 0) {
-                                            gc.prev_sol_coeffs.resize(
-                                                static_cast<std::size_t>(
-                                                    req_hist));
-                                            for (int k = 1; k <= req_hist; ++k) {
-                                                const auto& pdata =
-                                                    previous_solutions_[
-                                                        static_cast<std::size_t>(
-                                                            k - 1)];
-                                                const auto* pview =
-                                                    (static_cast<std::size_t>(
-                                                         k - 1) <
-                                                     previous_solution_views_
-                                                         .size())
-                                                        ? previous_solution_views_
-                                                              [static_cast<
-                                                                  std::size_t>(
-                                                                  k - 1)]
-                                                        : nullptr;
-                                                auto& lp =
-                                                    gc.prev_sol_coeffs
-                                                        [static_cast<std::size_t>(
-                                                            k - 1)];
-                                                gatherCellVectorCoefficients(
-                                                    cell_id, bs.col_dof_map,
-                                                    bs.col_dof_offset,
-                                                    gc.col_dofs,
-                                                    pview, pdata, lp,
-                                                    "assembleCellsFused", false);
-                                                if (gc.uses_vector_basis)
-                                                    applyVectorBasisGlobalToLocal(
-                                                        mesh, cell_id,
-                                                        *bs.trial_space,
-                                                        std::span<Real>(lp));
-                                                if (use_coeffs_only)
-                                                    thread_ctx
-                                                        .setPreviousSolutionCoefficientsOnlyK(
-                                                            k, lp);
-                                                else
-                                                    thread_ctx
-                                                        .setPreviousSolutionCoefficientsK(
-                                                            k, lp);
-                                            }
-                                        }
-                                    }
-                                }
-                                gc.gathered = true;
-                            } else {
-                                // Reuse cached trial-group data
-                                if (parent_td.need_solution) {
-                                    if (use_coeffs_only) {
-                                        thread_ctx.setSolutionCoefficientsOnly(
-                                            std::span<const Real>(
-                                                gc.sol_coeffs));
-                                        for (std::size_t k = 0;
-                                             k < gc.prev_sol_coeffs.size();
-                                             ++k)
-                                            thread_ctx
-                                                .setPreviousSolutionCoefficientsOnlyK(
-                                                    static_cast<int>(k + 1),
-                                                    gc.prev_sol_coeffs[k]);
-                                    } else {
-                                        thread_ctx.setSolutionCoefficients(
-                                            std::span<const Real>(
-                                                gc.sol_coeffs));
-                                        for (std::size_t k = 0;
-                                             k < gc.prev_sol_coeffs.size();
-                                             ++k)
-                                            thread_ctx
-                                                .setPreviousSolutionCoefficientsK(
-                                                    static_cast<int>(k + 1),
-                                                    gc.prev_sol_coeffs[k]);
-                                    }
-                                }
-                            }
-                            auto col_dofs = gc.col_dofs;
-
-                            // Shape the reused output buffer for this exact block before
-                            // computeCellBatch(). Nonlinear kernels infer requested outputs
-                            // from the incoming buffer flags/storage, so clear() alone can
-                            // accidentally carry a stale matrix/vector request across blocks.
-                            thread_output.n_test_dofs = static_cast<LocalIndex>(row_dofs.size());
-                            thread_output.n_trial_dofs = static_cast<LocalIndex>(col_dofs.size());
-                            thread_output.reserveNoZero(
-                                thread_output.n_test_dofs,
-                                thread_output.n_trial_dofs,
-                                block_want_matrix,
-                                block_want_vector);
-                            thread_output.has_matrix = block_want_matrix;
-                            thread_output.has_vector = block_want_vector;
-                            thread_output.clear();
-                            const AssemblyContext* ctx_ptr = &thread_ctx;
-                            bs.fallback_kernel->computeCellBatch(
-                                std::span<const AssemblyContext* const>(
-                                    &ctx_ptr, 1),
-                                std::span<KernelOutput>(&thread_output, 1));
-
-                            if (thread_ctx.testUsesVectorBasis() ||
-                                thread_ctx.trialUsesVectorBasis())
-                                applyVectorBasisOutputOrientation(
-                                    mesh, cell_id, *bs.test_space,
-                                    cell_id, *bs.trial_space, thread_output);
-
-                            thread_output.has_matrix =
-                                block_want_matrix &&
-                                !thread_output.local_matrix.empty();
-                            thread_output.has_vector =
-                                block_want_vector &&
-                                !thread_output.local_vector.empty();
-
-                            // Insert (race-free for unconstrained: same-color
-                            // cells share no DOFs; constrained cells use mutex)
-                            GlobalSystemView* ins_mat =
-                                block_want_matrix ? parent_term.matrix_view
-                                                  : nullptr;
-                            GlobalSystemView* ins_vec =
-                                block_want_vector ? parent_term.vector_view
-                                                  : nullptr;
-                            const bool cell_constrained =
-                                options_.use_constraints &&
-                                constraint_distributor_ &&
-                                constraints_ &&
-                                (cell_constrained_flags_valid_ &&
-                                 static_cast<std::size_t>(cell_id) < cell_constrained_flags_.size()
-                                    ? (cell_constrained_flags_[static_cast<std::size_t>(cell_id)] != 0)
-                                    : (constraints_->hasConstrainedDofs(row_dofs) ||
-                                       constraints_->hasConstrainedDofs(col_dofs)));
-                            // Look up pre-resolved vector entries for thread-safe insertion
-                            const auto resolved_vec =
-                                use_resolved_vector_insert
-                                    ? getResolvedCellVectorEntries(
-                                          cell_id, bs.row_dof_map,
-                                          bs.row_dof_offset,
-                                          parent_term.vector_view)
-                                    : std::span<const GlobalIndex>{};
-
-                            if (cell_constrained) {
-                                // Constrained cells write to master DOFs that
-                                // may overlap with other elements. Serialize.
-                                #pragma omp critical(constrained_insert)
-                                insertLocalConstrained(thread_output, row_dofs,
-                                    col_dofs, ins_mat, ins_vec);
-                            } else if (use_resolved_insert && block_want_matrix) {
-                                const auto resolved =
-                                    getResolvedCellMatrixEntries(
-                                        cell_id, bs.row_dof_map,
-                                        bs.row_dof_offset,
-                                        bs.col_dof_map, bs.col_dof_offset,
-                                        parent_term.matrix_view);
-                                insertLocal(thread_output, row_dofs, col_dofs,
-                                            ins_mat, ins_vec, resolved,
-                                            resolved_vec);
-                            } else {
-                                insertLocal(thread_output, row_dofs, col_dofs,
-                                            ins_mat, ins_vec, {},
-                                            resolved_vec);
-                            }
-
-                            local_elems++;
-                            if (thread_output.has_matrix)
-                                local_mat_entries += static_cast<GlobalIndex>(
-                                    row_dofs.size() * col_dofs.size());
-                            if (thread_output.has_vector)
-                                local_vec_entries += static_cast<GlobalIndex>(
-                                    row_dofs.size());
-                        } // end per-block loop
-                    } // end per-cell loop
-            } // end per-color loop
-
-                // Accumulate per-thread counters
-                atomic_elements_assembled.fetch_add(
-                    local_elems, std::memory_order_relaxed);
-                atomic_matrix_entries.fetch_add(
-                    local_mat_entries, std::memory_order_relaxed);
-                atomic_vector_entries.fetch_add(
-                    local_vec_entries, std::memory_order_relaxed);
-            } // end omp parallel
-
-            result.elements_assembled += atomic_elements_assembled.load();
-            result.matrix_entries_inserted += atomic_matrix_entries.load();
-            result.vector_entries_inserted += atomic_vector_entries.load();
-
-        } else {
-        // =================================================================
-        // SERIAL BATCH PATH (original)
-        // =================================================================
-
-        // The first block that assembles something: a batch whose basis comes
-        // from prepareBasis evaluates the cells' fields (shared by all blocks)
-        // with it.
-        std::size_t first_active_block = n_blocks;
-        for (std::size_t bi = 0; bi < n_blocks && first_active_block == n_blocks; ++bi) {
+        // Insertion targets of every block: the term's views, or with
+        // owned-row filtering the block's owned-row views of them.
+        std::vector<std::unique_ptr<OwnedRowOnlyView>> owned_block_views;
+        std::vector<std::pair<GlobalSystemView*, GlobalSystemView*>> block_insert_targets(
+            n_blocks, {nullptr, nullptr});
+        for (std::size_t bi = 0; bi < n_blocks; ++bi) {
             const auto& bs = mixed_block_kernel->blockSpec(bi);
-            if (bs.fallback_kernel && bs.fallback_kernel->hasCell() &&
-                ((parent_term.assemble_matrix && bs.want_matrix) ||
-                 (parent_term.assemble_vector && bs.want_vector))) {
+            GlobalSystemView* ins_mat =
+                (parent_term.assemble_matrix && bs.want_matrix) ? parent_term.matrix_view : nullptr;
+            GlobalSystemView* ins_vec =
+                (parent_term.assemble_vector && bs.want_vector) ? parent_term.vector_view : nullptr;
+            if (owned_rows_only) {
+                OwnedRowOnlyView* owned_mat = nullptr;
+                if (ins_mat != nullptr) {
+                    owned_block_views.push_back(std::make_unique<OwnedRowOnlyView>(
+                        *ins_mat, *bs.row_dof_map, bs.row_dof_offset, options_.row_owner_rank));
+                    owned_mat = owned_block_views.back().get();
+                }
+                if (ins_vec != nullptr) {
+                    if (ins_vec == parent_term.matrix_view && owned_mat != nullptr) {
+                        ins_vec = owned_mat;
+                    } else {
+                        owned_block_views.push_back(std::make_unique<OwnedRowOnlyView>(
+                            *ins_vec, *bs.row_dof_map, bs.row_dof_offset, options_.row_owner_rank));
+                        ins_vec = owned_block_views.back().get();
+                    }
+                }
+                if (owned_mat != nullptr) {
+                    ins_mat = owned_mat;
+                }
+            }
+            block_insert_targets[bi] = {ins_mat, ins_vec};
+        }
+
+        // Whether a batch whose basis comes from prepareBasis changes how the
+        // later batches (and later loops) evaluate their fields: prepareBasis
+        // resets its tabulations, which ends the use of the cached field
+        // recipes, when the rule or the basis-Hessian request differs from its
+        // last call's. The blocks call it in order, so that happens in the
+        // first such batch when the blocks' requests differ, or when the first
+        // one differs from this assembler's last call. Every such batch ends
+        // with the last block's request.
+        bool have_active_block = false;
+        std::size_t first_active_block = n_blocks;
+        bool first_need_hessians = false;
+        bool last_need_hessians = false;
+        bool requests_differ = false;
+        for (std::size_t bi = 0; bi < n_blocks; ++bi) {
+            const auto& bs = mixed_block_kernel->blockSpec(bi);
+            if (!bs.fallback_kernel || !bs.fallback_kernel->hasCell()) continue;
+            if (!(parent_term.assemble_matrix && bs.want_matrix) &&
+                !(parent_term.assemble_vector && bs.want_vector)) continue;
+            const bool need_hessians =
+                hasFlag(bs.fallback_kernel->getRequiredData(), RequiredData::BasisHessians);
+            if (!have_active_block) {
+                have_active_block = true;
                 first_active_block = bi;
+                first_need_hessians = need_hessians;
+            } else if (need_hessians != first_need_hessians) {
+                requests_differ = true;
             }
+            last_need_hessians = need_hessians;
         }
+        const bool basis_changes_field_route =
+            cached_field_recipes_valid_ && have_active_block &&
+            (requests_differ || prepareBasisResetsTabulations(*fused_quad_rule, first_need_hessians));
 
-        for (std::size_t begin = 0; begin < gids.size(); begin += B_eff) {
-            const std::size_t active = std::min(B_eff, gids.size() - begin);
-
-            // Reset trial group gathered flags for this batch
-            for (std::size_t gi = 0; gi < n_tg * B_eff; ++gi)
-                tg_cache[gi].gathered = false;
-
-            // Zero-initialize fused combined matrices/vectors for this batch
-            if (use_fused_insert) {
-                zeroCombinedInsertScratch(active, fused_combined_n);
-            }
-
-            // === Prepare geometry + context for all cells in batch (ONCE) ===
-            // Whether every cell of the batch has a constant Jacobian.
-            bool batch_affine = true;
-            for (std::size_t slot = 0; slot < active; ++slot) {
-                const auto cell_id = gids[begin + slot];
-                auto& ctx = batch_contexts[slot];
-
-                double tp0 = TP();
-                prepareGeometry(ctx, mesh, cell_id, *fused_quad_rule);
-                tp_fb_geom += TP() - tp0;
-
-                tp0 = TP();
-                saved_node_coords[slot].node_coords = scratch_node_coords_;
-                saved_node_coords[slot].entity_h = cached_geom_h_;
-                saved_node_coords[slot].entity_volume = cached_geom_volume_;
-                saved_node_coords[slot].entity_diameter_nodes = cached_geom_diameter_nodes_;
-                saved_node_coords[slot].mapping_affine = cached_mapping_affine_;
-                batch_affine = batch_affine && cached_mapping_affine_;
-                tp_fb_save += TP() - tp0;
-
-                tp0 = TP();
-                ctx.setMaterialState(nullptr, nullptr, 0u, 0u);
-                ctx.setTimeIntegrationContext(time_integration_);
-                ctx.setHistoryWeights(history_weights_);
-                ctx.setTime(time_);
-                ctx.setTimeStep(dt_);
-                ctx.setRealParameterGetter(get_real_param_);
-                ctx.setParameterGetter(get_param_);
-                ctx.setUserData(user_data_);
-                ctx.setJITConstants(jit_constants_);
-                ctx.setAuxiliaryValues(auxiliary_inputs_, auxiliary_state_, auxiliary_outputs_);
-                ctx.setLegacyCoupledValues(coupled_integrals_, coupled_aux_state_);
-                ctx.setAuxiliaryOutputBindings(auxiliary_output_bindings_);
-                ctx.clearAllPreviousSolutionData();
-                tp_fb_setters += TP() - tp0;
-            }
-
-            // === Batch field solutions + gradient transform ===
-            // When coupled scalar cache is active on affine elements, we can
-            // compute field solutions and scalar physical gradients/hessians
-            // for all slots BEFORE the block loop, eliminating per-cell
-            // prepareBasis calls entirely.
-            const bool use_batch_basis =
-                use_coupled_scalar_cache && batch_affine;
-
-            if (use_batch_basis) {
-                // Phase A: field solutions (serial — uses member scratch)
+        const MixedBlockBatchLoop loop{
+            .mesh = mesh,
+            .kernel = *mixed_block_kernel,
+            .parent_term = parent_term,
+            .parent_needs_solution = parent_td.need_solution,
+            .cell_ids = gids,
+            .batch_size = B_eff,
+            .n_blocks = n_blocks,
+            .fused_quad_rule = fused_quad_rule,
+            .use_coupled_scalar_cache = use_coupled_scalar_cache,
+            .any_need_field_solutions = any_need_field_solutions,
+            .union_field_reqs = union_field_reqs,
+            .trial_group_of = trial_group_of,
+            .n_trial_groups = n_trial_groups,
+            .use_coeffs_only = use_coeffs_only,
+            .use_resolved_insert = use_resolved_insert,
+            .use_fused_insert = use_fused_insert,
+            .fused_combined_n = fused_combined_n,
+            .fused_total_comps = fused_total_comps,
+            .fused_info = fused_info,
+            .block_insert_targets = block_insert_targets,
+            .first_active_block = first_active_block,
+            .basis_changes_field_route = basis_changes_field_route,
+        };
+        const std::size_t n_batches = (gids.size() + B_eff - 1u) / B_eff;
+        MixedBlockBatchThreadState serial_state;
+        serial_state.init(loop);
+        InsertSink sink(*this);
+        std::vector<MixedBlockBatchThreadState> thread_states;
+        std::size_t serial_begin = 0u;
+        const AssemblyLoopTimer loop_timer;
+        const int n_threads = threadedLoopThreadCountWithOpenMP();
+        if (n_threads > 1 && gids.size() >= kThreadedAssemblyMinItems) {
+            ensureThreadedGatherTables(mesh);
+            prepareThreadWorkers(n_threads);
+            thread_states.resize(static_cast<std::size_t>(n_threads));
+            for (int t = 0; t < n_threads; ++t) {
+                auto& worker = *thread_workers_[static_cast<std::size_t>(t)];
+                worker.copyMonolithicCallStateFrom(*this, fused_quad_rule);
                 if (any_need_field_solutions) {
-                    for (std::size_t slot = 0; slot < active; ++slot) {
-                        const auto cell_id = gids[begin + slot];
-                        auto& ctx = batch_contexts[slot];
-                        double tp0 = TP();
-                        populateFieldSolutionDataFast(ctx, mesh, cell_id, union_field_reqs);
-                        tp_fb_field += TP() - tp0;
-                    }
+                    worker.ensureFieldRecipes(mesh, union_field_reqs);
                 }
-
-                // Phase B: batch gradient transform — compute scalar physical
-                // gradients/hessians from cached ref data + per-slot J_inv.
-                // Replaces 75K per-cell prepareBasis calls with a tight loop.
-                {
-                    const auto nq = coupled_scalar_n_qpts_;
-                    const auto ns = coupled_scalar_n_dofs_;
-                    const bool need_hess = coupled_scalar_has_hessians_;
-                    const int dim = mesh.dimension();
-
-                    for (std::size_t slot = 0; slot < active; ++slot) {
-                        auto& ctx = batch_contexts[slot];
-                        const auto ctx_inv_jacs = ctx.inverseJacobians();
-                        const auto& J_inv = ctx_inv_jacs[0]; // constant for affine
-
-                        auto& slotc = coupled_slot_phys_cache_[slot];
-
-                        // Transform ref gradients → physical gradients
-                        // grad_phys = J_inv^T * grad_ref
-                        for (LocalIndex si = 0; si < ns; ++si) {
-                            for (LocalIndex q = 0; q < nq; ++q) {
-                                const auto ref_idx = static_cast<std::size_t>(si * nq + q);
-                                const auto& gr = coupled_scalar_ref_grads_[ref_idx];
-                                auto& gp = slotc.phys_grads[q * ns + si];
-                                if (dim == 3) {
-                                    gp[0] = J_inv[0][0]*gr[0] + J_inv[1][0]*gr[1] + J_inv[2][0]*gr[2];
-                                    gp[1] = J_inv[0][1]*gr[0] + J_inv[1][1]*gr[1] + J_inv[2][1]*gr[2];
-                                    gp[2] = J_inv[0][2]*gr[0] + J_inv[1][2]*gr[1] + J_inv[2][2]*gr[2];
-                                } else if (dim == 2) {
-                                    gp[0] = J_inv[0][0]*gr[0] + J_inv[1][0]*gr[1];
-                                    gp[1] = J_inv[0][1]*gr[0] + J_inv[1][1]*gr[1];
-                                    gp[2] = 0.0;
-                                } else {
-                                    gp[0] = J_inv[0][0]*gr[0];
-                                    gp[1] = 0.0;
-                                    gp[2] = 0.0;
-                                }
-                            }
-                        }
-
-                        // Transform ref hessians → physical hessians (affine only)
-                        // H_phys = J_inv^T * H_ref * J_inv
-                        if (need_hess) {
-                            const bool zero_rule_applies =
-                                detail::affineBasisHessianZeroRuleApplies(J_inv, dim);
-                            for (LocalIndex si = 0; si < ns; ++si) {
-                                for (LocalIndex q = 0; q < nq; ++q) {
-                                    const auto ref_idx = static_cast<std::size_t>(si * nq + q);
-                                    slotc.phys_hess[q * ns + si] = detail::affineBasisHessian(
-                                        J_inv, coupled_scalar_ref_hess_[ref_idx], dim, zero_rule_applies);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-
-                for (std::size_t bi = 0; bi < n_blocks; ++bi) {
-                    const auto& bs = mixed_block_kernel->blockSpec(bi);
-                    if (!bs.fallback_kernel || !bs.fallback_kernel->hasCell()) continue;
-                    const bool block_want_matrix = parent_term.assemble_matrix && bs.want_matrix;
-                    const bool block_want_vector = parent_term.assemble_vector && bs.want_vector;
-                    if (!block_want_matrix && !block_want_vector) continue;
-
-                    const int tg = trial_group_of[bi];
-
-                    // Use pre-computed metadata for this block to skip virtual calls.
-                    active_coupled_block_meta_ = &cached_coupled_block_meta_[bi];
-
-                    // When use_batch_basis is active, ALL blocks use the expansion
-                    // path (physical gradients were pre-computed in the batch
-                    // gradient transform above).  Otherwise, only blocks 1+ use it.
-                    const bool use_expansion_this_block =
-                        use_batch_basis ||
-                        (use_coupled_scalar_cache && batch_affine && bi > 0);
-
-                    // When all conditions are met, the expansion slot loop can be
-                    // parallelized: each slot writes only to independent per-slot
-                    // data (ctx, batch_dofs, tg_cache, output).  Requires:
-                    //  - Expansion path active (no prepareBasis needed)
-                    //  - Affine elements (no mapping resetNodes needed)
-                    //  - bi > 0 (block 0 needs serial populateFieldSolutionData
-                    //    when !use_batch_basis; when use_batch_basis, field sols
-                    //    are already done)
-                    const bool omp_slot_parallel =
-                        use_expansion_this_block && batch_affine &&
-                        (use_batch_basis || bi > 0);
-
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(omp_slot_parallel && active >= 4)
-#endif
-                    for (std::size_t slot = 0; slot < active; ++slot) {
-                        const auto cell_id = gids[begin + slot];
-                        auto& ctx = batch_contexts[slot];
-
-                        // Per-slot entity measures from saved geometry.
-                        const double slot_h = saved_node_coords[slot].entity_h;
-                        const double slot_vol = saved_node_coords[slot].entity_volume;
-
-                        // tp0 used for all sub-phase timing; guarded for parallel safety.
-                        double tp0 = 0;
-
-                        if (!omp_slot_parallel) {
-                            tp0 = TP();
-                            // Restore cached entity measures (serial only — member vars not thread-safe)
-                            cached_geom_h_ = slot_h;
-                            cached_geom_volume_ = slot_vol;
-                            cached_geom_diameter_nodes_ = saved_node_coords[slot].entity_diameter_nodes;
-                            if (!cached_mapping_affine_ || !saved_node_coords[slot].mapping_affine) {
-                                scratch_node_coords_ = saved_node_coords[slot].node_coords;
-                                cached_mapping_->resetNodes(scratch_node_coords_);
-                                cached_mapping_affine_ = saved_node_coords[slot].mapping_affine;
-                            }
-                            tp_fb_restore += TP() - tp0;
-                        }
-
-                        tp0 = TP();
-                        if (use_expansion_this_block) {
-                            // ===================================================
-                            // COUPLED SCALAR FAST PATH: expand from per-slot
-                            // cached scalar physical gradients/hessians.
-                            // Avoids full prepareBasis (no slow-path fallback,
-                            // no redundant gradient/hessian transforms).
-                            // ===================================================
-                            const auto& meta = cached_coupled_block_meta_[bi];
-                            ctx.configureForCoupledBlock(
-                                cell_id, mesh.getCellDomainId(cell_id), meta);
-
-                            const auto n_test = meta.n_test_dofs;
-                            const auto n_trial = meta.n_trial_dofs;
-                            const bool same_sp = meta.trial_is_test;
-                            const auto& slotc = coupled_slot_phys_cache_[slot];
-
-                            // Expand the scalar physical data to the block's DOF layout.
-                            expandScalarBasisIntoBlock(ctx, meta, coupled_scalar_n_qpts_,
-                                                       coupled_scalar_n_dofs_, slotc.phys_grads.data(),
-                                                       slotc.phys_hess.data());
-
-                            // Basis values from pre-built qpt-major cache (generic N-space lookup)
-                            if (const auto* tc = findCoupledQptCache(n_test)) {
-                                ctx.setTestBasisValuesOnlyQptMajor(n_test, *tc);
-                            }
-                            if (!same_sp) {
-                                if (const auto* trc = findCoupledQptCache(n_trial)) {
-                                    ctx.setTrialBasisValuesOnlyQptMajor(n_trial, *trc);
-                                }
-                            }
-
-                            if (hasFlag(meta.required_data, RequiredData::EntityMeasures)) {
-                                ctx.setEntityMeasures(slot_h, slot_vol, 0.0);
-                                if (hasFlag(meta.required_data, RequiredData::EntityMeasureDerivatives)) {
-                                    ctx.setCellDiameterNodes(saved_node_coords[slot].entity_diameter_nodes);
-                                }
-                            }
-
-                        } else {
-                            prepareBasis(ctx, mesh, cell_id, *bs.test_space, *bs.trial_space,
-                                         bs.fallback_kernel->getRequiredData(), *fused_quad_rule);
-
-                            // After block 0's prepareBasis, cache scalar physical data
-                            // so subsequent blocks can use the expansion path.
-                            if (use_coupled_scalar_cache && bi == 0) {
-                                const auto nq = coupled_scalar_n_qpts_;
-                                const auto ns = coupled_scalar_n_dofs_;
-                                const auto n_test = static_cast<LocalIndex>(
-                                    bs.test_space->dofs_per_element());
-                                const bool need_hess = hasFlag(
-                                    bs.fallback_kernel->getRequiredData(),
-                                    RequiredData::BasisHessians);
-
-                                auto& slotc = coupled_slot_phys_cache_[slot];
-                                const auto tg_raw = ctx.testPhysicalGradientsRaw();
-                                for (LocalIndex q = 0; q < nq; ++q)
-                                    for (LocalIndex si = 0; si < ns; ++si)
-                                        slotc.phys_grads[q * ns + si] =
-                                            tg_raw[static_cast<std::size_t>(q * n_test + si)];
-
-                                if (need_hess) {
-                                    const auto th_raw = ctx.testPhysicalHessiansRaw();
-                                    for (LocalIndex q = 0; q < nq; ++q)
-                                        for (LocalIndex si = 0; si < ns; ++si)
-                                            slotc.phys_hess[q * ns + si] =
-                                                th_raw[static_cast<std::size_t>(q * n_test + si)];
-                                }
-
-                            }
-                        }
-                        if (!omp_slot_parallel) tp_fb_basis += TP() - tp0;
-
-                        if (bi == first_active_block && any_need_field_solutions && !use_batch_basis) {
-                            tp0 = TP();
-                            populateFieldSolutionData(ctx, mesh, cell_id, union_field_reqs);
-                            tp_fb_field += TP() - tp0;
-                        }
-
-                        // Row DOFs are always per-block (different test spaces)
-                        if (!omp_slot_parallel) tp0 = TP();
-                        {
-                            auto& rd = batch_dofs[bi][slot].row_dofs;
-                            rd = getCellDofsCached(mesh, cell_id, bs.row_dof_map, bs.row_dof_offset);
-                        }
-
-                        // Column DOFs + solution gather: deduplicate by trial group
-                        auto& gc = tg_cache[static_cast<std::size_t>(tg) * B_eff + slot];
-                        if (!gc.gathered) {
-                            // First block in this trial group for this slot: do full gather
-                            gc.col_dofs = getCellDofsCached(mesh, cell_id, bs.col_dof_map, bs.col_dof_offset);
-                            batch_dofs[bi][slot].col_dofs = gc.col_dofs;
-                            if (!omp_slot_parallel) tp_fb_dof += TP() - tp0;
-
-                            if (!omp_slot_parallel) tp0 = TP();
-                            if (parent_td.need_solution) {
-                                const auto& cd = gc.col_dofs;
-                                gatherCellVectorCoefficients(cell_id, bs.col_dof_map,
-                                                             bs.col_dof_offset,
-                                                             std::span<const GlobalIndex>(cd),
-                                                             current_solution_view_,
-                                                             current_solution_,
-                                                             gc.sol_coeffs,
-                                                             "assembleCellsFused", false);
-                                gc.uses_vector_basis = ctx.trialUsesVectorBasis();
-                                if (gc.uses_vector_basis)
-                                    applyVectorBasisGlobalToLocal(mesh, cell_id, *bs.trial_space,
-                                                                  std::span<Real>(gc.sol_coeffs));
-                                if (use_coeffs_only)
-                                    ctx.setSolutionCoefficientsOnly(
-                                        std::span<const Real>(gc.sol_coeffs));
-                                else
-                                    ctx.setSolutionCoefficients(
-                                        std::span<const Real>(gc.sol_coeffs));
-
-                                if (time_integration_ != nullptr) {
-                                    const int required =
-                                        requiredHistoryStates(time_integration_);
-                                    if (required > 0) {
-                                        gc.prev_sol_coeffs.resize(
-                                            static_cast<std::size_t>(required));
-                                        for (int k = 1; k <= required; ++k) {
-                                            const auto& pdata =
-                                                previous_solutions_[static_cast<std::size_t>(k - 1)];
-                                            const auto* pview =
-                                                (static_cast<std::size_t>(k - 1) < previous_solution_views_.size())
-                                                    ? previous_solution_views_[static_cast<std::size_t>(k - 1)]
-                                                    : nullptr;
-                                            auto& lp = gc.prev_sol_coeffs[
-                                                static_cast<std::size_t>(k - 1)];
-                                            gatherCellVectorCoefficients(cell_id, bs.col_dof_map,
-                                                                         bs.col_dof_offset,
-                                                                         std::span<const GlobalIndex>(cd),
-                                                                         pview, pdata, lp,
-                                                                         "assembleCellsFused", false);
-                                            if (gc.uses_vector_basis)
-                                                applyVectorBasisGlobalToLocal(
-                                                    mesh, cell_id, *bs.trial_space,
-                                                    std::span<Real>(lp));
-                                            if (use_coeffs_only)
-                                                ctx.setPreviousSolutionCoefficientsOnlyK(k, lp);
-                                            else
-                                                ctx.setPreviousSolutionCoefficientsK(k, lp);
-                                        }
-                                    }
-                                }
-                            }
-                            gc.gathered = true;
-                        } else {
-                            // Reuse cached col_dofs and solution coefficients
-                            batch_dofs[bi][slot].col_dofs = gc.col_dofs;
-                            if (!omp_slot_parallel) tp_fb_dof += TP() - tp0;
-
-                            if (!omp_slot_parallel) tp0 = TP();
-                            if (parent_td.need_solution) {
-                                if (use_coeffs_only) {
-                                    ctx.setSolutionCoefficientsOnly(
-                                        std::span<const Real>(gc.sol_coeffs));
-                                    for (std::size_t k = 0; k < gc.prev_sol_coeffs.size(); ++k) {
-                                        ctx.setPreviousSolutionCoefficientsOnlyK(
-                                            static_cast<int>(k + 1), gc.prev_sol_coeffs[k]);
-                                    }
-                                } else {
-                                    ctx.setSolutionCoefficients(
-                                        std::span<const Real>(gc.sol_coeffs));
-                                    for (std::size_t k = 0; k < gc.prev_sol_coeffs.size(); ++k) {
-                                        ctx.setPreviousSolutionCoefficientsK(
-                                            static_cast<int>(k + 1), gc.prev_sol_coeffs[k]);
-                                    }
-                                }
-                            }
-                        }
-                        if (!omp_slot_parallel) tp_fb_sol += TP() - tp0;
-
-                        auto& output = batch_outputs[slot];
-                        output.n_test_dofs =
-                            static_cast<LocalIndex>(batch_dofs[bi][slot].row_dofs.size());
-                        output.n_trial_dofs =
-                            static_cast<LocalIndex>(batch_dofs[bi][slot].col_dofs.size());
-                        output.reserveNoZero(
-                            output.n_test_dofs,
-                            output.n_trial_dofs,
-                            block_want_matrix,
-                            block_want_vector);
-                        output.has_matrix = block_want_matrix;
-                        output.has_vector = block_want_vector;
-                        output.clear();
-                        batch_context_ptrs[slot] = &ctx;
-                    }
-
-                    active_coupled_block_meta_ = nullptr;
-
-                    double tp0 = TP();
-                    bs.fallback_kernel->computeCellBatch(
-                        std::span<const AssemblyContext* const>(batch_context_ptrs.data(), active),
-                        std::span<KernelOutput>(batch_outputs.data(), active));
-                    tp_fb_kernel += TP() - tp0;
-
-                    double tp0_scatter = TP();
-                    for (std::size_t slot = 0; slot < active; ++slot) {
-                        const auto cid = gids[begin + slot];
-                        auto& ctx = batch_contexts[slot];
-                        auto& output = batch_outputs[slot];
-                        if (ctx.testUsesVectorBasis() || ctx.trialUsesVectorBasis())
-                            applyVectorBasisOutputOrientation(mesh, cid, *bs.test_space,
-                                                              cid, *bs.trial_space, output);
-
-                        if (use_fused_insert) {
-                            scatterCombinedInsertBlockOutput(
-                                slot, output,
-                                batch_dofs[bi][slot].row_dofs,
-                                batch_dofs[bi][slot].col_dofs,
-                                fused_info[bi], fused_total_comps, fused_combined_n,
-                                block_want_matrix, block_want_vector);
-                        } else {
-                            // Per-block insertion (with optional pre-resolved CSR slots)
-                            const auto& rd = batch_dofs[bi][slot].row_dofs;
-                            const auto& cd = batch_dofs[bi][slot].col_dofs;
-                            GlobalSystemView* ins_mat = block_want_matrix ? parent_term.matrix_view : nullptr;
-                            GlobalSystemView* ins_vec = block_want_vector ? parent_term.vector_view : nullptr;
-                            std::optional<OwnedRowOnlyView> owned_mat_view;
-                            std::optional<OwnedRowOnlyView> owned_vec_view;
-                            if (owned_rows_only) {
-                                if (ins_mat != nullptr) {
-                                    owned_mat_view.emplace(*ins_mat, *bs.row_dof_map, bs.row_dof_offset,
-                                                          options_.row_owner_rank);
-                                    ins_mat = &*owned_mat_view;
-                                }
-                                if (ins_vec != nullptr) {
-                                    if (ins_vec == parent_term.matrix_view && owned_mat_view) {
-                                        ins_vec = ins_mat;
-                                    } else {
-                                        owned_vec_view.emplace(*ins_vec, *bs.row_dof_map, bs.row_dof_offset,
-                                                              options_.row_owner_rank);
-                                        ins_vec = &*owned_vec_view;
-                                    }
-                                }
-                            }
-                            if (options_.use_constraints && constraint_distributor_) {
-                                insertLocalConstrained(output, rd, cd, ins_mat, ins_vec);
-                            } else if (use_resolved_insert && block_want_matrix) {
-                                const auto resolved = getResolvedCellMatrixEntries(
-                                    cid, bs.row_dof_map, bs.row_dof_offset,
-                                    bs.col_dof_map, bs.col_dof_offset,
-                                    parent_term.matrix_view);
-                                insertLocal(output, rd, cd, ins_mat, ins_vec, resolved);
-                            } else {
-                                insertLocal(output, rd, cd, ins_mat, ins_vec);
-                            }
-                        }
-
-                        result.elements_assembled++;
-                        if (output.has_matrix)
-                            result.matrix_entries_inserted += static_cast<GlobalIndex>(
-                                batch_dofs[bi][slot].row_dofs.size() * batch_dofs[bi][slot].col_dofs.size());
-                        if (output.has_vector)
-                            result.vector_entries_inserted += static_cast<GlobalIndex>(
-                                batch_dofs[bi][slot].row_dofs.size());
-                    }
-                    tp_fb_scatter += TP() - tp0_scatter;
-                }
-
-                // === Fused combined insertion (after all blocks) ===
+                worker.prepareMonolithicBatchScratch(B_eff, max_dofs, max_qpts, mesh.dimension(),
+                                                     use_coupled_scalar_cache);
+                worker.scratch_batch_dofs_.assign(n_blocks, std::vector<SlotDofs>(B_eff));
                 if (use_fused_insert) {
-                    double tp0 = TP();
-                    flushCombinedInsertBatch(
-                        gids.subspan(begin, active),
-                        fused_combined_n,
-                        CombinedInsertTarget{
-                            .matrix_view = parent_term.matrix_view,
-                            .vector_view = parent_term.vector_view,
-                            .assemble_matrix = parent_term.assemble_matrix,
-                            .assemble_vector = parent_term.assemble_vector,
-                        });
-                    tp_fb_insert += TP() - tp0;
+                    worker.resizeCombinedInsertScratch(B_eff, fused_combined_n);
                 }
+                thread_states[static_cast<std::size_t>(t)].init(loop);
+            }
+            serial_begin = runThreadedItems(
+                "cells_mixed_block_batch", n_batches, n_threads, kThreadedAssemblyCellBatchesPerBlock,
+                [&](StandardAssembler& worker, int thread, std::size_t item, InsertSink& item_sink,
+                    AssemblyResult& item_result) {
+                    worker.assembleMixedBlockCellBatch(
+                        loop, thread_states[static_cast<std::size_t>(thread)], item, item_sink,
+                        item_result);
+                },
+                result,
+                [&](std::size_t item) {
+                    assembleMixedBlockCellBatch(loop, serial_state, item, sink, result);
+                });
         }
-        } // end serial batch else-branch
+        for (std::size_t item = serial_begin; item < n_batches; ++item) {
+            assembleMixedBlockCellBatch(loop, serial_state, item, sink, result);
+        }
+        loop_timer.report("cells_mixed_block_batch", n_batches, n_threads, serial_begin);
+        bool workers_prepared_basis = false;
+        for (const auto& state : thread_states) {
+            serial_state.addTiming(state);
+            workers_prepared_basis = workers_prepared_basis || state.prepared_basis_per_cell;
+        }
+        if (workers_prepared_basis &&
+            prepareBasisResetsTabulations(*fused_quad_rule, last_need_hessians)) {
+            // Leave the basis state the serial loop leaves: its last
+            // prepareBasis call had this rule and the last block's request.
+            resetBasisTabulations(*fused_quad_rule, last_need_hessians);
+        }
+        tp_fb_geom += serial_state.tp_fb_geom;
+        tp_fb_save += serial_state.tp_fb_save;
+        tp_fb_restore += serial_state.tp_fb_restore;
+        tp_fb_basis += serial_state.tp_fb_basis;
+        tp_fb_field += serial_state.tp_fb_field;
+        tp_fb_dof += serial_state.tp_fb_dof;
+        tp_fb_sol += serial_state.tp_fb_sol;
+        tp_fb_setters += serial_state.tp_fb_setters;
+        tp_fb_kernel += serial_state.tp_fb_kernel;
+        tp_fb_insert += serial_state.tp_fb_insert;
+        tp_fb_scatter += serial_state.tp_fb_scatter;
     };
 
     // Main fused-batch range processor
@@ -20075,895 +19602,6 @@ void StandardAssembler::populateFieldSolutionData(
 	    context.resumeJITFieldTableRebuild();
 	}
 
-void StandardAssembler::populateFieldSolutionData(
-    AssemblyContext& context,
-    const IMeshAccess& mesh,
-    GlobalIndex cell_id,
-    const std::vector<FieldRequirement>& requirements,
-    FieldSolutionWorkspace& ws)
-{
-    context.clearFieldSolutionData();
-    if (requirements.empty()) {
-        return;
-    }
-    // NOTE: ensureFieldAccessPlans() must be called before the parallel region.
-    // Do NOT call it here — it mutates shared state.
-
-    // Suspend JIT field table rebuilds — each setter would rebuild redundantly.
-    // One rebuild at the end of this function suffices.
-    context.suspendJITFieldTableRebuild();
-
-    int required_history = 0;
-    if (time_integration_ != nullptr) {
-        if (time_integration_->dt1) {
-            required_history = std::max(required_history, time_integration_->dt1->requiredHistoryStates());
-        }
-        if (time_integration_->dt2) {
-            required_history = std::max(required_history, time_integration_->dt2->requiredHistoryStates());
-        }
-        for (const auto& s : time_integration_->dt_extra) {
-            if (s) {
-                required_history = std::max(required_history, s->requiredHistoryStates());
-            }
-        }
-    }
-
-	    if (required_history > 0) {
-	        FE_THROW_IF(static_cast<int>(previous_solutions_.size()) < required_history, FEException,
-	                    "StandardAssembler::populateFieldSolutionData: insufficient solution history (need " +
-	                        std::to_string(required_history) + ")");
-	        for (int k = 1; k <= required_history; ++k) {
-	            const auto& prev = previous_solutions_[static_cast<std::size_t>(k - 1)];
-	            const auto* prev_view = (static_cast<std::size_t>(k - 1) < previous_solution_views_.size())
-	                                        ? previous_solution_views_[static_cast<std::size_t>(k - 1)]
-	                                        : nullptr;
-	            FE_THROW_IF(prev.empty() && prev_view == nullptr, FEException,
-	                        "StandardAssembler::populateFieldSolutionData: previous solution state " + std::to_string(k) +
-	                            " not set");
-	        }
-	    }
-
-    const ElementType cell_type = mesh.getCellType(cell_id);
-    const int dim = mesh.dimension();
-    // The mapping curvature of this cell, computed once for the fields that read Hessians.
-    std::optional<std::vector<MappingCurvature>> cell_mapping_curvature;
-    const std::vector<MappingCurvature> no_mapping_curvature;
-    const auto cellMappingCurvature = [&]() -> const std::vector<MappingCurvature>& {
-        if (!cell_mapping_curvature) {
-            cell_mapping_curvature = fieldHessianMappingCurvature(mesh, cell_id, context);
-        }
-        return *cell_mapping_curvature;
-    };
-    const auto qpts = context.quadraturePoints();
-
-    auto& values_at_pt = ws.scalar_values_at_pt;
-    auto& gradients_at_pt = ws.scalar_gradients_at_pt;
-    auto& hessians_at_pt = ws.scalar_hessians_at_pt;
-    auto& local_coeffs = ws.field_local_coeffs;
-
-    auto& scalar_values = ws.fsd_scalar_values;
-    auto& scalar_gradients = ws.fsd_scalar_gradients;
-    auto& scalar_hessians = ws.fsd_scalar_hessians;
-    auto& scalar_laplacians = ws.fsd_scalar_laplacians;
-
-    auto& vector_values = ws.fsd_vector_values;
-    auto& vector_jacobians = ws.fsd_vector_jacobians;
-    auto& vector_component_hessians = ws.fsd_vector_comp_hessians;
-    auto& vector_component_laplacians = ws.fsd_vector_comp_laplacians;
-    const auto cache_entry_usable =
-        [&](const basis::BasisCacheEntry* entry,
-            LocalIndex expected_dofs,
-            bool need_gradients_local,
-            bool need_hessians_local) -> bool {
-            if (entry == nullptr ||
-                entry->num_qpts != static_cast<std::size_t>(context.numQuadraturePoints()) ||
-                entry->num_dofs != static_cast<std::size_t>(expected_dofs) ||
-                entry->scalar_values.size() <
-                    static_cast<std::size_t>(expected_dofs) *
-                    static_cast<std::size_t>(context.numQuadraturePoints())) {
-                return false;
-            }
-            if (need_gradients_local) {
-                if (entry->gradients.size() < static_cast<std::size_t>(expected_dofs) *
-                                                   3u *
-                                                   static_cast<std::size_t>(context.numQuadraturePoints())) {
-                    return false;
-                }
-            }
-            if (need_hessians_local) {
-                if (entry->hessians.size() < static_cast<std::size_t>(expected_dofs) *
-                                                  9u *
-                                                  static_cast<std::size_t>(context.numQuadraturePoints())) {
-                    return false;
-                }
-            }
-            return true;
-        };
-
-    const auto vector_cache_entry_usable =
-        [&](const basis::BasisCacheEntry* entry,
-            LocalIndex expected_dofs,
-            bool need_gradients_local) -> bool {
-            const auto n_qpts_local =
-                static_cast<std::size_t>(context.numQuadraturePoints());
-            if (entry == nullptr ||
-                entry->num_qpts != n_qpts_local ||
-                entry->num_dofs != static_cast<std::size_t>(expected_dofs) ||
-                entry->vector_values_xyz.size() <
-                    static_cast<std::size_t>(expected_dofs) * 3u * n_qpts_local) {
-                return false;
-            }
-            if (need_gradients_local &&
-                entry->vector_jacobians.size() <
-                    static_cast<std::size_t>(expected_dofs) * 9u * n_qpts_local) {
-                return false;
-            }
-            return true;
-        };
-
-    const auto workspace_basis_cache_entry =
-        [&](const basis::BasisFunction& basis_fn,
-            bool need_gradients_local,
-            bool need_hessians_local) -> const basis::BasisCacheEntry* {
-            if (!cached_quad_rule_ ||
-                static_cast<LocalIndex>(cached_quad_rule_->num_points()) !=
-                    context.numQuadraturePoints()) {
-                return nullptr;
-            }
-
-            const auto* quad = cached_quad_rule_.get();
-            for (const auto& entry : ws.basis_cache_entries) {
-                if (entry.basis == &basis_fn &&
-                    entry.quad == quad &&
-                    entry.gradients == need_gradients_local &&
-                    entry.hessians == need_hessians_local) {
-                    return entry.entry;
-                }
-            }
-
-            // Serial setup paths may already have prewarmed shared handles.
-            for (const auto& entry : cached_field_bcache_) {
-                if (entry.basis == &basis_fn &&
-                    entry.quad == quad &&
-                    entry.gradients == need_gradients_local &&
-                    entry.hessians == need_hessians_local) {
-                    return entry.entry;
-                }
-            }
-
-            auto handle = basis::BasisCache::instance().prewarm_handle(
-                basis_fn, *quad, need_gradients_local, need_hessians_local);
-            const auto* entry = &handle.entry();
-            ws.basis_cache_entries.push_back(
-                {&basis_fn, quad, need_gradients_local, need_hessians_local,
-                 std::move(handle), entry});
-            return entry;
-        };
-
-    for (const auto& req : requirements) {
-        FE_THROW_IF(req.field == INVALID_FIELD_ID, FEException,
-                    "StandardAssembler::populateFieldSolutionData: kernel requested an invalid FieldId");
-
-        const auto* access = findFieldAccessPlan(req.field);
-        FE_THROW_IF(access == nullptr, FEException,
-                    "StandardAssembler::populateFieldSolutionData: no FieldSolutionAccess was provided for field " +
-                        std::to_string(req.field));
-        FE_CHECK_NOT_NULL(access->space, "StandardAssembler::populateFieldSolutionData: field space");
-        FE_CHECK_NOT_NULL(access->dof_map, "StandardAssembler::populateFieldSolutionData: field dof_map");
-        FE_THROW_IF(access->dof_table == nullptr, FEException,
-                    "StandardAssembler::populateFieldSolutionData: field " +
-                        std::to_string(req.field) +
-                        " is not cell-addressable on this assembly path");
-
-        const auto& space = *access->space;
-        const auto& element = getElement(space, cell_id, cell_type);
-        const auto& basis = element.basis();
-
-        const bool is_product = access->is_product;
-        const auto n_qpts = context.numQuadraturePoints();
-        const auto n_dofs = static_cast<LocalIndex>(space.dofs_per_element());
-        const auto n_scalar_dofs = static_cast<LocalIndex>(element.num_dofs());
-
-        const bool want_values = hasFlag(req.required, RequiredData::SolutionValues) || (req.required == RequiredData::None);
-        const bool want_gradients = hasFlag(req.required, RequiredData::SolutionGradients);
-        const bool want_hessians = hasFlag(req.required, RequiredData::SolutionHessians);
-        const bool want_laplacians = hasFlag(req.required, RequiredData::SolutionLaplacians);
-        const bool need_hessians = want_hessians || want_laplacians;
-        // Every field's Hessian carries the mapping curvature, as the basis
-        // Hessians (and so the active field's) do; it vanishes on affine cells.
-        const auto& mapping_curvature = need_hessians ? cellMappingCurvature() : no_mapping_curvature;
-        const bool exact_hessians = !mapping_curvature.empty();
-        const bool need_gradients = want_gradients || exact_hessians;
-
-        const auto cell_dofs = fieldDofsForRule(mesh, *access->dof_table, cell_id);
-        FE_THROW_IF(
-            cell_dofs.size() != static_cast<std::size_t>(n_dofs), FEException,
-            "StandardAssembler::populateFieldSolutionData: field DOF count does not match its space DOFs");
-
-        local_coeffs.resize(cell_dofs.size());
-        if (access->coefficient_source == FieldSolutionAccess::CoefficientSource::PrescribedData) {
-            FE_THROW_IF(access->prescribed_coefficients.empty(), FEException,
-                        "StandardAssembler::populateFieldSolutionData: prescribed coefficients are not "
-                        "populated for field " +
-                            std::to_string(req.field));
-            gatherCellVectorCoefficients(cell_id, access->dof_map, access->dof_offset, cell_dofs, nullptr,
-                                         access->prescribed_coefficients, local_coeffs,
-                                         "StandardAssembler::populateFieldSolutionData", false);
-            } else if (access->coefficient_source == FieldSolutionAccess::CoefficientSource::DerivedFromUnknown) {
-                CellCoefficientCache derived_cache;
-                const auto coeffs =
-                    gatherCachedCellFieldCoefficients(derived_cache,
-                                                       mesh,
-                                                       cell_id,
-                                                       *access,
-                                                       cell_dofs,
-                                                       /*history_index=*/0,
-                                                       /*localized_vector_basis=*/false,
-                                                       "StandardAssembler::populateFieldSolutionData");
-                local_coeffs.assign(coeffs.begin(), coeffs.end());
-            } else {
-                FE_THROW_IF(current_solution_view_ == nullptr && current_solution_.empty(), FEException,
-                            "StandardAssembler::populateFieldSolutionData: no current solution vector was set");
-                gatherCellVectorCoefficients(cell_id, access->dof_map, access->dof_offset,
-                                             cell_dofs, current_solution_view_,
-                                             current_solution_, local_coeffs,
-                                             "StandardAssembler::populateFieldSolutionData", false);
-            }
-
-        if (access->field_type == FieldType::Scalar) {
-            FE_THROW_IF(is_product, FEException,
-                        "StandardAssembler::populateFieldSolutionData: ProductSpace cannot be scalar-valued");
-            FE_THROW_IF(n_dofs != n_scalar_dofs, FEException,
-                        "StandardAssembler::populateFieldSolutionData: non-Product scalar space DOF count mismatch");
-
-            scalar_values.assign(static_cast<std::size_t>(n_qpts), 0.0);
-            if (need_gradients) {
-                scalar_gradients.assign(static_cast<std::size_t>(n_qpts), AssemblyContext::Vector3D{0.0, 0.0, 0.0});
-            } else {
-                scalar_gradients.clear();
-            }
-            if (need_hessians) {
-                scalar_hessians.assign(static_cast<std::size_t>(n_qpts), AssemblyContext::Matrix3x3{});
-            } else {
-                scalar_hessians.clear();
-            }
-            if (want_laplacians) {
-                scalar_laplacians.assign(static_cast<std::size_t>(n_qpts), 0.0);
-            } else {
-                scalar_laplacians.clear();
-            }
-
-            // Use a workspace-local handle cache in parallel paths. It keeps
-            // shared assembler state read-only and avoids repeated
-            // BasisCache key/hash/map work after the first cell on a worker.
-            const basis::BasisCacheEntry* field_bcache =
-                workspace_basis_cache_entry(basis, need_gradients, need_hessians);
-            if (!cache_entry_usable(field_bcache, n_dofs,
-                                    need_gradients, need_hessians)) {
-                field_bcache = nullptr;
-            }
-
-            // Get inverse Jacobians span once (avoid per-QP accessor overhead).
-            const auto ctx_inv_jacs_span = context.inverseJacobians();
-
-            for (LocalIndex q = 0; q < n_qpts; ++q) {
-                if (!field_bcache) {
-                    const math::Vector<Real, 3> xi{qpts[static_cast<std::size_t>(q)][0],
-                                                   qpts[static_cast<std::size_t>(q)][1],
-                                                   qpts[static_cast<std::size_t>(q)][2]};
-                    basis.evaluate_values(xi, values_at_pt);
-                    if (need_gradients) {
-                        basis.evaluate_gradients(xi, gradients_at_pt);
-                    }
-                    if (need_hessians) {
-                        basis.evaluate_hessians(xi, hessians_at_pt);
-                    }
-                }
-
-                // For affine elements, J_inv is the same at all QPs.
-                const auto& J_inv = ctx_inv_jacs_span[static_cast<std::size_t>(q)];
-                Real val = 0.0;
-
-                // Accumulate in reference space first, then apply J_inv
-                // transform once.  This saves (n_dofs-1) matrix-vector
-                // products per QP for gradients and (n_dofs-1) matrix
-                // triple products for hessians.
-                AssemblyContext::Vector3D gref_sum = {0.0, 0.0, 0.0};
-                AssemblyContext::Matrix3x3 H_ref_sum{};
-
-                for (LocalIndex j = 0; j < n_dofs; ++j) {
-                    const Real coef = local_coeffs[static_cast<std::size_t>(j)];
-                    const Real basis_val = field_bcache
-                        ? field_bcache->scalarValue(static_cast<std::size_t>(j), static_cast<std::size_t>(q))
-                        : values_at_pt[static_cast<std::size_t>(j)];
-                    val += coef * basis_val;
-
-                    if (need_gradients) {
-                        for (int d = 0; d < dim; ++d) {
-                            const auto sd = static_cast<std::size_t>(d);
-                            const Real gref = field_bcache
-                                ? field_bcache->gradientValue(static_cast<std::size_t>(j),
-                                                              sd,
-                                                              static_cast<std::size_t>(q))
-                                : gradients_at_pt[static_cast<std::size_t>(j)][sd];
-                            gref_sum[sd] += coef * gref;
-                        }
-                    }
-
-                    if (need_hessians) {
-                        for (int r = 0; r < dim; ++r) {
-                            for (int c = 0; c < dim; ++c) {
-                                const auto sr = static_cast<std::size_t>(r);
-                                const auto sc = static_cast<std::size_t>(c);
-                                const Real hess = field_bcache
-                                    ? field_bcache->hessianValue(static_cast<std::size_t>(j),
-                                                                 sr, sc,
-                                                                 static_cast<std::size_t>(q))
-                                    : hessians_at_pt[static_cast<std::size_t>(j)](sr, sc);
-                                H_ref_sum[sr][sc] += coef * hess;
-                            }
-                        }
-                    }
-                }
-
-                scalar_values[static_cast<std::size_t>(q)] = val;
-
-                if (need_gradients) {
-                    // Single J_inv^T * gref_sum transform
-                    AssemblyContext::Vector3D grad = {0.0, 0.0, 0.0};
-                    for (int d1 = 0; d1 < dim; ++d1) {
-                        for (int d2 = 0; d2 < dim; ++d2) {
-                            grad[d1] += J_inv[static_cast<std::size_t>(d2)][static_cast<std::size_t>(d1)] *
-                                        gref_sum[d2];
-                        }
-                    }
-                    scalar_gradients[static_cast<std::size_t>(q)] = grad;
-                }
-
-                if (need_hessians) {
-                    // Single J_inv^T * H_ref_sum * J_inv transform
-                    AssemblyContext::Matrix3x3 H{};
-                    for (int r = 0; r < dim; ++r) {
-                        for (int c = 0; c < dim; ++c) {
-                            Real sum = 0.0;
-                            for (int a = 0; a < dim; ++a) {
-                                for (int b = 0; b < dim; ++b) {
-                                    sum += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)] *
-                                           H_ref_sum[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] *
-                                           J_inv[static_cast<std::size_t>(b)][static_cast<std::size_t>(c)];
-                                }
-                            }
-                            H[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = sum;
-                        }
-                    }
-                    if (exact_hessians) {
-                        addMappingCurvature(H, gref_sum, mapping_curvature[static_cast<std::size_t>(q)], dim);
-                    }
-                    scalar_hessians[static_cast<std::size_t>(q)] = H;
-                    if (want_laplacians) {
-                        Real lap = 0.0;
-                        for (int d = 0; d < dim; ++d) {
-                            lap += H[static_cast<std::size_t>(d)][static_cast<std::size_t>(d)];
-                        }
-                        scalar_laplacians[static_cast<std::size_t>(q)] = lap;
-                    }
-                }
-            }
-
-            context.setFieldSolutionScalar(req.field,
-                                           want_values ? std::span<const Real>(scalar_values) : std::span<const Real>{},
-                                           want_gradients ? std::span<const AssemblyContext::Vector3D>(scalar_gradients) : std::span<const AssemblyContext::Vector3D>{},
-                                           want_hessians ? std::span<const AssemblyContext::Matrix3x3>(scalar_hessians) : std::span<const AssemblyContext::Matrix3x3>{},
-                                           want_laplacians ? std::span<const Real>(scalar_laplacians) : std::span<const Real>{});
-
-            // Populate previous field values if a transient context requires history.
-	            if (required_history > 0 &&
-                    access->coefficient_source == FieldSolutionAccess::CoefficientSource::GlobalSolution) {
-	                for (int k = 1; k <= required_history; ++k) {
-	                    const auto& prev = previous_solutions_[static_cast<std::size_t>(k - 1)];
-	                    const auto* prev_view = (static_cast<std::size_t>(k - 1) < previous_solution_views_.size())
-	                                                ? previous_solution_views_[static_cast<std::size_t>(k - 1)]
-	                                                : nullptr;
-	                    FE_THROW_IF(prev.empty() && prev_view == nullptr, FEException,
-	                                "StandardAssembler::populateFieldSolutionData: previous solution data missing");
-
-                        gatherCellVectorCoefficients(cell_id, access->dof_map, access->dof_offset,
-                                                     cell_dofs, prev_view, prev,
-                                                     local_coeffs,
-                                                     "StandardAssembler::populateFieldSolutionData", false);
-
-	                    scalar_values.assign(static_cast<std::size_t>(n_qpts), 0.0);
-	                    if (need_gradients) {
-	                        scalar_gradients.assign(
-	                            static_cast<std::size_t>(n_qpts),
-	                            AssemblyContext::Vector3D{0.0, 0.0, 0.0});
-	                    } else {
-	                        scalar_gradients.clear();
-	                    }
-	                    for (LocalIndex q = 0; q < n_qpts; ++q) {
-	                        if (field_bcache) {
-	                            values_at_pt.resize(static_cast<std::size_t>(n_scalar_dofs));
-	                            for (LocalIndex j = 0; j < n_scalar_dofs; ++j) {
-                                values_at_pt[static_cast<std::size_t>(j)] =
-                                    field_bcache->scalarValue(static_cast<std::size_t>(j),
-	                                                             static_cast<std::size_t>(q));
-	                            }
-	                        } else {
-	                            const math::Vector<Real, 3> xi{qpts[static_cast<std::size_t>(q)][0],
-	                                                           qpts[static_cast<std::size_t>(q)][1],
-	                                                           qpts[static_cast<std::size_t>(q)][2]};
-	                            basis.evaluate_values(xi, values_at_pt);
-	                            if (need_gradients) {
-	                                basis.evaluate_gradients(xi, gradients_at_pt);
-	                            }
-	                        }
-	                        Real val = 0.0;
-	                        AssemblyContext::Vector3D gref_sum = {0.0, 0.0, 0.0};
-	                        for (LocalIndex j = 0; j < n_dofs; ++j) {
-	                            const Real coef = local_coeffs[static_cast<std::size_t>(j)];
-	                            val += coef * values_at_pt[static_cast<std::size_t>(j)];
-	                            if (need_gradients) {
-	                                for (int d = 0; d < dim; ++d) {
-	                                    const auto sd = static_cast<std::size_t>(d);
-	                                    const Real gref = field_bcache
-	                                        ? field_bcache->gradientValue(
-	                                              static_cast<std::size_t>(j), sd,
-	                                              static_cast<std::size_t>(q))
-	                                        : gradients_at_pt[static_cast<std::size_t>(j)][sd];
-	                                    gref_sum[sd] += coef * gref;
-	                                }
-	                            }
-	                        }
-	                        scalar_values[static_cast<std::size_t>(q)] = val;
-	                        if (need_gradients) {
-	                            const auto& J_inv =
-	                                ctx_inv_jacs_span[static_cast<std::size_t>(q)];
-	                            AssemblyContext::Vector3D grad = {0.0, 0.0, 0.0};
-	                            for (int d1 = 0; d1 < dim; ++d1) {
-	                                for (int d2 = 0; d2 < dim; ++d2) {
-	                                    grad[d1] +=
-	                                        J_inv[static_cast<std::size_t>(d2)]
-	                                             [static_cast<std::size_t>(d1)] *
-	                                        gref_sum[d2];
-	                                }
-	                            }
-	                            scalar_gradients[static_cast<std::size_t>(q)] = grad;
-	                        }
-	                    }
-	                    context.setFieldPreviousSolutionScalarK(
-	                        req.field, k, std::span<const Real>(scalar_values),
-	                        need_gradients
-	                            ? std::span<const AssemblyContext::Vector3D>(scalar_gradients)
-	                            : std::span<const AssemblyContext::Vector3D>{});
-	                }
-	            }
-            continue;
-        }
-
-        if (access->field_type == FieldType::Vector) {
-            const int vd = access->value_dimension;
-            FE_THROW_IF(vd <= 0 || vd > 3, FEException,
-                        "StandardAssembler::populateFieldSolutionData: vector space value_dimension must be 1..3");
-
-            // Vector-basis spaces (H(curl)/H(div)) are non-Product vector-valued spaces.
-            // Values and physical Jacobians are supported; higher derivatives are not.
-            if (!is_product) {
-                FE_THROW_IF(!basis.is_vector_valued(), FEException,
-                            "StandardAssembler::populateFieldSolutionData: non-Product vector field is not a vector-basis space");
-                const auto cont = space.continuity();
-                FE_THROW_IF(cont != Continuity::H_curl && cont != Continuity::H_div, FEException,
-                            "StandardAssembler::populateFieldSolutionData: non-Product vector field is not H(curl)/H(div)");
-                FE_THROW_IF(need_hessians, FEException,
-                            "StandardAssembler::populateFieldSolutionData: SolutionHessians/Laplacians are not supported for vector-basis fields");
-                FE_THROW_IF(n_dofs != n_scalar_dofs, FEException,
-                            "StandardAssembler::populateFieldSolutionData: vector-basis DOF count mismatch");
-
-                applyVectorBasisGlobalToLocal(mesh, cell_id, space, std::span<Real>(local_coeffs));
-
-                vector_values.assign(static_cast<std::size_t>(n_qpts), AssemblyContext::Vector3D{0.0, 0.0, 0.0});
-                if (need_gradients) {
-                    vector_jacobians.assign(static_cast<std::size_t>(n_qpts), AssemblyContext::Matrix3x3{});
-                } else {
-                    vector_jacobians.clear();
-                }
-                vector_component_hessians.clear();
-                vector_component_laplacians.clear();
-
-                auto& vec_values_at_pt = ws.vec_values_at_pt;
-                auto& vec_jacobians_at_pt = ws.vec_jacobians_at_pt;
-                const basis::BasisCacheEntry* field_vector_bcache =
-                    workspace_basis_cache_entry(basis, need_gradients, false);
-                if (!vector_cache_entry_usable(field_vector_bcache, n_dofs, need_gradients)) {
-                    field_vector_bcache = nullptr;
-                }
-                std::shared_ptr<geometry::GeometryMapping> piola_mapping;
-                bool vector_gradient_affine = true;
-                if (need_gradients) {
-                    piola_mapping = createCellMappingForPiolaGradient(mesh, cell_id);
-                    vector_gradient_affine = piola_mapping->isAffine();
-                }
-                for (LocalIndex q = 0; q < n_qpts; ++q) {
-                    const math::Vector<Real, 3> xi{qpts[static_cast<std::size_t>(q)][0],
-                                                   qpts[static_cast<std::size_t>(q)][1],
-                                                   qpts[static_cast<std::size_t>(q)][2]};
-                    if (!field_vector_bcache) {
-                        basis.evaluate_vector_values(xi, vec_values_at_pt);
-                        if (need_gradients) {
-                            basis.evaluate_vector_jacobians(xi, vec_jacobians_at_pt);
-                        }
-                    }
-
-                    const auto J = context.jacobian(q);
-                    const auto J_inv = context.inverseJacobian(q);
-                    const Real det_J = context.jacobianDet(q);
-                    const auto vector_frame = vectorBasisFrame(cell_type, J, J_inv, det_J, vd);
-                    std::optional<geometry::PushForward::PiolaVectorGradientGeometryData> piola_geometry;
-                    if (need_gradients && !vector_gradient_affine) {
-                        piola_geometry.emplace(geometry::PushForward::piola_vector_gradient_geometry_data(
-                            vector_frame.dim,
-                            vector_frame.J,
-                            vector_frame.Jinv,
-                            vector_frame.detJ,
-                            piola_mapping->mapping_hessian(xi),
-                            vector_gradient_affine));
-                    }
-
-                    AssemblyContext::Vector3D u{0.0, 0.0, 0.0};
-                    AssemblyContext::Matrix3x3 grad_u{};
-                    for (LocalIndex j = 0; j < n_dofs; ++j) {
-                        const Real coef = local_coeffs[static_cast<std::size_t>(j)];
-                        const auto vref = field_vector_bcache
-                            ? field_vector_bcache->vectorValue(static_cast<std::size_t>(j),
-                                                               static_cast<std::size_t>(q))
-                            : vec_values_at_pt[static_cast<std::size_t>(j)];
-                        const auto vphys = physicalVectorBasisValue(cont, vref, vector_frame);
-
-                        u[0] += coef * vphys[0];
-                        u[1] += coef * vphys[1];
-                        u[2] += coef * vphys[2];
-                        if (need_gradients) {
-                            const basis::VectorJacobian jac_ref = field_vector_bcache
-                                ? field_vector_bcache->vectorJacobianMatrix(static_cast<std::size_t>(j),
-                                                                            static_cast<std::size_t>(q))
-                                : vec_jacobians_at_pt[static_cast<std::size_t>(j)];
-                            const auto grad_phi =
-                                transformVectorBasisJacobian(J,
-                                                             J_inv,
-                                                             det_J,
-                                                             vref,
-                                                             jac_ref,
-                                                             cont,
-                                                             vector_gradient_affine,
-                                                             piola_geometry ? &*piola_geometry : nullptr,
-                                                             "StandardAssembler::populateFieldSolutionData");
-                            for (int r = 0; r < 3; ++r) {
-                                for (int c = 0; c < 3; ++c) {
-                                    grad_u[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] +=
-                                        coef * grad_phi[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)];
-                                }
-                            }
-                        }
-                    }
-
-                    vector_values[static_cast<std::size_t>(q)] = u;
-                    if (need_gradients) {
-                        vector_jacobians[static_cast<std::size_t>(q)] = grad_u;
-                    }
-                }
-
-                context.setFieldSolutionVector(req.field, vd,
-                                               want_values ? std::span<const AssemblyContext::Vector3D>(vector_values)
-                                                           : std::span<const AssemblyContext::Vector3D>{},
-                                               want_gradients ? std::span<const AssemblyContext::Matrix3x3>(vector_jacobians)
-                                                              : std::span<const AssemblyContext::Matrix3x3>{});
-
-	                if (required_history > 0 &&
-                        access->coefficient_source == FieldSolutionAccess::CoefficientSource::GlobalSolution) {
-	                    for (int k = 1; k <= required_history; ++k) {
-	                        const auto& prev = previous_solutions_[static_cast<std::size_t>(k - 1)];
-	                        const auto* prev_view = (static_cast<std::size_t>(k - 1) < previous_solution_views_.size())
-	                                                    ? previous_solution_views_[static_cast<std::size_t>(k - 1)]
-	                                                    : nullptr;
-	                        FE_THROW_IF(prev.empty() && prev_view == nullptr, FEException,
-	                                    "StandardAssembler::populateFieldSolutionData: previous solution data missing");
-
-                            gatherCellVectorCoefficients(cell_id, access->dof_map, access->dof_offset,
-                                                         cell_dofs, prev_view, prev,
-                                                         local_coeffs,
-                                                         "StandardAssembler::populateFieldSolutionData", false);
-
-                        applyVectorBasisGlobalToLocal(mesh, cell_id, space, std::span<Real>(local_coeffs));
-
-                        vector_values.assign(static_cast<std::size_t>(n_qpts),
-                                             AssemblyContext::Vector3D{0.0, 0.0, 0.0});
-
-                        for (LocalIndex q = 0; q < n_qpts; ++q) {
-                            if (!field_vector_bcache) {
-                                const math::Vector<Real, 3> xi{qpts[static_cast<std::size_t>(q)][0],
-                                                               qpts[static_cast<std::size_t>(q)][1],
-                                                               qpts[static_cast<std::size_t>(q)][2]};
-                                basis.evaluate_vector_values(xi, vec_values_at_pt);
-                            }
-
-                            const auto J = context.jacobian(q);
-                            const auto J_inv = context.inverseJacobian(q);
-                            const Real det_J = context.jacobianDet(q);
-                            const auto vector_frame = vectorBasisFrame(cell_type, J, J_inv, det_J, vd);
-
-                            AssemblyContext::Vector3D u{0.0, 0.0, 0.0};
-                            for (LocalIndex j = 0; j < n_dofs; ++j) {
-                                const Real coef = local_coeffs[static_cast<std::size_t>(j)];
-                                const auto vref = field_vector_bcache
-                                    ? field_vector_bcache->vectorValue(static_cast<std::size_t>(j),
-                                                                       static_cast<std::size_t>(q))
-                                    : vec_values_at_pt[static_cast<std::size_t>(j)];
-                                const auto vphys = physicalVectorBasisValue(cont, vref, vector_frame);
-
-                                u[0] += coef * vphys[0];
-                                u[1] += coef * vphys[1];
-                                u[2] += coef * vphys[2];
-                            }
-
-                            vector_values[static_cast<std::size_t>(q)] = u;
-                        }
-
-                        context.setFieldPreviousSolutionVectorK(req.field, k, vd,
-                                                               std::span<const AssemblyContext::Vector3D>(vector_values));
-                    }
-                }
-
-                continue;
-            }
-
-            FE_THROW_IF(n_dofs != static_cast<LocalIndex>(n_scalar_dofs * static_cast<LocalIndex>(vd)), FEException,
-                        "StandardAssembler::populateFieldSolutionData: ProductSpace DOF count mismatch");
-
-            const LocalIndex dofs_per_component = static_cast<LocalIndex>(n_dofs / static_cast<LocalIndex>(vd));
-
-            vector_values.assign(static_cast<std::size_t>(n_qpts), AssemblyContext::Vector3D{0.0, 0.0, 0.0});
-            if (need_gradients) {
-                vector_jacobians.assign(static_cast<std::size_t>(n_qpts), AssemblyContext::Matrix3x3{});
-            } else {
-                vector_jacobians.clear();
-            }
-            if (need_hessians) {
-                vector_component_hessians.assign(static_cast<std::size_t>(n_qpts) * static_cast<std::size_t>(vd),
-                                                 AssemblyContext::Matrix3x3{});
-            } else {
-                vector_component_hessians.clear();
-            }
-            if (want_laplacians) {
-                vector_component_laplacians.assign(static_cast<std::size_t>(n_qpts) * static_cast<std::size_t>(vd), 0.0);
-            } else {
-                vector_component_laplacians.clear();
-            }
-
-            // Use BasisCache for ProductSpace field basis evaluations through
-            // the workspace-local handle cache.
-            const basis::BasisCacheEntry* field_bcache_ps =
-                workspace_basis_cache_entry(basis, need_gradients, need_hessians);
-            if (!cache_entry_usable(field_bcache_ps, n_scalar_dofs,
-                                    need_gradients, need_hessians)) {
-                field_bcache_ps = nullptr;
-            }
-
-            // Get inverse Jacobians span once (avoid per-QP accessor overhead).
-            const auto ctx_inv_jacs_ps = context.inverseJacobians();
-
-            for (LocalIndex q = 0; q < n_qpts; ++q) {
-                if (!field_bcache_ps) {
-                    const math::Vector<Real, 3> xi{qpts[static_cast<std::size_t>(q)][0],
-                                                   qpts[static_cast<std::size_t>(q)][1],
-                                                   qpts[static_cast<std::size_t>(q)][2]};
-                    basis.evaluate_values(xi, values_at_pt);
-                    if (need_gradients) {
-                        basis.evaluate_gradients(xi, gradients_at_pt);
-                    }
-                    if (need_hessians) {
-                        basis.evaluate_hessians(xi, hessians_at_pt);
-                    }
-                }
-
-                const auto& J_inv = ctx_inv_jacs_ps[static_cast<std::size_t>(q)];
-                AssemblyContext::Matrix3x3 J{};
-
-                const auto q_base = static_cast<std::size_t>(q) * static_cast<std::size_t>(vd);
-                for (int comp = 0; comp < vd; ++comp) {
-                    Real val_c = 0.0;
-                    // Accumulate in reference space, then transform once.
-                    AssemblyContext::Vector3D gref_sum_c = {0.0, 0.0, 0.0};
-                    AssemblyContext::Matrix3x3 H_ref_sum_c{};
-
-                    const LocalIndex base = static_cast<LocalIndex>(comp) * dofs_per_component;
-                    for (LocalIndex j = 0; j < dofs_per_component; ++j) {
-                        const LocalIndex jj = base + j;
-                        const LocalIndex sj = static_cast<LocalIndex>(jj % n_scalar_dofs);
-                        const Real coef = local_coeffs[static_cast<std::size_t>(jj)];
-                        const Real basis_val = field_bcache_ps
-                            ? field_bcache_ps->scalarValue(static_cast<std::size_t>(sj), static_cast<std::size_t>(q))
-                            : values_at_pt[static_cast<std::size_t>(sj)];
-                        val_c += coef * basis_val;
-
-                        if (need_gradients) {
-                            for (int d = 0; d < dim; ++d) {
-                                const auto sd = static_cast<std::size_t>(d);
-                                const Real gref = field_bcache_ps
-                                    ? field_bcache_ps->gradientValue(static_cast<std::size_t>(sj),
-                                                                     sd,
-                                                                     static_cast<std::size_t>(q))
-                                    : gradients_at_pt[static_cast<std::size_t>(sj)][sd];
-                                gref_sum_c[sd] += coef * gref;
-                            }
-                        }
-
-                        if (need_hessians) {
-                            for (int r = 0; r < dim; ++r) {
-                                for (int c = 0; c < dim; ++c) {
-                                    const auto sr = static_cast<std::size_t>(r);
-                                    const auto sc = static_cast<std::size_t>(c);
-                                    const Real hess = field_bcache_ps
-                                        ? field_bcache_ps->hessianValue(static_cast<std::size_t>(sj),
-                                                                        sr, sc,
-                                                                        static_cast<std::size_t>(q))
-                                        : hessians_at_pt[static_cast<std::size_t>(sj)](sr, sc);
-                                    H_ref_sum_c[sr][sc] += coef * hess;
-                                }
-                            }
-                        }
-                    }
-
-                    vector_values[static_cast<std::size_t>(q)][static_cast<std::size_t>(comp)] = val_c;
-
-                    if (need_gradients) {
-                        // Single J_inv^T * gref_sum transform per component
-                        for (int d1 = 0; d1 < dim; ++d1) {
-                            Real sum = 0.0;
-                            for (int d2 = 0; d2 < dim; ++d2) {
-                                sum += J_inv[static_cast<std::size_t>(d2)][static_cast<std::size_t>(d1)] *
-                                       gref_sum_c[d2];
-                            }
-                            J[static_cast<std::size_t>(comp)][static_cast<std::size_t>(d1)] += sum;
-                        }
-                    }
-
-                    if (need_hessians) {
-                        AssemblyContext::Matrix3x3 H{};
-                        for (int r = 0; r < dim; ++r) {
-                            for (int c = 0; c < dim; ++c) {
-                                Real sum = 0.0;
-                                for (int a = 0; a < dim; ++a) {
-                                    for (int b = 0; b < dim; ++b) {
-                                        sum += J_inv[static_cast<std::size_t>(a)][static_cast<std::size_t>(r)] *
-                                               H_ref_sum_c[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] *
-                                               J_inv[static_cast<std::size_t>(b)][static_cast<std::size_t>(c)];
-                                    }
-                                }
-                                H[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] = sum;
-                            }
-                        }
-                        if (exact_hessians) {
-                            addMappingCurvature(H, gref_sum_c, mapping_curvature[static_cast<std::size_t>(q)], dim);
-                        }
-                        const auto idx = q_base + static_cast<std::size_t>(comp);
-                        vector_component_hessians[idx] = H;
-                        if (want_laplacians) {
-                            Real lap = 0.0;
-                            for (int d = 0; d < dim; ++d) {
-                                lap += H[static_cast<std::size_t>(d)][static_cast<std::size_t>(d)];
-                            }
-                            vector_component_laplacians[idx] = lap;
-                        }
-                    }
-                }
-
-                if (need_gradients) {
-                    vector_jacobians[static_cast<std::size_t>(q)] = J;
-                }
-            }
-
-            context.setFieldSolutionVector(req.field, vd,
-                                           want_values ? std::span<const AssemblyContext::Vector3D>(vector_values) : std::span<const AssemblyContext::Vector3D>{},
-                                           want_gradients ? std::span<const AssemblyContext::Matrix3x3>(vector_jacobians) : std::span<const AssemblyContext::Matrix3x3>{},
-                                           want_hessians ? std::span<const AssemblyContext::Matrix3x3>(vector_component_hessians) : std::span<const AssemblyContext::Matrix3x3>{},
-                                           want_laplacians ? std::span<const Real>(vector_component_laplacians) : std::span<const Real>{});
-
-            // Populate previous field values if a transient context requires history.
-	            if (required_history > 0 &&
-                    access->coefficient_source == FieldSolutionAccess::CoefficientSource::GlobalSolution) {
-	                for (int k = 1; k <= required_history; ++k) {
-	                    const auto& prev = previous_solutions_[static_cast<std::size_t>(k - 1)];
-	                    const auto* prev_view = (static_cast<std::size_t>(k - 1) < previous_solution_views_.size())
-	                                                ? previous_solution_views_[static_cast<std::size_t>(k - 1)]
-	                                                : nullptr;
-	                    FE_THROW_IF(prev.empty() && prev_view == nullptr, FEException,
-	                                "StandardAssembler::populateFieldSolutionData: previous solution data missing");
-
-                        gatherCellVectorCoefficients(cell_id, access->dof_map, access->dof_offset,
-                                                     cell_dofs, prev_view, prev,
-                                                     local_coeffs,
-                                                     "StandardAssembler::populateFieldSolutionData", false);
-
-                    // Values, and the Jacobian when the field's gradient is
-                    // requested (grad(dt(u)) and div(dt(u)) read it).
-                    vector_values.assign(static_cast<std::size_t>(n_qpts), AssemblyContext::Vector3D{0.0, 0.0, 0.0});
-                    if (need_gradients) {
-                        vector_jacobians.assign(static_cast<std::size_t>(n_qpts), AssemblyContext::Matrix3x3{});
-                    }
-                    for (LocalIndex q = 0; q < n_qpts; ++q) {
-                        if (field_bcache_ps) {
-                            values_at_pt.resize(static_cast<std::size_t>(n_scalar_dofs));
-                            for (LocalIndex j = 0; j < n_scalar_dofs; ++j) {
-                                values_at_pt[static_cast<std::size_t>(j)] =
-                                    field_bcache_ps->scalarValue(static_cast<std::size_t>(j),
-                                                                static_cast<std::size_t>(q));
-                            }
-                        } else {
-                            const math::Vector<Real, 3> xi{qpts[static_cast<std::size_t>(q)][0],
-                                                           qpts[static_cast<std::size_t>(q)][1],
-                                                           qpts[static_cast<std::size_t>(q)][2]};
-                            basis.evaluate_values(xi, values_at_pt);
-                            if (need_gradients) {
-                                basis.evaluate_gradients(xi, gradients_at_pt);
-                            }
-                        }
-
-                        AssemblyContext::Vector3D u_prev = {0.0, 0.0, 0.0};
-                        for (int c = 0; c < vd; ++c) {
-                            Real val_c = 0.0;
-                            AssemblyContext::Vector3D gref_c = {0.0, 0.0, 0.0};
-                            const LocalIndex base = static_cast<LocalIndex>(c) * dofs_per_component;
-                            for (LocalIndex j = 0; j < dofs_per_component; ++j) {
-                                const LocalIndex jj = base + j;
-                                const Real coef = local_coeffs[static_cast<std::size_t>(jj)];
-                                val_c += coef * values_at_pt[static_cast<std::size_t>(j)];
-                                if (need_gradients) {
-                                    for (int d = 0; d < dim; ++d) {
-                                        const auto sd = static_cast<std::size_t>(d);
-                                        gref_c[sd] += coef * (field_bcache_ps
-                                                                  ? field_bcache_ps->gradientValue(
-                                                                        static_cast<std::size_t>(j), sd,
-                                                                        static_cast<std::size_t>(q))
-                                                                  : gradients_at_pt[static_cast<std::size_t>(j)][sd]);
-                                    }
-                                }
-                            }
-                            u_prev[static_cast<std::size_t>(c)] = val_c;
-                            if (need_gradients) {
-                                // The inverse Jacobian of the current derivatives
-                                // (above), so a field equal at both steps has a
-                                // rate of exactly zero.
-                                const auto& J_inv =
-                                    ctx_inv_jacs_ps[static_cast<std::size_t>(q)];
-                                auto& jac = vector_jacobians[static_cast<std::size_t>(q)];
-                                for (int d1 = 0; d1 < dim; ++d1) {
-                                    Real sum = 0.0;
-                                    for (int d2 = 0; d2 < dim; ++d2) {
-                                        sum += J_inv[static_cast<std::size_t>(d2)][static_cast<std::size_t>(d1)] *
-                                               gref_c[static_cast<std::size_t>(d2)];
-                                    }
-                                    jac[static_cast<std::size_t>(c)][static_cast<std::size_t>(d1)] = sum;
-                                }
-                            }
-                        }
-                        vector_values[static_cast<std::size_t>(q)] = u_prev;
-                    }
-
-                    context.setFieldPreviousSolutionVectorK(
-                        req.field, k, vd, std::span<const AssemblyContext::Vector3D>(vector_values),
-                        need_gradients ? std::span<const AssemblyContext::Matrix3x3>(vector_jacobians)
-                                       : std::span<const AssemblyContext::Matrix3x3>{});
-                }
-            }
-            continue;
-        }
-
-	        throw FEException("StandardAssembler::populateFieldSolutionData: unsupported field type",
-	                          __FILE__, __LINE__, __func__, FEStatus::NotImplemented);
-	    }
-	    // Resume JIT field table rebuild (one rebuild instead of per-setter).
-	    context.resumeJITFieldTableRebuild();
-	}
-
 void StandardAssembler::insertLocal(
     const KernelOutput& output,
     std::span<const GlobalIndex> row_dofs,
@@ -21039,9 +19677,9 @@ void StandardAssembler::insertLocalConstrained(
     }
 
     // NOTE: The redundant hasConstrainedDofs check that was here has been
-    // removed. All callers (insertLocalForCell, colored parallel path) already
-    // verify constraint status before calling this method, either via the
-    // pre-computed cell_constrained_flags_ or via direct hasConstrainedDofs.
+    // removed. insertLocalForCell verifies the constraint status before
+    // calling this method, either via the pre-computed cell_constrained_flags_
+    // or via direct hasConstrainedDofs.
 
     // Use ConstraintDistributor for constrained assembly.
     // Buffered adapters collect expanded entries; flush eliminates per-entry

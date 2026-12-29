@@ -76,7 +76,8 @@ because block boundaries are multiples of the batch size.
 | Cut interfaces | `assembleCutInterfaces` | interface rule | threaded |
 | Cells, monolithic kernel, matrix and vector | `assembleCellsFused` | batch of 32 cells | threaded with the coupled scalar-basis cache (affine simplices) |
 | Cells, monolithic kernel, residual only | `assembleCellsFused` | cell | threaded after the first cell |
-| Cells, other `assembleCellsFused` paths (mixed blocks, fused batches) | | | serial |
+| Cells, mixed-block kernel | `assembleCellsFused` | batch of 32 cells | threaded, also by OpenMP threads (below) |
+| Cells, other `assembleCellsFused` paths (fused batches) | | | serial |
 | Boundary faces, interface faces, single-kernel cut volumes | | | serial (small share) |
 
 The free-surface runs use the first five rows; together they are the
@@ -90,7 +91,16 @@ calls prepareBasis (coupled scalar cache with affine cells; a thread that
 meets another cell defers to the serial loop).  In the residual-only path the
 state is settled within the first cell and then the same for every cell, so
 the first cell runs serially and every worker starts from the resulting
-state.
+state.  The mixed-block path prepares its basis per cell only in batches
+that hold a cell with a varying Jacobian (or whose blocks do not share one
+scalar basis); such a batch can end the use of the recipes for the rest of
+the call and for later loops (when its blocks ask for different basis
+Hessians, or the first one asks for other ones than the assembler's last
+call).  Until that has happened, a thread that meets such a batch defers it
+to the calling thread, which runs it serially and so carries the serial
+state; every batch takes the calling assembler's current choice, and after
+the loop the calling assembler holds the basis state the serial loop
+leaves.
 
 A loop runs serially when the thread count is 1, when it has fewer items
 than a small threshold, when it is called from an assembly thread, or when a
@@ -174,10 +184,14 @@ The default (one thread) runs the same kernels with the same dispatch tables.
 It sets `AssemblyOptions::num_threads`; values below 1 are ignored, and
 the solver log reports the value and its source.  Assembly threads are used
 only with one OpenMP thread.  OpenMP threads change the results of the FSILS
-OpenMP reductions, enable the existing coloured cell path in
-`assembleCellsFused` (another summation order) and split cell batches of the
-JIT batch kernels across threads, so with OpenMP threads the results would
-depend on the assembly thread count.  With more than one assembly thread and
+OpenMP reductions and split cell batches of the JIT batch kernels across
+threads, so with OpenMP threads the results would depend on the assembly
+thread count.  With one assembly thread, the mixed-block cell loop of
+`assembleCellsFused` takes the OpenMP thread count (the application's
+default when `OMP_NUM_THREADS` is unset is cores per rank) as its thread
+count and runs on the same threads and ordered insertion, so its system does
+not depend on the OpenMP thread count either; its threads keep OpenMP at one
+thread.  With more than one assembly thread and
 `OMP_NUM_THREADS` unset the application therefore keeps OpenMP at one thread
 (instead of cores per rank); if OpenMP has more than one thread anyway
 (`OMP_NUM_THREADS` > 1), assembly runs serially and a message says so.  If
@@ -390,8 +404,11 @@ and `+0.0` count as different), on the code of this note:
 Unit tests (`FE/Tests/Unit/Assembly/test_ThreadedAssembly.cpp`) compare
 threaded and serial assembly of the same system bitwise for 2 to 8 threads:
 fused cut volumes, interior faces, the monolithic cell loops (matrix and
-vector, vector only), constrained insertion, repeated calls, deferred lazy
-work in an early and a late block, kernel errors, and a JIT-compiled kernel
-whose compiles are deferred.  A further test checks that reversing the item
+vector, vector only), the mixed-block cell loop (2 and 4 assembly threads
+and 2 and 4 OpenMP threads; tetrahedra, Quad4 cells with affine and
+non-affine batches, non-affine Hex8 cells; combined, per-block, resolved and
+constrained insertion; probe and JIT-compiled blocks), constrained
+insertion, repeated calls, deferred lazy work in an early and a late block,
+kernel errors, and a JIT-compiled kernel whose compiles are deferred.  A further test checks that reversing the item
 order changes the bits, so the comparisons can detect ordering errors.  The
 unit tests also run under ThreadSanitizer.

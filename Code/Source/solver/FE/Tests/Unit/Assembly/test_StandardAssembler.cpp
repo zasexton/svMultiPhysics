@@ -4209,8 +4209,8 @@ void checkMixedBlockIntegrals(int spatial_dim, CellShape shape,
                               bool moving_surface = false, int threads = 2,
                               std::vector<Real>* assembled_vector = nullptr)
 {
-    // Each cell is translated in y and has its own DOFs. This lets the colored
-    // mixed-block path assemble many cells of the same color concurrently.
+    // Each cell is translated in y and has its own DOFs; with more than one
+    // OpenMP thread the mixed-block path computes its batches on threads.
     // `assembled_vector`, when given, receives the assembled global vector.
     constexpr GlobalIndex cells = 256;
     const auto n = static_cast<LocalIndex>(vertices.size());
@@ -10259,12 +10259,11 @@ TEST(StandardAssemblerHessianTransforms, ZeroRuleKeepsCellAndFaceBasisHessiansBi
     }
 
     // The coupled cell loops of assembleCellsFused, 256 cells of a mixed-block
-    // kernel whose third block integrates a basis Hessian: on one OpenMP thread
-    // the serial batch (its batch transform on the affine triangles,
-    // prepareBasis on the non-affine trapezoids) and on two the colored
-    // branch, which adds the trapezoids' mapping curvature itself; and the
-    // monolithic kernel's vector-only cell loop, which calls prepareBasis per
-    // block.  The assembled vectors are compared bit for bit.
+    // kernel whose third block integrates a basis Hessian: the batch transform
+    // on the affine triangles and prepareBasis on the non-affine trapezoids,
+    // on one OpenMP thread serially and on two on threads; and the monolithic
+    // kernel's vector-only cell loop, which calls prepareBasis per block.  The
+    // assembled vectors are compared bit for bit.
     const auto vector_bits = [](const std::vector<Real>& values) {
         std::vector<std::uint64_t> bits;
         bits.reserve(values.size());
