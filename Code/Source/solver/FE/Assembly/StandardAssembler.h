@@ -894,6 +894,16 @@ private:
         std::span<const GlobalIndex> batch_cell_ids,
         int combined_n,
         const CombinedInsertTarget& target);
+    /// Inserts cell k of `batch_cell_ids` with the combined DOFs, matrix and
+    /// vector at slot k of the given arrays (flushCombinedInsertBatch passes
+    /// this assembler's combined scratch).
+    void insertCombinedCells(
+        std::span<const GlobalIndex> batch_cell_ids,
+        int combined_n,
+        std::span<const GlobalIndex> combined_dofs,
+        std::span<Real> combined_matrices,
+        std::span<Real> combined_vectors,
+        const CombinedInsertTarget& target);
 
     // =========================================================================
     // Threaded assembly (FE/Docs/ThreadedAssembly.md)
@@ -990,7 +1000,7 @@ private:
                                      const GlobalSystemView* vector_view);
 
     /// Replays recorded insertions through this assembler's insertion routines.
-    void replayDeferredInserts(const detail::DeferredInsertBuffer& buffer);
+    void replayDeferredInserts(detail::DeferredInsertBuffer& buffer);
 
     /**
      * @brief Runs items [0, n_items) on n_threads threads and inserts in order.

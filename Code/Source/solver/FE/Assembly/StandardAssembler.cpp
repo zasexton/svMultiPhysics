@@ -2327,6 +2327,43 @@ public:
                         matrix_view, vector_view);
     }
 
+    void localResolved(const KernelOutput& output,
+                       std::span<const GlobalIndex> row_dofs,
+                       std::span<const GlobalIndex> col_dofs,
+                       GlobalSystemView* matrix_view,
+                       GlobalSystemView* vector_view,
+                       std::span<const GlobalIndex> resolved_matrix_entries)
+    {
+        if (target_ != nullptr) {
+            target_->insertLocal(output, row_dofs, col_dofs, matrix_view, vector_view,
+                                 resolved_matrix_entries);
+            return;
+        }
+        buffer_->record(detail::DeferredInsertOp::Kind::LocalResolved, output, row_dofs, col_dofs,
+                        matrix_view, vector_view, -1, nullptr, 0, nullptr, 0, resolved_matrix_entries);
+    }
+
+    /// Combined insertion of a batch's cells (insertCombinedCells); the
+    /// arrays are the computing assembler's combined scratch.
+    void combinedCells(std::span<const GlobalIndex> cell_ids,
+                       int combined_n,
+                       std::span<const GlobalIndex> dofs,
+                       std::span<Real> matrices,
+                       std::span<Real> vectors,
+                       const CombinedInsertTarget& target)
+    {
+        if (target_ != nullptr) {
+            target_->insertCombinedCells(cell_ids, combined_n, dofs, matrices, vectors, target);
+            return;
+        }
+        const auto n = static_cast<std::size_t>(combined_n);
+        const auto cells = cell_ids.size();
+        buffer_->recordCombinedCells(cell_ids, dofs.first(cells * n), matrices.first(cells * n * n),
+                                     vectors.first(cells * n), target.matrix_view, target.vector_view,
+                                     target.assemble_matrix, target.assemble_vector);
+    }
+
+
     void matrixEntries(GlobalSystemView* matrix_view,
                        std::span<const GlobalIndex> row_dofs,
                        std::span<const GlobalIndex> col_dofs,
@@ -2495,7 +2532,7 @@ void StandardAssembler::prepareThreadedInsertTables(const IMeshAccess& mesh,
     }
 }
 
-void StandardAssembler::replayDeferredInserts(const detail::DeferredInsertBuffer& buffer)
+void StandardAssembler::replayDeferredInserts(detail::DeferredInsertBuffer& buffer)
 {
     using Kind = detail::DeferredInsertOp::Kind;
     for (const auto& op : buffer.ops()) {
@@ -2517,6 +2554,21 @@ void StandardAssembler::replayDeferredInserts(const detail::DeferredInsertBuffer
             case Kind::MatrixEntries:
                 op.matrix_view->addMatrixEntries(rows, cols, output.local_matrix);
                 break;
+            case Kind::LocalResolved:
+                insertLocal(output, rows, cols, op.matrix_view, op.vector_view, buffer.extra(op));
+                break;
+            case Kind::CombinedCells: {
+                auto& combined = buffer.mutableOutput(op);
+                const int combined_n =
+                    op.cols_size == 0u ? 0 : static_cast<int>(op.rows_size / op.cols_size);
+                insertCombinedCells(cols, combined_n, rows, std::span<Real>(combined.local_matrix),
+                                    std::span<Real>(combined.local_vector),
+                                    CombinedInsertTarget{.matrix_view = op.matrix_view,
+                                                         .vector_view = op.vector_view,
+                                                         .assemble_matrix = combined.has_matrix,
+                                                         .assemble_vector = combined.has_vector});
+                break;
+            }
         }
     }
 }
@@ -4740,6 +4792,18 @@ void StandardAssembler::flushCombinedInsertBatch(
     int combined_n,
     const CombinedInsertTarget& target)
 {
+    insertCombinedCells(batch_cell_ids, combined_n, scratch_fused_dofs_,
+                        scratch_fused_matrices_, scratch_fused_vectors_, target);
+}
+
+void StandardAssembler::insertCombinedCells(
+    std::span<const GlobalIndex> batch_cell_ids,
+    int combined_n,
+    std::span<const GlobalIndex> combined_dofs,
+    std::span<Real> combined_matrices,
+    std::span<Real> combined_vectors,
+    const CombinedInsertTarget& target)
+{
     const auto mat_stride = static_cast<std::size_t>(combined_n) *
                             static_cast<std::size_t>(combined_n);
     const auto vec_stride = static_cast<std::size_t>(combined_n);
@@ -4777,11 +4841,11 @@ void StandardAssembler::flushCombinedInsertBatch(
 
     for (std::size_t slot = 0; slot < batch_cell_ids.size(); ++slot) {
         auto dofs_span = std::span<const GlobalIndex>(
-            scratch_fused_dofs_.data() + slot * vec_stride, vec_stride);
+            combined_dofs.data() + slot * vec_stride, vec_stride);
         auto mat_span = std::span<const Real>(
-            scratch_fused_matrices_.data() + slot * mat_stride, mat_stride);
+            combined_matrices.data() + slot * mat_stride, mat_stride);
         auto vec_span = std::span<const Real>(
-            scratch_fused_vectors_.data() + slot * vec_stride, vec_stride);
+            combined_vectors.data() + slot * vec_stride, vec_stride);
 
         bool skip_direct_insert = false;
         if (use_constrained && constraints_->hasConstrainedDofs(dofs_span)) {
@@ -4797,8 +4861,8 @@ void StandardAssembler::flushCombinedInsertBatch(
             }
 
             if (all_dirichlet && dirichletFastPathEnabled()) {
-                Real* mat_ptr = scratch_fused_matrices_.data() + slot * mat_stride;
-                Real* vec_ptr = scratch_fused_vectors_.data() + slot * vec_stride;
+                Real* mat_ptr = combined_matrices.data() + slot * mat_stride;
+                Real* vec_ptr = combined_vectors.data() + slot * vec_stride;
                 for (std::size_t d = 0; d < vec_stride; ++d) {
                     if (!constraints_->isConstrained(dofs_span[d])) {
                         continue;
