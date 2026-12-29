@@ -135,6 +135,7 @@ inline void hashMix(std::uint64_t& h, std::uint64_t v) noexcept
         case FormExprType::Sqrt: return "Sqrt";
         case FormExprType::Exp: return "Exp";
         case FormExprType::Log: return "Log";
+        case FormExprType::ArcCosine: return "ArcCosine";
 
         case FormExprType::SymmetricEigenvalue: return "SymmetricEigenvalue";
         case FormExprType::SymmetricEigenvalueDirectionalDerivative: return "SymmetricEigenvalueDirectionalDerivative";
@@ -417,7 +418,8 @@ bool spatiallyConstantScalar(const FormExprNode& node)
         case FormExprType::Power:
         case FormExprType::Sqrt:
         case FormExprType::Exp:
-        case FormExprType::Log: {
+        case FormExprType::Log:
+        case FormExprType::ArcCosine: {
             const auto children = node.childrenShared();
             return std::all_of(children.begin(), children.end(),
                                [](const auto& child) { return child && spatiallyConstantScalar(*child); });
@@ -954,6 +956,10 @@ std::size_t KernelIR::optimize()
                         break;
                     case FormExprType::Sqrt:
                         if (v >= 0.0) makeConstant(op, std::sqrt(v));
+                        break;
+                    case FormExprType::ArcCosine:
+                        // Only inside [-1, 1]; outside, the op stays and gives NaN at run time.
+                        if (v >= -1.0 && v <= 1.0) makeConstant(op, std::acos(v));
                         break;
                     case FormExprType::AbsoluteValue:
                         makeConstant(op, std::fabs(v));
@@ -1764,6 +1770,7 @@ std::vector<std::uint32_t> KernelIR::subtreeCosts() const
             case FormExprType::Exp:
             case FormExprType::Log:
             case FormExprType::Sqrt:
+            case FormExprType::ArcCosine:
             case FormExprType::AbsoluteValue:
             case FormExprType::Power:
                 c += 4;   // libm call overhead

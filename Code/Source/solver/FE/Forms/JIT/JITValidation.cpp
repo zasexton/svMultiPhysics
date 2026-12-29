@@ -467,6 +467,7 @@ struct ConstantMatrix {
         case FormExprType::Sqrt:
         case FormExprType::Exp:
         case FormExprType::Log:
+        case FormExprType::ArcCosine:
             if (isScalarShape(childShape(0))) {
                 out = scalarShape();
             }
@@ -908,6 +909,7 @@ void collectShapeContextSeed(const FormExprNode& node,
         case FormExprType::Sqrt:
         case FormExprType::Exp:
         case FormExprType::Log:
+        case FormExprType::ArcCosine:
         case FormExprType::Transpose:
         case FormExprType::Gradient:
         case FormExprType::Divergence:

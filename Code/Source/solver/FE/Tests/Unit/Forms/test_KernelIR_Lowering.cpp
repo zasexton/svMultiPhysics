@@ -165,6 +165,32 @@ TEST(KernelIRHashing, StableHashHandlesEmptyAndRejectsMalformedIR)
     EXPECT_THROW((void)non_topological.stableHash64(), std::logic_error);
 }
 
+// A node type is appended to FormExprType so that no existing value moves, and kernel and manifest hashes are built
+// from those values: a kernel made of nodes that existed before keeps its hash.  The literals are the hashes this test
+// printed at the commit before FormExprType::ArcCosine was appended (3d642b93a).
+TEST(KernelIRHashing, AppendingANodeTypeLeavesTheHashesOfExistingKernelsUnchanged)
+{
+    const auto a = FormExpr::parameterRef(0);
+    const auto b = FormExpr::parameterRef(1);
+    spaces::H1Space space(ElementType::Tetra4, 1);
+    const auto p = FormExpr::stateField(101, space, "p");
+    struct Case {
+        const char* name;
+        FormExpr expr;
+        std::uint64_t hash;
+    };
+    const std::vector<Case> cases = {
+        {"log(a) * sqrt(b) + exp(a)", log(a) * sqrt(b) + exp(a), 0xc30094c221b6074full},
+        {"smoothHeaviside(a, b) - abs(b)", smoothHeaviside(a, b) - abs(b), 0x40b8e1bf38760f00ull},
+        {"inner(grad(p), grad(p)) / p", inner(grad(p), grad(p)) / p, 0xd7bf01c1ad468c42ull},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        EXPECT_EQ(jit::lowerToKernelIR(c.expr).ir.stableHash64(), c.hash)
+            << c.name << " hash 0x" << std::hex << jit::lowerToKernelIR(c.expr).ir.stableHash64();
+    }
+}
+
 TEST(KernelIROptimize, RestoresPostOrderForForwardReferencedDAG)
 {
     jit::KernelIR ir;
@@ -620,6 +646,14 @@ TEST(KernelIRCost, TranscendentalOpsInflated)
     EXPECT_GT(costs_sqrt[r_sqrt.ir.root], costs_add[r_add.ir.root]);
 }
 
+TEST(KernelIRCost, ArcCosineIsCostedAsATranscendentalOp)
+{
+    const auto x = FormExpr::parameterRef(0);
+    const auto r_acos = jit::lowerToKernelIR(acos(x));
+    const auto r_sqrt = jit::lowerToKernelIR(sqrt(x));
+    EXPECT_EQ(r_acos.ir.subtreeCosts()[r_acos.ir.root], r_sqrt.ir.subtreeCosts()[r_sqrt.ir.root]);
+}
+
 TEST(KernelIRCost, FieldAndHistoryLeavesRepresentReduceSums)
 {
     spaces::H1Space space(ElementType::Tetra4, 1);
@@ -967,6 +1001,29 @@ TEST(KernelIROptimize, ConstantFoldingLogNegativeNotFolded)
     const auto& root_op = r.ir.ops[r.ir.root];
     EXPECT_EQ(root_op.type, FormExprType::Log)
         << "log(negative) must not be constant-folded";
+}
+
+// acos folds a constant only inside [-1, 1], with std::acos's bits; outside, the op stays (NaN at run time).
+TEST(KernelIROptimize, ConstantFoldingArcCosineInsideItsDomain)
+{
+    for (const Real c : {Real(-1), Real(-0.5), Real(0), Real(0.25), Real(1)}) {
+        SCOPED_TRACE(::testing::Message() << "c=" << c);
+        auto r = jit::lowerToKernelIR(acos(FormExpr::constant(c)));
+        r.ir.optimize();
+        const auto& root_op = r.ir.ops[r.ir.root];
+        ASSERT_EQ(root_op.type, FormExprType::Constant);
+        EXPECT_EQ(root_op.imm0, std::bit_cast<std::uint64_t>(std::acos(c)));
+    }
+}
+
+TEST(KernelIROptimize, ConstantFoldingArcCosineOutsideItsDomainNotFolded)
+{
+    for (const Real c : {Real(-1.5), Real(2)}) {
+        SCOPED_TRACE(::testing::Message() << "c=" << c);
+        auto r = jit::lowerToKernelIR(acos(FormExpr::constant(c)));
+        r.ir.optimize();
+        EXPECT_EQ(r.ir.ops[r.ir.root].type, FormExprType::ArcCosine) << "acos outside [-1, 1] must not be folded";
+    }
 }
 
 TEST(KernelIROptimize, ConstantFoldingSqrt)

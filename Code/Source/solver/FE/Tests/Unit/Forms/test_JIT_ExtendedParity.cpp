@@ -26,6 +26,7 @@
 #include "Spaces/HCurlSpace.h"
 #include "Spaces/HDivSpace.h"
 #include "Spaces/H1Space.h"
+#include "Spaces/L2Space.h"
 #include "Spaces/ProductSpace.h"
 #include "Spaces/SpaceFactory.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
@@ -448,6 +449,43 @@ TEST(JITExtendedParityTest, SmoothHeavisideCellMatchesInterpreter)
 
     const std::vector<Real> U = {-0.2, 0.1, 0.25, -0.05};
     expectJitMatchesInterpreterCell(mesh, dof_map, space, residual, U, /*vec_tol=*/1e-12, /*mat_tol=*/1e-12);
+}
+
+// acos compiles to a call of the helper the interpreter calls.  The residual and the compiled symbolic tangent match
+// the interpreter's on Tetra4 and Triangle3 with nodal values inside (-1, 1), and on P0 at u = +-1, where the operand
+// is exactly the end of the domain and both tangents take sqrt's zero guard.
+TEST(JITExtendedParityTest, ArcCosineCellMatchesInterpreter)
+{
+    {
+        SingleTetraMeshAccess mesh;
+        auto dof_map = createSingleTetraDofMap();
+        spaces::H1Space space(ElementType::Tetra4, /*order=*/1);
+        const auto u = TrialFunction(space, "u");
+        const auto v = TestFunction(space, "v");
+        const auto residual = (acos(FormExpr::constant(Real(0.8)) * u) * v).dx();
+        const std::vector<Real> U = {0.6, -0.4, 0.2, -0.9};
+        expectJitMatchesInterpreterCell(mesh, dof_map, space, residual, U, /*vec_tol=*/1e-12, /*mat_tol=*/1e-12);
+    }
+    {
+        SingleTriangleMeshAccess mesh;
+        auto dof_map = createSingleTriangleDofMap();
+        spaces::H1Space space(ElementType::Triangle3, /*order=*/1);
+        const auto u = TrialFunction(space, "u");
+        const auto v = TestFunction(space, "v");
+        const auto residual = (acos(FormExpr::constant(Real(0.8)) * u) * v).dx();
+        const std::vector<Real> U = {0.3, -0.7, 0.55};
+        expectJitMatchesInterpreterCell(mesh, dof_map, space, residual, U, /*vec_tol=*/1e-12, /*mat_tol=*/1e-12);
+    }
+    SingleTetraMeshAccess mesh;
+    auto dof_map = createSingleTetraDofMap(/*n_dofs=*/1);
+    spaces::L2Space space(ElementType::Tetra4, /*order=*/0);
+    const auto u = TrialFunction(space, "u");
+    const auto v = TestFunction(space, "v");
+    const auto residual = (acos(u) * v).dx();
+    for (const Real end : {Real(-1), Real(1)}) {
+        SCOPED_TRACE(::testing::Message() << "u=" << end);
+        expectJitMatchesInterpreterCell(mesh, dof_map, space, residual, {end}, /*vec_tol=*/1e-12, /*mat_tol=*/1e-12);
+    }
 }
 
 TEST(JITExtendedParityTest, CachedCurrentStateCurlUsesTheOrientedBasisCurls)

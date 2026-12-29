@@ -56,6 +56,12 @@ TEST_F(LLVMGenScalarOps, LogMatchesInterpreter)
     expectSamples(a.log(), {{{0.5, 0}, std::log(0.5)}, {{1, 0}, 0}, {{2, 0}, std::log(2.0)}});
 }
 
+TEST_F(LLVMGenScalarOps, ArcCosineMatchesInterpreter)
+{
+    expectSamples(a.acos(), {{{-1, 0}, std::acos(-1.0)}, {{-0.5, 0}, std::acos(-0.5)}, {{0, 0}, std::acos(0.0)},
+                             {{0.5, 0}, std::acos(0.5)}, {{1, 0}, 0}});
+}
+
 TEST_F(LLVMGenScalarOps, ComparisonOperatorsReturnCorrectValues)
 {
     // A distinct bit for every predicate detects swapped or canceled comparisons.

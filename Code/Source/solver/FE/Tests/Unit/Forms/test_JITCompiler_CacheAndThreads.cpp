@@ -12,14 +12,18 @@
 #include "Forms/FormKernels.h"
 #include "Forms/JIT/JITCompiler.h"
 #include "Forms/JIT/JITEngine.h"
+#include "Forms/JIT/JITFunctionalKernelWrapper.h"
 #include "Forms/JIT/JITKernelWrapper.h"
 #include "Forms/JIT/JITObjectCacheFile.h"
 #include "Spaces/H1Space.h"
+#include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "Tests/Unit/Forms/JITTestHelpers.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -571,6 +575,49 @@ TEST(JITCompilerCache, ObjectCacheLoadsFromDiskAcrossCompilerInstances)
     const auto second_stats = compiler_second->cacheStats();
     EXPECT_GE(second_stats.object.disk_hits, 1u);
     EXPECT_GT(second_stats.object.bytes_read, 0u);
+}
+
+// A compiled kernel that calls the scalar acos helper is published to the object cache, and a fresh compiler loads it
+// from disk; the loaded object resolves the helper through the engine's registered symbols and gives the value.
+TEST(JITCompilerCache, ObjectCacheReloadsAKernelThatCallsTheScalarAcosHelper)
+{
+    requireLLVMJITOrSkip();
+
+    ScopedTempDir cache_dir("jit_objcache_acos");
+    SingleTetraMeshAccess mesh;
+    auto dof_map = createSingleTetraDofMap();
+    spaces::H1Space space(ElementType::Tetra4, 1);
+    assembly::FunctionalAssembler assembler;
+    assembler.setMesh(mesh);
+    assembler.setDofMap(dof_map);
+    assembler.setSpace(space);
+    const std::array<Real, 1> constants{0.25};
+    assembler.setJITConstants(constants);
+
+    const auto integrand = acos(FormExpr::parameterRef(0));
+    for (const char* pass : {"compile", "reload"}) {
+        SCOPED_TRACE(pass);
+        auto options = makeUnitTestJITOptions();
+        options.cache_directory = cache_dir.path().string();
+        options.dump_directory = (cache_dir.path() / (std::string("dump_") + pass)).string();
+        auto compiler = jit::JITCompiler::getOrCreate(options);
+        ASSERT_NE(compiler, nullptr);
+        compiler->resetCacheStats();
+
+        auto fallback = makeThrowingTotalKernelFor(integrand, /*has_cell=*/true, /*has_boundary=*/false);
+        jit::JITFunctionalKernelWrapper compiled(fallback, integrand, jit::JITFunctionalKernelWrapper::Domain::Cell,
+                                                 options);
+        EXPECT_NEAR(6 * assembler.assembleScalar(compiled), std::acos(0.25), 1e-14);
+
+        const auto stats = compiler->cacheStats();
+        if (std::string_view(pass) == "compile") {
+            EXPECT_GE(stats.object.notify_compiled, 1u);
+            EXPECT_FALSE(objectCacheFiles(cache_dir.path()).empty());
+        } else {
+            EXPECT_GE(stats.object.disk_hits, 1u);
+            EXPECT_EQ(stats.object.notify_compiled, 0u);
+        }
+    }
 }
 
 TEST(JITCompilerCache, ColocatedObjectCacheLoadsFromDiskAcrossCompilerInstances)

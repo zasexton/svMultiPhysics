@@ -991,6 +991,9 @@ void registerExternalCallSymbols(llvm::orc::LLJIT& jit)
     add("svmp_fe_jit_spectral_decomp_dd_2x2_v1", &svmp_fe_jit_spectral_decomp_dd_2x2_v1);
     add("svmp_fe_jit_spectral_decomp_dd_3x3_v1", &svmp_fe_jit_spectral_decomp_dd_3x3_v1);
 
+    // Strict-mode, cacheable scalar functions LLVM has no intrinsic for.
+    add("svmp_fe_jit_scalar_acos_v1", &svmp_fe_jit_scalar_acos_v1);
+
     auto err = jit.getMainJITDylib().define(llvm::orc::absoluteSymbols(std::move(symbols)));
     if (err) {
         FE_THROW(FEException, "LLVM JIT: failed to register external-call symbols: " +

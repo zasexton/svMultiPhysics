@@ -1357,7 +1357,8 @@ struct ShapeInferenceResult {
             case FormExprType::Sign:
             case FormExprType::Sqrt:
             case FormExprType::Exp:
-            case FormExprType::Log: {
+            case FormExprType::Log:
+            case FormExprType::ArcCosine: {
                 const auto& a = childAt(0);
                 if (!a.isScalar()) {
                     return fail("LLVMGen: scalar function expects scalar operand");
@@ -2245,6 +2246,9 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             module->getOrInsertFunction("svmp_fe_jit_spectral_decomp_dd_2x2_v1", builder.getVoidTy(), f64_ptr, f64_ptr, f64_ptr);
         auto spectral_decomp_dd_3x3_fn =
             module->getOrInsertFunction("svmp_fe_jit_spectral_decomp_dd_3x3_v1", builder.getVoidTy(), f64_ptr, f64_ptr, f64_ptr);
+
+        // Scalar functions LLVM has no intrinsic for (strict-mode, cacheable; the interpreter calls the same symbol).
+        auto scalar_acos_fn = module->getOrInsertFunction("svmp_fe_jit_scalar_acos_v1", f64, f64);
 
         auto gepBytes = [&](llvm::Value* base, std::size_t off) -> llvm::Value* {
             return builder.CreateGEP(builder.getInt8Ty(),
@@ -5076,6 +5080,19 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                 throw std::runtime_error("LLVMGen: log expects scalar");
             }
             return makeScalar(f_log(a.elems[0]));
+        };
+
+        // One helper call per SIMD lane, as the matrix helpers are called.
+        auto evalAcos = [&](const CodeValue& a) -> CodeValue {
+            if (a.shape.kind != Shape::Kind::Scalar) {
+                throw std::runtime_error("LLVMGen: acos expects scalar");
+            }
+            CodeValue out = makeExternalCallOutput(scalarShape());
+            for (std::uint32_t lane = 0; lane < lanesForExternalCall(); ++lane) {
+                auto* value = builder.CreateCall(scalar_acos_fn, {extractLaneValue(a.elems[0], lane)});
+                assignExternalCallOutput(out, 0u, lane, value);
+            }
+            return out;
         };
 
         auto loadBasisScalar = [&](llvm::Value* basis_base,
@@ -7984,6 +8001,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                     case FormExprType::Sqrt:
                                     case FormExprType::Exp:
                                     case FormExprType::Log:
+                                    case FormExprType::ArcCosine:
                                     case FormExprType::Add:
                                     case FormExprType::Subtract:
                                     case FormExprType::Multiply:
@@ -8057,6 +8075,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	                                    case FormExprType::Sqrt:
 	                                    case FormExprType::Exp:
 	                                    case FormExprType::Log:
+	                                    case FormExprType::ArcCosine:
 	                                        break;
 	                                    case FormExprType::Add:
 	                                    case FormExprType::Subtract:
@@ -9561,6 +9580,10 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 
                     case FormExprType::Log:
                         values[op_idx] = evalLog(getChild(op, 0));
+                        break;
+
+                    case FormExprType::ArcCosine:
+                        values[op_idx] = evalAcos(getChild(op, 0));
                         break;
 
 	                    case FormExprType::MatrixExponential:
@@ -11235,6 +11258,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                             case FormExprType::Sqrt:
                                             case FormExprType::Exp:
                                             case FormExprType::Log:
+                                            case FormExprType::ArcCosine:
                                             case FormExprType::Add:
                                             case FormExprType::Subtract:
                                             case FormExprType::Multiply:
@@ -11308,6 +11332,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                     case FormExprType::Sqrt:
                                     case FormExprType::Exp:
                                     case FormExprType::Log:
+                                    case FormExprType::ArcCosine:
                                         break;
                                     case FormExprType::Add:
                                     case FormExprType::Subtract:
@@ -12413,6 +12438,10 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         break;
                     case FormExprType::Log:
                         values[op_idx] = evalLog(getChild(op, 0));
+                        break;
+
+                    case FormExprType::ArcCosine:
+                        values[op_idx] = evalAcos(getChild(op, 0));
                         break;
 
 	                    case FormExprType::MatrixExponential:
@@ -13647,6 +13676,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                                 case FormExprType::Sqrt:
                                                 case FormExprType::Exp:
                                                 case FormExprType::Log:
+                                                case FormExprType::ArcCosine:
                                                 case FormExprType::Add:
                                                 case FormExprType::Subtract:
                                                 case FormExprType::Multiply:
@@ -13715,6 +13745,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	                                        case FormExprType::Sqrt:
 	                                        case FormExprType::Exp:
 	                                        case FormExprType::Log:
+	                                        case FormExprType::ArcCosine:
 	                                        case FormExprType::Add:
 	                                        case FormExprType::Subtract:
 	                                        case FormExprType::Multiply:
@@ -14783,6 +14814,11 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     case FormExprType::Log:
                         values_minus[op_idx] = evalLog(childMinus(op, 0));
                         values_plus[op_idx] = evalLog(childPlus(op, 0));
+                        break;
+
+                    case FormExprType::ArcCosine:
+                        values_minus[op_idx] = evalAcos(childMinus(op, 0));
+                        values_plus[op_idx] = evalAcos(childPlus(op, 0));
                         break;
 
 	                    case FormExprType::MatrixExponential:
@@ -18498,6 +18534,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                 case FormExprType::Sqrt:
                                 case FormExprType::Exp:
                                 case FormExprType::Log:
+                                case FormExprType::ArcCosine:
                                 case FormExprType::Add:
                                 case FormExprType::Subtract:
                                 case FormExprType::Multiply:
@@ -18561,6 +18598,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	                                case FormExprType::Sqrt:
 	                                case FormExprType::Exp:
 	                                case FormExprType::Log:
+	                                case FormExprType::ArcCosine:
 	                                case FormExprType::Add:
 	                                case FormExprType::Subtract:
 	                                case FormExprType::Multiply:
@@ -20457,6 +20495,11 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         case FormExprType::Log:
                             values_minus[op_idx] = evalLog(childMinus(op, 0));
                             values_plus[op_idx] = evalLog(childPlus(op, 0));
+                            break;
+
+                        case FormExprType::ArcCosine:
+                            values_minus[op_idx] = evalAcos(childMinus(op, 0));
+                            values_plus[op_idx] = evalAcos(childPlus(op, 0));
                             break;
 
 	                        case FormExprType::MatrixExponential:
