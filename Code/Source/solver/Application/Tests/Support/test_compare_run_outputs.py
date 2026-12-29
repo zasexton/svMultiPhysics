@@ -189,6 +189,31 @@ class CompareRunOutputsTest(unittest.TestCase):
         self.assertIn("manifest=2", out)
         self.assertIn("vtk_files=2", out)
 
+    def test_a_key_in_seconds_is_a_measurement_and_its_line_stays_compared(self):
+        # A diagnostic line's durations in seconds (``*_s``) differ between two runs of the same binary, in both
+        # modes; the counts and the other values on the same line stay compared.
+        line = ("[01:02:03.461] [R0] [INFO] FsilsKrylovPreconditioner: diagnostic=fsils_right_preconditioner "
+                "kind=amg iterations=3 converged=1 residual_reduction=7.78736e-09 setup_s={t} regularized_pivots=0 "
+                "solves=1 amg levels=2 nodes=624/58 setup_s={t} aggregation_s={t} galerkin_s={t} "
+                "coarse_factor_s={t} mis_rounds=8\n")
+        for side, t in ((self.base, "0.0035297"), (self.new, "0.00376623")):
+            self.edit_side(side, "decks/a/rank_output/1/rank.0/stdout", "[       OK ]",
+                           line.format(t=t) + "[       OK ]")
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("identical=2/2", out)
+        rc, out = self.compare("--exact")
+        self.assertEqual(rc, 0, out)
+        for old, new in (("iterations=3 converged", "iterations=4 converged"),
+                         ("residual_reduction=7.78736e-09", "residual_reduction=7.8e-09"),
+                         ("mis_rounds=8", "mis_rounds=9")):
+            with self.subTest(old=old):
+                self.edit("decks/a/rank_output/1/rank.0/stdout", old, new)
+                rc, out = self.compare()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("decks/a: DIFFERS\n  rank.0/stdout other line", out)
+                self.edit("decks/a/rank_output/1/rank.0/stdout", new, old)
+
     def test_a_record_value_names_its_family(self):
         self.edit("decks/a/rank_output/1/rank.1/stdout", "value=0.25", "value=0.26")
         rc, out = self.compare()

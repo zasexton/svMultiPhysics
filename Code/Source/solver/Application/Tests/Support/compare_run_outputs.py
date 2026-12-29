@@ -14,10 +14,12 @@ the names or lies below one.  Within a case every file is compared:
   cannot separate two ranks' lines written into one another, so capture a multi-rank run one stream per rank),
   line by line in order, after removing the logger's time stamp and masking what differs between two runs
   of the same binary:
-  - host measurements: the values of ``*seconds*``, ``*_ms``, ``*_us`` and ``*_kb`` keys, a test's
+  - host measurements: the values of ``*seconds*``, ``*_s``, ``*_ms``, ``*_us`` and ``*_kb`` keys (a
+    duration in seconds, milliseconds or microseconds, a size in kB: ``setup_s=``, ``wall_us=``), a test's
     ``(N ms)``, a decimal number of seconds or a list of them (``<d> s``, ``<d> / <d> / <d> s``), and inside
     a TIMING or METRICS block the shares of those durations (``<d>%``), with the padding of such lines.
-    Every other number stays compared, inside a block too (its counts, any other decimal);
+    Every other number stays compared, inside a block too (its counts, any other decimal), and so does every
+    other value on a line that holds a measurement (the counts beside ``setup_s=``);
   - the location of the runs: the two roots, and the run directory in ``XML path:``;
   - the host's core counts at the end of the solver's ``Threading:`` line (``(physical cores=<n> logical
     cores=<n>)``): they describe the host, not the run.  Only those two counts and only on that line: its rank
@@ -108,7 +110,8 @@ VTK_SUFFIXES = (".vtu", ".vtp", ".pvtu")
 MERGED_LOGS = ("stdout.log", "stderr.log", "solver_run.log")
 TIME_STAMP = re.compile(r"^\[\d\d:\d\d:\d\d\.\d+\] ")
 RANK = re.compile(r"^\[R(\d+)\] ")
-MEASURED = re.compile(r"\b(\w*seconds\w*|\w*_ms|\w*_us|\w*_kb)=[^\s]+")
+# A key that names its unit: seconds (``*seconds*``, ``*_s``), milliseconds, microseconds or kB.
+MEASURED = re.compile(r"\b(\w*seconds\w*|\w*_s|\w*_ms|\w*_us|\w*_kb)=[^\s]+")
 TEST_MS = re.compile(r" \(\d+ ms( total)?\)$")
 # A measurement block opens with a framed header that names TIMING or METRICS ("=== ... ===", "--- ... ---",
 # "+++ ... +++", "*** ... ***") and closes with a line of one repeated frame character; inside it the measured
