@@ -16209,7 +16209,7 @@ AssemblyResult StandardAssembler::assembleCellsFused(
 
                     // Build qpt-major basis value caches for each unique DOF count
                     // across all coupled blocks. Scalar basis values are replicated
-                    // for ProductSpace fields (e.g., 3-component velocity = 3*scalar DOFs).
+                    // for ProductSpace fields (e.g., a 3-component field has 3*scalar DOFs).
                     coupled_space_qpt_caches_.clear();
                     {
                         // Collect unique DOF counts from all coupled blocks.
@@ -17915,8 +17915,8 @@ void StandardAssembler::prepareContextFace(
     // populateFieldSolutionData must be evaluated at the face-to-cell mapped
     // reference points (context.quadraturePoints()), which differ for every
     // local face.  With the face rule cached, every non-primary field
-    // evaluated on a boundary or interior face (for example the fluid
-    // velocity in a mesh-displacement boundary row) was sampled at the wrong
+    // evaluated on a boundary or interior face (for example a vector field
+    // in a mesh-displacement boundary row) was sampled at the wrong
     // points: exact for constants, wrong for anything that varies in space.
     (void)quad_rule;
     cached_quad_rule_.reset();
