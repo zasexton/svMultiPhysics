@@ -485,6 +485,53 @@ TEST(LevelSetInterfacePreservingRedistancing3D,
     }
 }
 
+TEST(LevelSetInterfacePreservingRedistancing3D, RestoredCrossingOneRoundingUnitAwayIsNoFarther)
+{
+    // As in 2D: the raw redistancing keeps every crossing bit for bit (here it
+    // is the input itself), and the restored field moves a crossing at one
+    // boundary vertex by a rounding unit of its coordinates.  That is no
+    // farther; a move beyond the rounding is.
+    ScalarSystem s(buildStructuredTetraMesh(6), 3);
+    const auto plane = [](const Point& x) {
+        return 0.48 * (x[0] - 0.437) + 0.6 * (x[1] - 0.511) + 0.64 * (x[2] - 0.389);
+    };
+    const auto input = s.scalar(plane);
+    const auto& mesh = s.system.meshAccess();
+    const auto raw = level_set::measureLevelSetZeroSurfaceChange(mesh, s.dofs(), 0.0, input, input);
+    ASSERT_TRUE(raw.success) << raw.diagnostic;
+    EXPECT_EQ(raw.max_crossing_shift, 0.0);
+    EXPECT_GT(raw.open_ends_first, 0u);
+    EXPECT_EQ(raw.coordinate_scale, 1.0);
+    EXPECT_TRUE(level_set::levelSetZeroSetChangeNoFarther(raw, raw));
+
+    // (1, 0.5, 0) lies just above the zero surface, on two boundary faces;
+    // raise its value one rounding unit at a time until a crossing moves.
+    const auto corner = s.dofAt({1.0, 0.5, 0.0});
+    ASSERT_GT(input[corner], 0.0);
+    auto restored = input;
+    level_set::LevelSetZeroPolygonChange change;
+    for (int step = 0; step < 4096 && change.max_crossing_shift == 0.0; ++step) {
+        restored[corner] = std::nextafter(restored[corner], FE::Real{1.0});
+        change = level_set::measureLevelSetZeroSurfaceChange(mesh, s.dofs(), 0.0, input, restored);
+        ASSERT_TRUE(change.success) << change.diagnostic;
+    }
+    const FE::Real eps = std::numeric_limits<FE::Real>::epsilon();
+    EXPECT_GT(change.max_crossing_shift, 0.0);
+    EXPECT_LE(change.max_crossing_shift, 2.0 * eps);
+    EXPECT_LE(change.max_open_end_shift, raw.max_open_end_shift + 2.0 * eps);
+    EXPECT_EQ(change.cells_with_changed_cut, 0u);
+    EXPECT_EQ(change.coordinate_scale, raw.coordinate_scale);
+    EXPECT_TRUE(level_set::levelSetZeroSetChangeNoFarther(change, raw));
+
+    // A move of the crossing by about 2.5e-10 is a move of the zero surface.
+    restored[corner] = input[corner] * (1.0 + 1.0e-8);
+    const auto moved = level_set::measureLevelSetZeroSurfaceChange(mesh, s.dofs(), 0.0, input, restored);
+    ASSERT_TRUE(moved.success) << moved.diagnostic;
+    EXPECT_GT(moved.max_crossing_shift, 1.0e-11);
+    EXPECT_LT(moved.max_crossing_shift, 1.0e-9);
+    EXPECT_FALSE(level_set::levelSetZeroSetChangeNoFarther(moved, raw));
+}
+
 TEST(LevelSetInterfacePreservingRedistancing3D, MotionScaleSeesOnlyCutCellVertices)
 {
     ScalarSystem s(buildStructuredTetraMesh(5), 3);

@@ -378,6 +378,58 @@ TEST(LevelSetInterfacePreservingRedistancing, ContactCapKeepsSignsContactPointsA
     }
 }
 
+TEST(LevelSetInterfacePreservingRedistancing, RestoredOpenEndOneRoundingUnitAwayIsNoFarther)
+{
+    // The raw redistancing keeps every crossing bit for bit (here it is the
+    // input itself), and the restored field moves one open end by one
+    // rounding unit of its coordinate, as a different reduction order of the
+    // restoration can.  That is the rounding of the coordinate, not a move of
+    // the zero set, so the restored field moves it no farther; a move beyond
+    // the rounding is still farther.
+    ScalarSystem s(buildStructuredTriangleMesh(16), 2);
+    const FE::Real theta = 60.0 * 3.14159265358979323846 / 180.0;
+    const auto input = s.scalar([&](const Point& x) { return cap(x, theta, 1.0); });
+    const auto& mesh = s.system.meshAccess();
+    const auto raw = level_set::measureLevelSetZeroPolygonChange(mesh, s.dofs(), 0.0, input, input);
+    ASSERT_TRUE(raw.success) << raw.diagnostic;
+    EXPECT_EQ(raw.max_crossing_shift, 0.0);
+    EXPECT_EQ(raw.max_open_end_shift, 0.0);
+    EXPECT_EQ(raw.open_ends_first, 2u);
+    // The cut cells reach x = 0.875 at most.
+    EXPECT_EQ(raw.coordinate_scale, 0.875);
+    EXPECT_TRUE(level_set::levelSetZeroSetChangeNoFarther(raw, raw));
+
+    // (0.875, 0) is the end above the zero set of the boundary edge cut near
+    // x = 0.8492; its other edges are not cut.  Raise its value one rounding
+    // unit at a time until the crossing moves.
+    const auto end = s.dofAt({0.875, 0.0, 0.0});
+    ASSERT_GT(input[end], 0.0);
+    auto restored = input;
+    level_set::LevelSetZeroPolygonChange change;
+    for (int step = 0; step < 4096 && change.max_open_end_shift == 0.0; ++step) {
+        restored[end] = std::nextafter(restored[end], FE::Real{1.0});
+        change = level_set::measureLevelSetZeroPolygonChange(mesh, s.dofs(), 0.0, input, restored);
+        ASSERT_TRUE(change.success) << change.diagnostic;
+    }
+    // One rounding unit of a coordinate in [0.5, 1): the 1.1102230246251565e-16
+    // of a refusal decided by rounding.
+    const FE::Real unit = std::numeric_limits<FE::Real>::epsilon() / 2.0;
+    EXPECT_EQ(change.max_open_end_shift, unit);
+    EXPECT_EQ(change.max_crossing_shift, unit);
+    EXPECT_EQ(change.cells_with_changed_cut, 0u);
+    EXPECT_EQ(change.coordinate_scale, raw.coordinate_scale);
+    EXPECT_TRUE(level_set::levelSetZeroSetChangeNoFarther(change, raw));
+
+    // A move of the crossing by about 1.5e-10 is a move of the zero set.
+    restored[end] = input[end] * (1.0 + 1.0e-8);
+    const auto moved = level_set::measureLevelSetZeroPolygonChange(mesh, s.dofs(), 0.0, input, restored);
+    ASSERT_TRUE(moved.success) << moved.diagnostic;
+    EXPECT_GT(moved.max_open_end_shift, 1.0e-11);
+    EXPECT_LT(moved.max_open_end_shift, 1.0e-9);
+    EXPECT_FALSE(level_set::levelSetZeroSetChangeNoFarther(moved, raw));
+    EXPECT_TRUE(level_set::levelSetZeroSetChangeNoFarther(raw, moved));
+}
+
 TEST(LevelSetInterfacePreservingRedistancing, MotionScaleSeesOnlyCutCellVertices)
 {
     ScalarSystem s(buildStructuredTriangleMesh(10), 2);
@@ -418,6 +470,45 @@ TEST(LevelSetInterfacePreservingRedistancing, RejectsTetrahedraOnEveryRank)
         s.system.meshAccess(), s.dofs(), 0.0, phi, out);
     EXPECT_FALSE(result.success);
     EXPECT_NE(result.diagnostic.find("2D"), std::string::npos) << result.diagnostic;
+}
+
+
+TEST(LevelSetInterfacePreservingRedistancing, ZeroSetChangeComparisonAllowsOnlyTheRoundingOfItsCoordinates)
+{
+    // A candidate shift may exceed the reference's by 128 machine epsilons of
+    // the larger coordinate scale of the two (at least one), and by no more;
+    // each of the two shifts is judged on its own.
+    const FE::Real eps = std::numeric_limits<FE::Real>::epsilon();
+    for (const FE::Real scale : {0.5, 1.0, 40.0}) {
+        SCOPED_TRACE(scale);
+        level_set::LevelSetZeroPolygonChange reference;
+        reference.success = true;
+        reference.max_crossing_shift = 2.0e-3;
+        reference.max_open_end_shift = 0.0;
+        reference.coordinate_scale = scale;
+        const FE::Real allowance = 128.0 * eps * std::max(FE::Real{1.0}, scale);
+        auto candidate = reference;
+        candidate.coordinate_scale = 0.25 * scale;  // the larger scale counts
+        EXPECT_TRUE(level_set::levelSetZeroSetChangeNoFarther(candidate, reference));
+
+        candidate.max_open_end_shift = allowance;
+        EXPECT_TRUE(level_set::levelSetZeroSetChangeNoFarther(candidate, reference));
+        candidate.max_open_end_shift = std::nextafter(allowance, FE::Real{1.0});
+        EXPECT_FALSE(level_set::levelSetZeroSetChangeNoFarther(candidate, reference));
+        candidate.max_open_end_shift = 0.0;
+
+        candidate.max_crossing_shift = reference.max_crossing_shift + 0.5 * allowance;
+        EXPECT_TRUE(level_set::levelSetZeroSetChangeNoFarther(candidate, reference));
+        candidate.max_crossing_shift = reference.max_crossing_shift + 2.0 * allowance;
+        EXPECT_FALSE(level_set::levelSetZeroSetChangeNoFarther(candidate, reference));
+        // A smaller shift is no farther whatever the scales.
+        candidate.max_crossing_shift = 0.5 * reference.max_crossing_shift;
+        candidate.coordinate_scale = std::numeric_limits<FE::Real>::infinity();
+        EXPECT_TRUE(level_set::levelSetZeroSetChangeNoFarther(candidate, reference));
+        // An excess with a scale that is not finite is never within rounding.
+        candidate.max_open_end_shift = 0.5 * allowance;
+        EXPECT_FALSE(level_set::levelSetZeroSetChangeNoFarther(candidate, reference));
+    }
 }
 
 #endif

@@ -3,6 +3,7 @@
 #include "Dofs/EntityDofMap.h"
 #include "LevelSet/detail/PlanarSegmentDistance.h"
 #include "Spaces/FunctionSpace.h"
+#include "Systems/SummationRounding.h"
 #include "Systems/SystemCollectives.h"
 
 #if FE_HAS_MPI
@@ -575,8 +576,17 @@ LevelSetZeroPolygonChange measureLevelSetZeroPolygonChange(
 bool levelSetZeroSetChangeNoFarther(const LevelSetZeroPolygonChange& candidate,
                                     const LevelSetZeroPolygonChange& reference) noexcept
 {
-    return candidate.max_crossing_shift <= reference.max_crossing_shift &&
-           candidate.max_open_end_shift <= reference.max_open_end_shift;
+    // The first-order rounding bound of two compared shifts (about 80
+    // epsilons of the coordinate scale, header) with a margin.
+    constexpr Real kShiftRoundingFactor{128.0};
+    const auto no_farther = [&](Real moved, Real allowed) {
+        return moved <= allowed ||
+               systems::finiteResidualWithin(
+                   moved - allowed, {candidate.coordinate_scale, reference.coordinate_scale},
+                   kShiftRoundingFactor);
+    };
+    return no_farther(candidate.max_crossing_shift, reference.max_crossing_shift) &&
+           no_farther(candidate.max_open_end_shift, reference.max_open_end_shift);
 }
 
 } // namespace svmp::FE::level_set

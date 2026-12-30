@@ -141,12 +141,27 @@ struct LevelSetZeroPolygonChange {
 
 /**
  * @brief True when @p candidate moves no shared crossing and no open end of
- *        the zero set farther than @p reference does.
+ *        the zero set farther than @p reference does, beyond the rounding of
+ *        the measured coordinates.
  *
  * Both changes are successful measures (measureLevelSetZeroPolygonChange or
- * measureLevelSetZeroSurfaceChange) from the same first field.  The result
- * depends only on the two communicator-global measures, so it is the same on
- * every rank.
+ * measureLevelSetZeroSurfaceChange) from the same first field.  A shift of
+ * the candidate that exceeds the reference's is still no farther when the
+ * excess is within 128 machine epsilons of the larger coordinate scale of the
+ * two (systems::finiteResidualWithin, which takes the scale as at least one).
+ * The factor bounds the rounding of two shifts to first order, in units of
+ * epsilon times the coordinate scale: each coordinate of a crossing
+ * x_a + s (x_b - x_a), s = f_a / (f_a - f_b), is within about 7 of the exact
+ * crossing of its two values (rounding of s, of the edge difference, of the
+ * product and of the sum), a point of three coordinates within 12; a shift
+ * adds the rounding of its two points and of the distance itself (in 3D a
+ * midpoint and a projection onto a segment), at most about 40 in all; two
+ * shifts measured from one first field differ by rounding alone by at most
+ * about 80.  The outcome therefore does not depend on the rounding of the
+ * coordinates, which the reduction order of the restored values or a change
+ * below the solver tolerances can move, while a larger excess is still
+ * refused.  The result depends only on the two communicator-global
+ * measures, so it is the same on every rank.
  */
 [[nodiscard]] bool levelSetZeroSetChangeNoFarther(const LevelSetZeroPolygonChange& candidate,
                                                   const LevelSetZeroPolygonChange& reference) noexcept;
