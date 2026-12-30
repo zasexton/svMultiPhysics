@@ -4047,6 +4047,45 @@ void copy_scalar_vector_to_matrix(const Vector<double>& src, Array<double>& dst)
   }
 }
 
+// The vector passes of the two Schur BiCGSTAB loops on flat arrays: n entries
+// per vector, the first n_owned owned.  Each pass does the entry-by-entry
+// operations of the separate updates it replaces, and each sum is in the order
+// of dot::ordered_sums (owned entries only).
+
+/// The sums of the second half step: s.s, t.t and t.s.
+void stabilization_sums(const double* s, const double* t, const fsils_int n_owned, double* sums)
+{
+  dot::ordered_sums<3>(0, n_owned, [s, t](const fsils_int k, double* v) {
+    v[0] = s[k] * s[k];
+    v[1] = t[k] * t[k];
+    v[2] = t[k] * s[k];
+  }, sums);
+}
+
+/// x += alpha p + omega s and r = s - omega t in one pass; sums r.r and r.rh.
+void advance_iterate_and_residual(double* x, double* r, const double* p, const double* s, const double* t,
+                                  const double* rh, const double alpha, const double omega, const fsils_int n,
+                                  const fsils_int n_owned, double* sums)
+{
+  dot::ordered_sums<2>(n, n_owned, [=](const fsils_int k, double* v) {
+    x[k] = x[k] + alpha * p[k] + omega * s[k];
+    r[k] = s[k] + (-omega) * t[k];
+    v[0] = r[k] * r[k];
+    v[1] = r[k] * rh[k];
+  }, sums);
+}
+
+/// The search direction p = r + beta (p - omega v) in one pass.
+void update_search_direction(double* p, const double* r, const double* v, const double beta, const double omega,
+                             const fsils_int n)
+{
+  #pragma omp parallel for simd if(n >= 10000) schedule(static)
+  for (fsils_int k = 0; k < n; ++k) {
+    const double q = p[k] + (-omega) * v[k];
+    p[k] = r[k] + beta * q;
+  }
+}
+
 void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
                             fe_fsi_linear_solver::FSILS_subLsType& ls,
                             Vector<double>& R)
@@ -4114,7 +4153,7 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
   ls.callD = fsils_cpu_t();
   ls.suc = false;
 
-  double err = norm::fsi_ls_norms(mynNo, lhs.commu, R);
+  double err = std::sqrt(dot::fsils_dot_s(mynNo, lhs.commu, R, R));
   const double err_initial = err;
   double errO = err;
   ls.iNorm = err;
@@ -4658,11 +4697,8 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
       dump_legacy((std::string("bicg_iter") + std::to_string(i) + "_T").c_str(), T);
     }
 
-    double schur_locals[3] = {
-        norm::fsi_ls_norm_sq_local_s(mynNo, S),
-        dot::fsils_nc_dot_s(mynNo, T, T),
-        dot::fsils_nc_dot_s(mynNo, T, S),
-    };
+    double schur_locals[3];
+    stabilization_sums(S.data(), T.data(), mynNo, schur_locals);
     double schur_globals[3] = {schur_locals[0], schur_locals[1], schur_locals[2]};
     collectives.allreduce_sum(schur_locals, schur_globals, 3);
     const double s_sq = schur_globals[0];
@@ -4688,14 +4724,10 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
     }
     const double omega = schur_globals[2] / t_sq;
 
-    omp_la::omp_axpbypgz_s(nNo, X, X, alpha, P, omega, S);
-    omp_la::omp_axpby_s(nNo, R, S, -omega, T);
-
-      errO = err;
-      double update_locals[2] = {
-          norm::fsi_ls_norm_sq_local_s(mynNo, R),
-        dot::fsils_nc_dot_s(mynNo, R, Rh),
-    };
+    errO = err;
+    double update_locals[2];
+    advance_iterate_and_residual(X.data(), R.data(), P.data(), S.data(), T.data(), Rh.data(), alpha, omega, nNo,
+                                 mynNo, update_locals);
     double update_globals[2] = {update_locals[0], update_locals[1]};
     collectives.allreduce_sum(update_locals, update_globals, 2);
       err = std::sqrt(std::max(0.0, update_globals[0]));
@@ -4708,8 +4740,7 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
     }
     beta = rho * alpha / denom_beta;
 
-    omp_la::omp_sum_s(nNo, -omega, P, V);
-    omp_la::omp_axpby_s(nNo, P, R, beta, P);
+    update_search_direction(P.data(), R.data(), V.data(), beta, omega, nNo);
     ++i_itr;
   }
   if (fixed_bicg_iters > 0) {
@@ -5301,7 +5332,10 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t();
   ls.suc = false;
 
-  const double rhs_norm = norm::fsi_ls_normv(con_ncomp, mynNo, lhs.commu, rhs_preconditioned);
+  const fsils_int entries = static_cast<fsils_int>(con_ncomp) * nNo;
+  const fsils_int owned_entries = static_cast<fsils_int>(con_ncomp) * mynNo;
+  const double rhs_norm =
+      std::sqrt(dot::fsils_dot_v(con_ncomp, mynNo, lhs.commu, rhs_preconditioned, rhs_preconditioned));
   ls.iNorm = rhs_norm;
   const double eps = std::max(ls.absTol, ls.relTol * rhs_norm);
 
@@ -5316,7 +5350,7 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
   dump_schur("bicg_initial_guess", X);
   dump_schur("bicg_initial_residual", R);
 
-  double err = norm::fsi_ls_normv(con_ncomp, mynNo, lhs.commu, R);
+  double err = std::sqrt(dot::fsils_dot_v(con_ncomp, mynNo, lhs.commu, R, R));
   double errO = std::max(err, rhs_norm);
   double rho = err * err;
   double beta = rho;
@@ -5354,11 +5388,8 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
       dump_schur(("bicg_iter" + std::to_string(i) + "_T").c_str(), T);
     }
 
-    double schur_locals[3] = {
-        norm::fsi_ls_norm_sq_local_v(con_ncomp, mynNo, S),
-        dot::fsils_nc_dot_v(con_ncomp, mynNo, T, T),
-        dot::fsils_nc_dot_v(con_ncomp, mynNo, T, S),
-    };
+    double schur_locals[3];
+    stabilization_sums(S.data(), T.data(), owned_entries, schur_locals);
     double schur_globals[3] = {schur_locals[0], schur_locals[1], schur_locals[2]};
     collectives.allreduce_sum(schur_locals, schur_globals, 3);
     const double s_sq = schur_globals[0];
@@ -5384,14 +5415,10 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
     }
     const double omega = schur_globals[2] / t_sq;
 
-    omp_la::omp_axpbypgz_v(con_ncomp, nNo, X, X, alpha, P, omega, S);
-    omp_la::omp_axpby_v(con_ncomp, nNo, R, S, -omega, T);
-
     errO = err;
-    double update_locals[2] = {
-        norm::fsi_ls_norm_sq_local_v(con_ncomp, mynNo, R),
-        dot::fsils_nc_dot_v(con_ncomp, mynNo, R, Rh),
-    };
+    double update_locals[2];
+    advance_iterate_and_residual(X.data(), R.data(), P.data(), S.data(), T.data(), Rh.data(), alpha, omega, entries,
+                                 owned_entries, update_locals);
     double update_globals[2] = {update_locals[0], update_locals[1]};
     collectives.allreduce_sum(update_locals, update_globals, 2);
     err = std::sqrt(std::max(0.0, update_globals[0]));
@@ -5406,8 +5433,7 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
     }
     beta = (rho * alpha) / denom_beta;
 
-    omp_la::omp_sum_v(con_ncomp, nNo, -omega, P, V);
-    omp_la::omp_axpby_v(con_ncomp, nNo, P, R, beta, P);
+    update_search_direction(P.data(), R.data(), V.data(), beta, omega, entries);
 
     i_itr += 1;
   }
