@@ -390,6 +390,66 @@ struct PredecessorCompiles {
         .kernels = integrands.size(), .compiled = stats.object.notify_compiled, .disk_hits = stats.object.disk_hits};
 }
 
+// A functional kernel compiled at optimization level 2 through the compiler
+// registry (so the environment overrides apply), with its cache key and the
+// LLVM IR the generator emitted before optimization.
+struct DumpedKernel {
+    std::uint64_t cache_key{0};
+    std::string ir{};
+};
+
+[[nodiscard]] DumpedKernel compileFunctionalWithIR(JITOptions options, const std::filesystem::path& dump_directory)
+{
+    options.optimization_level = 2;
+    options.cache_kernels = false;
+    options.dump_llvm_ir = true;
+    options.dump_directory = dump_directory.string();
+
+    DumpedKernel dumped;
+    const auto compiler = jit::JITCompiler::getOrCreate(options);
+    if (compiler == nullptr) {
+        ADD_FAILURE() << "no JIT compiler";
+        return dumped;
+    }
+    jit::ValidationOptions v;
+    v.strictness = jit::Strictness::Strict;
+    const auto integrand =
+        FormExpr::parameterRef(0) * FormExpr::parameterRef(1) + FormExpr::parameterRef(2) * FormExpr::parameterRef(3);
+    const auto r = compiler->compileFunctional(integrand, IntegralDomain::Cell, v);
+    if (!r.ok || r.kernels.size() != 1u) {
+        ADD_FAILURE() << "functional kernel did not compile: " << r.message;
+        return dumped;
+    }
+    dumped.cache_key = r.kernels.front().cache_key;
+    dumped.ir = readBinaryFile(dump_directory / (r.kernels.front().symbol + "_before.ll"));
+    if (dumped.ir.empty()) {
+        ADD_FAILURE() << "no IR written for " << r.kernels.front().symbol;
+    }
+    return dumped;
+}
+
+// Floating-point instructions of @p ir that carry LLVM's contraction flag.
+[[nodiscard]] std::size_t contractingInstructions(const std::string& ir)
+{
+    std::size_t count = 0;
+    for (std::size_t pos = ir.find(" contract "); pos != std::string::npos; pos = ir.find(" contract ", pos + 1u)) {
+        ++count;
+    }
+    return count;
+}
+
+// Floating-point multiplies and adds of @p ir, with or without flags.
+[[nodiscard]] std::size_t multipliesAndAdds(const std::string& ir)
+{
+    std::size_t count = 0;
+    for (const std::string_view op : {" fmul ", " fadd ", "@llvm.fmuladd"}) {
+        for (std::size_t pos = ir.find(op); pos != std::string::npos; pos = ir.find(op, pos + 1u)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 enum class DiskObjectCorruption {
     StoredChecksum,   // header checksum altered; object bytes still a valid ELF
     ObjectByteFlip,   // one bit flipped inside the object bytes
@@ -554,6 +614,34 @@ TEST(JITCompilerCache, RegistryDistinguishesCodeGenerationPolicies)
     EXPECT_NE(compiler_base.get(), compiler_simd.get());
     EXPECT_NE(compiler_base.get(), compiler_relaxed.get());
     EXPECT_NE(compiler_base.get(), compiler_helper_budget.get());
+}
+
+TEST(JITFastMath, ContractionOffCompilesStrictInstructions)
+{
+    requireLLVMJITOrSkip();
+    ScopedTempDir dumps("jit_fast_math_off");
+    auto strict_options = makeUnitTestJITOptions();
+    strict_options.fast_math_mode = JITFastMathMode::Strict;
+    DumpedKernel strict;
+    {
+        ScopedJITCacheEnvVar unset("SVMP_JIT_FP_CONTRACT", nullptr);
+        strict = compileFunctionalWithIR(strict_options, dumps.path() / "strict");
+    }
+
+    ScopedJITCacheEnvVar off("SVMP_JIT_FP_CONTRACT", "off");
+    auto contract_options = makeUnitTestJITOptions();
+    contract_options.fast_math_mode = JITFastMathMode::ContractOnly;
+    const auto split = compileFunctionalWithIR(contract_options, dumps.path() / "contract-off");
+    ASSERT_GT(multipliesAndAdds(split.ir), 0u);
+    EXPECT_EQ(contractingInstructions(split.ir), 0u);
+
+    // A contract-only request under "off" is the strict request under "off";
+    // the split multiply-adds are a code-generator option, so their key
+    // differs from the strict kernel's.
+    const auto strict_off = compileFunctionalWithIR(strict_options, dumps.path() / "strict-off");
+    EXPECT_EQ(contractingInstructions(strict_off.ir), 0u);
+    EXPECT_EQ(split.cache_key, strict_off.cache_key);
+    EXPECT_NE(split.cache_key, strict.cache_key);
 }
 
 TEST(JITCompilerCache, CacheDisabledCompilesNewInstance)

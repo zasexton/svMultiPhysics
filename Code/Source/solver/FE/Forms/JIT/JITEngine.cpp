@@ -696,9 +696,11 @@ struct JITTargetSelection {
 }
 
 /// SVMP_JIT_FP_CONTRACT=off: lower llvm.fmuladd to a separate multiply and
-/// add (no fused multiply-add anywhere in JIT code).  Unset or "default"
-/// keeps LLVM's standard policy (fmuladd may fuse).  The "on" setting is a
-/// JITOptions::fast_math_mode override applied by JITCompiler::getOrCreate.
+/// add.  JITCompiler::getOrCreate also turns a contract-only
+/// JITOptions::fast_math_mode into Strict, so no multiply-add fuses anywhere
+/// in JIT code.  Unset or "default" keeps LLVM's standard policy (fmuladd and
+/// instructions carrying the contraction flag may fuse).  The "on" setting is
+/// a fast_math_mode override applied by JITCompiler::getOrCreate.
 [[nodiscard]] bool strictFPContractionRequested()
 {
     return trimmedEnvironmentValue("SVMP_JIT_FP_CONTRACT") == "off";

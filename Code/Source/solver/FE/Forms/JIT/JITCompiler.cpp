@@ -73,8 +73,11 @@ inline void hashMix(std::uint64_t& h, std::uint64_t v) noexcept
 ///   SVMP_JIT_OPT_LEVEL=0..3     JITOptions::optimization_level
 ///   SVMP_JIT_FP_CONTRACT=on     fast_math_mode Strict -> ContractOnly (every
 ///                               floating-point multiply-add may fuse)
-/// SVMP_JIT_FP_CONTRACT=off and SVMP_JIT_CPU act on the code generator and are
-/// handled by JITEngine.  All of them are cache-key inputs.
+///   SVMP_JIT_FP_CONTRACT=off    fast_math_mode ContractOnly -> Strict (no
+///                               instruction carries the contraction flag)
+/// SVMP_JIT_FP_CONTRACT=off also splits llvm.fmuladd in the code generator, and
+/// SVMP_JIT_CPU selects its target; both are handled by JITEngine.  All of them
+/// are cache-key inputs.
 [[nodiscard]] JITOptions applyEnvironmentOverrides(JITOptions options)
 {
     static std::atomic<bool> logged{false};
@@ -92,10 +95,13 @@ inline void hashMix(std::uint64_t& h, std::uint64_t v) noexcept
         }
     }
 
-    if (trimmedEnvironmentValue("SVMP_JIT_FP_CONTRACT") == "on" &&
-        options.fast_math_mode == JITFastMathMode::Strict) {
+    const std::string contraction = trimmedEnvironmentValue("SVMP_JIT_FP_CONTRACT");
+    if (contraction == "on" && options.fast_math_mode == JITFastMathMode::Strict) {
         options.fast_math_mode = JITFastMathMode::ContractOnly;
         applied += " fast_math_mode Strict->ContractOnly";
+    } else if (contraction == "off" && options.fast_math_mode == JITFastMathMode::ContractOnly) {
+        options.fast_math_mode = JITFastMathMode::Strict;
+        applied += " fast_math_mode ContractOnly->Strict";
     }
 
     if (!applied.empty() && !logged.exchange(true)) {

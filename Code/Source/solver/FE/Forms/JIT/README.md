@@ -120,7 +120,7 @@ nothing; every override is a cache-key input):
 |----------|--------|--------|
 | `SVMP_JIT_OPT_LEVEL` | `0`..`3` | Replaces the requested optimization level (IR pipeline and code generator). Levels below 2 also stop the explicit `fmuladd` emission. |
 | `SVMP_JIT_CPU` | `host`, `x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4` | Compiles for a generic x86-64 level instead of the host CPU.  A level the host cannot execute is refused with a warning. |
-| `SVMP_JIT_FP_CONTRACT` | `off`, `on` | `off`: no fused multiply-add in JIT code (`fmuladd` is split).  `on`: `JITFastMathMode::ContractOnly`, so every multiply-add may fuse. |
+| `SVMP_JIT_FP_CONTRACT` | `off`, `on` | `off`: no fused multiply-add in JIT code (a contract-only mode becomes `JITFastMathMode::Strict` and `fmuladd` is split; a caller's relaxed mode keeps its flags).  `on`: a strict mode becomes `JITFastMathMode::ContractOnly`, so every multiply-add may fuse. |
 | `SVMP_JIT_TARGET_AWARE` | `0`, `1` | Builds the IR pipeline with the target machine (cost-model driven loop and SLP vectorization). |
 | `SVMP_CACHE_PROFILE` | `L1d:<bytes>,L1i:<bytes>,L2:<bytes>,L3:<bytes>` | Replaces the cache sizes read from sysfs in the hardware profile. |
 
