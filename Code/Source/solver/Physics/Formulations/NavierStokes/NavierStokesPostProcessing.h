@@ -2119,14 +2119,30 @@ struct FreeSurfaceContactWallStatement {
 ///   young_energy_rate                  Power            -gamma cos(theta_b) int_CL u.m_b    (Young walls)
 ///   contact_line_friction_dissipation  DissipationRate  (1/M_b) int_CL (u.m_b)^2            (Ren-E walls)
 ///   wall_slip_dissipation              DissipationRate  (mu/l_s) int_W |u - (u.n_w) n_w|^2 (dynamic-contact walls)
-/// with CL the wall's contact lines, W its wetted part, n_w the rule's wall
+/// then the contact stage's integrals of each dynamic-contact wall, all Integral:
+///   contact_speed_squared              int_CL s^2,  s = u.m_b
+///   contact_dynamic_angle              int_CL acos(cos_d),  cos_d = -clamp(n_L.n_w, -1, 1)
+///   contact_dynamic_cosine             int_CL cos_d
+///   contact_law_residual               int_CL R,  R = L_b s - gamma (cos(theta_b) - cos_d)
+///   contact_law_residual_magnitude     int_CL |R|
+///   contact_position.<k>               int_CL x_k
+///   contact_wall_normal.<k>            int_CL (n_w)_k
+///   contact_footprint_direction.<k>    int_CL (m_b)_k
+///   contact_line_tangent.<k>           int_CL t_k,  t = n_w x m_b normalised as m_b is
+///   wall_slip_speed                    int_W |u_t|,  u_t = u - (u.n_w) n_w
+///   wall_slip_speed_squared            int_W |u_t|^2
+///   wall_tangential_velocity.<k>       int_W (u_t)_k
+/// for k = 0, 1, 2, the constant 0 for k at or beyond the dimension (in 2D
+/// t_0 = t_1 = 0 and t_2 = tau / sqrt(tau^2 + 1e-24), tau = (n_w)_0 (m_b)_1 -
+/// (n_w)_1 (m_b)_0), with L_b = 1/M_b on a Ren-E wall and 0 otherwise.  CL
+/// are the wall's contact lines, W its wetted part, n_w the rule's wall
 /// normal (FormExpr::boundaryNormal(): it follows a curved wall; on a flat
 /// wall it is the configured normal), n_L the rule normal turned out of the
 /// liquid and m_b = conormal(n_L, n_w), the direction along the wall out of
 /// the wetted footprint.  The first two are the contact-line part of the wall
-/// power, on the accepted state; the dissipations are evaluated on the
-/// accepted contact-stage state (its stage velocity), as the contact stage
-/// is.  A channel without a wall that states it is not declared.
+/// power, on the accepted state; the dissipations and the stage integrals are
+/// evaluated on the accepted contact-stage state (its stage velocity), as the
+/// contact stage is.  A channel without a wall that states it is not declared.
 [[nodiscard]] inline std::vector<FE::systems::BoundaryFunctionalFormDeclaration> freeSurfaceWallFunctionals(
     const FreeSurfaceEnergyStatement& statement,
     std::span<const FreeSurfaceContactWallStatement> walls)
@@ -2140,13 +2156,16 @@ struct FreeSurfaceContactWallStatement {
         statement.active_side == CutVolumeSide::Negative ? FE::Real{1.0} : FE::Real{-1.0};
     const auto u = FormExpr::discreteField(statement.velocity_field, *statement.velocity_space, "u");
     const auto n_wall = FormExpr::boundaryNormal();
-    const auto footprint = conormal(FormExpr::constant(orientation) * FormExpr::normal(), n_wall);
+    const auto n_liquid = FormExpr::constant(orientation) * FormExpr::normal();
+    const auto footprint = conormal(n_liquid, n_wall);
     const auto contact_speed = inner(u, footprint);
     const auto slip_velocity = u - inner(u, n_wall) * n_wall;
+    const auto dynamic_cosine = -clamp(inner(n_liquid, n_wall), FormExpr::constant(-1.0), FormExpr::constant(1.0));
 
     std::vector<std::pair<int, FormExpr>> young;
     std::vector<std::pair<int, FormExpr>> friction;
     std::vector<std::pair<int, FormExpr>> slip;
+    std::vector<std::pair<int, FormExpr>> residual;
     for (const auto& wall : walls) {
         const int b = wall.boundary_marker;
         if (wall.equilibrium_contact_angle_radians.has_value()) {
@@ -2159,6 +2178,10 @@ struct FreeSurfaceContactWallStatement {
         }
         if (wall.slip_friction.has_value()) {
             slip.emplace_back(b, FormExpr::constant(*wall.slip_friction) * inner(slip_velocity, slip_velocity));
+            const FE::Real equilibrium_cosine = std::cos(wall.equilibrium_contact_angle_radians.value());
+            residual.emplace_back(b, FormExpr::constant(wall.line_friction.value_or(FE::Real{0.0})) * contact_speed -
+                                         FormExpr::constant(statement.surface_tension) *
+                                             (FormExpr::constant(equilibrium_cosine) - dynamic_cosine));
         }
     }
 
@@ -2182,6 +2205,48 @@ struct FreeSurfaceContactWallStatement {
     add("contact_line_friction_dissipation", Kind::DissipationRate, Measure::ContactLines, FormExpr{},
         std::move(friction));
     add("wall_slip_dissipation", Kind::DissipationRate, Measure::ActiveBoundarySubset, FormExpr{}, std::move(slip));
+
+    // The contact stage's integrals on each wall with a residual, of_r(R_b) its integrand there.
+    const auto stage = [&](std::string quantity, Measure measure, const auto& of_r) {
+        std::vector<std::pair<int, FormExpr>> by_wall;
+        for (const auto& [b, r] : residual) {
+            by_wall.emplace_back(b, of_r(r));
+        }
+        add(std::move(quantity), Kind::Integral, measure, FormExpr{}, std::move(by_wall));
+    };
+    const auto components = [&](const std::string& quantity, Measure measure, const auto& of_k) {
+        for (int k = 0; k < 3; ++k) {
+            stage(quantity + "." + std::to_string(k), measure, [&](const FormExpr&) { return of_k(k); });
+        }
+    };
+    const auto zero = FormExpr::constant(0.0);
+    const auto in_plane = [&](const FormExpr& v) {
+        return [&v, &zero, dimension = statement.dimension](int k) { return k < dimension ? component(v, k) : zero; };
+    };
+    const auto tangent = [&](int k) {
+        if (statement.dimension == 3) {
+            return component(safeNormalize(cross(n_wall, footprint), 1.0e-12), k);
+        }
+        const auto tau =
+            component(n_wall, 0) * component(footprint, 1) - component(n_wall, 1) * component(footprint, 0);
+        return k == 2 ? tau / sqrt(tau * tau + FormExpr::constant(1.0e-24)) : zero;
+    };
+    const auto position = FormExpr::coordinate();
+    const auto slip_squared = inner(slip_velocity, slip_velocity);
+    const auto lines = Measure::ContactLines;
+    const auto wetted = Measure::ActiveBoundarySubset;
+    stage("contact_speed_squared", lines, [&](const FormExpr&) { return contact_speed * contact_speed; });
+    stage("contact_dynamic_angle", lines, [&](const FormExpr&) { return acos(dynamic_cosine); });
+    stage("contact_dynamic_cosine", lines, [&](const FormExpr&) { return dynamic_cosine; });
+    stage("contact_law_residual", lines, [](const FormExpr& r) { return r; });
+    stage("contact_law_residual_magnitude", lines, [](const FormExpr& r) { return abs(r); });
+    components("contact_position", lines, in_plane(position));
+    components("contact_wall_normal", lines, in_plane(n_wall));
+    components("contact_footprint_direction", lines, in_plane(footprint));
+    components("contact_line_tangent", lines, tangent);
+    stage("wall_slip_speed", wetted, [&](const FormExpr&) { return sqrt(slip_squared); });
+    stage("wall_slip_speed_squared", wetted, [&](const FormExpr&) { return slip_squared; });
+    components("wall_tangential_velocity", wetted, in_plane(slip_velocity));
     return out;
 }
 

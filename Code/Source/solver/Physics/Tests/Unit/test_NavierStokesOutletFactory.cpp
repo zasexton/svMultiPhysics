@@ -3984,16 +3984,38 @@ TEST(NavierStokesPostProcessing, StatesTheContactLineChannelsWithTheRuleWallNorm
     EXPECT_FALSE(walls[2].line_friction.has_value() || walls[2].slip_friction.has_value());
 
     // The wall functionals: integrands with the rule's wall normal, integrated
-    // by the evaluator over each wall's domains in the snapshot.
+    // by the evaluator over each wall's domains in the snapshot; then the 22
+    // contact-stage integrals of the two walls evaluated at the stage, 3 and 5.
     using Measure = svmp::FE::systems::BoundaryFunctionalMeasure;
     const auto functionals = post::freeSurfaceWallFunctionals(statement, walls);
-    ASSERT_EQ(functionals.size(), 4u);
-    const std::vector<std::string> quantities{"wetted_area_rate", "young_energy_rate",
-                                              "contact_line_friction_dissipation", "wall_slip_dissipation"};
-    const std::vector<Kind> kinds{Kind::Power, Kind::Power, Kind::DissipationRate, Kind::DissipationRate};
-    const std::vector<Measure> measures{Measure::ContactLines, Measure::ContactLines, Measure::ContactLines,
-                                        Measure::ActiveBoundarySubset};
-    const std::vector<std::vector<int>> listed{{}, {3, 5, 9}, {3}, {3, 5}};
+    ASSERT_EQ(functionals.size(), 26u);
+    std::vector<std::string> quantities{"wetted_area_rate", "young_energy_rate",
+                                        "contact_line_friction_dissipation", "wall_slip_dissipation"};
+    std::vector<Kind> kinds{Kind::Power, Kind::Power, Kind::DissipationRate, Kind::DissipationRate};
+    std::vector<Measure> measures{Measure::ContactLines, Measure::ContactLines, Measure::ContactLines,
+                                  Measure::ActiveBoundarySubset};
+    std::vector<std::vector<int>> listed{{}, {3, 5, 9}, {3}, {3, 5}};
+    const auto stage = [&](const std::string& quantity, Measure measure) {
+        quantities.push_back(quantity);
+        kinds.push_back(Kind::Integral);
+        measures.push_back(measure);
+        listed.push_back({3, 5});
+    };
+    for (const char* quantity : {"contact_speed_squared", "contact_dynamic_angle", "contact_dynamic_cosine",
+                                 "contact_law_residual", "contact_law_residual_magnitude"}) {
+        stage(quantity, Measure::ContactLines);
+    }
+    for (const char* name : {"contact_position", "contact_wall_normal", "contact_footprint_direction",
+                             "contact_line_tangent"}) {
+        for (int k = 0; k < 3; ++k) {
+            stage(std::string(name) + "." + std::to_string(k), Measure::ContactLines);
+        }
+    }
+    stage("wall_slip_speed", Measure::ActiveBoundarySubset);
+    stage("wall_slip_speed_squared", Measure::ActiveBoundarySubset);
+    for (int k = 0; k < 3; ++k) {
+        stage("wall_tangential_velocity." + std::to_string(k), Measure::ActiveBoundarySubset);
+    }
     const std::function<int(const FormExprNode&, FormExprType)> count =
         [&count](const FormExprNode& node, FormExprType type) {
             int n = node.type() == type ? 1 : 0;
@@ -4012,10 +4034,13 @@ TEST(NavierStokesPostProcessing, StatesTheContactLineChannelsWithTheRuleWallNorm
         EXPECT_EQ(functional.owner, "IncompressibleNavierStokesVMSModule.FreeSurfaceBoundary");
         EXPECT_EQ(functional.integrand.isValid(), i == 0u);   // the wetted-area rate holds on every wall
         std::vector<int> walls_listed;
+        const bool position = functional.quantity.starts_with("contact_position.");
         for (const auto& [wall, integrand] : functional.by_boundary) {
             walls_listed.push_back(wall);
-            // The wall normal is the rule's, never a configured constant; no measure yet.
-            EXPECT_GT(count(*integrand.node(), FormExprType::BoundaryNormal), 0);
+            // The wall normal is the rule's, never a configured constant; no measure yet.  A position component
+            // reads the point's coordinate and no normal.
+            EXPECT_EQ(count(*integrand.node(), FormExprType::BoundaryNormal) > 0, !position);
+            EXPECT_EQ(count(*integrand.node(), FormExprType::Coordinate) > 0, position);
             EXPECT_EQ(count(*integrand.node(), FormExprType::InterfaceIntegral), 0);
             EXPECT_FALSE(integrand.hasTest() || integrand.hasTrial());
         }
@@ -4037,6 +4062,36 @@ TEST(NavierStokesPostProcessing, StatesTheContactLineChannelsWithTheRuleWallNorm
     const std::vector<BoundaryDomain> wetted_3{BoundaryDomain::generatedActiveSubset(3, 201)};
     EXPECT_TRUE(svmp::FE::systems::isSumOfIntegrals(
         svmp::FE::systems::boundaryFunctionalForm(functionals[3], 3, {}, wetted_3)));
+
+    // The line tangent n_w x m_b: in 3D a normalised cross product in every component; in 2D the constant 0 in its
+    // first two components and its third the plane's analogue (no cross product), with the constant 0 also at the
+    // dimension of the position, wall normal, footprint direction and tangential velocity.
+    const auto find = [](const std::vector<svmp::FE::systems::BoundaryFunctionalFormDeclaration>& list,
+                         const std::string& quantity) -> const svmp::FE::forms::FormExpr* {
+        const auto found =
+            std::find_if(list.begin(), list.end(), [&](const auto& d) { return d.quantity == quantity; });
+        return found == list.end() || found->by_boundary.empty() ? nullptr : &found->by_boundary.front().second;
+    };
+    for (int k = 0; k < 3; ++k) {
+        const auto* tangent = find(functionals, "contact_line_tangent." + std::to_string(k));
+        ASSERT_NE(tangent, nullptr) << k;
+        EXPECT_GT(count(*tangent->node(), FormExprType::CrossProduct), 0);
+    }
+    auto plane_scalar = std::make_shared<svmp::FE::spaces::H1Space>(ElementType::Triangle3, 1);
+    auto plane_vector = std::make_shared<svmp::FE::spaces::ProductSpace>(plane_scalar, 2);
+    const auto plane = post::freeSurfaceWallFunctionals(
+        post::freeSurfaceEnergyStatement(declaration, *plane_vector, 2), walls);
+    ASSERT_EQ(plane.size(), 26u);
+    for (const char* zero : {"contact_position.2", "contact_wall_normal.2", "contact_footprint_direction.2",
+                             "contact_line_tangent.0", "contact_line_tangent.1", "wall_tangential_velocity.2"}) {
+        const auto* integrand = find(plane, zero);
+        ASSERT_NE(integrand, nullptr) << zero;
+        EXPECT_EQ(integrand->node()->constantValue(), std::optional<Real>(0.0)) << zero;
+    }
+    const auto* plane_tangent = find(plane, "contact_line_tangent.2");
+    ASSERT_NE(plane_tangent, nullptr);
+    EXPECT_EQ(count(*plane_tangent->node(), FormExprType::CrossProduct), 0);
+    EXPECT_GT(count(*plane_tangent->node(), FormExprType::BoundaryNormal), 0);
 }
 
 TEST(NavierStokesPostProcessing, StatesTheWallMeasuresWithTheDeclaredAngles)
