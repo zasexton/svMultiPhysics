@@ -5343,6 +5343,88 @@ TEST(StandardAssemblerCutVolumeEpochCache, ReusesRuleAndBasisWithinEpoch)
     expectDenseSystemBitwiseEqual(second, reference, "epoch cache hit vs uncached");
 }
 
+// Adds the cell's current and first previous coefficients to its vector rows.
+class HistoryCoefficientKernel final : public AssemblyKernel {
+public:
+    void computeCell(const AssemblyContext& ctx, KernelOutput& output) override
+    {
+        const auto n_test = ctx.numTestDofs();
+        output.reserve(n_test, ctx.numTrialDofs(), /*need_matrix=*/false, /*need_vector=*/true);
+        const auto current = ctx.solutionCoefficients();
+        const auto previous = ctx.previousSolutionCoefficientsRaw(1);
+        for (LocalIndex i = 0; i < n_test; ++i) {
+            const auto row = static_cast<std::size_t>(i);
+            output.local_vector[row] += current[row] + (row < previous.size() ? previous[row] : Real{0.0});
+        }
+    }
+
+    [[nodiscard]] RequiredData getRequiredData() const override
+    {
+        return RequiredData::SolutionCoefficients | RequiredData::IntegrationWeights;
+    }
+};
+
+TEST(StandardAssemblerCutVolumeEpochCache, ClearingThePreviousSolutionsUnbindsThemAndKeepsTheCaches)
+{
+    constexpr int marker = 417;
+    ConfigurableSingleTetraMeshAccess mesh(skewedEpochCacheTetraNodes(),
+                                           std::array<GlobalIndex, 4>{0, 1, 2, 3});
+    spaces::H1Space space(ElementType::Tetra4, /*order=*/1);
+    const auto n_dofs = static_cast<GlobalIndex>(space.dofs_per_element());
+    auto dof_map = createSingleCellDofMap(n_dofs);
+    const auto cut_context = makeEpochCacheCutVolumeContext(marker);
+    HistoryCoefficientKernel kernel;
+    const std::vector<Real> current{Real{1.0}, Real{2.0}, Real{3.0}, Real{4.0}};
+    const std::vector<Real> previous{Real{0.5}, Real{0.25}, Real{0.125}, Real{0.0625}};
+    // A first-order rate reads one previous state.
+    TimeIntegrationContext time{};
+    time.dt1 = TimeDerivativeStencil{.order = 1, .a = {Real{1.0}, Real{-1.0}}};
+
+    StandardAssembler assembler;
+    assembler.setDofMap(dof_map);
+    assembler.setCurrentSolution(current);
+    assembler.setTimeIntegrationContext(&time);
+    const auto assemble = [&](TestDenseSystemView& out) {
+        return assembler.assembleCutVolumes(mesh, cut_context, marker, geometry::CutIntegrationSide::Negative,
+                                            space, space, kernel, nullptr, &out, /*assemble_matrix=*/false,
+                                            /*assemble_vector=*/true);
+    };
+
+    assembler.setPreviousSolution(previous);
+    TestDenseSystemView first(n_dofs);
+    ASSERT_TRUE(assemble(first).success);
+    for (GlobalIndex i = 0; i < n_dofs; ++i) {
+        const auto row = static_cast<std::size_t>(i);
+        EXPECT_EQ(first.vectorData()[row], current[row] + previous[row]) << i;
+    }
+
+    // Unbound, the previous state is missing as before it was first set.
+    assembler.clearPreviousSolutions();
+    TestDenseSystemView unbound(n_dofs);
+    try {
+        (void)assemble(unbound);
+        ADD_FAILURE() << "expected the missing history state to be refused";
+    } catch (const FEException& error) {
+        EXPECT_NE(std::string(error.what()).find("requires 1 history states, but only 0 were provided"),
+                  std::string::npos)
+            << error.what();
+    }
+
+    // Bound again, the same values, and the rule cached by the first assembly is reused.
+    assembler.setPreviousSolution(previous);
+    assembler.resetCutVolumeEpochCacheDiagnostics();
+    TestDenseSystemView again(n_dofs);
+    ASSERT_TRUE(assemble(again).success);
+    const auto diagnostics = assembler.cutVolumeEpochCacheDiagnostics();
+    EXPECT_EQ(diagnostics.rule_hits, 1u);
+    EXPECT_EQ(diagnostics.rule_misses, 0u);
+    EXPECT_EQ(diagnostics.resets, 0u);
+    for (GlobalIndex i = 0; i < n_dofs; ++i) {
+        const auto row = static_cast<std::size_t>(i);
+        EXPECT_EQ(std::memcmp(&again.vectorData()[row], &first.vectorData()[row], sizeof(Real)), 0) << i;
+    }
+}
+
 TEST(StandardAssemblerCutVolumeEpochCache, FusedMixedSpacesMatchUncachedBitwise)
 {
     constexpr int marker = 418;

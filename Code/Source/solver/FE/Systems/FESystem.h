@@ -112,6 +112,7 @@ class MatrixFreeOperator;
 class FunctionalKernel;
 class CutIntegrationContext;
 class CutFieldDofMaps;
+class StandardAssembler;
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 class CompositeMeshAccess;
 #endif
@@ -2526,6 +2527,22 @@ public:
     }
 
     /**
+     * @brief Lends the assembler that integrates the cut and interface rules
+     *        of this system's functional evaluations
+     *        (FunctionalAssembler::setRuleBridge)
+     *
+     * The system keeps one, so the caches it holds across assemblies (rules,
+     * basis tabulations, cell DOF tables) persist from one evaluation to the
+     * next.  Its geometry caches are invalidated with the operator
+     * assembler's, and a new setup starts a new one.  It is lent to one
+     * holder at a time, until the last copy of the returned pointer goes;
+     * meanwhile the result is null, so an evaluation inside another
+     * integrates with a bridge of its own.  Not synchronized: lend and
+     * release on one thread.
+     */
+    [[nodiscard]] std::shared_ptr<assembly::StandardAssembler> lendFunctionalRuleBridge() const;
+
+    /**
      * @brief True when setup determined that an operator's matrix is state-independent.
      *
      * The decision is computed from installed kernel metadata during setup and is
@@ -2982,6 +2999,13 @@ private:
 		    std::uint64_t sparsity_pattern_revision_{0};
 
 	    std::unique_ptr<assembly::Assembler> assembler_{};
+    /// The rule bridge of the functional evaluations and whether it is lent
+    /// (lendFunctionalRuleBridge); made at the first lending.
+    struct FunctionalRuleBridge;
+    mutable std::shared_ptr<FunctionalRuleBridge> functional_rule_bridge_{};
+    /// Invalidates the geometry caches of the operator assembler and of the
+    /// functional rule bridge.
+    void invalidateAssemblerGeometryCaches();
         bool use_constraints_in_assembly_{true};
         bool use_backend_row_ownership_for_assembly_{false};
 			    std::string assembler_selection_report_{};

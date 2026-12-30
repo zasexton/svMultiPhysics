@@ -644,7 +644,11 @@ std::vector<FunctionalFormValue> evaluateOnSystem(
     const auto& primary = system.fieldRecord(primary_field);
     FE_CHECK_NOT_NULL(primary.space.get(), "FE::systems::evaluateFunctionalForms: primary field space");
 
+    // The system's rule bridge keeps its caches from one evaluation to the
+    // next (it outlives the assembler that integrates with it).
+    const auto rule_bridge = system.lendFunctionalRuleBridge();
     assembly::FunctionalAssembler assembler;
+    assembler.setRuleBridge(rule_bridge.get());
     assembler.setMesh(system.meshAccess());
     assembler.setDofMap(system.dofHandler().getDofMap());
     assembler.setPrimaryFieldDofOffset(0);

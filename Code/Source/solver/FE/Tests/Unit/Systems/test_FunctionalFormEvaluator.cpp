@@ -9,6 +9,7 @@
 
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/FunctionalAssembler.h"
+#include "Assembly/StandardAssembler.h"
 #include "Dofs/EntityDofMap.h"
 #include "Forms/FormExpr.h"
 #include "Forms/IntegrationDomain.h"
@@ -1218,6 +1219,101 @@ TEST(FunctionalFormEvaluator, OnePassOfCutRulesRefusesWhatItCannotIntegrateToget
     EXPECT_FALSE(cut.assembler.getLastResult().success);
     EXPECT_EQ(cut.assembler.getLastResult().error_message, "Kernel does not support boundary face integration");
     EXPECT_EQ(values, (std::vector<Real>{Real{0.0}, Real{0.0}}));
+}
+
+TEST(FunctionalFormEvaluator, ARuleBridgeKeepsItsCachesAcrossAssemblersAndGivesTheValuesOfANewOne)
+{
+    namespace assembly = svmp::FE::assembly;
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    PlanarCut cut;
+    const auto integrand = cut.u() * coordinateX();
+    // The assembler's own bridge, at its first integral.
+    const auto fresh = fixture::recordQuadraturePoints(cut.assembler, cut.cut_context.get(), fixture::Measure::CutVolume,
+                                                       fixture::kInterfaceMarker, negative, integrand);
+    ASSERT_TRUE(cut.assembler.getLastResult().success) << cut.assembler.getLastResult().error_message;
+    ASSERT_FALSE(fresh.empty());
+
+    // A caller's bridge, set on a new assembler each round: the values are
+    // the new bridge's, and from the second round on every cut rule is reused.
+    assembly::StandardAssembler bridge;
+    std::size_t first_misses = 0;
+    for (int round = 0; round < 3; ++round) {
+        SCOPED_TRACE("round " + std::to_string(round));
+        assembly::FunctionalAssembler assembler;
+        fixture::configureQuadStripAssembler(assembler, cut.mesh, cut.dof_map, cut.space, cut.u_values);
+        assembler.setRuleBridge(&bridge);
+        bridge.resetCutVolumeEpochCacheDiagnostics();
+        const auto points = fixture::recordQuadraturePoints(assembler, cut.cut_context.get(),
+                                                            fixture::Measure::CutVolume, fixture::kInterfaceMarker,
+                                                            negative, integrand);
+        ASSERT_TRUE(assembler.getLastResult().success) << assembler.getLastResult().error_message;
+        expectSamePoints(fresh, points);
+        const auto diagnostics = bridge.cutVolumeEpochCacheDiagnostics();
+        if (round == 0) {
+            first_misses = diagnostics.rule_misses;
+            EXPECT_GT(first_misses, 0u);
+            EXPECT_EQ(diagnostics.rule_hits, 0u);
+        } else {
+            EXPECT_EQ(diagnostics.rule_misses, 0u);
+            EXPECT_EQ(diagnostics.rule_hits, first_misses);
+            EXPECT_EQ(diagnostics.resets, 0u);
+        }
+    }
+}
+
+TEST(FunctionalFormEvaluator, ASystemLendsOneRuleBridgeAtATimeAndKeepsItAcrossEvaluations)
+{
+    auto mesh = std::make_shared<fixture::QuadStripMeshAccess>(0, 1, kCellCount, kExtent);
+    auto space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Quad4, 1);
+    systems::FESystem sys(mesh);
+    const auto u_field = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
+    const auto u = FormExpr::discreteField(u_field, *space, "u");
+    std::vector<Real> u_values;
+    ASSERT_NO_FATAL_FAILURE(setUpOnOneRank(sys, *mesh, mesh->numVertices(), u_field, planeU, u_values));
+    sys.setCutIntegrationContext(fixture::quadStripCutContext(*mesh, [](Real x, Real) { return x - kInterfaceX; }));
+    const auto negative = svmp::FE::forms::CutVolumeSide::Negative;
+    const std::vector<FormExpr> forms{(u * coordinateX()).dCutVolume(fixture::kInterfaceMarker, negative),
+                                      u.dI(fixture::kInterfaceMarker), (u * u).dx()};
+    systems::SystemStateView state;
+    state.u = u_values;
+    const systems::CollectiveCommunicator comm{};
+    const auto bits = [](Real value) { return std::bit_cast<std::uint64_t>(value); };
+    const auto expect_same = [&](const std::vector<systems::FunctionalFormValue>& a,
+                                 const std::vector<systems::FunctionalFormValue>& b) {
+        ASSERT_EQ(a.size(), b.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            EXPECT_EQ(bits(a[i].value), bits(b[i].value)) << i;
+            EXPECT_EQ(bits(a[i].absolute_mass), bits(b[i].absolute_mass)) << i;
+            EXPECT_EQ(a[i].point_count, b[i].point_count) << i;
+        }
+    };
+
+    const auto first = systems::evaluateFunctionalForms(sys, forms, state, comm);
+    EXPECT_NEAR(first[1].value, Real{1.0} + Real{2.0} * kInterfaceX + Real{1.5}, Real{1.0e-12});
+    const auto second = systems::evaluateFunctionalForms(sys, forms, state, comm);
+    expect_same(first, second);
+
+    // The bridge the evaluations used holds the cut rules, and it is lent once at a time.
+    auto lease = sys.lendFunctionalRuleBridge();
+    ASSERT_NE(lease, nullptr);
+    EXPECT_GT(lease->cutVolumeEpochCacheDiagnostics().entries, 0u);
+    EXPECT_EQ(sys.lendFunctionalRuleBridge(), nullptr);
+    // Meanwhile an evaluation integrates with a bridge of its own: the same values.
+    expect_same(first, systems::evaluateFunctionalForms(sys, forms, state, comm));
+    const auto* lent = lease.get();
+    auto copy = lease;
+    lease.reset();
+    EXPECT_EQ(sys.lendFunctionalRuleBridge(), nullptr); // a copy still holds it
+    copy.reset();
+    auto again = sys.lendFunctionalRuleBridge();
+    EXPECT_EQ(again.get(), lent);
+    again.reset();
+
+    // What setup built goes, and the bridge with it: the next one has nothing cached.
+    sys.invalidateSetup();
+    auto renewed = sys.lendFunctionalRuleBridge();
+    ASSERT_NE(renewed, nullptr);
+    EXPECT_EQ(renewed->cutVolumeEpochCacheDiagnostics().entries, 0u);
 }
 
 TEST(FunctionalFormEvaluator, EachValueIsTheExactSumOfTheTermsOfItsFormEachIntegratedAlone)

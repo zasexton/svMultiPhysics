@@ -135,7 +135,10 @@ struct FunctionalFormValue {
  * published cut integration context. A dI(marker) term visits the physical
  * facets of a registered fitted InterfaceMesh and any generated rules on the
  * same marker. Explicit plus/minus, average and jump expressions use the two
- * aligned traces at each quadrature point.
+ * aligned traces at each quadrature point.  The cut and interface rules are
+ * integrated with the system's rule bridge (FESystem::lendFunctionalRuleBridge),
+ * so its caches persist from one evaluation to the next; the values do not
+ * depend on them.
  */
 [[nodiscard]] std::vector<FunctionalFormValue> evaluateFunctionalForms(
     const FESystem& system,

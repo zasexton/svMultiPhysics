@@ -3360,6 +3360,16 @@ void StandardAssembler::setPreviousSolutionViewK(int k, const GlobalSystemView* 
     bindReadLayout(static_cast<std::size_t>(k), solution_view);
 }
 
+void StandardAssembler::clearPreviousSolutions() noexcept
+{
+    previous_solutions_.clear();
+    previous_solution_views_.clear();
+    // Slot 0 is the current solution's layout.
+    if (bound_read_layouts_.size() > 1u) {
+        bound_read_layouts_.resize(1u);
+    }
+}
+
 void StandardAssembler::setHistoryWeights(std::span<const Real> weights) noexcept
 {
     history_weights_ = weights;

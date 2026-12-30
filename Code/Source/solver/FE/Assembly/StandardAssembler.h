@@ -214,6 +214,10 @@ public:
 	    void setPreviousSolution2View(const GlobalSystemView* solution_view) override;
 	    void setPreviousSolutionK(int k, std::span<const Real> solution) override;
 	    void setPreviousSolutionViewK(int k, const GlobalSystemView* solution_view) override;
+    /// Unbinds every previous solution and its view (setPreviousSolutionK,
+    /// setPreviousSolutionViewK), as before the first was set.  The caches
+    /// are kept.
+    void clearPreviousSolutions() noexcept;
 	    void setHistoryWeights(std::span<const Real> weights) noexcept;
 	    void setTimeIntegrationContext(const TimeIntegrationContext* ctx) override;
     void setTime(Real time) override;

@@ -770,6 +770,22 @@ public:
     void setHistoryWeights(std::span<const Real> weights) noexcept;
 
     /**
+     * @brief Integrate the cut and interface rules with @p bridge
+     *
+     * The cut-volume, generated-interface and fitted-interface integrals run
+     * their rules through a StandardAssembler that reads this assembler's
+     * fields, state and parameters and inserts nothing (the rule bridge).
+     * Without a bridge set, this assembler keeps one of its own for all its
+     * integrals.  A bridge set here is the caller's: it must outlive the
+     * integrals, and the caches it keeps across assemblies (rules, basis
+     * tabulations, cell DOF tables) serve every assembler it is set on.  Each
+     * integral sets the bridge's whole configuration, so a value does not
+     * depend on what the bridge integrated before.  Null returns to this
+     * assembler's own.
+     */
+    void setRuleBridge(StandardAssembler* bridge) noexcept;
+
+    /**
      * @brief Set options
      */
     void setOptions(const FunctionalAssemblyOptions& options);
@@ -1087,8 +1103,9 @@ private:
     void prepareContext(GlobalIndex cell_id, RequiredData required_data);
 
     /**
-     * @brief Run @p loop on a StandardAssembler that reads this assembler's
-     * fields, state and parameters and @p cut_context, and inserts nothing.
+     * @brief Run @p loop on the rule bridge (setRuleBridge), configured to
+     * read this assembler's fields, state and parameters and @p cut_context,
+     * and to insert nothing.
      */
     AssemblyResult runRuleBridge(
         const CutIntegrationContext* cut_context,
@@ -1148,6 +1165,11 @@ private:
     // Multi-field support
     std::vector<FieldSolutionBinding> field_bindings_;
     int dof_per_node_{0};
+
+    // The rule bridge: the caller's when set, else this assembler's own,
+    // made at its first cut or interface integral.
+    StandardAssembler* rule_bridge_{nullptr};
+    std::unique_ptr<StandardAssembler> own_rule_bridge_{};
 };
 
 // ============================================================================

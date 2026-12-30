@@ -45,6 +45,7 @@
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/CutFieldDofMaps.h"
 #include "Assembly/GlobalSystemView.h"
+#include "Assembly/StandardAssembler.h"
 #include "Assembly/TimeIntegrationContext.h"
 
 #include "Backends/Interfaces/GenericVector.h"
@@ -6620,12 +6621,49 @@ void FESystem::setInterfaceMeshFromBoundaryLabel(InterfaceId marker,
 }
 #endif
 
+struct FESystem::FunctionalRuleBridge {
+    assembly::StandardAssembler assembler{};
+    bool lent{false};
+};
+
+std::shared_ptr<assembly::StandardAssembler> FESystem::lendFunctionalRuleBridge() const
+{
+    if (!functional_rule_bridge_) {
+        functional_rule_bridge_ = std::make_shared<FunctionalRuleBridge>();
+    }
+    if (functional_rule_bridge_->lent) {
+        return nullptr;
+    }
+    // The lease holds the bridge, so a new setup meanwhile does not free it,
+    // and gives it back when the last copy of the pointer goes.
+    struct Lease {
+        explicit Lease(std::shared_ptr<FunctionalRuleBridge> held) : bridge(std::move(held)) { bridge->lent = true; }
+        ~Lease() { bridge->lent = false; }
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        std::shared_ptr<FunctionalRuleBridge> bridge;
+    };
+    auto lease = std::make_shared<Lease>(functional_rule_bridge_);
+    return std::shared_ptr<assembly::StandardAssembler>(lease, &lease->bridge->assembler);
+}
+
+void FESystem::invalidateAssemblerGeometryCaches()
+{
+    if (assembler_) {
+        assembler_->invalidateGeometryCaches();
+    }
+    if (functional_rule_bridge_) {
+        functional_rule_bridge_->assembler.invalidateGeometryCaches();
+    }
+}
+
 void FESystem::invalidateSetup() noexcept
 {
     is_setup_ = false;
     cell_local_condensations_.clear();
     condensed_sparsity_cache_.clear();
     assembler_.reset();
+    functional_rule_bridge_.reset();
     assembler_selection_report_.clear();
     material_state_provider_.reset();
     global_kernel_state_provider_.reset();
@@ -10011,9 +10049,7 @@ void FESystem::setGeometricNonlinearityPolicy(GeometricNonlinearityPolicy policy
     if (operator_backends_) {
         operator_backends_->invalidateCache();
     }
-    if (assembler_) {
-        assembler_->invalidateGeometryCaches();
-    }
+    invalidateAssemblerGeometryCaches();
     invalidateAnalysisCache();
 }
 
@@ -10384,9 +10420,7 @@ void FESystem::rollbackMeshCoordinateTransaction(bool exchange_ghost_coordinates
     if (operator_backends_) {
         operator_backends_->invalidateCache();
     }
-    if (assembler_) {
-        assembler_->invalidateGeometryCaches();
-    }
+    invalidateAssemblerGeometryCaches();
     invalidateAnalysisCache();
     geometry_transaction_state_ = GeometryTransactionState::RolledBack;
     geometry_transaction_last_event_ = "rollback";
@@ -12188,9 +12222,7 @@ void FESystem::notifyMeshGeometryAdvanced()
     if (auxiliary_state_manager_) {
         (void)auxiliary_state_manager_->applyStateFrameTransform(transform_request);
     }
-    if (assembler_) {
-        assembler_->invalidateGeometryCaches();
-    }
+    invalidateAssemblerGeometryCaches();
     invalidateAnalysisCache();
 }
 
@@ -12205,9 +12237,7 @@ void FESystem::notifyMeshReferenceRebased()
     if (auxiliary_state_manager_) {
         (void)auxiliary_state_manager_->applyStateFrameTransform(transform_request);
     }
-    if (assembler_) {
-        assembler_->invalidateGeometryCaches();
-    }
+    invalidateAssemblerGeometryCaches();
     invalidateAnalysisCache();
     if (material_state_provider_) {
         material_state_provider_->rollbackTimeStep();

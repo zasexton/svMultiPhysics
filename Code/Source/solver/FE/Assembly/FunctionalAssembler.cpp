@@ -1336,6 +1336,11 @@ void FunctionalAssembler::setHistoryWeights(std::span<const Real> weights) noexc
     history_weights_ = weights;
 }
 
+void FunctionalAssembler::setRuleBridge(StandardAssembler* bridge) noexcept
+{
+    rule_bridge_ = bridge;
+}
+
 void FunctionalAssembler::bindFieldSolutionData(AssemblyContext& context,
                                                 std::span<const FieldRequirement> reqs)
 {
@@ -1922,7 +1927,13 @@ AssemblyResult FunctionalAssembler::runRuleBridge(
     bridge_options.allow_unowned_row_accumulation = true;
     bridge_options.use_batching = false;
 
-    StandardAssembler bridge(bridge_options);
+    // One bridge serves every integral, so the caches it keeps across
+    // assemblies persist; everything it reads is set below, each time.
+    if (rule_bridge_ == nullptr && !own_rule_bridge_) {
+        own_rule_bridge_ = std::make_unique<StandardAssembler>(bridge_options);
+    }
+    StandardAssembler& bridge = rule_bridge_ != nullptr ? *rule_bridge_ : *own_rule_bridge_;
+    bridge.setOptions(bridge_options);
 
     const dofs::DofMap* primary_map = dof_map_;
     GlobalIndex primary_offset = primary_field_dof_offset_;
@@ -1956,6 +1967,7 @@ AssemblyResult FunctionalAssembler::runRuleBridge(
     if (solution_view_ != nullptr) {
         bridge.setCurrentSolutionView(solution_view_);
     }
+    bridge.clearPreviousSolutions();
     for (std::size_t k = 0; k < previous_solutions_.size(); ++k) {
         const auto& previous = previous_solutions_[k];
         const auto* previous_view =
