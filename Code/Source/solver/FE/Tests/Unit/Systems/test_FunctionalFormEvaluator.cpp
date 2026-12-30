@@ -1316,6 +1316,53 @@ TEST(FunctionalFormEvaluator, ASystemLendsOneRuleBridgeAtATimeAndKeepsItAcrossEv
     EXPECT_EQ(renewed->cutVolumeEpochCacheDiagnostics().entries, 0u);
 }
 
+TEST(FunctionalFormEvaluator, APerBoundaryFormIsTheSameExpressionForTheSameDeclarationBoundaryAndDomains)
+{
+    auto mesh = std::make_shared<fixture::QuadStripMeshAccess>(0, 1, kCellCount, kExtent);
+    auto space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Quad4, 1);
+    systems::FESystem sys(mesh);
+    const auto u_field = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
+    const auto u = FormExpr::discreteField(u_field, *space, "u");
+    systems::declareWallFunctionalForm(sys, {.prefix = "t.",
+                                             .quantity = "contact_u",
+                                             .kind = systems::FunctionalKind::Power,
+                                             .measure = systems::WallMeasure::ContactLines,
+                                             .integrand = u,
+                                             .owner = "t"});
+    systems::declareWallFunctionalForm(sys, {.prefix = "t.",
+                                             .quantity = "wetted_x",
+                                             .kind = systems::FunctionalKind::Measure,
+                                             .measure = systems::WallMeasure::ActiveBoundarySubset,
+                                             .by_wall = {{fixture::kWallMarker, coordinateX()}},
+                                             .owner = "t"});
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    const std::vector<int> walls{fixture::kWallMarker};
+    const std::vector<std::string_view> quantities{"contact_u", "wetted_x"};
+    const auto build = [&](const svmp::FE::interfaces::LevelSetGeometrySnapshot& snapshot) {
+        return svmp::FE::systems::declaredBoundaryFunctionalForms(sys, "t.", snapshot, walls, negative, quantities);
+    };
+    const auto snapshot = fixture::buildQuadStripSnapshot(*mesh, [](Real x, Real) { return x - kInterfaceX; }, {});
+    const auto first = build(*snapshot);
+    const auto again = build(*snapshot);
+    ASSERT_EQ(first.size(), 2u);
+    ASSERT_EQ(again.size(), 2u);
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        EXPECT_EQ(first[i].name, again[i].name);
+        EXPECT_EQ(first[i].form.node(), again[i].form.node()) << first[i].name;
+    }
+    // Another snapshot with the same domain markers gives the same expressions; the expression names no rule.
+    const auto moved = fixture::buildQuadStripSnapshot(*mesh, [](Real x, Real) { return x - Real{2.6}; }, {});
+    const auto other = build(*moved);
+    ASSERT_EQ(other.size(), 2u);
+    EXPECT_EQ(other[0].form.node(), first[0].form.node());
+    EXPECT_EQ(other[1].form.node(), first[1].form.node());
+    // Another quantity list builds only what it names, with the same expression.
+    const std::vector<std::string_view> one{"wetted_x"};
+    const auto subset = svmp::FE::systems::declaredBoundaryFunctionalForms(sys, "t.", *snapshot, walls, negative, one);
+    ASSERT_EQ(subset.size(), 1u);
+    EXPECT_EQ(subset[0].form.node(), first[1].form.node());
+}
+
 TEST(FunctionalFormEvaluator, EachValueIsTheExactSumOfTheTermsOfItsFormEachIntegratedAlone)
 {
     PlanarCut cut;

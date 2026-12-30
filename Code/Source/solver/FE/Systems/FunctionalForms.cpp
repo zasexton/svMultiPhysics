@@ -285,6 +285,7 @@ void declareWallFunctionalForm(FESystem& system, WallFunctionalFormDeclaration d
                             }),
                 InvalidArgumentException, where + "a wall functional of this name is already declared");
     store.declarations.push_back(std::move(declaration));
+    (void)system.attachment<DeclaredBoundaryFunctionalFormCache>();
 }
 
 std::span<const WallFunctionalFormDeclaration> wallFunctionalForms(const FESystem& system) noexcept
@@ -339,19 +340,27 @@ std::vector<DeclaredBoundaryFunctionalForm> declaredBoundaryFunctionalForms(
   if (declarations.empty()) {
     return out;
   }
+  const auto* cache = system.findAttachment<DeclaredBoundaryFunctionalFormCache>();
+  if (cache != nullptr && cache->built.size() > DeclaredBoundaryFunctionalFormCache::kMaxBuilt) {
+    cache->built.clear();
+  }
   for (const int boundary : boundaries) {
     std::vector<svmp::FE::forms::ContactLineDomain> contact_lines;
+    std::vector<int> intersection_markers;
     for (const auto& domain : snapshot.contactDomains()) {
       if (domain.boundaryMarker() == boundary) {
         contact_lines.emplace_back(domain.marker(), boundary);
+        intersection_markers.push_back(domain.marker());
       }
     }
     std::vector<svmp::FE::forms::BoundaryDomain> active_parts;
+    std::vector<int> active_part_markers;
     for (const auto& domain : snapshot.activeBoundaryDomains()) {
       if (domain.request().boundary_marker == boundary &&
           domain.request().side == active_side) {
         active_parts.push_back(
             svmp::FE::forms::BoundaryDomain::generatedActiveSubset(boundary, domain.marker()));
+        active_part_markers.push_back(domain.marker());
       }
     }
     for (const auto& declaration : declarations) {
@@ -360,6 +369,23 @@ std::vector<DeclaredBoundaryFunctionalForm> declaredBoundaryFunctionalForms(
                     std::string_view(declaration.quantity)) == quantities.end()) {
         continue;
       }
+      using Built = DeclaredBoundaryFunctionalFormCache::Built;
+      const auto index = static_cast<std::size_t>(&declaration - declarations.data());
+      if (cache != nullptr) {
+        // The form built before for the same inputs is returned, not built again.
+        const auto kept = std::find_if(cache->built.begin(), cache->built.end(), [&](const Built& entry) {
+          return entry.declaration == index && entry.boundary == boundary &&
+                 entry.intersection_markers == intersection_markers &&
+                 entry.active_part_markers == active_part_markers;
+        });
+        if (kept != cache->built.end()) {
+          if (kept->result.has_value()) {
+            out.push_back(*kept->result);
+          }
+          continue;
+        }
+      }
+      const std::size_t listed = out.size();
       auto form = svmp::FE::systems::wallFunctionalForm(
           declaration, boundary, contact_lines, active_parts);
       if (form.isValid()) {
@@ -368,6 +394,14 @@ std::vector<DeclaredBoundaryFunctionalForm> declaredBoundaryFunctionalForms(
             .quantity = declaration.quantity,
             .name = svmp::FE::systems::wallFunctionalName(declaration, boundary),
             .form = std::move(form)});
+      }
+      if (cache != nullptr) {
+        cache->built.push_back(Built{
+            .declaration = index,
+            .boundary = boundary,
+            .intersection_markers = intersection_markers,
+            .active_part_markers = active_part_markers,
+            .result = out.size() > listed ? std::optional(out.back()) : std::nullopt});
       }
     }
   }

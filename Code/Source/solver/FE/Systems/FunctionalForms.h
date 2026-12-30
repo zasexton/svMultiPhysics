@@ -237,6 +237,33 @@ struct DeclaredBoundaryFunctionalForm {
 };
 
 /**
+ * @brief The per-boundary forms declaredBoundaryFunctionalForms built on an FE
+ *        system (its attachment, made with the first declaration)
+ *
+ * Each with what decides it: the declaration (its index), the boundary and
+ * the markers of the boundary's intersections with the interface and of its
+ * active parts, in order.  The same inputs then return the same expression,
+ * node for node, every time, without building it again (the declarations are
+ * fixed once the system is set up), so an evaluation that keeps values by
+ * form (evaluateFunctionalFormsOnState) finds them.
+ */
+struct DeclaredBoundaryFunctionalFormCache {
+    struct Built {
+        std::size_t declaration{0};
+        int boundary{-1};
+        std::vector<int> intersection_markers{};
+        std::vector<int> active_part_markers{};
+        /// The form and its name, or none where the boundary has no
+        /// integrand or no domain of the declaration's kind.
+        std::optional<DeclaredBoundaryFunctionalForm> result{};
+    };
+    /// At most kMaxBuilt; a boundary's domains change only when the
+    /// interface meets it differently.
+    static constexpr std::size_t kMaxBuilt = 1024;
+    mutable std::vector<Built> built{};
+};
+
+/**
  * @brief The declared per-boundary functionals of one interface on a snapshot.
  *
  * The per-boundary functionals declared on @p system (declareWallFunctionalForm)
@@ -245,8 +272,10 @@ struct DeclaredBoundaryFunctionalForm {
  * the interface's contact lines with the boundary and the boundary's parts on
  * @p active_side.  Named by wallFunctionalName, by boundary in the order
  * of @p boundaries and then in declaration order; a boundary without an
- * integrand or without a domain of that kind has none.  Not collective: the
- * snapshot lists the same boundary domains on every rank.
+ * integrand or without a domain of that kind has none.  A form built before
+ * for the same declaration, boundary and domain markers is returned again
+ * (DeclaredBoundaryFunctionalFormCache).  Not collective: the snapshot lists
+ * the same boundary domains on every rank.
  */
 [[nodiscard]] std::vector<DeclaredBoundaryFunctionalForm> declaredBoundaryFunctionalForms(
     const FESystem& system,
