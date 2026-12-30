@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -456,6 +457,16 @@ public:
 
     [[nodiscard]] std::uint64_t contentRevision() const noexcept {
         return content_revision_;
+    }
+
+    /// Advances with every change of the rules, metadata, bindings and
+    /// published snapshots (markModified and the rollback paths) and is
+    /// never rewound.  Every context of the process draws its values from
+    /// one counter, so a value names one content: that of the context that
+    /// drew it, and of its copies until they change.  A context moved from
+    /// keeps its value and is not evaluated again.
+    [[nodiscard]] std::uint64_t contentEpoch() const noexcept {
+        return snapshot_validation_epoch_;
     }
 
     /**
@@ -3304,6 +3315,7 @@ public:
             data.relation_revision_key = constraint.source_revision.revision_key();
             kinematic_data_.push_back(std::move(data));
         }
+        markModified();
     }
 
     void importCutTopology(const svmp::search::CutTopologyRecord& topology,
@@ -4026,7 +4038,13 @@ private:
     // memo entry can never be mistaken for a later state with the same
     // content revision.
     void invalidateSnapshotCurrencyMemo() noexcept {
-        ++snapshot_validation_epoch_;
+        snapshot_validation_epoch_ = nextContentEpoch();
+    }
+
+    /// The next value of the process-wide epoch counter (contentEpoch).
+    [[nodiscard]] static std::uint64_t nextContentEpoch() noexcept {
+        static std::atomic<std::uint64_t> counter{0u};
+        return counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
     }
 
     enum class SnapshotCurrencyCheck : std::uint64_t {
@@ -4127,7 +4145,7 @@ private:
     std::size_t generated_pruned_volume_rule_count_{0u};
     Real generated_pruned_volume_measure_{0.0};
     std::uint64_t content_revision_{0u};
-    std::uint64_t snapshot_validation_epoch_{1u};
+    std::uint64_t snapshot_validation_epoch_{nextContentEpoch()};
     SnapshotCurrencyMemo snapshot_currency_memo_{};
     std::shared_ptr<const CutFieldDofMaps> field_dof_maps_;
     std::unordered_map<int, CutMaterialTrajectoryBinding> material_trajectory_bindings_;

@@ -5425,6 +5425,56 @@ TEST(StandardAssemblerCutVolumeEpochCache, ClearingThePreviousSolutionsUnbindsTh
     }
 }
 
+TEST(StandardAssemblerCutVolumeEpochCache, TakesTheContentSignatureOncePerContentState)
+{
+    constexpr int marker = 423;
+    constexpr int other_marker = 425;
+    ConfigurableSingleTetraMeshAccess mesh(skewedEpochCacheTetraNodes(),
+                                           std::array<GlobalIndex, 4>{0, 1, 2, 3});
+    spaces::H1Space space(ElementType::Tetra4, /*order=*/2);
+    const auto n_dofs = static_cast<GlobalIndex>(space.dofs_per_element());
+    auto dof_map = createSingleCellDofMap(n_dofs);
+    CutVolumeEpochProbeKernel kernel;
+
+    // The content epoch: one per content, shared by a copy until either changes.
+    auto context = makeEpochCacheCutVolumeContext(marker);
+    const auto same_content = makeEpochCacheCutVolumeContext(marker);
+    EXPECT_NE(context.contentEpoch(), same_content.contentEpoch());
+    auto copy = context;
+    EXPECT_EQ(copy.contentEpoch(), context.contentEpoch());
+
+    StandardAssembler assembler;
+    assembler.setDofMap(dof_map);
+    const auto assemble = [&](const CutIntegrationContext& cut_context) {
+        TestDenseSystemView out(n_dofs);
+        ASSERT_TRUE(assembler.assembleCutVolumes(mesh, cut_context, marker, geometry::CutIntegrationSide::Negative,
+                                                 space, space, kernel, &out, &out, /*assemble_matrix=*/true,
+                                                 /*assemble_vector=*/true)
+                        .success);
+    };
+    const auto generations = [&](const CutIntegrationContext& cut_context) {
+        assembler.resetCutVolumeEpochCacheDiagnostics();
+        assemble(cut_context);
+        return assembler.cutVolumeEpochCacheDiagnostics().epochs;
+    };
+    EXPECT_EQ(generations(context), 1u); // first use
+    EXPECT_EQ(generations(context), 0u);
+    EXPECT_EQ(generations(copy), 0u); // the same content
+
+    // Changed in place: a new epoch and a new generation.
+    const auto before = context.contentEpoch();
+    const auto donor = makeEpochCacheCutVolumeContext(other_marker, /*topology_revision=*/71u);
+    context.addGeneratedVolumeRule(other_marker, donor.metadata().front(), donor.volumeRules().front());
+    EXPECT_GT(context.contentEpoch(), before);
+    EXPECT_EQ(generations(context), 1u);
+    EXPECT_EQ(generations(context), 0u);
+    // Replaced at the same address by another content: a new generation.
+    context = makeEpochCacheCutVolumeContext(marker, /*topology_revision=*/73u);
+    EXPECT_EQ(generations(context), 1u);
+    // Back to the first content in another object: the generation of that content.
+    EXPECT_EQ(generations(copy), 1u);
+}
+
 TEST(StandardAssemblerCutVolumeEpochCache, FusedMixedSpacesMatchUncachedBitwise)
 {
     constexpr int marker = 418;

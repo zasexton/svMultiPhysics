@@ -1541,6 +1541,11 @@ private:
     [[nodiscard]] bool beginCutVolumeEpochCacheWithKey(const detail::CutVolumeEpochKey& key);
     /// Key of the last beginCutVolumeEpochCache call.
     detail::CutVolumeEpochKey last_cut_volume_epoch_key_{};
+    /// The content signature of the cut context last begun with, taken once
+    /// per content state (the context and its contentEpoch).
+    const CutIntegrationContext* cut_volume_signature_context_{nullptr};
+    std::uint64_t cut_volume_signature_epoch_{0};
+    std::uint64_t cut_volume_signature_{0};
     [[nodiscard]] std::pair<FieldId, std::vector<Real>> cutFractionDerivative(
         const IMeshAccess& mesh, GlobalIndex cell, const geometry::CutQuadratureRule& volume,
         const geometry::CutQuadratureRule* surface, const spaces::FunctionSpace& trial);

@@ -3708,6 +3708,7 @@ void StandardAssembler::reset()
     clearCutVolumeBasisCache();
     clearCutVolumeGeometryCache();
     cut_volume_epoch_cache_.clear();
+    cut_volume_signature_context_ = nullptr;
     initialized_ = false;
     for (auto& worker : thread_workers_) {
         worker->reset();
@@ -3727,6 +3728,7 @@ void StandardAssembler::invalidateGeometryCaches()
     clearCutVolumeBasisCache();
     clearCutVolumeGeometryCache();
     cut_volume_epoch_cache_.clear();
+    cut_volume_signature_context_ = nullptr;
     for (auto& worker : thread_workers_) {
         worker->invalidateGeometryCaches();
     }
@@ -9281,7 +9283,17 @@ bool StandardAssembler::beginCutVolumeEpochCache(const IMeshAccess& mesh,
     const auto max_bytes = cutVolumeEpochCacheMaxBytes();
     detail::CutVolumeEpochKey key;
     if (max_bytes > 0u) {
-        key.content_signature = cutVolumeBasisContextSignature(cut_context);
+        // The signature only decides when the entries left unused are
+        // released (an entry is reused only for the exact rule it was built
+        // from), and it is a function of the context's content, so it is
+        // taken once per content state.
+        if (&cut_context != cut_volume_signature_context_ ||
+            cut_context.contentEpoch() != cut_volume_signature_epoch_) {
+            cut_volume_signature_ = cutVolumeBasisContextSignature(cut_context);
+            cut_volume_signature_context_ = &cut_context;
+            cut_volume_signature_epoch_ = cut_context.contentEpoch();
+        }
+        key.content_signature = cut_volume_signature_;
         key.mesh_geometry_revision = mesh.geometryRevision();
         key.mesh_topology_revision = mesh.topologyRevision();
         key.mesh_ownership_revision = mesh.ownershipRevision();
