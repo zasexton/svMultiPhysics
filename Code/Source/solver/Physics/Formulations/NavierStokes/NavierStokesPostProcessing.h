@@ -205,14 +205,6 @@ struct FreeSurfaceFunctionalCoefficient {
 struct FreeSurfaceBoundaryCoefficient {
     enum : std::size_t { equilibrium_contact_angle_radians, mobility, slip_length, dynamic_viscosity, count };
 };
-/// The point law of a contact stage (Factories::ContactLaw::pointLaw): its coefficients, the group's surface tension
-/// then the wall's in FreeSurfaceBoundaryCoefficient order, and its outputs.
-struct FreeSurfaceContactLawCoefficient {
-    enum : std::size_t { surface_tension, equilibrium_contact_angle_radians, mobility, slip_length, dynamic_viscosity };
-};
-struct FreeSurfaceContactLawOutput {
-    enum : std::uint16_t { constitutive_residual, line_friction_density, slip_dissipation_density, count };
-};
 /// FunctionalGroupDeclaration::selectors and ::fields, in the order the fill writes them (it writes every entry).
 struct FreeSurfaceFunctionalSelector {
     enum : std::size_t { capillary_balance_method, capillary_balance_qualification, count };
@@ -763,7 +755,9 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
     using Rule = FE::systems::ChannelIdentity::Rule;
     using Read = FE::systems::ChannelFactor::Read;
     using Tolerance = FE::systems::ChannelTolerance::Kind;
+    using Member = FE::systems::FunctionalValueRead;
     constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    constexpr auto kSum = Member::Sum;
     static const std::shared_ptr<const FE::systems::RecordCatalogue> catalogue =
         std::make_shared<const FE::systems::RecordCatalogue>(FE::systems::RecordCatalogue{
             .subject = "free-surface contact stage",
@@ -774,29 +768,31 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                 {.name = "contact_stage_line_friction_dissipation", .nonnegative = true, .step_mean = true},
                 {.name = "contact_stage_wall_slip_dissipation", .nonnegative = true, .step_mean = true},
                 {.name = "contact_stage_total_dissipation", .nonnegative = true},
-                // A contact wall's instance row: counts, integrals, then means.
-                {.name = "{}contact_qpoints"},
-                {.name = "{}contact_advancing_qpoints"},
-                {.name = "{}contact_receding_qpoints"},
-                {.name = "{}contact_stationary_qpoints"},
-                {.name = "{}contact_measure", .nonnegative = true},
-                {.name = "{}contact_dynamic_angle_integral"},
-                {.name = "{}contact_dynamic_cosine_integral"},
-                {.name = "{}contact_speed_integral"},
-                {.name = "{}contact_speed_squared_integral", .nonnegative = true},
-                {.name = "{}contact_constitutive_residual_integral"},
-                {.name = "{}contact_absolute_constitutive_residual_integral", .nonnegative = true},
-                {.name = "{}contact_line_friction_dissipation", .nonnegative = true},
-                {.name = "{}contact_wetted_wall_qpoints"},
-                {.name = "{}contact_wetted_wall_measure", .nonnegative = true},
-                {.name = "{}contact_wall_slip_speed_integral", .nonnegative = true},
-                {.name = "{}contact_wall_slip_speed_squared_integral", .nonnegative = true},
-                {.name = "{}contact_wall_slip_dissipation", .nonnegative = true},
-                {.name = "{}contact_wall_tangential_velocity_integral", .components = 3u},
-                {.name = "{}contact_position_integral", .components = 3u},
-                {.name = "{}contact_wall_normal_integral", .components = 3u},
-                {.name = "{}contact_footprint_direction_integral", .components = 3u},
-                {.name = "{}contact_line_tangent_integral", .components = 3u},
+                // A contact wall's instance row: counts and integrals, each the read of a declared per-boundary
+                // functional (freeSurfaceContactStageEvaluation's pairings), then means.
+                {.name = "{}contact_qpoints", .functional_read = Member::Count},
+                {.name = "{}contact_advancing_qpoints", .functional_read = Member::CountAbove},
+                {.name = "{}contact_receding_qpoints", .functional_read = Member::CountBelow},
+                {.name = "{}contact_stationary_qpoints", .functional_read = Member::CountNeither},
+                {.name = "{}contact_measure", .nonnegative = true, .functional_read = kSum},
+                {.name = "{}contact_dynamic_angle_integral", .functional_read = kSum},
+                {.name = "{}contact_dynamic_cosine_integral", .functional_read = kSum},
+                {.name = "{}contact_speed_integral", .functional_read = kSum},
+                {.name = "{}contact_speed_squared_integral", .nonnegative = true, .functional_read = kSum},
+                {.name = "{}contact_constitutive_residual_integral", .functional_read = kSum},
+                {.name = "{}contact_absolute_constitutive_residual_integral", .nonnegative = true,
+                 .functional_read = kSum},
+                {.name = "{}contact_line_friction_dissipation", .nonnegative = true, .functional_read = kSum},
+                {.name = "{}contact_wetted_wall_qpoints", .functional_read = Member::Count},
+                {.name = "{}contact_wetted_wall_measure", .nonnegative = true, .functional_read = kSum},
+                {.name = "{}contact_wall_slip_speed_integral", .nonnegative = true, .functional_read = kSum},
+                {.name = "{}contact_wall_slip_speed_squared_integral", .nonnegative = true, .functional_read = kSum},
+                {.name = "{}contact_wall_slip_dissipation", .nonnegative = true, .functional_read = kSum},
+                {.name = "{}contact_wall_tangential_velocity_integral", .components = 3u, .functional_read = kSum},
+                {.name = "{}contact_position_integral", .components = 3u, .functional_read = kSum},
+                {.name = "{}contact_wall_normal_integral", .components = 3u, .functional_read = kSum},
+                {.name = "{}contact_footprint_direction_integral", .components = 3u, .functional_read = kSum},
+                {.name = "{}contact_line_tangent_integral", .components = 3u, .functional_read = kSum},
                 {.name = "{}contact_mean_dynamic_angle_radians", .presence = kOptional},
                 {.name = "{}contact_mean_dynamic_cosine", .presence = kOptional},
                 {.name = "{}contact_mean_speed", .presence = kOptional},
@@ -1125,67 +1121,41 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
     return catalogue;
 }
 
-/// How a contact stage is evaluated (FE::level_set::evaluateAcceptedInterfaceStages): the velocity samples of each
-/// contact wall under the point law, as the contact-stage catalogue's wall channels; the wall's checks (a flag or a
-/// row without its own text: invalid additive data; the two wall-slip measure bounds, failing when
-/// s2 A - m < -((1024 eps) max(1, s2 A, s1 s1))); the line friction int s^2 / M of a constrained wall (exactly +0.0
-/// otherwise) and the wall slip (mu / l) int |u_t|^2, both replacing their sampled integrals; the stage's totals, each
-/// summed from +0.0 in wall order, and their finiteness; the declared wall-slip functional in place of the wall slip.
+/// How a contact stage is evaluated (FE::level_set::evaluateAcceptedInterfaceStages): each contact wall's channels
+/// read from its declared per-boundary functionals (freeSurfaceWallFunctionals and freeSurfaceWallMeasureFunctionals;
+/// the line friction on a Ren-E wall only, +0.0 on another), the means per unit of their measure and the motion label;
+/// the wall's checks (a flag or a row without its own text: invalid additive data; the two wall-slip measure bounds,
+/// failing when s2 A - m < -((1024 eps) max(1, s2 A, s1 s1))); the stage's totals, each summed from +0.0 in wall order,
+/// and their finiteness.  The block keeps the absolute mass of the wall slip.
 [[nodiscard]] inline const std::shared_ptr<const FE::level_set::InterfaceStageData>& freeSurfaceContactStageEvaluation()
 {
     using Rule = FE::systems::ChannelIdentity::Rule;
     using Read = FE::systems::ChannelFactor::Read;
     using Tolerance = FE::systems::ChannelTolerance::Kind;
-    using Q = FE::interfaces::SnapshotFrameQuantity;
-    using K = FE::interfaces::SampleMomentKind;
-    using FE::interfaces::frameQuantity;
-    using FE::interfaces::lawOutput;
-    constexpr auto subset = FE::interfaces::SnapshotFrameKind::BoundarySubset;
-    constexpr auto exterior = FE::interfaces::SnapshotFrameKind::ExteriorBoundary;
-    using Output = FreeSurfaceContactLawOutput;
+    const std::string lines = "{}contact_measure";
+    const std::string wetted = "{}contact_wetted_wall_measure";
     static const std::shared_ptr<const FE::level_set::InterfaceStageData> data =
         std::make_shared<const FE::level_set::InterfaceStageData>(FE::level_set::InterfaceStageData{
-            .field_slot = "velocity_field",
-            .law_group_coefficients = {FreeSurfaceFunctionalCoefficient::surface_tension},
-            .law_output_count = Output::count,
+            // Each integral per unit of its measure; the speed squared has no mean.
             .moments = {
-                {{subset, frameQuantity(Q::InteriorAngle), K::Integral},
-                 "{}contact_dynamic_angle_integral", "{}contact_mean_dynamic_angle_radians"},
-                {{subset, frameQuantity(Q::InteriorCosine), K::Integral},
-                 "{}contact_dynamic_cosine_integral", "{}contact_mean_dynamic_cosine"},
-                {{subset, frameQuantity(Q::ConormalComponent), K::Integral}, "{}contact_speed_integral",
-                 "{}contact_mean_speed"},
-                {{subset, frameQuantity(Q::ConormalComponent), K::SquaredNorm}, "{}contact_speed_squared_integral", ""},
-                {{subset, lawOutput(Output::constitutive_residual), K::Integral},
-                 "{}contact_constitutive_residual_integral", "{}contact_mean_constitutive_residual"},
-                {{subset, lawOutput(Output::constitutive_residual), K::AbsoluteIntegral},
-                 "{}contact_absolute_constitutive_residual_integral", "{}contact_mean_absolute_constitutive_residual"},
-                {{subset, lawOutput(Output::line_friction_density), K::Integral},
-                 "{}contact_line_friction_dissipation", ""},
-                {{subset, frameQuantity(Q::Point), K::Integral}, "{}contact_position_integral",
-                 "{}contact_mean_position"},
-                {{subset, frameQuantity(Q::BoundaryNormal), K::Integral}, "{}contact_wall_normal_integral",
-                 "{}contact_mean_wall_normal"},
-                {{subset, frameQuantity(Q::Conormal), K::Integral}, "{}contact_footprint_direction_integral",
-                 "{}contact_mean_footprint_direction"},
-                {{subset, frameQuantity(Q::Tangent), K::Integral}, "{}contact_line_tangent_integral",
-                 "{}contact_mean_contact_line_tangent"},
-                {{exterior, frameQuantity(Q::TangentialMagnitude), K::Integral},
-                 "{}contact_wall_slip_speed_integral", "{}contact_mean_wall_slip_speed"},
-                {{exterior, frameQuantity(Q::TangentialSquared), K::Integral},
-                 "{}contact_wall_slip_speed_squared_integral", ""},
-                {{exterior, lawOutput(Output::slip_dissipation_density), K::Integral},
-                 "{}contact_wall_slip_dissipation", ""},
-                {{exterior, frameQuantity(Q::TangentialPart), K::Integral},
-                 "{}contact_wall_tangential_velocity_integral", "{}contact_mean_wall_tangential_velocity"},
+                {lines, "{}contact_dynamic_angle_integral", "{}contact_mean_dynamic_angle_radians"},
+                {lines, "{}contact_dynamic_cosine_integral", "{}contact_mean_dynamic_cosine"},
+                {lines, "{}contact_speed_integral", "{}contact_mean_speed"},
+                {lines, "{}contact_speed_squared_integral", ""},
+                {lines, "{}contact_constitutive_residual_integral", "{}contact_mean_constitutive_residual"},
+                {lines, "{}contact_absolute_constitutive_residual_integral",
+                 "{}contact_mean_absolute_constitutive_residual"},
+                {lines, "{}contact_position_integral", "{}contact_mean_position"},
+                {lines, "{}contact_wall_normal_integral", "{}contact_mean_wall_normal"},
+                {lines, "{}contact_footprint_direction_integral", "{}contact_mean_footprint_direction"},
+                {lines, "{}contact_line_tangent_integral", "{}contact_mean_contact_line_tangent"},
+                {wetted, "{}contact_wall_slip_speed_integral", "{}contact_mean_wall_slip_speed"},
+                {wetted, "{}contact_wall_tangential_velocity_integral", "{}contact_mean_wall_tangential_velocity"},
             },
-            .frames = {{{"{}contact_qpoints", "{}contact_measure"},
-                        {"{}contact_wetted_wall_qpoints", "{}contact_wetted_wall_measure"}}},
-            .census_quantity = frameQuantity(Q::ConormalComponent),
-            .census_frame = subset,
+            .point_counts = {"{}contact_qpoints", "{}contact_wetted_wall_qpoints"},
+            .census_measure = lines,
             .census_above = "{}contact_advancing_qpoints",
             .census_below = "{}contact_receding_qpoints",
-            .census_remainder = "{}contact_stationary_qpoints",
             .census_label = "{}contact_motion",
             .coefficients_admissible = "{}coefficients_admissible",
             .boundary_flags = {
@@ -1235,21 +1205,6 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                  .tolerance = {Tolerance::Agree, 1024.0},
                  .failure = "free-surface dynamic-contact wall-slip integrals violate their measure bounds"},
             },
-            .boundary_derives = {
-                {.name = "{}contact_line_friction_dissipation",
-                 .identity = {.rule = Rule::LinearCombination,
-                              .terms = {{.factors = {{"{}contact_speed_squared_integral"}},
-                                         .divisors = {{"{}declared.mobility"}}}},
-                              .when = "{}declared.stage_constrained",
-                              .replaces = true}},
-                {.name = "{}contact_wall_slip_dissipation",
-                 .identity = {.rule = Rule::LinearCombination,
-                              .terms = {{.factors = {{"{}declared.dynamic_viscosity"},
-                                                     {"{}contact_wall_slip_speed_squared_integral"}},
-                                         .divisors = {{"{}declared.slip_length"}},
-                                         .leading_factors = 1u}},
-                              .replaces = true}},
-            },
             .totals = {
                 {.name = "contact_stage_measure",
                  .identity = {.rule = Rule::SumOverInstances, .input = "boundary_rows",
@@ -1273,8 +1228,33 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                             {.name = "contact_stage_line_friction_dissipation"},
                             {.name = "contact_stage_wall_slip_dissipation"},
                             {.name = "contact_stage_total_dissipation"}},
-            .boundary_functionals = {{.quantity = "wall_slip_dissipation", .channel = "{}contact_wall_slip_dissipation",
-                                      .keeps_mass = true}},
+            // The wall functionals each channel reads.
+            .boundary_functionals = {
+                {.quantity = "contact_measure", .channel = "{}contact_qpoints"},
+                {.quantity = "wetted_area_rate", .channel = "{}contact_advancing_qpoints"},
+                {.quantity = "wetted_area_rate", .channel = "{}contact_receding_qpoints"},
+                {.quantity = "wetted_area_rate", .channel = "{}contact_stationary_qpoints"},
+                {.quantity = "contact_measure", .channel = "{}contact_measure"},
+                {.quantity = "contact_dynamic_angle", .channel = "{}contact_dynamic_angle_integral"},
+                {.quantity = "contact_dynamic_cosine", .channel = "{}contact_dynamic_cosine_integral"},
+                {.quantity = "wetted_area_rate", .channel = "{}contact_speed_integral"},
+                {.quantity = "contact_speed_squared", .channel = "{}contact_speed_squared_integral"},
+                {.quantity = "contact_law_residual", .channel = "{}contact_constitutive_residual_integral"},
+                {.quantity = "contact_law_residual_magnitude",
+                 .channel = "{}contact_absolute_constitutive_residual_integral"},
+                {.quantity = "contact_line_friction_dissipation", .channel = "{}contact_line_friction_dissipation",
+                 .boundary_tags = free_surface::StageConstrained},
+                {.quantity = "wetted_area", .channel = "{}contact_wetted_wall_qpoints"},
+                {.quantity = "wetted_area", .channel = "{}contact_wetted_wall_measure"},
+                {.quantity = "wall_slip_speed", .channel = "{}contact_wall_slip_speed_integral"},
+                {.quantity = "wall_slip_speed_squared", .channel = "{}contact_wall_slip_speed_squared_integral"},
+                {.quantity = "wall_slip_dissipation", .channel = "{}contact_wall_slip_dissipation", .keeps_mass = true},
+                {.quantity = "wall_tangential_velocity", .channel = "{}contact_wall_tangential_velocity_integral"},
+                {.quantity = "contact_position", .channel = "{}contact_position_integral"},
+                {.quantity = "contact_wall_normal", .channel = "{}contact_wall_normal_integral"},
+                {.quantity = "contact_footprint_direction", .channel = "{}contact_footprint_direction_integral"},
+                {.quantity = "contact_line_tangent", .channel = "{}contact_line_tangent_integral"},
+            },
             .identity_factor = 512.0,
             .texts = free_surface::contactStageEvaluationTexts,
         });
@@ -1339,8 +1319,7 @@ inline void declareFreeSurfaceDiscreteFunctionals(
     const std::array<FE::Real, 3>& gravitational_acceleration,
     bool static_conservative_body_force_complete,
     FE::Real dynamic_viscosity,
-    bool has_constant_dynamic_viscosity,
-    FE::interfaces::SnapshotPointLaw contact_law)
+    bool has_constant_dynamic_viscosity)
 {
     using Coefficient = FreeSurfaceFunctionalCoefficient;
     using Wall = FreeSurfaceBoundaryCoefficient;
@@ -1406,7 +1385,6 @@ inline void declareFreeSurfaceDiscreteFunctionals(
                     kind == ContactLineKind::DynamicRenE;
                 wall.tags = static_cast<std::uint32_t>(
                     dynamic_law ? FreeSurfaceContactLaw::DynamicRenE : FreeSurfaceContactLaw::PrescribedAngle);
-                wall.point_law = contact_law;
                 wall.coefficients[Wall::mobility] =
                     dynamic_law ? std::optional<FE::params::Value>(constantScalarValueOrThrow(
                                       contactLineMobility(contact_line),

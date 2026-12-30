@@ -401,7 +401,7 @@ inline interfaces::GeneratedActiveBoundaryRequest activeRequest(
 }
 
 inline std::shared_ptr<const interfaces::LevelSetGeometrySnapshot> verticalCutSnapshot(
-    const SingleQuadBoundaryMesh& mesh, int interface_marker, int wall_marker)
+    const SingleQuadBoundaryMesh& mesh, int interface_marker, int wall_marker, bool with_active_boundaries = true)
 {
     auto interface_domain = verticalInterfaceWithVolumes(interface_marker);
     auto contact_domain =
@@ -443,12 +443,22 @@ inline std::shared_ptr<const interfaces::LevelSetGeometrySnapshot> verticalCutSn
            const FE::geometry::CutQuadratureProvenance&) {
             return std::array<FE::Real, 3>{{1.0, 0.0, 0.0}};
         };
+    // Without its active boundaries the snapshot lists the boundary's contact domain alone, which only a policy
+    // that does not require the complete exterior-boundary partition admits.
+    std::vector<interfaces::GeneratedActiveBoundaryDomain> active_boundaries;
+    interfaces::LevelSetGeometrySnapshotPolicy policy;
+    if (with_active_boundaries) {
+        active_boundaries.push_back(std::move(negative));
+        active_boundaries.push_back(std::move(positive));
+    } else {
+        policy.require_complete_exterior_boundary_partition = false;
+    }
     return interfaces::buildLevelSetGeometrySnapshot(
         std::move(interface_domain),
         {std::move(contact_domain)},
-        {std::move(negative), std::move(positive)},
+        std::move(active_boundaries),
         mesh,
-        {},
+        policy,
         std::move(scalar),
         "sharp_boundary_test");
 }

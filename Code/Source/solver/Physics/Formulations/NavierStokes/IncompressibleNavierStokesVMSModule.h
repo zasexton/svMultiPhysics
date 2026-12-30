@@ -3037,7 +3037,7 @@ inline constexpr FE::level_set::StageBoundaryConstraintData acceptedContactStage
 };
 
 /// The texts of the evaluation of the accepted contact stages ("{}": the interface marker): the collective refusals
-/// and phase words, the velocity evaluator's context, the coefficient and sampler refusals and the finalisation's.
+/// and phase words, the refusal of channels without their declared wall functionals and the finalisation's.
 inline constexpr FE::level_set::InterfaceStageEvaluationTexts contactStageEvaluationTexts{
     .preparation_phase = "accepted_contact_stage_evaluation",
     .groups_differ = "[svMultiPhysics::Application] Dynamic contact-stage declarations differ across the FE "
@@ -3060,8 +3060,6 @@ inline constexpr FE::level_set::InterfaceStageEvaluationTexts contactStageEvalua
                                        "incomplete across the FE communicator for marker {}.",
                  .stale = "[svMultiPhysics::Application] Accepted contact-stage snapshot is stale or incomplete on at "
                           "least one rank for marker {}."},
-    .field_context = "[svMultiPhysics::Application] Accepted contact-stage",
-    .field_name = "velocity",
     .evaluation_failed = "[svMultiPhysics::Application] Dynamic contact-stage evaluation failed on at least one rank "
                          "for marker {}.",
     .boundary_count_differs = "[svMultiPhysics::Application] Dynamic contact-stage wall ordering differs across the "
@@ -3069,27 +3067,8 @@ inline constexpr FE::level_set::InterfaceStageEvaluationTexts contactStageEvalua
     .completion_phase = "accepted_contact_stage_evaluation_completion",
     .boundary_functionals_differ = "[svMultiPhysics::Application] The declared contact-stage wall functionals of "
                                    "interface {} differ across the FE communicator.",
-    .group_coefficients = "free-surface dynamic-contact evaluation requires finite nonnegative surface tension",
-    .boundary_coefficients = "free-surface contact coefficient requires a supported law, a nonnegative marker, an "
-                             "angle strictly between zero and pi, law-consistent mobility, positive slip length, and "
-                             "positive dynamic viscosity",
-    .samples = {.incomplete_revision = "free-surface dynamic-contact evaluation requires a revision-complete snapshot",
-                .inactive_side = "free-surface dynamic-contact evaluation requires a physical liquid side",
-                .missing_field = "free-surface dynamic-contact evaluation requires a velocity evaluator",
-                .mismatched_rule_points =
-                    "free-surface dynamic-contact rule has inconsistent reference and physical point counts",
-                .invalid_exterior_boundary_geometry =
-                    "free-surface dynamic-contact wall rule has invalid physical geometry",
-                .degenerate_exterior_boundary_normal = "free-surface dynamic-contact wall rule has a degenerate normal",
-                .nonfinite_exterior_boundary_field =
-                    "free-surface dynamic-contact wall velocity evaluator returned a non-finite value",
-                .nonfinite_tangential_part = "free-surface dynamic-contact wall slip is non-finite",
-                .invalid_boundary_subset_geometry = "free-surface dynamic-contact rule has invalid physical geometry",
-                .degenerate_boundary_subset_normal = "free-surface dynamic-contact rule has a degenerate normal",
-                .degenerate_conormal = "free-surface dynamic-contact rule has no wall-tangential footprint direction",
-                .degenerate_tangent = "free-surface dynamic-contact rule has no oriented contact-line tangent",
-                .nonfinite_boundary_subset_field =
-                    "free-surface dynamic-contact velocity evaluator returned a non-finite value"},
+    .read_coverage = "[svMultiPhysics::Application] Dynamic contact-stage wall channels lack their declared wall "
+                     "functionals for marker {}.",
     .invalid_values = "free-surface dynamic-contact state has invalid additive data",
     .nonfinite_totals = "free-surface dynamic-contact state produced a non-finite total",
 };

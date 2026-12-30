@@ -5285,6 +5285,35 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       svmp::FE::timestepping::endpointTimeLevel(0.10),
       rank == 0 ? 0.05 : 0.025, previous_state_revision,
       endpoint_state_revision, solution), std::runtime_error);
+  // A channel whose declared wall functional is renamed to one no wall
+  // declares is refused on both ranks before any value is evaluated: the
+  // evaluation that follows completes on both.
+  {
+    std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> uncovered(
+        declarations.begin(), declarations.end());
+    ASSERT_EQ(uncovered.size(), 1u);
+    ASSERT_TRUE(uncovered.front().stage_evaluation);
+    auto data = *uncovered.front().stage_evaluation;
+    ASSERT_FALSE(data.boundary_functionals.empty());
+    data.boundary_functionals.front().quantity = "undeclared_wall_quantity";
+    uncovered.front().stage_evaluation =
+        std::make_shared<const svmp::FE::level_set::InterfaceStageData>(
+            std::move(data));
+    std::string refusal = "accepted";
+    try {
+      (void)svmp::Physics::test::interfaceStagesAt(
+          *sim.fe_system, uncovered,
+          svmp::FE::timestepping::endpointTimeLevel(svmp::FE::Real{0.10}),
+          svmp::FE::Real{0.05}, previous_state_revision,
+          endpoint_state_revision,
+          std::span<const svmp::FE::Real>(solution.data(), solution.size()));
+    } catch (const std::invalid_argument& error) {
+      refusal = error.what();
+    }
+    EXPECT_EQ(refusal,
+              "[svMultiPhysics::Application] Dynamic contact-stage wall "
+              "channels lack their declared wall functionals for marker 721.");
+  }
   auto contact_stage_lists = svmp::Physics::test::interfaceStagesAt(
       *sim.fe_system,
       declarations,

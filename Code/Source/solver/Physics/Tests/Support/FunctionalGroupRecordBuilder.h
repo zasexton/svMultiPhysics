@@ -32,6 +32,7 @@
 #include "Physics/Formulations/NavierStokes/NavierStokesBCFactories.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -149,8 +150,7 @@ public:
     }
 
     /// A contact-stage wall: the Young wall @p marker (its angle as given) evaluated at the contact stage under
-    /// @p law (its tag word, with the module's point law), with its mobility (std::nullopt: none), slip length and
-    /// viscosity.
+    /// @p law (its tag word), with its mobility (std::nullopt: none), slip length and viscosity.
     FunctionalGroupDeclarationBuilder& contactWall(int marker, FE::Real equilibrium_angle,
                                                    functional_group_detail::fs::FreeSurfaceContactLaw law,
                                                    std::optional<FE::Real> mobility, FE::Real slip_length,
@@ -159,7 +159,6 @@ public:
         using Wall = functional_group_detail::post::FreeSurfaceBoundaryCoefficient;
         auto& boundary = boundaryOf(marker);
         boundary.tags = static_cast<std::uint32_t>(law);
-        boundary.point_law = &svmp::Physics::formulations::navier_stokes::Factories::ContactLaw::pointLaw;
         boundary.coefficients[Wall::equilibrium_contact_angle_radians] = equilibrium_angle;
         boundary.coefficients[Wall::mobility] =
             mobility.has_value() ? std::optional<FE::params::Value>(*mobility) : std::nullopt;
@@ -365,9 +364,9 @@ private:
  * the five totals of the table row are +0.0; each boundary row holds its
  * point counts and its motion label 0 (absent), its measures and integrals
  * +0.0 and its arrays three zeros, and its scalar means stay absent.
- * Boundary rows are kept in the order boundary() first names them; FE
- * finalises a block as it finalises an evaluated one
- * (FE::level_set::finalizeInterfaceStage).
+ * Boundary rows are kept in the order boundary() first names them; a block
+ * is finalised as an evaluated one is, with its walls' two dissipations
+ * derived from its integrals (finalizeContactStage).
  */
 class InterfaceStageBuilder {
 public:
@@ -431,6 +430,58 @@ private:
     NamedRecordRow table_;
     std::deque<std::pair<int, NamedRecordRow>> boundaries_{};
 };
+
+/// The two dissipations of a contact wall, derived from its speed-squared integrals and its declared coefficients:
+/// the line friction int s^2 / M of a constrained wall (exactly +0.0 otherwise) and the wall slip
+/// (mu / l) int |u_t|^2 (test data: the rows the finalisation derived them by before the contact stage read them
+/// from the declared wall functionals; "{}" takes the empty instance).
+inline const std::vector<FE::systems::ChannelDeclaration>& contactStageDissipationRows()
+{
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    static const std::vector<FE::systems::ChannelDeclaration> rows{
+        {.name = "{}contact_line_friction_dissipation",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"{}contact_speed_squared_integral"}},
+                                 .divisors = {{"{}declared.mobility"}}}},
+                      .when = "{}declared.stage_constrained"}},
+        {.name = "{}contact_wall_slip_dissipation",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"{}declared.dynamic_viscosity"},
+                                             {"{}contact_wall_slip_speed_squared_integral"}},
+                                 .divisors = {{"{}declared.slip_length"}},
+                                 .leading_factors = 1u}}}},
+    };
+    return rows;
+}
+
+/// Finalises the contact stage block @p stage of @p declaration as FE finalises an evaluated block
+/// (FE::level_set::finalizeInterfaceStage), after entering into each wall row the two dissipations
+/// contactStageDissipationRows derives from the row's speed-squared integrals and the wall's declared values
+/// (FE::level_set::functionalGroupDeclarationValues).
+inline void finalizeContactStage(FE::level_set::AcceptedInterfaceStage& stage,
+                                 const FE::level_set::FunctionalGroupDeclaration& declaration)
+{
+    using StageWall = functional_group_detail::post::FreeSurfaceContactStageBoundaryChannel;
+    const auto declared = FE::level_set::functionalGroupDeclarationValues(declaration);
+    const auto walls = declared.rows("boundaries");
+    const std::array<std::string_view, 1> plain{""};
+    for (auto& row : stage.boundaries) {
+        const auto wall = std::find_if(walls.begin(), walls.end(), [&](const FE::RecordValues& values) {
+            return std::get<std::int64_t>(*values.find("marker")) == row.marker;
+        });
+        if (wall == walls.end()) {
+            throw std::invalid_argument("A test contact stage block has a row without its declared wall.");
+        }
+        FE::RecordValues table = *wall;
+        table.set("contact_speed_squared_integral", row.values.at(StageWall::contact_speed_squared_integral))
+            .set("contact_wall_slip_speed_squared_integral",
+                 row.values.at(StageWall::contact_wall_slip_speed_squared_integral));
+        FE::systems::deriveChannels(contactStageDissipationRows(), table, plain);
+        row.values.at(StageWall::contact_line_friction_dissipation) = *table.find("contact_line_friction_dissipation");
+        row.values.at(StageWall::contact_wall_slip_dissipation) = *table.find("contact_wall_slip_dissipation");
+    }
+    FE::level_set::finalizeInterfaceStage(stage, declaration);
+}
 
 /// The stage blocks of @p declarations at the one evaluation point (@p level, @p state) on the installed geometry
 /// (FE::level_set::evaluateAcceptedInterfaceStages without a geometry transaction and without law sampling): the

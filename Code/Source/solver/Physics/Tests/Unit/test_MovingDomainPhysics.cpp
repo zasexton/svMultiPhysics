@@ -5590,7 +5590,7 @@ TEST(MovingDomainPhysics,
         .set("contact_footprint_direction_integral", std::array<FE::Real, 3>{{0.1, 0.0, 0.0}})
         .set("contact_line_tangent_integral", std::array<FE::Real, 3>{{0.0, -0.1, 0.0}});
     auto contact_block = contact_stage.build();
-    svmp::FE::level_set::finalizeInterfaceStage(contact_block, installed);
+    svmp::Physics::test::finalizeContactStage(contact_block, installed);
     functional_record.stage(std::move(contact_block));
     std::vector<svmp::FE::level_set::FunctionalGroupRecord> accepted_states{functional_record.build()};
     ASSERT_NO_THROW(svmp::Physics::test::recordFunctionalGroups(system, 7u,

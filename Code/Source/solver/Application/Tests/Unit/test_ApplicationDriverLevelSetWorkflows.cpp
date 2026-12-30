@@ -9127,7 +9127,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
                        svmp::FE::Real{0.4})
           .build(),
       velocity_space.get(),
-      /*dimension=*/2);
+      /*dimension=*/2, {"wall_slip_dissipation"});
   using svmp::FE::forms::FormExpr;
   const auto stage_velocity = FormExpr::discreteField(velocity, *velocity_space, "u");
   const auto wall_normal = FormExpr::boundaryNormal();
@@ -11328,7 +11328,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
                        svmp::FE::Real{0.4})
           .build(),
       velocity_space.get(),
-      /*dimension=*/2);
+      /*dimension=*/2, {"wall_slip_dissipation"});
   using svmp::FE::forms::FormExpr;
   const auto stage_velocity =
       FormExpr::discreteField(velocity, *velocity_space, "u");
@@ -11453,17 +11453,17 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "contact_advancing_qpoints=2 contact_receding_qpoints=0 contact_stationary_qpoints=0 "
           "contact_measure=2 contact_motion=Advancing contact_line_friction_dissipation=0.16000000000000003 "
           "contact_speed_squared_integral=0.08000000000000002 contact_wetted_wall_qpoints=6 "
-          "contact_wetted_wall_measure=2.2 contact_wall_slip_speed_integral=0.44 "
-          "contact_wall_slip_speed_squared_integral=0.08800000000000001 "
+          "contact_wetted_wall_measure=2.2 contact_wall_slip_speed_integral=0.44000000000000006 "
+          "contact_wall_slip_speed_squared_integral=0.08800000000000002 "
           "contact_wall_slip_dissipation=0.17600000000000005 contact_geometric_kinematics_available=false "
           "contact_mean_dynamic_angle_radians=1.5707963267948966 contact_mean_dynamic_cosine=0 "
           "contact_mean_speed=0.2 contact_mean_constitutive_residual=1.1102230246251565e-16 "
           "contact_mean_absolute_constitutive_residual=1.1102230246251565e-16 "
-          "contact_mean_wall_slip_speed=0.19999999999999998 contact_mean_position_0=0.6 "
+          "contact_mean_wall_slip_speed=0.2 contact_mean_position_0=0.6 "
           "contact_mean_wall_normal_0=0 contact_mean_footprint_direction_0=1 "
-          "contact_mean_contact_line_tangent_0=0 contact_mean_wall_tangential_velocity_0=0.10909090909090909 "
+          "contact_mean_contact_line_tangent_0=0 contact_mean_wall_tangential_velocity_0=0.1090909090909091 "
           "contact_mean_position_1=0.5 contact_mean_wall_normal_1=0 contact_mean_footprint_direction_1=0 "
-          "contact_mean_contact_line_tangent_1=0 contact_mean_wall_tangential_velocity_1=0.09090909090909091 "
+          "contact_mean_contact_line_tangent_1=0 contact_mean_wall_tangential_velocity_1=0.09090909090909093 "
           "contact_mean_position_2=0 contact_mean_wall_normal_2=0 contact_mean_footprint_direction_2=0 "
           "contact_mean_contact_line_tangent_2=0 contact_mean_wall_tangential_velocity_2=0",
       "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "

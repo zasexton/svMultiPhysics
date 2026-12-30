@@ -24,7 +24,6 @@
 #include "Systems/FESystem.h"
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Systems/FunctionalForms.h"
-#include "Systems/SnapshotFieldAccess.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
 #include "TimeStepping/DiscreteEnergyLaw.h"
@@ -37,6 +36,7 @@
 #include <exception>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -319,6 +319,54 @@ const RecordCatalogue& stageCatalogueOf(const FunctionalGroupDeclaration& declar
         throw std::invalid_argument("A functional group declaration with a stage boundary has no stage catalogue.");
     }
     return *declaration.stage_catalogue;
+}
+
+/// The channel of @p catalogue that @p functional fills; nullptr when the catalogue declares none.
+const systems::ChannelDeclaration* pairedChannel(const RecordCatalogue& catalogue,
+                                                 const InterfaceStageBoundaryFunctional& functional) noexcept
+{
+    const auto position = systems::catalogueChannelPosition(catalogue, functional.channel);
+    return position.has_value() ? &catalogue.channels[*position] : nullptr;
+}
+
+/// The name of the functional that component @p k of @p functional reads into its channel @p channel: the quantity,
+/// with ".<k>" for a channel of several components (catalogueEntryName).
+std::string pairedQuantity(const InterfaceStageBoundaryFunctional& functional,
+                           const systems::ChannelDeclaration& channel, std::size_t k)
+{
+    return systems::catalogueEntryName(functional.quantity, {}, std::nullopt,
+                                       channel.components > 1u ? std::optional<std::size_t>(k) : std::nullopt);
+}
+
+/// Whether @p boundary carries every tag of @p functional.
+bool carriesTags(const GroupBoundaryDeclaration& boundary, const InterfaceStageBoundaryFunctional& functional) noexcept
+{
+    return (boundary.tags & functional.boundary_tags) == functional.boundary_tags;
+}
+
+/// Whether the per-boundary functionals of @p data cover the reads of @p stage_catalogue: each names an instance
+/// channel that takes its value from a declared functional (functional_read), and each such channel of the catalogue
+/// is named by exactly one of them.  Reads only the declaration's data.
+bool boundaryFunctionalsCoverReads(const RecordCatalogue& stage_catalogue, const InterfaceStageData& data)
+{
+    std::vector<std::size_t> named(stage_catalogue.channels.size(), 0u);
+    for (const auto& functional : data.boundary_functionals) {
+        const auto position = systems::catalogueChannelPosition(stage_catalogue, functional.channel);
+        if (!position.has_value()) {
+            return false;
+        }
+        const auto& channel = stage_catalogue.channels[*position];
+        if (!channel.functional_read.has_value() || !systems::isInstanceChannel(channel)) {
+            return false;
+        }
+        ++named[*position];
+    }
+    for (std::size_t i = 0; i < stage_catalogue.channels.size(); ++i) {
+        if (stage_catalogue.channels[i].functional_read.has_value() && named[i] != 1u) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void enterSecant(RecordValues& row, const interfaces::CentroidSecantKinematics* secant)
@@ -1025,6 +1073,13 @@ void FunctionalGroupHistory::declare(FunctionalGroupDeclaration declaration, con
         refuseIf(!fieldSlotHolds(*system_, *slot, dimension), texts.slot_shape);
     }
 
+    // The per-boundary functionals of the stage data cover the stage catalogue's reads.
+    if (has_stage_boundary && declaration.stage_evaluation) {
+        const auto& data = *declaration.stage_evaluation;
+        refuseIf(!boundaryFunctionalsCoverReads(*declaration.stage_catalogue, data),
+                 RecordValues::instanceText(data.texts.read_coverage, std::to_string(interface.interface_marker)));
+    }
+
     // One declaration per interface marker; one holder of the single-owner switches.
     const auto declared = groups.declarations();
     if (const auto* conflict = declarationForMarker(declared, interface.interface_marker)) {
@@ -1436,123 +1491,114 @@ std::vector<std::string> enterStageRows(RecordValues& table, const AcceptedInter
     return names;
 }
 
-/// The samples of the rows @p names of @p table (the moments, the frames and
-/// the census of the stage data) for the markers of @p rows.
-interfaces::SnapshotSampleAccumulators stageSamples(const RecordValues& table, const std::vector<std::string>& names,
-                                                    std::span<const GroupBoundaryRow> rows,
-                                                    const InterfaceStageData& data)
+/// The number of components of the channel @p name of @p catalogue, which the stage data names as @p what; a name
+/// the catalogue does not declare is a defect of the stage data.
+std::size_t stageChannelComponents(const RecordCatalogue& catalogue, const std::string& name, std::string_view what)
+{
+    const auto position = systems::catalogueChannelPosition(catalogue, name);
+    if (!position.has_value()) {
+        throw std::invalid_argument("The stage data names " + std::string(what) + " '" + name +
+                                    "' that its stage catalogue does not declare.");
+    }
+    return catalogue.channels[*position].components;
+}
+
+/// What the finalisation reads of one row of a stage block before its checks: each moment's measure and the
+/// components of its integral, and the census measure and counts.
+struct StageRowReads {
+    std::vector<Real> measures{};
+    std::vector<std::vector<Real>> sums{};
+    Real census_measure{0.0};
+    std::uint64_t census_above{0};
+    std::uint64_t census_below{0};
+};
+
+/// The reads of the rows @p names of @p table by the stage data @p data: per row each of its point counts as an
+/// unsigned integer, each moment's measure as a real and its integral as a real or, for a channel of several
+/// components, a real array of that many, and, with a census, the census measure and counts (stageValue).
+std::vector<StageRowReads> readStageRows(const RecordValues& table, const std::vector<std::string>& names,
+                                         const InterfaceStageData& data, const RecordCatalogue& stage_catalogue)
 {
     const auto at = [](const std::string& pattern, const std::string& instance) {
         return RecordValues::instanceText(pattern, instance);
     };
-    interfaces::SnapshotSampleAccumulators samples;
+    std::vector<std::size_t> widths;
+    widths.reserve(data.moments.size());
     for (const auto& moment : data.moments) {
-        samples.moments.push_back(moment.moment);
+        widths.push_back(stageChannelComponents(stage_catalogue, moment.sum, "an integral"));
     }
-    if (data.census_quantity.has_value()) {
-        samples.census_frame = data.census_frame;
-    }
-    samples.markers.reserve(rows.size());
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        const auto& instance = names[i];
-        interfaces::SnapshotSampleAccumulators::Marker marker;
-        marker.marker = rows[i].marker;
-        for (std::size_t frame = 0; frame < data.frames.size(); ++frame) {
-            marker.point_counts[frame] = stageValue<std::uint64_t>(table, at(data.frames[frame].point_count, instance));
-            marker.measures[frame] = stageValue<Real>(table, at(data.frames[frame].measure, instance));
+    std::vector<StageRowReads> rows;
+    rows.reserve(names.size());
+    for (const auto& instance : names) {
+        auto& row = rows.emplace_back();
+        for (const auto& count : data.point_counts) {
+            static_cast<void>(stageValue<std::uint64_t>(table, at(count, instance)));
         }
-        for (const auto& moment : data.moments) {
-            const auto width = interfaces::sampleMomentWidth(moment.moment);
+        for (std::size_t m = 0; m < data.moments.size(); ++m) {
+            const auto& moment = data.moments[m];
+            row.measures.push_back(stageValue<Real>(table, at(moment.measure, instance)));
             const auto name = at(moment.sum, instance);
-            if (width == 1u) {
-                marker.sums.push_back(stageValue<Real>(table, name));
+            if (widths[m] == 1u) {
+                row.sums.push_back({stageValue<Real>(table, name)});
                 continue;
             }
             const auto& sums = stageValue<std::vector<Real>>(table, name);
-            if (sums.size() != width) {
+            if (sums.size() != widths[m]) {
                 throw std::logic_error("A stage block's value '" + name + "' holds another number of sums.");
             }
-            marker.sums.insert(marker.sums.end(), sums.begin(), sums.end());
+            row.sums.push_back(sums);
         }
-        if (data.census_quantity.has_value()) {
-            marker.census_above = stageValue<std::uint64_t>(table, at(data.census_above, instance));
-            marker.census_below = stageValue<std::uint64_t>(table, at(data.census_below, instance));
+        if (!data.census_measure.empty()) {
+            row.census_measure = stageValue<Real>(table, at(data.census_measure, instance));
+            row.census_above = stageValue<std::uint64_t>(table, at(data.census_above, instance));
+            row.census_below = stageValue<std::uint64_t>(table, at(data.census_below, instance));
         }
-        samples.markers.push_back(std::move(marker));
     }
-    return samples;
+    return rows;
 }
 
-/// Enters the samples @p samples of one marker into the row @p instance: per
-/// frame its point count and measure, per moment its sum, and the census
-/// counts with the remainder of the census frame's points.
-void enterStageSamples(RecordValues& table, const std::string& instance,
-                       const interfaces::SnapshotSampleAccumulators::Marker& samples, const InterfaceStageData& data)
+/// Enters into the row @p instance the means and the census label of its reads @p row: each moment's mean, its
+/// integral times (1 / measure) per component where the measure is positive, absent otherwise and zero for a mean
+/// whose channel the stage catalogue declares Always; the label interfaces::signCensusOf(census measure, above,
+/// below).
+void enterStageMeans(RecordValues& table, const std::string& instance, const StageRowReads& row,
+                     const InterfaceStageData& data, const RecordCatalogue& stage_catalogue)
 {
-    const auto at = [&instance](const std::string& pattern) { return RecordValues::instanceText(pattern, instance); };
-    for (std::size_t frame = 0; frame < data.frames.size(); ++frame) {
-        table.set(at(data.frames[frame].point_count), samples.point_counts[frame]);
-        table.set(at(data.frames[frame].measure), samples.measures[frame]);
-    }
-    std::size_t offset = 0u;
-    for (const auto& moment : data.moments) {
-        const auto width = interfaces::sampleMomentWidth(moment.moment);
-        const auto first = samples.sums.begin() + static_cast<std::ptrdiff_t>(offset);
-        if (width == 1u) {
-            table.set(at(moment.sum), *first);
+    for (std::size_t m = 0; m < data.moments.size(); ++m) {
+        const auto& moment = data.moments[m];
+        if (moment.mean.empty()) {
+            continue;
+        }
+        const auto channel = systems::catalogueChannelPosition(stage_catalogue, moment.mean);
+        if (!channel.has_value()) {
+            throw std::invalid_argument("The stage data names a mean '" + moment.mean +
+                                        "' that its stage catalogue does not declare.");
+        }
+        const bool zero_when_absent = stage_catalogue.channels[*channel].presence == systems::ChannelPresence::Always;
+        const auto name = RecordValues::instanceText(moment.mean, instance);
+        const Real measure = row.measures[m];
+        const auto& sums = row.sums[m];
+        if (!(measure > Real{0.0}) && !zero_when_absent) {
+            table.setAbsent(name);
+            continue;
+        }
+        std::vector<Real> means(sums.size(), Real{0.0});
+        if (measure > Real{0.0}) {
+            const Real inverse_measure = Real{1.0} / measure;
+            for (std::size_t k = 0; k < sums.size(); ++k) {
+                means[k] = sums[k] * inverse_measure;
+            }
+        }
+        if (means.size() == 1u) {
+            table.set(name, means.front());
         } else {
-            table.set(at(moment.sum), std::vector<Real>(first, first + static_cast<std::ptrdiff_t>(width)));
+            table.set(name, std::move(means));
         }
-        offset += width;
     }
-    if (data.census_quantity.has_value()) {
-        const auto census_points = samples.point_counts[static_cast<std::size_t>(data.census_frame)];
-        table.set(at(data.census_above), samples.census_above)
-            .set(at(data.census_below), samples.census_below)
-            .set(at(data.census_remainder), census_points - samples.census_above - samples.census_below);
-    }
-}
-
-/// Enters the means and census label of @p summary into the row @p instance.
-/// A mean whose channel the stage catalogue declares Always is zero where it
-/// is absent.
-void enterStageMeans(RecordValues& table, const std::string& instance,
-                     const interfaces::SnapshotSampleSummary::Marker& summary, const InterfaceStageData& data,
-                     const RecordCatalogue& stage_catalogue)
-{
-    std::size_t offset = 0u;
-    for (const auto& moment : data.moments) {
-        const auto width = interfaces::sampleMomentWidth(moment.moment);
-        if (!moment.mean.empty()) {
-            const auto channel = systems::catalogueChannelPosition(stage_catalogue, moment.mean);
-            if (!channel.has_value()) {
-                throw std::invalid_argument("The stage data names a mean '" + moment.mean +
-                                            "' that its stage catalogue does not declare.");
-            }
-            const bool zero_when_absent =
-                stage_catalogue.channels[*channel].presence == systems::ChannelPresence::Always;
-            const auto first = summary.means.begin() + static_cast<std::ptrdiff_t>(offset);
-            const auto last = first + static_cast<std::ptrdiff_t>(width);
-            const auto name = RecordValues::instanceText(moment.mean, instance);
-            const bool present = std::all_of(first, last, [](const std::optional<Real>& mean) { return mean.has_value(); });
-            if (!present && !zero_when_absent) {
-                table.setAbsent(name);
-            } else if (width == 1u) {
-                table.set(name, first->value_or(Real{0.0}));
-            } else {
-                std::vector<Real> means;
-                means.reserve(width);
-                for (auto mean = first; mean != last; ++mean) {
-                    means.push_back(mean->value_or(Real{0.0}));
-                }
-                table.set(name, std::move(means));
-            }
-        }
-        offset += width;
-    }
-    if (data.census_quantity.has_value()) {
+    if (!data.census_measure.empty()) {
         table.set(RecordValues::instanceText(data.census_label, instance),
-                  static_cast<std::uint64_t>(summary.census));
+                  static_cast<std::uint64_t>(
+                      interfaces::signCensusOf(row.census_measure, row.census_above, row.census_below)));
     }
 }
 
@@ -1565,14 +1611,14 @@ void takeStageRows(AcceptedInterfaceStage& stage, const RecordValues& table, con
     }
 }
 
-/// Finalises the rows @p names of @p table (a block of @p declaration with
-/// the boundary rows @p rows): checks, derives, means and labels, totals.
+/// Finalises the rows @p names of @p table, a block of @p declaration: reads, checks, derives, means and labels,
+/// totals.
 void finalizeStageTable(RecordValues& table, const std::vector<std::string>& names,
-                        std::span<const GroupBoundaryRow> rows, const FunctionalGroupDeclaration& declaration)
+                        const FunctionalGroupDeclaration& declaration)
 {
     const auto& data = stageDataOf(declaration);
     const auto& stage_catalogue = stageCatalogueOf(declaration);
-    const auto summary = interfaces::finalizeSnapshotSamples(stageSamples(table, names, rows, data));
+    const auto reads = readStageRows(table, names, data, stage_catalogue);
     if (!names.empty()) {
         const std::vector<std::string_view> instances(names.begin(), names.end());
         if (const auto failure = systems::firstChannelCheckFailure(data.boundary_flags, data.boundary_checks, table,
@@ -1582,69 +1628,12 @@ void finalizeStageTable(RecordValues& table, const std::vector<std::string>& nam
         systems::deriveChannels(data.boundary_derives, table, instances);
     }
     for (std::size_t i = 0; i < names.size(); ++i) {
-        enterStageMeans(table, names[i], summary.markers.at(i), data, stage_catalogue);
+        enterStageMeans(table, names[i], reads[i], data, stage_catalogue);
     }
     systems::deriveChannels(data.totals, table);
     if (const auto failure = systems::firstChannelCheckFailure(data.total_flags, {}, table, data.texts.nonfinite_totals)) {
         throw std::invalid_argument(std::string(*failure));
     }
-}
-
-/// The declared per-boundary functionals of the stage data at the point's
-/// level replace their channels in @p stage, whose totals are then derived
-/// again; the absolute masses of those whose pairing keeps it are appended in
-/// order.  Collective.
-void evaluateStageBoundaryFunctionals(const systems::FESystem& system, const FunctionalGroupDeclaration& declaration,
-                                      const interfaces::LevelSetGeometrySnapshot& snapshot,
-                                      const timestepping::AttemptStageState& point, Real step_length,
-                                      const systems::CollectiveCommunicator& comm, AcceptedInterfaceStage& stage)
-{
-    const auto& data = stageDataOf(declaration);
-    std::vector<int> boundaries;
-    boundaries.reserve(stage.boundaries.size());
-    for (const auto& row : stage.boundaries) {
-        boundaries.push_back(row.marker);
-    }
-    std::vector<std::string_view> quantities;
-    quantities.reserve(data.boundary_functionals.size());
-    for (const auto& functional : data.boundary_functionals) {
-        quantities.push_back(functional.quantity);
-    }
-    const auto declared = systems::declaredBoundaryFunctionalForms(system, declaration.prefix, snapshot, boundaries,
-                                                                   declaration.active_side, quantities);
-    std::vector<forms::FormExpr> functional_forms;
-    functional_forms.reserve(declared.size());
-    for (const auto& entry : declared) {
-        functional_forms.push_back(entry.form);
-    }
-    const auto values = systems::evaluateFunctionalFormsAtLevel(
-        system, functional_forms, point.state, point.level, step_length, comm,
-        RecordValues::instanceText(data.texts.boundary_functionals_differ,
-                                   std::to_string(declaration.interface.interface_marker)));
-    if (declared.empty()) {
-        return;
-    }
-    RecordValues table;
-    const auto names = enterStageRows(table, stage, declaration);
-    for (std::size_t k = 0; k < declared.size(); ++k) {
-        const auto functional = std::find_if(
-            data.boundary_functionals.begin(), data.boundary_functionals.end(),
-            [&](const InterfaceStageBoundaryFunctional& entry) { return entry.quantity == declared[k].quantity; });
-        for (std::size_t i = 0; i < stage.boundaries.size(); ++i) {
-            if (stage.boundaries[i].marker == declared[k].boundary) {
-                table.set(RecordValues::instanceText(functional->channel, names[i]), values[k].value);
-            }
-        }
-        if (functional->keeps_mass) {
-            stage.declared_functional_masses.push_back(
-                DeclaredFunctionalMass{.name = declared[k].name, .boundary = declared[k].boundary,
-                                       .quantity = declared[k].quantity, .absolute_mass = values[k].absolute_mass});
-        }
-    }
-    systems::deriveChannels(data.totals, table);
-    const auto& stage_catalogue = stageCatalogueOf(declaration);
-    stage.values = systems::rowFromValues<RecordValue>(stage_catalogue, table);
-    takeStageRows(stage, table, names, stage_catalogue);
 }
 
 /// One list of words of an interface group that every rank must hold, and
@@ -1737,6 +1726,246 @@ std::vector<systems::FunctionalFormValue> evaluateGroupFunctionals(const systems
     return systems::evaluateFunctionalFormsOnState(system, forms, state, point.time, point.step, comm);
 }
 
+/// The count that @p read (Count or a census read) takes of @p value: its
+/// point count, the points of its sign census above or below zero, or the
+/// rest of its points (the point count less both).  A census read of a value
+/// without a sign census (a functional of more than one integral) throws.
+std::uint64_t countRead(const systems::FunctionalFormValue& value, systems::FunctionalValueRead read)
+{
+    using systems::FunctionalValueRead;
+    if (read == FunctionalValueRead::Count) {
+        return value.point_count;
+    }
+    if (!value.sign_counts.has_value()) {
+        throw std::invalid_argument("A group reads the sign census of a functional that is not one integral.");
+    }
+    const auto& signs = *value.sign_counts;
+    if (read == FunctionalValueRead::CountAbove) {
+        return signs.above;
+    }
+    if (read == FunctionalValueRead::CountBelow) {
+        return signs.below;
+    }
+    return value.point_count - signs.above - signs.below;
+}
+
+/// The value a channel reading @p read takes of @p values, the values of the
+/// functionals of its components in order: of one component an unsigned
+/// integer for a count read (countRead) and a real otherwise, of several the
+/// real array of the components' reads.  Sum reads the integral and Max the
+/// largest integrand value; a Max read of a value without one (a functional of
+/// more than one integral) throws, as countRead does.
+RecordValue functionalReadValue(std::span<const systems::FunctionalFormValue> values,
+                                systems::FunctionalValueRead read)
+{
+    using systems::FunctionalValueRead;
+    if (read != FunctionalValueRead::Sum && read != FunctionalValueRead::Max && values.size() == 1u) {
+        return countRead(values.front(), read);
+    }
+    std::vector<Real> reals;
+    reals.reserve(values.size());
+    for (const auto& value : values) {
+        switch (read) {
+        case FunctionalValueRead::Sum:
+            reals.push_back(value.value);
+            break;
+        case FunctionalValueRead::Max:
+            if (!value.maximum.has_value()) {
+                throw std::invalid_argument("A group reads the largest value of a functional that is not one "
+                                            "integral.");
+            }
+            reals.push_back(*value.maximum);
+            break;
+        case FunctionalValueRead::Count:
+        case FunctionalValueRead::CountAbove:
+        case FunctionalValueRead::CountBelow:
+        case FunctionalValueRead::CountNeither:
+            reals.push_back(static_cast<Real>(countRead(value, read)));
+            break;
+        }
+    }
+    if (reals.size() == 1u) {
+        return reals.front();
+    }
+    return reals;
+}
+
+/// The value of an integral over no point: +0.0 with no mass, no point, the
+/// largest integrand value -infinity and a sign census of none.
+systems::FunctionalFormValue integralOverNoPoint()
+{
+    return systems::FunctionalFormValue{.value = Real{0.0},
+                                        .absolute_mass = Real{0.0},
+                                        .point_count = 0u,
+                                        .maximum = -std::numeric_limits<Real>::infinity(),
+                                        .sign_counts = systems::PointSignCounts{}};
+}
+
+/// The reads of a stage block on one snapshot (resolveStageReads): the
+/// declared per-boundary functionals of its stage boundaries that a pairing
+/// whose tags the boundary carries reads, by boundary in declaration order and
+/// then in the functionals' declaration order, and whether they cover the
+/// block's reads.
+struct StageReads {
+    std::vector<systems::DeclaredBoundaryFunctionalForm> functionals{};
+    bool covered{false};
+};
+
+/// Whether a pairing of @p data whose tags @p boundary carries reads the
+/// functional named @p quantity (one of the pairing's names, pairedQuantity),
+/// and, with @p mass_kept, one that keeps its absolute mass.
+bool readOnBoundary(const InterfaceStageData& data, const RecordCatalogue& stage_catalogue,
+                    const GroupBoundaryDeclaration& boundary, std::string_view quantity, bool mass_kept)
+{
+    return std::any_of(data.boundary_functionals.begin(), data.boundary_functionals.end(),
+                       [&](const InterfaceStageBoundaryFunctional& functional) {
+                           if (!carriesTags(boundary, functional) || (mass_kept && !functional.keeps_mass)) {
+                               return false;
+                           }
+                           const auto& channel = *pairedChannel(stage_catalogue, functional);
+                           for (std::size_t k = 0; k < channel.components; ++k) {
+                               if (pairedQuantity(functional, channel, k) == quantity) {
+                                   return true;
+                               }
+                           }
+                           return false;
+                       });
+}
+
+/**
+ * The reads of the stage boundaries of @p declaration on @p snapshot: the
+ * declared per-boundary functionals of the names its pairings read
+ * (systems::declaredBoundaryFunctionalForms) that a pairing whose tags the
+ * boundary carries reads, and whether they cover the block's reads: the
+ * pairings cover the stage catalogue's (boundaryFunctionalsCoverReads), and
+ * on every stage boundary for which the snapshot lists a contact domain and
+ * an active boundary domain on the active side, each name such a pairing
+ * reads has a functional, of one integral (systems::isSingleIntegral) for a
+ * read other than Sum.  Rank-local and without collectives: the snapshot lists
+ * the same boundary domains on every rank.
+ */
+StageReads resolveStageReads(const systems::FESystem& system, const FunctionalGroupDeclaration& declaration,
+                             const interfaces::LevelSetGeometrySnapshot& snapshot)
+{
+    const auto& data = stageDataOf(declaration);
+    const auto& stage_catalogue = stageCatalogueOf(declaration);
+    StageReads reads;
+    if (!boundaryFunctionalsCoverReads(stage_catalogue, data)) {
+        return reads;
+    }
+    const auto boundaries = stageBoundaries(declaration);
+    std::vector<int> markers;
+    markers.reserve(boundaries.size());
+    for (const auto* boundary : boundaries) {
+        markers.push_back(boundary->marker);
+    }
+    std::vector<std::string> names;
+    for (const auto& functional : data.boundary_functionals) {
+        const auto& channel = *pairedChannel(stage_catalogue, functional);
+        for (std::size_t k = 0; k < channel.components; ++k) {
+            auto name = pairedQuantity(functional, channel, k);
+            if (std::find(names.begin(), names.end(), name) == names.end()) {
+                names.push_back(std::move(name));
+            }
+        }
+    }
+    const std::vector<std::string_view> quantities(names.begin(), names.end());
+    auto declared = systems::declaredBoundaryFunctionalForms(system, declaration.prefix, snapshot, markers,
+                                                             declaration.active_side, quantities);
+    reads.covered = true;
+    for (const auto* boundary : boundaries) {
+        const int marker = boundary->marker;
+        const auto& contacts = snapshot.contactDomains();
+        const auto& actives = snapshot.activeBoundaryDomains();
+        const bool lists_both_kinds =
+            std::any_of(contacts.begin(), contacts.end(),
+                        [&](const auto& domain) { return domain.boundaryMarker() == marker; }) &&
+            std::any_of(actives.begin(), actives.end(), [&](const auto& domain) {
+                return domain.request().boundary_marker == marker && domain.request().side == declaration.active_side;
+            });
+        for (const auto& functional : data.boundary_functionals) {
+            if (!carriesTags(*boundary, functional)) {
+                continue;
+            }
+            const auto& channel = *pairedChannel(stage_catalogue, functional);
+            for (std::size_t k = 0; k < channel.components; ++k) {
+                const auto name = pairedQuantity(functional, channel, k);
+                const auto form = std::find_if(declared.begin(), declared.end(), [&](const auto& entry) {
+                    return entry.boundary == marker && entry.quantity == name;
+                });
+                if (form == declared.end()) {
+                    reads.covered = reads.covered && !lists_both_kinds;
+                } else if (*channel.functional_read != systems::FunctionalValueRead::Sum &&
+                           !systems::isSingleIntegral(form->form)) {
+                    reads.covered = false;
+                }
+            }
+        }
+    }
+    std::erase_if(declared, [&](const systems::DeclaredBoundaryFunctionalForm& entry) {
+        return !readOnBoundary(data, stage_catalogue, *declaredBoundary(declaration, entry.boundary), entry.quantity,
+                               false);
+    });
+    reads.functionals = std::move(declared);
+    return reads;
+}
+
+/**
+ * The stage block of @p declaration from @p values, the values of the
+ * functionals of @p reads in order: one boundary row per stage boundary in
+ * declaration order, every channel absent but those of the pairings, each
+ * holding its read (functionalReadValue) of the boundary's functionals of the
+ * pairing's names, or of an integral over no point where the boundary lacks
+ * the pairing's tags or has no such functional; and the absolute masses of the
+ * functionals that a pairing that keeps it reads, in order.  Rank-local.
+ */
+AcceptedInterfaceStage enterStageReads(const FunctionalGroupDeclaration& declaration, const StageReads& reads,
+                                       std::span<const systems::FunctionalFormValue> values)
+{
+    const auto& data = stageDataOf(declaration);
+    const auto& stage_catalogue = stageCatalogueOf(declaration);
+    const auto none = integralOverNoPoint();
+    const std::vector<RecordValue> absent(systems::catalogueRowSize(stage_catalogue, true));
+    AcceptedInterfaceStage stage;
+    stage.values.assign(systems::catalogueRowSize(stage_catalogue), RecordValue{});
+    RecordValues table;
+    for (const auto* boundary : stageBoundaries(declaration)) {
+        const auto instance = rowInstance(stage.boundaries.size());
+        systems::setRowValues(table, stage_catalogue, absent, {}, instance);
+        for (const auto& functional : data.boundary_functionals) {
+            const auto& channel = *pairedChannel(stage_catalogue, functional);
+            const bool read = carriesTags(*boundary, functional);
+            std::vector<systems::FunctionalFormValue> components;
+            components.reserve(channel.components);
+            for (std::size_t k = 0; k < channel.components; ++k) {
+                const auto name = pairedQuantity(functional, channel, k);
+                const auto& functionals = reads.functionals;
+                const auto form = std::find_if(functionals.begin(), functionals.end(), [&](const auto& entry) {
+                    return entry.boundary == boundary->marker && entry.quantity == name;
+                });
+                components.push_back(read && form != functionals.end()
+                                         ? values[static_cast<std::size_t>(form - functionals.begin())]
+                                         : none);
+            }
+            table.set(RecordValues::instanceText(functional.channel, instance),
+                      functionalReadValue(components, *channel.functional_read));
+        }
+        stage.boundaries.push_back(GroupBoundaryRow{
+            .marker = boundary->marker,
+            .values = systems::rowFromValues<RecordValue>(stage_catalogue, table, {}, instance)});
+    }
+    for (std::size_t i = 0; i < reads.functionals.size(); ++i) {
+        const auto& entry = reads.functionals[i];
+        if (readOnBoundary(data, stage_catalogue, *declaredBoundary(declaration, entry.boundary), entry.quantity,
+                           true)) {
+            stage.declared_functional_masses.push_back(
+                DeclaredFunctionalMass{.name = entry.name, .boundary = entry.boundary, .quantity = entry.quantity,
+                                       .absolute_mass = values[i].absolute_mass});
+        }
+    }
+    return stage;
+}
+
 /// The stage block of the group @p declaration at @p point.  Collective.
 AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
                                           const FunctionalGroupDeclaration& declaration,
@@ -1747,21 +1976,14 @@ AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
                                           const systems::CollectiveCommunicator& comm,
                                           const InterfaceStageEvaluationTexts& texts)
 {
-    const auto& data = stageDataOf(declaration);
     const auto& catalogue = catalogueOf(declaration);
     const int interface_marker = declaration.interface.interface_marker;
     const auto marker_text = std::to_string(interface_marker);
-    const auto* slot = namedSlot(declaration, data.field_slot);
-    if (slot == nullptr) {
-        throw std::invalid_argument("A functional group declaration lacks the field slot its stage data samples.");
-    }
-    const auto field = slot->requirement.field;
     const auto boundaries = stageBoundaries(declaration);
     // The group's words, then each stage boundary's: marker, tag word and
     // effective coefficients in spec order.
     const auto boundary_text = RecordValues::instanceText(texts.boundary_words_differ, marker_text);
-    const std::array<Real, 3> group_words{static_cast<Real>(interface_marker), static_cast<Real>(field),
-                                          static_cast<Real>(boundaries.size())};
+    const std::array<Real, 2> group_words{static_cast<Real>(interface_marker), static_cast<Real>(boundaries.size())};
     std::vector<std::vector<Real>> boundary_words;
     boundary_words.reserve(boundaries.size());
     for (const auto* boundary : boundaries) {
@@ -1777,30 +1999,31 @@ AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
     for (const auto& words : boundary_words) {
         word_lists.push_back({words, boundary_text});
     }
-    auto sampled = sampleInterfaceGroupCollectively(
+    // The block's reads among the declared per-boundary functionals on the agreed snapshot, then their coverage,
+    // agreed before any value is evaluated.
+    const auto resolved = sampleInterfaceGroupCollectively(
         system, context, interface_marker, word_lists, texts.snapshot, texts.evaluation_failed, comm,
         [&](const interfaces::LevelSetGeometrySnapshot& agreed) {
-            const auto evaluator = interfaces::makeSnapshotVectorFieldEvaluator(
-                systems::snapshotFieldAccess(system, field), point.state, texts.field_context,
-                /*allow_scalar_product_fast_path=*/true, texts.field_name);
-            return sampleInterfaceStage(agreed, declaration, evaluator);
+            return resolveStageReads(system, declaration, agreed);
         });
-    const auto& snapshot = *sampled.snapshot;
-    auto stage = std::move(sampled.local);
+    const auto& snapshot = *resolved.snapshot;
+    const auto& reads = resolved.local;
+    if (systems::collectiveAnyTrue(!reads.covered, comm)) {
+        throw std::invalid_argument(RecordValues::instanceText(texts.read_coverage, marker_text));
+    }
+    std::vector<forms::FormExpr> functional_forms;
+    functional_forms.reserve(reads.functionals.size());
+    for (const auto& entry : reads.functionals) {
+        functional_forms.push_back(entry.form);
+    }
+    const auto values = evaluateGroupFunctionals(
+        system, functional_forms, point.state,
+        GroupFunctionalPoint{.level = &point.level, .time = point.level.state_time, .step = step_length}, comm,
+        RecordValues::instanceText(texts.boundary_functionals_differ, marker_text));
+    auto stage = enterStageReads(declaration, reads, values);
     const std::array<std::uint64_t, 1> row_count{stage.boundaries.size()};
     systems::requireWordConsensus(row_count, comm,
                                   RecordValues::instanceText(texts.boundary_count_differs, marker_text));
-    // The rows' samples, summed over the ranks in order.
-    {
-        RecordValues table;
-        const auto names = enterStageRows(table, stage, declaration);
-        auto samples = stageSamples(table, names, stage.boundaries, data);
-        interfaces::reduceSnapshotSamples(samples, comm);
-        for (std::size_t i = 0; i < names.size(); ++i) {
-            enterStageSamples(table, names[i], samples.markers[i], data);
-        }
-        takeStageRows(stage, table, names, stageCatalogueOf(declaration));
-    }
     systems::runCollectivePreparation(comm, texts.completion_phase, [&] {
         finalizeInterfaceStage(stage, declaration);
         static_cast<systems::AcceptedStageProvenance&>(stage) = systems::AcceptedStageProvenance{
@@ -1814,7 +2037,6 @@ AcceptedInterfaceStage evaluateGroupStage(const systems::FESystem& system,
             .geometry_revision = snapshot.revision(),
         };
     });
-    evaluateStageBoundaryFunctionals(system, declaration, snapshot, point, step_length, comm, stage);
     return stage;
 }
 
@@ -1909,80 +2131,11 @@ bool recordsHoldLawTerms(const FunctionalGroupDeclaration& declaration, const Fu
 
 } // namespace
 
-AcceptedInterfaceStage sampleInterfaceStage(const interfaces::LevelSetGeometrySnapshot& snapshot,
-                                            const FunctionalGroupDeclaration& declaration,
-                                            const interfaces::SnapshotVectorEvaluator& field)
-{
-    const auto& data = stageDataOf(declaration);
-    const auto& catalogue = catalogueOf(declaration);
-    const auto& stage_catalogue = stageCatalogueOf(declaration);
-    // The law's coefficients: the group's, then each stage boundary's.
-    std::vector<Real> group_coefficients;
-    for (const auto position : data.law_group_coefficients) {
-        const auto& spec = catalogue.coefficient_specs.at(position);
-        const std::optional<params::Value> value =
-            position < declaration.coefficients.size() ? declaration.coefficients[position] : std::nullopt;
-        if (systems::firstInadmissibleCoefficient(std::span<const params::Spec>(&spec, 1u),
-                                                  catalogue.coefficient_conditions, declaration.switches,
-                                                  std::span<const std::optional<params::Value>>(&value, 1u), 0)
-                .has_value()) {
-            throw std::invalid_argument(std::string(data.texts.group_coefficients));
-        }
-        group_coefficients.push_back(coefficientReal(spec, value));
-    }
-    interfaces::SnapshotSampleSpec spec;
-    spec.active_side = declaration.active_side;
-    for (const auto* boundary : stageBoundaries(declaration)) {
-        if (systems::firstInadmissibleCoefficient(catalogue.boundary_coefficient_specs,
-                                                  catalogue.boundary_coefficient_conditions, boundary->tags,
-                                                  boundary->coefficients, 0)
-                .has_value()) {
-            throw std::invalid_argument(std::string(data.texts.boundary_coefficients));
-        }
-        if (boundary->point_law == nullptr || (spec.law != nullptr && boundary->point_law != spec.law)) {
-            throw std::invalid_argument("sampleInterfaceStage: the stage boundaries of a group share one point law.");
-        }
-        spec.law = boundary->point_law;
-        auto coefficients = group_coefficients;
-        for (std::size_t i = 0; i < catalogue.boundary_coefficient_specs.size(); ++i) {
-            coefficients.push_back(coefficientReal(catalogue.boundary_coefficient_specs[i], boundary->coefficients[i]));
-        }
-        spec.markers.push_back(interfaces::SnapshotSampleMarker{
-            .marker = boundary->marker, .tags = boundary->tags, .coefficients = std::move(coefficients)});
-    }
-    spec.field = &field;
-    for (const auto& moment : data.moments) {
-        spec.moments.push_back(moment.moment);
-    }
-    spec.census_quantity = data.census_quantity;
-    spec.census_frame = data.census_frame;
-    spec.law_output_count = data.law_output_count;
-    spec.texts = data.texts.samples;
-    const auto samples = interfaces::sampleSnapshot(snapshot, spec);
-
-    AcceptedInterfaceStage stage;
-    stage.values.assign(systems::catalogueRowSize(stage_catalogue), RecordValue{});
-    for (const auto& marker : samples.markers) {
-        stage.boundaries.push_back(GroupBoundaryRow{
-            .marker = marker.marker,
-            .values = std::vector<RecordValue>(systems::catalogueRowSize(stage_catalogue, true))});
-    }
-    RecordValues table;
-    const auto names = enterStageRows(table, stage, declaration);
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        enterStageSamples(table, names[i], samples.markers[i], data);
-    }
-    finalizeStageTable(table, names, stage.boundaries, declaration);
-    stage.values = systems::rowFromValues<RecordValue>(stage_catalogue, table);
-    takeStageRows(stage, table, names, stage_catalogue);
-    return stage;
-}
-
 void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroupDeclaration& declaration)
 {
     RecordValues table;
     const auto names = enterStageRows(table, stage, declaration);
-    finalizeStageTable(table, names, stage.boundaries, declaration);
+    finalizeStageTable(table, names, declaration);
     const auto& stage_catalogue = stageCatalogueOf(declaration);
     stage.values = systems::rowFromValues<RecordValue>(stage_catalogue, table);
     takeStageRows(stage, table, names, stage_catalogue);
@@ -2699,37 +2852,14 @@ const CheckStepFlags& installedEvaluationStepFlags(const systems::FESystem& syst
     return store->check_step_flags[static_cast<std::size_t>(installed - store->groups.declarations.data())][1];
 }
 
-/// The count that @p read (Count or a census read) takes of @p value: its
-/// point count, the points of its sign census above or below zero, or the
-/// rest of its points (the point count less both).  A census read of a value
-/// without a sign census (a functional of more than one integral) throws.
-std::uint64_t countRead(const systems::FunctionalFormValue& value, systems::FunctionalValueRead read)
-{
-    using systems::FunctionalValueRead;
-    if (read == FunctionalValueRead::Count) {
-        return value.point_count;
-    }
-    if (!value.sign_counts.has_value()) {
-        throw std::invalid_argument("A two-sided group reads the sign census of a functional that is not one "
-                                    "integral.");
-    }
-    const auto& signs = *value.sign_counts;
-    if (read == FunctionalValueRead::CountAbove) {
-        return signs.above;
-    }
-    if (read == FunctionalValueRead::CountBelow) {
-        return signs.below;
-    }
-    return value.point_count - signs.above - signs.below;
-}
-
 /**
  * The sums of the group of @p declaration on @p snapshot at @p state: the
  * local work of the collective sampling body.  Every rank first agrees that
  * its inputs hold (texts.local_inputs; @p resolved says whether the reads
  * @p reads could be resolved), then the reads' present forms are evaluated in
  * one call at @p point (evaluateGroupFunctionals, texts.functionals_differ)
- * and each read entered by its catalogue entry; @p step_flags receives the
+ * and each read entered by its catalogue entry (functionalReadValue);
+ * @p step_flags receives the
  * evaluation catalogue's installed check-step flags.  Collective; every throw
  * out of it happens on every rank.
  */
@@ -2778,41 +2908,9 @@ RecordValues evaluateTwoSidedFunctionals(const systems::FESystem& system, const 
             sums.setAbsent(entry);
             continue;
         }
-        const auto components = read.forms.size();
-        const auto read_member = *read.channel->functional_read;
-        if (read_member != systems::FunctionalValueRead::Sum && read_member != systems::FunctionalValueRead::Max &&
-            components == 1u) {
-            sums.set(entry, countRead(values[next++], read_member));
-            continue;
-        }
-        std::vector<Real> reals;
-        reals.reserve(components);
-        for (std::size_t k = 0; k < components; ++k) {
-            const auto& value = values[next++];
-            switch (read_member) {
-            case systems::FunctionalValueRead::Sum:
-                reals.push_back(value.value);
-                break;
-            case systems::FunctionalValueRead::Max:
-                if (!value.maximum.has_value()) {
-                    throw std::invalid_argument("A two-sided group reads the largest value of a functional that is "
-                                                "not one integral.");
-                }
-                reals.push_back(*value.maximum);
-                break;
-            case systems::FunctionalValueRead::Count:
-            case systems::FunctionalValueRead::CountAbove:
-            case systems::FunctionalValueRead::CountBelow:
-            case systems::FunctionalValueRead::CountNeither:
-                reals.push_back(static_cast<Real>(countRead(value, read_member)));
-                break;
-            }
-        }
-        if (components == 1u) {
-            sums.set(entry, reals.front());
-        } else {
-            sums.set(entry, std::move(reals));
-        }
+        const std::span<const systems::FunctionalFormValue> read_values(values.data() + next, read.forms.size());
+        sums.set(entry, functionalReadValue(read_values, *read.channel->functional_read));
+        next += read.forms.size();
     }
     return sums;
 }

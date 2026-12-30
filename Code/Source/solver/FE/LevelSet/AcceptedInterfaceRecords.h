@@ -44,12 +44,13 @@
  * attempt-stage participant (timestepping::AttemptStageParticipant), whose
  * context stageCaptureContext builds from the declarations and the owner's
  * data.  evaluateAcceptedInterfaceStages evaluates the blocks: for each
- * declared group with a boundary evaluated at a stage, the declared moments
- * and point law of its stage data (InterfaceStageData) sampled on the
- * agreed snapshot of its interface at each evaluation point of an attempt,
- * reduced across ranks and finalised by the data's rows; and for each group
- * whose step means read a law sample off the attempt's end state, the record's
- * step-mean channels evaluated at each such point (its law-sample blocks).
+ * declared group with a boundary evaluated at a stage, the declared
+ * per-boundary functionals its stage data (InterfaceStageData) reads,
+ * integrated with exact sums on the agreed snapshot of its interface at each
+ * evaluation point of an attempt and finalised by the data's rows; and for
+ * each group whose step means read a law sample off the attempt's end state,
+ * the record's step-mean channels evaluated at each such point (its
+ * law-sample blocks).
  * interfaceStageCaptureNeed states, in one place, which of the two the
  * declarations need and whether the converged operator stage must be
  * captured for them.
@@ -754,11 +755,10 @@ struct PendingStageEvidence {
  *
  * The collective refusals, each thrown as std::runtime_error on every rank
  * ("{}" takes the interface marker, RecordValues::instanceText), and the
- * phase words of the two agreed phases; the diagnostic context and field name
- * of the field evaluator; the local refusals (std::invalid_argument): the
- * coefficients of the law, the sampler's texts, and the finalisation's texts
- * for a failing flag or a row without its own text and for a non-finite
- * total.
+ * phase words of the two agreed phases; the refusal of reads that their
+ * per-boundary functionals do not cover, thrown as std::invalid_argument on
+ * every rank; the finalisation's texts (std::invalid_argument) for a failing
+ * flag or a row without its own text and for a non-finite total.
  */
 struct InterfaceStageEvaluationTexts {
     /// The agreed phase that prepares the blocks' storage.
@@ -774,58 +774,52 @@ struct InterfaceStageEvaluationTexts {
     std::string_view state_sizes_differ{};
     /// Some rank has no cut integration context.
     std::string_view context_missing{};
-    /// A group's interface marker, field or stage-boundary count differs.
+    /// A group's interface marker or stage-boundary count differs.
     std::string_view group_words_differ{};
     /// A stage boundary's marker, tag word or coefficients differ ("{}").
     std::string_view boundary_words_differ{};
     /// The agreed snapshot of the interface (agreedInterfaceSnapshot).
     InterfaceSnapshotAgreementTexts snapshot{};
-    /// The field evaluator's diagnostic context and field name.
-    std::string_view field_context{};
-    std::string_view field_name{};
     /// The local evaluation failed on some rank ("{}").
     std::string_view evaluation_failed{};
     /// The number of a block's boundary rows differs ("{}").
     std::string_view boundary_count_differs{};
-    /// The agreed phase that finalises the reduced blocks.
+    /// The agreed phase that finalises the evaluated blocks.
     std::string_view completion_phase{};
     /// The count of a group's declared per-boundary functionals differs ("{}").
     std::string_view boundary_functionals_differ{};
-    /// The law's coefficients of the group, and of a stage boundary, are not
-    /// admissible.
-    std::string_view group_coefficients{};
-    std::string_view boundary_coefficients{};
-    /// The sampler's refusals (interfaces::sampleSnapshot).
-    interfaces::SnapshotSampleTexts samples{};
+    /// The stage data's per-boundary functionals do not cover the stage
+    /// catalogue's reads ("{}"; InterfaceStageData::boundary_functionals): at
+    /// install, and at every evaluation.
+    std::string_view read_coverage{};
     /// A failing flag, or a failing row without its own text, of a boundary.
     std::string_view invalid_values{};
     /// A total that fails its flags.
     std::string_view nonfinite_totals{};
 };
 
-/// One declared moment of a stage evaluation and the stage catalogue's
-/// instance channels it fills: its sum (a real, or the real array of its
-/// accumulators) and, when the catalogue keeps one, its mean.
+/// One declared integral of a stage block and the stage catalogue's instance
+/// channels that hold it: the measure it is taken per unit of, the integral (a
+/// real, or a real array of its channel's components) and, when the catalogue
+/// keeps one, its mean.
 struct InterfaceStageMoment {
-    interfaces::SampleMoment moment{};
+    std::string measure{};
     std::string sum{};
     std::string mean{};
 };
 
-/// The stage catalogue's instance channels of one point frame: the point
-/// count and the measure.
-struct InterfaceStageFrameChannels {
-    std::string point_count{};
-    std::string measure{};
-};
-
 /// A per-boundary declared functional a stage block reads on the agreed
 /// snapshot of its interface (systems::declaredBoundaryFunctionalForms): its
-/// quantity, the instance channel it fills, and whether the block keeps its
+/// quantity, the instance channel it fills (the channel's functional_read
+/// states which member of the value; component k of a channel of several
+/// components from the quantity with ".k" appended), the tags a boundary must
+/// carry to have it (0: every stage boundary; a boundary without them enters
+/// the read of an integral over no point), and whether the block keeps its
 /// absolute mass (AcceptedInterfaceStage::declared_functional_masses).
 struct InterfaceStageBoundaryFunctional {
     std::string quantity{};
     std::string channel{};
+    std::uint32_t boundary_tags{0};
     bool keeps_mass{false};
 };
 
@@ -833,47 +827,47 @@ struct InterfaceStageBoundaryFunctional {
  * @brief How the stage blocks of a declared group are evaluated
  *        (evaluateAcceptedInterfaceStages).
  *
- * The sampled field is the declared slot @p field_slot.  The point law of the
- * group's stage boundaries (GroupBoundaryDeclaration::point_law) reads, per
- * boundary, the group coefficients at the coefficient_specs positions
- * @p law_group_coefficients, then the boundary's coefficients in spec order,
- * and writes @p law_output_count outputs.  The sampler's moments, its frames
- * and its sign census fill the named instance channels of the stage
- * catalogue: per frame (interfaces::SnapshotFrameKind order) the point count
- * and the measure; per moment its sum and mean; the counts of census points
- * above and below zero, the remainder of the census frame's points, and the
- * census label (interfaces::SignCensus).  A mean whose channel the stage
- * catalogue declares Always is zero where its frame has no positive measure.
+ * Each stage boundary's instance row takes, per pairing of
+ * @p boundary_functionals, the read its channel states of the boundary's
+ * declared per-boundary functional of the pairing's quantity, integrated on
+ * the agreed snapshot of the interface at the evaluation point by the exact
+ * evaluator (systems::evaluateFunctionalFormsAtLevel); a boundary without the
+ * pairing's tags, or for which the snapshot does not list both a contact
+ * domain and an active boundary domain on the active side and no functional is
+ * declared, enters the read of an integral over no point (+0.0, a count 0).
+ * Every channel of the stage catalogue with a functional_read is an instance
+ * channel named by exactly one pairing, and every pairing names such a
+ * channel; a stage boundary for which the snapshot lists both domain kinds
+ * has a functional for every name a pairing whose tags it carries reads, one
+ * integral (systems::isSingleIntegral) for a read other than Sum.  Both are
+ * refused with texts.read_coverage: the first at install too.
  *
  * The finalisation (finalizeInterfaceStage) reads a table of the block's
  * boundary rows (instances "row.<i>.", name list "boundary_rows"), each with
  * the boundary's declared values ("{}declared.<tag name>",
  * "{}declared.<key>") and the verdict of its coefficients
  * (systems::firstInadmissibleCoefficient) as the real 1 or 0 under
- * @p coefficients_admissible.  It checks @p boundary_flags and
- * @p boundary_checks per boundary, derives @p boundary_derives (a derive
- * that replaces a sampled channel), enters the means and census labels,
- * derives the table's @p totals and checks @p total_flags.  The stage
- * catalogue's table channels are the @p totals: the block's table row is
- * read from the totals alone (another table channel is a defect of the
- * data, std::logic_error).  The declared
- * per-boundary functionals of @p boundary_functionals are evaluated after the
- * reduction, each replacing its channel (its absolute mass kept when the
- * pairing keeps it), and the totals are derived again.
- * @p identity_factor is the factor of the level's
+ * @p coefficients_admissible.  Before its checks it reads, per row, each of
+ * @p point_counts as an unsigned integer, each moment's measure and integral
+ * (moments) and the census measure and counts, a missing value or one of
+ * another type being a defect of the stage data (std::logic_error).  It checks
+ * @p boundary_flags and @p boundary_checks per boundary, derives
+ * @p boundary_derives, enters each moment's mean, sum * (1 / measure) per
+ * component where the measure is positive (absent otherwise, zero for a mean
+ * the stage catalogue declares Always), and the census label
+ * interfaces::signCensusOf(census measure, above, below) when @p census_measure
+ * names one, derives the table's @p totals and checks @p total_flags.  The
+ * stage catalogue's table channels are the @p totals: the block's table row
+ * is read from the totals alone (another table channel is a defect of the
+ * data, std::logic_error).  @p identity_factor is the factor of the level's
  * time identities (systems::operatorStageTimeIdentities).
  */
 struct InterfaceStageData {
-    std::string field_slot{};
-    std::vector<std::size_t> law_group_coefficients{};
-    std::size_t law_output_count{0};
     std::vector<InterfaceStageMoment> moments{};
-    std::array<InterfaceStageFrameChannels, 2> frames{};
-    std::optional<interfaces::SampleQuantity> census_quantity{};
-    interfaces::SnapshotFrameKind census_frame{interfaces::SnapshotFrameKind::BoundarySubset};
+    std::vector<std::string> point_counts{};
+    std::string census_measure{};
     std::string census_above{};
     std::string census_below{};
-    std::string census_remainder{};
     std::string census_label{};
     std::string coefficients_admissible{};
     std::vector<systems::ChannelDeclaration> boundary_flags{};
@@ -925,10 +919,12 @@ public:
      * nonnegative marker and every unconditioned boundary coefficient, then a
      * unique marker; each boundary's tag word and its conditioned
      * coefficients; each needed field slot registered with its shape, scope
-     * and unknown-vector membership; one declaration per interface marker; one
-     * declaration of the single-owner switches.  A declaration without a
-     * catalogue, or with a stage boundary and no stage catalogue, is a defect
-     * (std::invalid_argument).
+     * and unknown-vector membership; with a stage boundary and stage data, the
+     * stage data's per-boundary functionals covering the stage catalogue's
+     * reads (its texts.read_coverage, InterfaceStageData); one declaration per
+     * interface marker; one declaration of the single-owner switches.  A
+     * declaration without a catalogue, or with a stage boundary and no stage
+     * catalogue, is a defect (std::invalid_argument).
      */
     void declare(FunctionalGroupDeclaration declaration, const FunctionalGroupTexts& texts);
 
@@ -1079,38 +1075,16 @@ struct InterfaceStageLawSampling;
     const FunctionalGroupEvaluation* evaluation = nullptr);
 
 /**
- * @brief The rank-local stage block of @p declaration on @p snapshot, sampled
- *        and finalised: the stage data's moments and census and the stage
- *        boundaries' point law sampled with @p field
- *        (interfaces::sampleSnapshot), one boundary row per stage boundary in
- *        declaration order, then finalizeInterfaceStage.
- *
- * First the law's group coefficients and then each stage boundary's
- * coefficients must be admissible under their effective specs
- * (systems::firstInadmissibleCoefficient); each refusal throws
- * std::invalid_argument with texts.group_coefficients or
- * texts.boundary_coefficients.  The sampler and the finalisation throw
- * theirs.  The block holds no provenance.  A declaration without stage data,
- * or whose stage boundaries do not share one point law, is a defect
- * (std::invalid_argument).
- */
-[[nodiscard]] AcceptedInterfaceStage sampleInterfaceStage(const interfaces::LevelSetGeometrySnapshot& snapshot,
-                                                          const FunctionalGroupDeclaration& declaration,
-                                                          const interfaces::SnapshotVectorEvaluator& field);
-
-/**
  * @brief Finalises @p stage, a stage block of @p declaration whose boundary
- *        rows hold their samples (counts, measures, sums and census counts),
- *        by its stage data (InterfaceStageData).
+ *        rows hold their reads, by its stage data (InterfaceStageData).
  *
- * The means and census of the rows' samples (interfaces::
- * finalizeSnapshotSamples) are entered after the checks: per boundary in row
- * order the boundary flags, then the boundary checks
- * (systems::firstChannelCheckFailure, texts.invalid_values for a failing flag
- * or a row without its own text), each failure thrown as
- * std::invalid_argument; then the boundary derives, the means and labels, the
- * totals, and the total flags (texts.nonfinite_totals).  The block's table row
- * and boundary rows are then the table's.
+ * The rows' point counts, integrals, measures and census counts are read
+ * first; then per boundary in row order the boundary flags and the boundary
+ * checks (systems::firstChannelCheckFailure, texts.invalid_values for a
+ * failing flag or a row without its own text), each failure thrown as
+ * std::invalid_argument; then the boundary derives, the means and census
+ * labels, the totals, and the total flags (texts.nonfinite_totals).  The
+ * block's table row and boundary rows are then the table's.
  */
 void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroupDeclaration& declaration);
 
@@ -1212,14 +1186,17 @@ struct InterfaceStageCaptureNeed {
  * context agreed; then per group, in declaration order, the one collective
  * sampling body of the interface groups (that of the two-sided groups too):
  * its words and each stage boundary's agreed, the agreed snapshot of its
- * interface (agreedInterfaceSnapshot), its rank-local block
- * (sampleInterfaceStage on the declared field slot's values), a local failure
- * on any rank refused on every rank (evaluation_failed); then its boundary
- * count agreed, its samples reduced in order
- * (interfaces::reduceSnapshotSamples), the reduced block finalised with its
- * provenance (systems::acceptedStageRevision of the revisions, the snapshot,
- * the level and the state) in an agreed phase, and its declared per-boundary
- * functionals evaluated at the level (systems::evaluateFunctionalFormsAtLevel).
+ * interface (agreedInterfaceSnapshot), the resolution of its reads among the
+ * declared per-boundary functionals of its stage boundaries on that snapshot
+ * (systems::declaredBoundaryFunctionalForms), a local failure on any rank
+ * refused on every rank (evaluation_failed); reads that the functionals do
+ * not cover refused on every rank (read_coverage, std::invalid_argument);
+ * the resolved functionals evaluated at the level in one call
+ * (systems::evaluateFunctionalFormsAtLevel, its count agreed with
+ * boundary_functionals_differ) and their reads entered into the block's rows
+ * (InterfaceStageData); then its boundary count agreed and the block
+ * finalised with its provenance (systems::acceptedStageRevision of the
+ * revisions, the snapshot, the level and the state) in an agreed phase.
  *
  * The law-sample blocks: the records of the installed geometry
  * (functionalGroupLayouts), their channel groups attached at the point's state,

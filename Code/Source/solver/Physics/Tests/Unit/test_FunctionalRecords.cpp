@@ -491,7 +491,7 @@ svmp::FE::level_set::AcceptedInterfaceStage contactStage(const svmp::FE::level_s
             .set("contact_line_tangent_integral", std::array<Real, 3>{{0.0, 0.0, -0.05}});
     }
     auto block = stage.build();
-    svmp::FE::level_set::finalizeInterfaceStage(block, owner);
+    svmp::Physics::test::finalizeContactStage(block, owner);
     return block;
 }
 
@@ -2308,7 +2308,7 @@ svmp::FE::level_set::FunctionalGroupRecord pinHistoryState(
         pinContactWall(contact, wall);
     }
     auto stage = contact.build();
-    svmp::FE::level_set::finalizeInterfaceStage(stage, pinOwnerDeclaration(pin));
+    svmp::Physics::test::finalizeContactStage(stage, pinOwnerDeclaration(pin));
     if (previous != nullptr) {
         accepted.secants(svmp::Physics::test::centroidSecants(*previous, step, stage));
     }

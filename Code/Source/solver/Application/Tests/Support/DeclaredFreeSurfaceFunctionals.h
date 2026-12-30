@@ -23,23 +23,30 @@
 #include "Physics/Tests/Support/FunctionalGroupRecordBuilder.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
+#include <algorithm>
+#include <initializer_list>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace application_test::declared_free_surface_functionals {
 
 /// Declares @p declaration in the functional records of @p system and the
 /// formulation's energy functionals of the same interface, with the
-/// coefficients of the declaration (post::freeSurfaceEnergyFunctionals), and
-/// the measures of its walls (post::freeSurfaceWallMeasureFunctionals).
-/// Without a velocity space only the functionals of the geometry are
-/// declared (liquid volume, liquid-gas area and surface energy, the same
-/// forms, and the wall measures).  Call before the system is set up.
+/// coefficients of the declaration (post::freeSurfaceEnergyFunctionals), the
+/// functionals of its walls but those named in @p declared_by_caller, which
+/// the caller declares itself (post::freeSurfaceWallFunctionals), and the
+/// measures of its walls (post::freeSurfaceWallMeasureFunctionals), as the
+/// module declares them.  Without a velocity space only the functionals of
+/// the geometry are declared (liquid volume, liquid-gas area and surface
+/// energy, the same forms, and the wall measures).  Call before the system
+/// is set up.
 inline void declareFreeSurfaceFunctionalWithForms(
     svmp::FE::systems::FESystem& system,
     svmp::FE::level_set::FunctionalGroupDeclaration declaration,
     const svmp::FE::spaces::FunctionSpace* velocity_space,
-    int dimension)
+    int dimension,
+    std::initializer_list<std::string_view> declared_by_caller = {})
 {
     namespace post = svmp::Physics::formulations::navier_stokes::post;
     namespace free_surface = svmp::Physics::formulations::navier_stokes::free_surface;
@@ -78,6 +85,12 @@ inline void declareFreeSurfaceFunctionalWithForms(
                                                                 free_surface::freeSurfaceFunctionalGroupTexts());
     for (auto& functional : post::freeSurfaceEnergyFunctionals(statement)) {
         svmp::FE::systems::declareFunctionalForm(system, std::move(functional));
+    }
+    for (auto& functional : post::freeSurfaceWallFunctionals(statement, walls)) {
+        if (std::find(declared_by_caller.begin(), declared_by_caller.end(), functional.quantity) ==
+            declared_by_caller.end()) {
+            svmp::FE::systems::declareBoundaryFunctionalForm(system, std::move(functional));
+        }
     }
     for (auto& measure : post::freeSurfaceWallMeasureFunctionals(statement.interface_marker, statement.surface_tension, walls)) {
         svmp::FE::systems::declareBoundaryFunctionalForm(system, std::move(measure));
