@@ -447,6 +447,22 @@ public:
         return constraint_layout_revision_;
     }
 
+    /**
+     * @brief Content epoch: a value that no other state of any object of this
+     *        process carries
+     *
+     * Construction, every copy or move into the object, every mutation (a
+     * moved-from source included), and every assignment write a fresh value
+     * from a process-wide counter, so an unchanged epoch means the object was
+     * not modified since the epoch was read.  A mutation that writes equal
+     * content still writes a fresh epoch.  Unlike the layout revision, the
+     * epoch also changes with values and flags.
+     */
+    [[nodiscard]] std::uint64_t contentEpoch() const noexcept
+    {
+        return content_epoch_.value();
+    }
+
     // =========================================================================
     // Query (after close)
     // =========================================================================
@@ -786,6 +802,28 @@ private:
      */
     void mergeAllDuplicates();
     void bumpConstraintLayoutRevision() noexcept { ++constraint_layout_revision_; }
+    void renewContentEpoch() noexcept { content_epoch_.renew(); }
+
+    /// A content epoch, fresh from a process-wide counter when constructed,
+    /// copied, assigned or renewed.
+    class ContentEpochStamp {
+    public:
+        ContentEpochStamp() noexcept : value_(next()) {}
+        ContentEpochStamp(const ContentEpochStamp&) noexcept : value_(next()) {}
+        ContentEpochStamp& operator=(const ContentEpochStamp&) noexcept
+        {
+            value_ = next();
+            return *this;
+        }
+        ~ContentEpochStamp() = default;
+
+        void renew() noexcept { value_ = next(); }
+        [[nodiscard]] std::uint64_t value() const noexcept { return value_; }
+
+    private:
+        [[nodiscard]] static std::uint64_t next() noexcept;
+        std::uint64_t value_;
+    };
 
     // =========================================================================
     // Data members
@@ -797,6 +835,7 @@ private:
     // State
     bool is_closed_{false};
     std::uint64_t constraint_layout_revision_{0};
+    ContentEpochStamp content_epoch_{};
 
     // Building phase storage (sparse map)
     std::unordered_map<GlobalIndex, ConstraintLine> building_lines_;

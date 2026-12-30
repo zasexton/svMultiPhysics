@@ -10,6 +10,7 @@
 #include "Backends/Interfaces/GenericVector.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <numeric>
 #include <cmath>
@@ -53,6 +54,12 @@ void ConstraintLine::mergeEntries() {
 // AffineConstraints construction
 // ============================================================================
 
+std::uint64_t AffineConstraints::ContentEpochStamp::next() noexcept
+{
+    static std::atomic<std::uint64_t> counter{0u};
+    return counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+}
+
 AffineConstraints::AffineConstraints() = default;
 
 AffineConstraints::AffineConstraints(const AffineConstraintsOptions& options)
@@ -81,6 +88,7 @@ AffineConstraints& AffineConstraints::operator=(AffineConstraints&& other) noexc
         return *this;
     }
 
+    renewContentEpoch();
     options_ = other.options_;
     is_closed_ = other.is_closed_;
     constraint_layout_revision_ = other.constraint_layout_revision_;
@@ -107,6 +115,7 @@ AffineConstraints& AffineConstraints::operator=(const AffineConstraints& other) 
 // ============================================================================
 
 void AffineConstraints::addLine(GlobalIndex slave_dof) {
+    renewContentEpoch();
     checkNotClosed();
 
     if (slave_dof < 0) {
@@ -137,6 +146,7 @@ void AffineConstraints::addLines(std::span<const GlobalIndex> slave_dofs) {
 }
 
 void AffineConstraints::addEntry(GlobalIndex slave_dof, GlobalIndex master_dof, double weight) {
+    renewContentEpoch();
     checkNotClosed();
 
     if (std::abs(weight) < options_.zero_tolerance) {
@@ -170,6 +180,7 @@ void AffineConstraints::addEntries(GlobalIndex slave_dof,
 }
 
 void AffineConstraints::setInhomogeneity(GlobalIndex slave_dof, double value) {
+    renewContentEpoch();
     checkNotClosed();
 
     auto* line = findLine(slave_dof);
@@ -181,6 +192,7 @@ void AffineConstraints::setInhomogeneity(GlobalIndex slave_dof, double value) {
 }
 
 void AffineConstraints::addInhomogeneity(GlobalIndex slave_dof, double value) {
+    renewContentEpoch();
     checkNotClosed();
 
     auto* line = findLine(slave_dof);
@@ -203,6 +215,7 @@ void AffineConstraints::addConstraintLine(const ConstraintLine& line) {
 }
 
 void AffineConstraints::setInstantaneous(GlobalIndex slave_dof) {
+    renewContentEpoch();
     checkNotClosed();
 
     auto* line = findLine(slave_dof);
@@ -222,6 +235,7 @@ bool AffineConstraints::isInstantaneous(GlobalIndex dof) const noexcept {
 }
 
 void AffineConstraints::addDirichlet(GlobalIndex dof, double value) {
+    renewContentEpoch();
     checkNotClosed();
 
     if (dof < 0) {
@@ -287,6 +301,7 @@ void AffineConstraints::addPeriodic(GlobalIndex slave_dof, GlobalIndex master_do
 }
 
 void AffineConstraints::merge(const AffineConstraints& other, bool overwrite) {
+    renewContentEpoch();
     checkNotClosed();
     if (other.is_closed_) {
         CONSTRAINT_THROW("Cannot merge from closed AffineConstraints");
@@ -311,6 +326,7 @@ void AffineConstraints::merge(const AffineConstraints& other, bool overwrite) {
 }
 
 void AffineConstraints::clear() {
+    renewContentEpoch();
     building_lines_.clear();
     slave_dofs_.clear();
     slave_to_index_.clear();
@@ -332,6 +348,7 @@ void AffineConstraints::close() {
     if (is_closed_) {
         return;  // Already closed, no-op
     }
+    renewContentEpoch();
 
     // Merge duplicates in all lines
     if (options_.merge_duplicates) {
@@ -1010,6 +1027,7 @@ void AffineConstraints::setConstrainedValues(backends::GenericVector& vec) const
 // ============================================================================
 
 void AffineConstraints::updateInhomogeneity(GlobalIndex dof, double value) {
+    renewContentEpoch();
     if (!is_closed_) {
         auto* line = findLine(dof);
         if (!line) {
@@ -1038,6 +1056,7 @@ void AffineConstraints::updateInhomogeneities(std::span<const GlobalIndex> dofs,
 }
 
 void AffineConstraints::clearInhomogeneities() {
+    renewContentEpoch();
     if (!is_closed_) {
         for (auto& [slave, line] : building_lines_) {
             line.inhomogeneity = 0.0;
@@ -1171,6 +1190,7 @@ void AffineConstraints::forEach(std::function<void(const ConstraintView&)> callb
 // ============================================================================
 
 void AffineConstraints::setOptions(const AffineConstraintsOptions& options) {
+    renewContentEpoch();
     checkNotClosed();
     options_ = options;
     bumpConstraintLayoutRevision();

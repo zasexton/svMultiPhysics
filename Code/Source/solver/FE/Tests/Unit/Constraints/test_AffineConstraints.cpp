@@ -16,6 +16,7 @@
 #include "Constraints/MultiPointConstraint.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -169,6 +170,95 @@ TEST(AffineConstraintsTest, SemanticFingerprintTracksEveryConstraintValue) {
         constraintSemanticFingerprint(reference),
         constraintSemanticFingerprint(
             make_constraints(5, 10, 2.0, 0.75)));
+}
+
+TEST(AffineConstraintsTest, ContentEpochIsFreshAfterEveryMutationCopyAndMove) {
+    AffineConstraints constraints;
+    std::vector<std::uint64_t> seen{constraints.contentEpoch()};
+    const auto expect_fresh = [&](const AffineConstraints& object, const char* what) {
+        const auto epoch = object.contentEpoch();
+        EXPECT_EQ(std::count(seen.begin(), seen.end(), epoch), 0) << what;
+        seen.push_back(epoch);
+    };
+
+    constraints.addLine(5);
+    expect_fresh(constraints, "addLine");
+    constraints.addEntry(5, 10, 2.0);
+    expect_fresh(constraints, "addEntry");
+    constraints.setInhomogeneity(5, 0.5);
+    expect_fresh(constraints, "setInhomogeneity");
+    constraints.addInhomogeneity(5, 0.25);
+    expect_fresh(constraints, "addInhomogeneity");
+    constraints.setInstantaneous(5);
+    expect_fresh(constraints, "setInstantaneous");
+    constraints.addDirichlet(6, 1.0);
+    expect_fresh(constraints, "addDirichlet");
+    constraints.addDirichlet(6, 1.0);
+    expect_fresh(constraints, "addDirichlet with equal content");
+    constraints.addPeriodic(7, 11);
+    expect_fresh(constraints, "addPeriodic");
+    AffineConstraints other;
+    other.addDirichlet(8, 3.0);
+    constraints.merge(other);
+    expect_fresh(constraints, "merge");
+    constraints.setOptions(AffineConstraintsOptions{});
+    expect_fresh(constraints, "setOptions");
+    const std::array<GlobalIndex, 1> lines{{9}};
+    constraints.addLines(lines);
+    expect_fresh(constraints, "addLines");
+    const std::array<GlobalIndex, 1> masters{{12}};
+    const std::array<double, 1> weights{{0.5}};
+    constraints.addEntries(9, masters, weights);
+    expect_fresh(constraints, "addEntries");
+    ConstraintLine line;
+    line.slave_dof = 13;
+    line.inhomogeneity = 4.0;
+    constraints.addConstraintLine(line);
+    expect_fresh(constraints, "addConstraintLine");
+    constraints.updateInhomogeneity(13, 4.5);
+    expect_fresh(constraints, "updateInhomogeneity before close");
+    constraints.close();
+    expect_fresh(constraints, "close");
+
+    const auto closed_epoch = constraints.contentEpoch();
+    constraints.close();
+    EXPECT_EQ(constraints.contentEpoch(), closed_epoch) << "a close of a closed object changes nothing";
+    (void)constraints.isConstrained(5);
+    (void)constraints.getConstraint(5);
+    (void)constraintSemanticFingerprint(constraints);
+    (void)constraints.numConstraints();
+    EXPECT_EQ(constraints.contentEpoch(), closed_epoch) << "const reads";
+
+    constraints.updateInhomogeneity(13, 5.0);
+    expect_fresh(constraints, "updateInhomogeneity");
+    const std::array<GlobalIndex, 1> updated{{13}};
+    const std::array<double, 1> values{{5.5}};
+    constraints.updateInhomogeneities(updated, values);
+    expect_fresh(constraints, "updateInhomogeneities");
+    constraints.clearInhomogeneities();
+    expect_fresh(constraints, "clearInhomogeneities");
+
+    AffineConstraints copy(constraints);
+    expect_fresh(copy, "copy construction");
+    EXPECT_EQ(constraints.contentEpoch(), seen[seen.size() - 2]) << "a copy leaves its source";
+    AffineConstraints assigned;
+    expect_fresh(assigned, "construction");
+    assigned = constraints;
+    expect_fresh(assigned, "copy assignment");
+
+    AffineConstraints moved(std::move(copy));
+    expect_fresh(moved, "move construction");
+    expect_fresh(copy, "moved-from source of a construction");
+    AffineConstraints target;
+    expect_fresh(target, "construction");
+    target = std::move(moved);
+    expect_fresh(target, "move assignment");
+    expect_fresh(moved, "moved-from source of an assignment");
+    EXPECT_TRUE(target.isClosed());
+    EXPECT_TRUE(target.isConstrained(13));
+
+    target.clear();
+    expect_fresh(target, "clear");
 }
 
 // The fingerprint keeps the words its own mixer gave at 144d59cb8.
