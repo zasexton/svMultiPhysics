@@ -856,6 +856,13 @@ private:
                                     InsertSink& sink,
                                     AssemblyResult& result);
 
+    /// The assembler-level state a cell's prepareGeometry leaves for its
+    /// prepareBasis calls (node coordinates, entity measures, mapping kind),
+    /// saved for one slot of a cell batch and restored before that slot's
+    /// next prepareBasis.
+    void savePreparedCellGeometry(SavedCellNodeCoords& saved) const;
+    void restorePreparedCellGeometry(const SavedCellNodeCoords& saved);
+
     /// Shared, read-only state of one assembleInteriorFaces call.
     struct InteriorFaceLoop;
     /// Per-thread mutable state of one assembleInteriorFaces call.

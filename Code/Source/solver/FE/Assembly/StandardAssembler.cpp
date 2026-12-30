@@ -12187,6 +12187,29 @@ void StandardAssembler::prepareMonolithicBatchScratch(std::size_t monolithic_bat
     }
 }
 
+void StandardAssembler::savePreparedCellGeometry(SavedCellNodeCoords& saved) const
+{
+    saved.node_coords = scratch_node_coords_;
+    saved.entity_h = cached_geom_h_;
+    saved.entity_volume = cached_geom_volume_;
+    saved.entity_diameter_nodes = cached_geom_diameter_nodes_;
+    saved.mapping_affine = cached_mapping_affine_;
+}
+
+void StandardAssembler::restorePreparedCellGeometry(const SavedCellNodeCoords& saved)
+{
+    cached_geom_h_ = saved.entity_h;
+    cached_geom_volume_ = saved.entity_volume;
+    cached_geom_diameter_nodes_ = saved.entity_diameter_nodes;
+    // An affine mapping's basis transforms read the context's Jacobians and
+    // the cached measures only, so its nodes need no restore.
+    if (!cached_mapping_affine_ || !saved.mapping_affine) {
+        scratch_node_coords_ = saved.node_coords;
+        cached_mapping_->resetNodes(scratch_node_coords_);
+        cached_mapping_affine_ = saved.mapping_affine;
+    }
+}
+
 void StandardAssembler::copyMonolithicCallStateFrom(
     const StandardAssembler& owner,
     const std::shared_ptr<const quadrature::QuadratureRule>& quad_rule)
@@ -12349,14 +12372,7 @@ void StandardAssembler::assembleMonolithicCellBatch(const MonolithicBatchLoop& l
         };
 
     const auto restorePreparedGeometry = [&](std::size_t slot) {
-        cached_geom_h_ = saved_node_coords[slot].entity_h;
-        cached_geom_volume_ = saved_node_coords[slot].entity_volume;
-        cached_geom_diameter_nodes_ = saved_node_coords[slot].entity_diameter_nodes;
-        if (!cached_mapping_affine_ || !saved_node_coords[slot].mapping_affine) {
-            scratch_node_coords_ = saved_node_coords[slot].node_coords;
-            cached_mapping_->resetNodes(scratch_node_coords_);
-            cached_mapping_affine_ = saved_node_coords[slot].mapping_affine;
-        }
+        restorePreparedCellGeometry(saved_node_coords[slot]);
     };
 
 
@@ -12394,11 +12410,7 @@ void StandardAssembler::assembleMonolithicCellBatch(const MonolithicBatchLoop& l
         shared.setCellDiameterNodes(cached_geom_diameter_nodes_);
         tp_m_geom += TP() - tp0;
 
-        saved_node_coords[slot].node_coords = scratch_node_coords_;
-        saved_node_coords[slot].entity_h = cached_geom_h_;
-        saved_node_coords[slot].entity_volume = cached_geom_volume_;
-        saved_node_coords[slot].entity_diameter_nodes = cached_geom_diameter_nodes_;
-        saved_node_coords[slot].mapping_affine = cached_mapping_affine_;
+        savePreparedCellGeometry(saved_node_coords[slot]);
         batch_affine = batch_affine && cached_mapping_affine_;
 
         setCommonContextState(shared);
