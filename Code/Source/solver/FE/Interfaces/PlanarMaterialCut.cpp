@@ -699,6 +699,14 @@ bool nonsingularMotion(const Triangle& old, const Triangle& image, const Triangl
     return changes[0] == changes[1];
 }
 
+// A time map keeps its orientation over its own interval: both endpoint determinants have one sign and the moving
+// area has no root inside. K is zero for a map linear in time.
+bool keepsOrientation(const Triangle& departure, const Triangle& arrival, const Triangle& k)
+{
+    const Rational old_det = orient(departure[0], departure[1], departure[2]);
+    return old_det * orient(arrival[0], arrival[1], arrival[2]) > 0 && nonsingularMotion(departure, arrival, k, old_det);
+}
+
 struct Source {
     const PlanarMaterialTriangle& data;
     int publisher{-1};
@@ -2255,9 +2263,7 @@ bool detail::PlanarMaterialCutBuilder::correctVertexTrajectory(
             image[j] = {y.x + delta.x, y.y + delta.y};
         }
     }
-    const Rational det = orient(source.departure[0], source.departure[1], source.departure[2]);
-    if (det * orient(image[0], image[1], image[2]) <= 0 ||
-        !nonsingularMotion(source.departure, image, curvature, det)) return false;
+    if (!keepsOrientation(source.departure, image, curvature)) return false;
     next = t;
     next.source_chart_words.clear();
     for (std::size_t j = 0; j < 3; ++j) {
@@ -3542,6 +3548,7 @@ struct ContinuationInterval {
     std::vector<PlanarMaterialSourceId>* origins;
     Real stage, tail;
     Rational ratio;
+    std::set<PlanarMaterialSourceId>* folded; // the donors whose continued maps fold
 };
 
 std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfaceDomain& accepted,
@@ -3704,6 +3711,11 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                         it->second = map(r, xi, x);
                     destination.arrival[j] = it->second;
                 }
+            }
+            // A continued map is checked over its own interval before any build reads it.
+            if (pullback && !keepsOrientation(exact_departure, exact_image, tail ? tail->k : Triangle{})) {
+                continuation->folded->insert(pullback->source);
+                return;
             }
             retainChart(destination, vertices, exact_departure, (displacement || pullback) ? &exact_image : nullptr,
                         tail ? &*tail : nullptr);
@@ -4525,7 +4537,7 @@ std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
 
 std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
     const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed,
-    std::vector<PlanarMaterialSourceId>* original_sources) const
+    std::vector<PlanarMaterialSourceId>* original_sources, std::vector<PlanarMaterialSourceId>* folded_sources) const
 {
     if (!(stage_elapsed > 0) || !std::isfinite(stage_elapsed) || !std::isfinite(endpoint_elapsed) ||
         endpoint_elapsed < stage_elapsed)
@@ -4533,9 +4545,18 @@ std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
     if (!matchesTrajectoryDomain(domain))
         throw std::invalid_argument("material continuation requires its frozen stage geometry");
     std::vector<PlanarMaterialSourceId> origins;
+    std::set<PlanarMaterialSourceId> folded;
     const ContinuationInterval interval{original_sources ? &origins : nullptr,stage_elapsed, endpoint_elapsed - stage_elapsed,
-                                        Rational(endpoint_elapsed) / Rational(stage_elapsed)};
+                                        Rational(endpoint_elapsed) / Rational(stage_elapsed), &folded};
     auto result=traceMaterialVertices(domain, mesh, {}, &geometry_->cells, {}, &interval);
+    if (folded_sources) folded_sources->assign(folded.begin(), folded.end());
+    if (!folded.empty()) {
+        if (!folded_sources)
+            throw std::invalid_argument("continued planar material map of " + folded.begin()->description() +
+                                        " folds inside its interval");
+        if (original_sources) original_sources->clear();
+        return {};
+    }
     if (original_sources) *original_sources=std::move(origins);
     return result;
 }

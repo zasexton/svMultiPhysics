@@ -926,6 +926,53 @@ TEST(PlanarMaterialCut, ContinuesAStageFromItsOwnSupportWithDifferentMapsAcrossA
     EXPECT_THROW((void)stage.continueTrajectory(mesh, .125, .0625), std::invalid_argument);
 }
 
+TEST(PlanarMaterialCut, ReportsTheDonorOfAContinuedMapThatFoldsInsideItsInterval)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    using Id = I::PlanarMaterialSourceId;
+    const Triangle triangle{{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}};
+    // Over the stage interval 1/8 the apex rate grows linearly from 0 to -6/5: the stage map keeps its orientation
+    // (height 1/4 -> 7/40), and its continuation inverts the triangle by the end 1/4 (height -1/20) but not by 3/16.
+    Triangle rest{}, squeeze{};
+    squeeze[2][1] = -1.2;
+    const auto squeezed = material(triangle, 11).withLinearRateInTime(.125, rest, squeeze);
+    // Both legs shorten linearly, to zero at 4/3 and 8/5 of the stage interval: the continuation to twice it ends
+    // with the departure's orientation, but folds and reopens inside its interval.
+    auto shrunk = material(triangle, 12);
+    shrunk.arrival[1][0] = .1875;
+    shrunk.arrival[2][1] = .21875;
+    for (const auto* source : std::array<const I::PlanarMaterialTriangle*, 2>{&squeezed, &shrunk}) {
+        SCOPED_TRACE(source->source_region);
+        const auto stage = I::buildPlanarMaterialCut(request(), mesh, {source, 1});
+        try {
+            (void)stage.continueTrajectory(mesh, .125, .25);
+            ADD_FAILURE() << "a folded continued map was returned";
+        } catch (const std::invalid_argument& e) {
+            EXPECT_NE(std::string(e.what()).find("folds inside its interval"), std::string::npos) << e.what();
+        }
+        std::vector<Id> origins{{7, 7, 7}}, folded;
+        EXPECT_TRUE(stage.continueTrajectory(mesh, .125, .25, &origins, &folded).empty());
+        EXPECT_TRUE(origins.empty());
+        EXPECT_EQ(folded, (std::vector<Id>{{0, source->source_region, 0}}));
+    }
+    // A continuation that ends before the fold is returned as before, and reports no donor.
+    const auto stage = I::buildPlanarMaterialCut(request(), mesh, {&squeezed, 1});
+    std::vector<Id> origins, folded{{7, 7, 7}};
+    const auto kept = stage.continueTrajectory(mesh, .125, .1875, &origins, &folded);
+    EXPECT_TRUE(folded.empty());
+    ASSERT_FALSE(kept.empty());
+    EXPECT_EQ(origins.size(), kept.size());
+    const auto plain = stage.continueTrajectory(mesh, .125, .1875);
+    ASSERT_EQ(plain.size(), kept.size());
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        EXPECT_EQ(plain[i].arrival, kept[i].arrival);
+        EXPECT_EQ(plain[i].source_chart_words, kept[i].source_chart_words);
+    }
+    auto endpoint = request();
+    ++endpoint.source.value_revision;
+    EXPECT_NO_THROW((void)I::buildPlanarMaterialCut(endpoint, mesh, kept));
+}
+
 TEST(PlanarMaterialCut, TracesTheAcceptedRegionAtEachVertexAndRetainsItsBoundaryIdentity)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;

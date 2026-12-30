@@ -240,12 +240,18 @@ class PlanarMaterialCut
     /// Continue the same vertex trajectories from this operator stage
     /// to the endpoint. Returned sources belong to the stage's connected FE
     /// regions, so endpoint coefficients can be transferred from the solved layout.
+    /// Each continued map must keep its orientation over its own interval, by the
+    /// exact test the cut applies to an incoming map; otherwise std::invalid_argument.
     [[nodiscard]] std::vector<PlanarMaterialTriangle> continueTrajectory(
         const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed) const;
     /// Original IDs identify the pre-stage donor simplex of each emitted chart.
+    /// With folded_sources, a continued map that folds is reported instead: nothing
+    /// is returned, and folded_sources lists the donors of the folded maps once each,
+    /// in order (empty when every map keeps its orientation).
     [[nodiscard]] std::vector<PlanarMaterialTriangle> continueTrajectory(
         const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed,
-        std::vector<PlanarMaterialSourceId>* original_sources) const;
+        std::vector<PlanarMaterialSourceId>* original_sources,
+        std::vector<PlanarMaterialSourceId>* folded_sources = nullptr) const;
 
   private:
     Real measureTrajectoryMismatch(Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity,
