@@ -287,6 +287,29 @@ public:
     }
 
     /**
+     * @brief Rank-local key of every input of this constraint's lines, values
+     *        and printed records, other than the lines registered before it
+     *
+     * The plain-constraint form of ISystemConstraint::inputKey(): a const
+     * call like apply(), so a plain constraint keeps nothing between its key
+     * and its apply.  The default is no key: the constraint is applied in
+     * every rebuild.
+     */
+    [[nodiscard]] virtual std::optional<ConstraintInputKey> inputKey() const { return std::nullopt; }
+
+    /**
+     * @brief Whether this class can state a key at all (a constant of the
+     *        class; see ISystemConstraint::statesInputKey())
+     */
+    [[nodiscard]] virtual bool statesInputKey() const noexcept { return false; }
+
+    /**
+     * @brief Refresh, in a kept rebuild, what this constraint keeps beside its
+     *        lines (see ISystemConstraint::onLinesKept())
+     */
+    virtual void onLinesKept(const AffineConstraints& closed) const { (void)closed; }
+
+    /**
      * @brief Clone this constraint (polymorphic copy)
      */
     [[nodiscard]] virtual std::unique_ptr<Constraint> clone() const = 0;

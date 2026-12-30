@@ -8,6 +8,7 @@
 #ifndef SVMP_FE_CONSTRAINTS_CONSTRAINT_DEPENDENCY_H
 #define SVMP_FE_CONSTRAINTS_CONSTRAINT_DEPENDENCY_H
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -86,6 +87,20 @@ struct ConstraintDependencyDeclaration {
     {
         return structural.mesh_field_values || value.mesh_field_values;
     }
+};
+
+/**
+ * Rank-local key of the inputs of one constraint's lines, values and printed
+ * records, other than the lines registered before it and the system's layout
+ * and mesh revision words: two independent 64-bit digests (a WordPairDigest)
+ * of what the constraint's apply reads.  Equal keys mean the apply would
+ * write the same lines and print the same records on the same earlier lines,
+ * up to a 128-bit digest collision.
+ */
+struct ConstraintInputKey {
+    std::array<std::uint64_t, 2> words{{0u, 0u}};
+
+    [[nodiscard]] bool operator==(const ConstraintInputKey&) const noexcept = default;
 };
 
 struct ConstraintRefreshResult {
