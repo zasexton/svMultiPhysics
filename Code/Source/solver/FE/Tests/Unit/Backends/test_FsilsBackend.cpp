@@ -892,6 +892,81 @@ TEST(FsilsBackendLegacyKernels, DotNormAndOmpSumVectorKernelsMatchReferences)
     }
 }
 
+// Values spread over many binary orders of magnitude and both signs, so that
+// any other summation order changes the last bits.
+std::vector<Real> spreadValues(std::size_t n, std::uint64_t seed)
+{
+    std::mt19937_64 gen(seed);
+    std::uniform_real_distribution<Real> mant(-1.0, 1.0);
+    std::uniform_int_distribution<int> expo(-20, 20);
+    std::vector<Real> v(n);
+    for (auto& x : v) {
+        x = std::ldexp(mant(gen), expo(gen));
+    }
+    return v;
+}
+
+TEST(FsilsBackendLegacyKernels, ElementwiseVectorKernelsKeepTheirEntrywiseBits)
+{
+    OmpThreadCountGuard thread_guard;
+    constexpr int n = 20011;
+    constexpr int dof = 3;
+    const auto a = spreadValues(n * dof, 31);
+    const auto b = spreadValues(n * dof, 32);
+    const auto c = spreadValues(n * dof, 33);
+    constexpr Real alpha = -0.6180339887498949;
+    constexpr Real beta = 1.4142135623730951;
+    auto fill = [](Vector<Real>& v, const std::vector<Real>& src) { std::copy(src.begin(), src.begin() + v.size(), v.data()); };
+    auto fillA = [](Array<Real>& v, const std::vector<Real>& src) { std::copy(src.begin(), src.begin() + v.size(), v.data()); };
+    for (const int threads : {1, 4}) {
+        SCOPED_TRACE(::testing::Message() << "threads=" << threads);
+        OmpThreadCountGuard::set(threads);
+        Vector<Real> A(n), B(n), C(n), Y(n);
+        fill(A, a); fill(B, b); fill(C, c);
+        std::vector<Real> ref(static_cast<std::size_t>(n));
+
+        Y = A;
+        omp_la::omp_mul_s(n, alpha, Y);
+        for (int i = 0; i < n; ++i) ref[static_cast<std::size_t>(i)] = alpha * a[static_cast<std::size_t>(i)];
+        expectSameBits(Y.data(), ref.data(), ref.size(), "omp_mul_s");
+
+        Y = A;
+        omp_la::omp_sum_s(n, alpha, Y, B);
+        for (int i = 0; i < n; ++i) ref[static_cast<std::size_t>(i)] = a[static_cast<std::size_t>(i)] + alpha * b[static_cast<std::size_t>(i)];
+        expectSameBits(Y.data(), ref.data(), ref.size(), "omp_sum_s");
+
+        omp_la::omp_axpby_s(n, Y, A, alpha, B);
+        expectSameBits(Y.data(), ref.data(), ref.size(), "omp_axpby_s");
+        Y = A;
+        omp_la::omp_axpby_s(n, Y, Y, alpha, B);  // output aliases the first input
+        expectSameBits(Y.data(), ref.data(), ref.size(), "omp_axpby_s in place");
+        Y = B;
+        omp_la::omp_axpby_s(n, Y, A, alpha, Y);  // output aliases the second input
+        expectSameBits(Y.data(), ref.data(), ref.size(), "omp_axpby_s on its second input");
+
+        omp_la::omp_axpbypgz_s(n, Y, A, alpha, B, beta, C);
+        for (int i = 0; i < n; ++i) {
+            ref[static_cast<std::size_t>(i)] = a[static_cast<std::size_t>(i)] + alpha * b[static_cast<std::size_t>(i)] + beta * c[static_cast<std::size_t>(i)];
+        }
+        expectSameBits(Y.data(), ref.data(), ref.size(), "omp_axpbypgz_s");
+        Y = A;
+        omp_la::omp_axpbypgz_s(n, Y, Y, alpha, B, beta, C);
+        expectSameBits(Y.data(), ref.data(), ref.size(), "omp_axpbypgz_s in place");
+
+        Array<Real> AV(dof, n), BV(dof, n), CV(dof, n), YV(dof, n);
+        fillA(AV, a); fillA(BV, b); fillA(CV, c);
+        std::vector<Real> refv(static_cast<std::size_t>(n * dof));
+        omp_la::omp_axpby_v(dof, n, YV, AV, alpha, BV);
+        for (int i = 0; i < n * dof; ++i) refv[static_cast<std::size_t>(i)] = a[static_cast<std::size_t>(i)] + alpha * b[static_cast<std::size_t>(i)];
+        expectSameBits(YV.data(), refv.data(), refv.size(), "omp_axpby_v");
+        omp_la::omp_axpbypgz_v(dof, n, YV, AV, alpha, BV, beta, CV);
+        for (int i = 0; i < n * dof; ++i) {
+            refv[static_cast<std::size_t>(i)] = a[static_cast<std::size_t>(i)] + alpha * b[static_cast<std::size_t>(i)] + beta * c[static_cast<std::size_t>(i)];
+        }
+        expectSameBits(YV.data(), refv.data(), refv.size(), "omp_axpbypgz_v");
+    }
+}
+
 // A scalar dense FSILS system on one rank: nNo nodes, all owned, rowPtr and
 // colPtr in the lhs.
 DenseFsilsCsrFixture makeDenseScalarLhs(fe_fsi_linear_solver::fsils_int n)

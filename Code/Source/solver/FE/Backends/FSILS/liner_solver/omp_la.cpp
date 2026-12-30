@@ -29,6 +29,11 @@
  */
 
 // A bunch of operation that benefits from OMP hyperthreading
+//
+// Every kernel is element-wise on raw pointers: entry i of the output is
+// computed from entry i of the inputs alone, so vectorizing or threading
+// a loop changes no result.  An output may be one of its inputs (the same
+// array, the same entry), never a shifted view of one.
 
 #include "omp_la.h"
 
@@ -40,9 +45,10 @@ using fe_fsi_linear_solver::fsils_int;
 //
 void omp_mul_s(const fsils_int nNo, const double r, Vector<double>& U)
 {
-  #pragma omp parallel for if(nNo >= 10000) schedule(static)
+  double* u = U.data();
+  #pragma omp parallel for simd if(nNo >= 10000) schedule(static)
   for (fsils_int i = 0; i < nNo; i++) {
-    U(i) = r * U(i);
+    u[i] = r * u[i];
   }
 }
 
@@ -65,9 +71,11 @@ void omp_mul_v(const int dof, const fsils_int nNo, const double r, Array<double>
 //
 void omp_sum_s(const fsils_int nNo, const double r, Vector<double>& U, const Vector<double>& V)
 {
-  #pragma omp parallel for if(nNo >= 10000) schedule(static)
+  double* u = U.data();
+  const double* v = V.data();
+  #pragma omp parallel for simd if(nNo >= 10000) schedule(static)
   for (fsils_int i = 0; i < nNo; i++) {
-    U(i) = U(i) + r*V(i);
+    u[i] = u[i] + r*v[i];
   }
 }
 
@@ -95,10 +103,13 @@ void omp_sum_v(const int dof, const fsils_int nNo, const double r, Array<double>
 void omp_axpby_v(const int dof, const fsils_int nNo, Array<double>& Y,
                  const Array<double>& A, const double alpha, const Array<double>& B)
 {
-  fsils_int n = dof * nNo;
-  #pragma omp parallel for if(nNo >= 10000) schedule(static)
+  const fsils_int n = dof * nNo;
+  double* y = Y.data();
+  const double* a = A.data();
+  const double* b = B.data();
+  #pragma omp parallel for simd if(nNo >= 10000) schedule(static)
   for (fsils_int i = 0; i < n; i++) {
-    Y(i) = A(i) + alpha * B(i);
+    y[i] = a[i] + alpha * b[i];
   }
 }
 
@@ -107,10 +118,14 @@ void omp_axpbypgz_v(const int dof, const fsils_int nNo, Array<double>& Y,
                      const Array<double>& A, const double alpha, const Array<double>& B,
                      const double beta, const Array<double>& C)
 {
-  fsils_int n = dof * nNo;
-  #pragma omp parallel for if(nNo >= 10000) schedule(static)
+  const fsils_int n = dof * nNo;
+  double* y = Y.data();
+  const double* a = A.data();
+  const double* b = B.data();
+  const double* c = C.data();
+  #pragma omp parallel for simd if(nNo >= 10000) schedule(static)
   for (fsils_int i = 0; i < n; i++) {
-    Y(i) = A(i) + alpha * B(i) + beta * C(i);
+    y[i] = a[i] + alpha * b[i] + beta * c[i];
   }
 }
 
@@ -118,9 +133,12 @@ void omp_axpbypgz_v(const int dof, const fsils_int nNo, Array<double>& Y,
 void omp_axpby_s(const fsils_int nNo, Vector<double>& Y,
                  const Vector<double>& A, const double alpha, const Vector<double>& B)
 {
-  #pragma omp parallel for if(nNo >= 10000) schedule(static)
+  double* y = Y.data();
+  const double* a = A.data();
+  const double* b = B.data();
+  #pragma omp parallel for simd if(nNo >= 10000) schedule(static)
   for (fsils_int i = 0; i < nNo; i++) {
-    Y(i) = A(i) + alpha * B(i);
+    y[i] = a[i] + alpha * b[i];
   }
 }
 
@@ -129,9 +147,13 @@ void omp_axpbypgz_s(const fsils_int nNo, Vector<double>& Y,
                      const Vector<double>& A, const double alpha, const Vector<double>& B,
                      const double beta, const Vector<double>& C)
 {
-  #pragma omp parallel for if(nNo >= 10000) schedule(static)
+  double* y = Y.data();
+  const double* a = A.data();
+  const double* b = B.data();
+  const double* c = C.data();
+  #pragma omp parallel for simd if(nNo >= 10000) schedule(static)
   for (fsils_int i = 0; i < nNo; i++) {
-    Y(i) = A(i) + alpha * B(i) + beta * C(i);
+    y[i] = a[i] + alpha * b[i] + beta * c[i];
   }
 }
 
