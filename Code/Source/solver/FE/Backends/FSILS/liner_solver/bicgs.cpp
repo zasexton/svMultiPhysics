@@ -4086,9 +4086,12 @@ void update_search_direction(double* p, const double* r, const double* v, const 
   }
 }
 
+/// active_coupled_faces: the coupled faces with a nonzero coefficient that have
+/// nodes on any rank, counted once each (the strategy profile's count).
 void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
                             fe_fsi_linear_solver::FSILS_subLsType& ls,
-                            Vector<double>& R)
+                            Vector<double>& R,
+                            const int active_coupled_faces)
 {
   using namespace fe_fsi_linear_solver;
   auto& lhs = *system.lhs;
@@ -4311,11 +4314,6 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
 #endif
   }
 
-  int active_coupled_faces = static_cast<int>(std::count_if(
-      lhs.face.begin(), lhs.face.end(),
-      [](const auto& face) {
-        return face.coupledFlag && std::abs(face.res) > 1e-30 && face.nNo > 0;
-      }));
   const fe_fsi_linear_solver::CollectiveOps collectives(lhs.commu);
   auto compute_scalar_stats = [&](const Vector<double>& vec) {
     struct ScalarStats {
@@ -4386,11 +4384,6 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
     fe_fsi_linear_solver::fsils_allreduce_in_place(&stats.max_abs, 1, cm_mod::mpreal, MPI_MAX, lhs.commu);
     return stats;
   };
-  {
-    int global_active_coupled_faces = active_coupled_faces;
-    collectives.allreduce_sum(active_coupled_faces, global_active_coupled_faces);
-    active_coupled_faces = global_active_coupled_faces;
-  }
   const bool use_multi_face_gmres =
       active_coupled_faces > 1 &&
       !svmp::FE::environment::isSet("SVMP_FSILS_DISABLE_MULTI_FACE_LEGACY_GMRES");
@@ -4815,7 +4808,7 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
     }
     schur_face_only_legacy(
         dsb::make_scalar_block_schur_system(lhs, mom_ncomp, K, D, G, L_scalar),
-        ls, R_scalar);
+        ls, R_scalar, low_rank_profile.active_face_corrections);
     copy_scalar_vector_to_array(R_scalar, R);
     dump_schur("legacy_scalar_solution", R);
     return;
