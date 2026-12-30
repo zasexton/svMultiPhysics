@@ -3441,9 +3441,10 @@ if(FE_BUILD_TESTS)
             if(FE_WITH_MESH)
                 # Distributed component solves of the PDE velocity extension
                 # (component c on rank c) need at least three ranks; the cut
-                # geometry is compared with one rank on four as well.
+                # geometry and the interface-preserving redistancing are
+                # compared with one rank on four as well.
                 add_fe_mpi_test(test_fe_levelset_mpi 4
-                    FILTER "LevelSetPdeVelocityExtensionMPI.FourRank*:CutGeometryMPI.FourRank*"
+                    FILTER "LevelSetPdeVelocityExtensionMPI.FourRank*:CutGeometryMPI.FourRank*:LevelSetInterfacePreservingRedistancingMPI.*"
                     TIMEOUT 600)
             endif()
         endif()
