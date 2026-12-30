@@ -230,6 +230,21 @@ OperatorInvalidationDecision decideOperatorInvalidation(
     return d;
 }
 
+bool sameOperatorRevisions(const OperatorRevisionSnapshot& a, const OperatorRevisionSnapshot& b) noexcept
+{
+    const auto& m = a.mesh;
+    const auto& n = b.mesh;
+    return a.valid == b.valid && m.valid == n.valid && m.geometry == n.geometry &&
+           m.reference_geometry == n.reference_geometry && m.current_geometry == n.current_geometry &&
+           m.reference_rebase == n.reference_rebase && m.topology == n.topology && m.ownership == n.ownership &&
+           m.numbering == n.numbering && m.field_layout == n.field_layout && m.labels == n.labels &&
+           m.active_configuration == n.active_configuration && a.fe_layout.space == b.fe_layout.space &&
+           a.fe_layout.dof_layout == b.fe_layout.dof_layout &&
+           a.fe_layout.constraint_layout == b.fe_layout.constraint_layout &&
+           a.fe_layout.block_layout == b.fe_layout.block_layout && a.system_layout_key == b.system_layout_key &&
+           a.geometry_use == b.geometry_use;
+}
+
 std::string GeometryTransactionDiagnostics::summary() const
 {
     std::ostringstream os;

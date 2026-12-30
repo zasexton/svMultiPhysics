@@ -113,6 +113,13 @@ struct GeometryTransactionDiagnostics {
     const OperatorRevisionSnapshot& current,
     bool allow_lagged_jacobian_on_geometry_change = false);
 
+/// The two snapshots hold the same mesh, FE layout, system layout and
+/// configuration-use revisions, and the same validity.  The
+/// geometry-transaction state, a lifecycle word that changes with no
+/// revision, is not compared (decideOperatorInvalidation flags it).
+[[nodiscard]] bool sameOperatorRevisions(const OperatorRevisionSnapshot& a,
+                                         const OperatorRevisionSnapshot& b) noexcept;
+
 } // namespace systems
 } // namespace FE
 } // namespace svmp

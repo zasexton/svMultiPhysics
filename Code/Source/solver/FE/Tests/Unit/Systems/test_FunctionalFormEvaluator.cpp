@@ -1316,6 +1316,107 @@ TEST(FunctionalFormEvaluator, ASystemLendsOneRuleBridgeAtATimeAndKeepsItAcrossEv
     EXPECT_EQ(renewed->cutVolumeEpochCacheDiagnostics().entries, 0u);
 }
 
+TEST(FunctionalFormEvaluator, APlainStateTakesTheKeptValueOfEachFormItWasEvaluatedWith)
+{
+    auto mesh = std::make_shared<fixture::QuadStripMeshAccess>(0, 1, kCellCount, kExtent);
+    auto space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Quad4, 1);
+    systems::FESystem sys(mesh);
+    const auto u_field = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
+    const auto u = FormExpr::discreteField(u_field, *space, "u");
+    std::vector<Real> u_values;
+    ASSERT_NO_FATAL_FAILURE(setUpOnOneRank(sys, *mesh, mesh->numVertices(), u_field, planeU, u_values));
+    const auto phi = [](Real x, Real) { return x - kInterfaceX; };
+    sys.setCutIntegrationContext(fixture::quadStripCutContext(*mesh, phi));
+    const auto negative = svmp::FE::forms::CutVolumeSide::Negative;
+    const auto cut_volume = (FormExpr::time() * u * coordinateX()).dCutVolume(fixture::kInterfaceMarker, negative);
+    const auto interface = u.dI(fixture::kInterfaceMarker);
+    const auto cells = (FormExpr::timeStep() * u * u).dx();
+    const std::vector<FormExpr> forms{cut_volume, interface, cells};
+    const systems::CollectiveCommunicator comm{};
+    constexpr Real time = Real{1.5};
+    constexpr Real dt = Real{0.25};
+    const auto bits = [](Real value) { return std::bit_cast<std::uint64_t>(value); };
+    const auto expect_same = [&](const std::vector<systems::FunctionalFormValue>& a,
+                                 const std::vector<systems::FunctionalFormValue>& b) {
+        ASSERT_EQ(a.size(), b.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            EXPECT_EQ(bits(a[i].value), bits(b[i].value)) << i;
+            EXPECT_EQ(bits(a[i].absolute_mass), bits(b[i].absolute_mass)) << i;
+            EXPECT_EQ(a[i].point_count, b[i].point_count) << i;
+            ASSERT_EQ(a[i].maximum.has_value(), b[i].maximum.has_value()) << i;
+            if (a[i].maximum) {
+                EXPECT_EQ(bits(*a[i].maximum), bits(*b[i].maximum)) << i;
+            }
+        }
+    };
+    const auto direct = [&](std::span<const FormExpr> some, std::span<const Real> state, Real at, Real step) {
+        systems::SystemStateView view;
+        view.u = state;
+        view.time = at;
+        view.dt = step;
+        return systems::evaluateFunctionalForms(sys, some, view, comm);
+    };
+    // Whether an evaluation integrated cut rules: the system's bridge counts its cut-volume rules.
+    const auto integrates = [&](const std::function<void()>& evaluate) {
+        sys.lendFunctionalRuleBridge()->resetCutVolumeEpochCacheDiagnostics();
+        evaluate();
+        const auto diagnostics = sys.lendFunctionalRuleBridge()->cutVolumeEpochCacheDiagnostics();
+        return diagnostics.rule_hits + diagnostics.rule_misses > 0u;
+    };
+
+    // First the values of a plain view, then the same values kept.
+    std::vector<systems::FunctionalFormValue> first;
+    EXPECT_TRUE(integrates([&] { first = systems::evaluateFunctionalFormsOnState(sys, forms, u_values, time, dt, comm); }));
+    expect_same(first, direct(forms, u_values, time, dt));
+    EXPECT_EQ(sys.functionalFormValueMemo().keptStates(), 1u);
+    EXPECT_FALSE(integrates([&] {
+        expect_same(first, systems::evaluateFunctionalFormsOnState(sys, forms, u_values, time, dt, comm));
+    }));
+    // One form of the set alone, and the set in another order with a new form: the kept ones are taken, the new one
+    // evaluated; every value is its value in a direct evaluation.
+    EXPECT_FALSE(integrates([&] {
+        expect_same({first[0]}, systems::evaluateFunctionalFormsOnState(
+                                    sys, std::vector<FormExpr>{cut_volume}, u_values, time, dt, comm));
+    }));
+    const auto added = (u * coordinateY()).dx();
+    const std::vector<FormExpr> more{cells, added, cut_volume};
+    expect_same(systems::evaluateFunctionalFormsOnState(sys, more, u_values, time, dt, comm),
+                direct(more, u_values, time, dt));
+
+    // Another state, clock, step or cut context content is evaluated again.
+    auto changed = u_values;
+    changed[1] += Real{0.5};
+    std::vector<systems::FunctionalFormValue> other;
+    EXPECT_TRUE(integrates([&] { other = systems::evaluateFunctionalFormsOnState(sys, forms, changed, time, dt, comm); }));
+    expect_same(other, direct(forms, changed, time, dt));
+    EXPECT_NE(bits(other[0].value), bits(first[0].value));
+    EXPECT_TRUE(integrates([&] {
+        expect_same(direct(forms, u_values, Real{2.0}, dt),
+                    systems::evaluateFunctionalFormsOnState(sys, forms, u_values, Real{2.0}, dt, comm));
+    }));
+    EXPECT_TRUE(integrates([&] {
+        expect_same(direct(forms, u_values, time, Real{0.5}),
+                    systems::evaluateFunctionalFormsOnState(sys, forms, u_values, time, Real{0.5}, comm));
+    }));
+    // Signed zeros are different bits: a state that holds -0 where the kept one holds +0 is another state.
+    auto zero = u_values;
+    zero[0] = Real{0.0};
+    auto negative_zero = zero;
+    negative_zero[0] = -Real{0.0};
+    (void)systems::evaluateFunctionalFormsOnState(sys, forms, zero, time, dt, comm);
+    EXPECT_TRUE(integrates([&] { (void)systems::evaluateFunctionalFormsOnState(sys, forms, negative_zero, time, dt, comm); }));
+    sys.setCutIntegrationContext(fixture::quadStripCutContext(*mesh, [](Real x, Real) { return x - Real{2.6}; }));
+    std::vector<systems::FunctionalFormValue> moved;
+    EXPECT_TRUE(integrates([&] { moved = systems::evaluateFunctionalFormsOnState(sys, forms, u_values, time, dt, comm); }));
+    expect_same(moved, direct(forms, u_values, time, dt));
+    EXPECT_NE(bits(moved[1].value), bits(first[1].value));
+    EXPECT_LE(sys.functionalFormValueMemo().keptStates(), 8u);
+
+    // What setup built goes, the kept values with it.
+    sys.invalidateSetup();
+    EXPECT_EQ(sys.functionalFormValueMemo().keptStates(), 0u);
+}
+
 TEST(FunctionalFormEvaluator, APerBoundaryFormIsTheSameExpressionForTheSameDeclarationBoundaryAndDomains)
 {
     auto mesh = std::make_shared<fixture::QuadStripMeshAccess>(0, 1, kCellCount, kExtent);

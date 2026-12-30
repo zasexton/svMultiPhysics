@@ -62,6 +62,7 @@
 #include "Forms/FormExpr.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -164,6 +165,68 @@ struct FunctionalFormValue {
     const CollectiveCommunicator& comm,
     const assembly::CutIntegrationContext* cut_context = nullptr);
 
+/**
+ * @brief The values a system keeps of its evaluations on plain states
+ *        (evaluateFunctionalFormsOnState), by form
+ *
+ * The system holds one (FESystem::functionalFormValueMemo).  It is dropped
+ * at a new setup and emptied whenever the system invalidates its
+ * assemblers' geometry caches.  Its content is the evaluator's.
+ */
+class FunctionalFormValueMemo {
+public:
+    FunctionalFormValueMemo();
+    ~FunctionalFormValueMemo();
+    FunctionalFormValueMemo(FunctionalFormValueMemo&&) noexcept;
+    FunctionalFormValueMemo& operator=(FunctionalFormValueMemo&&) noexcept;
+    FunctionalFormValueMemo(const FunctionalFormValueMemo&) = delete;
+    FunctionalFormValueMemo& operator=(const FunctionalFormValueMemo&) = delete;
+
+    /// Forgets every kept value.
+    void clear() noexcept;
+    /// The number of states whose values are kept.
+    [[nodiscard]] std::size_t keptStates() const noexcept;
+
+    struct Content;
+    [[nodiscard]] Content& content() noexcept { return *content_; }
+
+private:
+    std::unique_ptr<Content> content_;
+};
+
+/**
+ * @brief evaluateFunctionalForms on a plain state: the solution @p state at
+ *        the clock (@p time, @p dt), nothing else
+ *
+ * The view holds the solution and the clock only, and the values of such
+ * evaluations are kept by the system, by form (FunctionalFormValueMemo).  A
+ * form evaluated before on the same solution (bit for bit), at the same
+ * clock, on the same content of the published cut integration context
+ * (assembly::CutIntegrationContext::contentEpoch) and with the same mesh,
+ * layout and configuration revisions of the system
+ * (FESystem::operatorRevisionSnapshot, its geometry-transaction state
+ * aside: sameOperatorRevisions), within one setup, takes its kept value;
+ * the other forms are evaluated together.  A system with bordered global
+ * fields, whose state reads the system's current global values, or whose
+ * mesh keeps no revisions, keeps nothing.  Every rank decides together which
+ * forms it evaluates (one collectiveMaxDoubles), so the values are those of
+ * evaluateFunctionalForms, the value of a form being independent of the
+ * other forms it is evaluated with.  The system keeps the values of the
+ * last eight states, at most 1,024 forms each.  Collective over @p comm.
+ *
+ * The callables of a form (its coefficient nodes and time functions) must
+ * depend on their arguments alone: one that reads data it does not take as
+ * an argument, and that data changes, is served the kept value of the
+ * form.
+ */
+[[nodiscard]] std::vector<FunctionalFormValue> evaluateFunctionalFormsOnState(
+    const FESystem& system,
+    std::span<const forms::FormExpr> forms,
+    std::span<const Real> state,
+    Real time,
+    Real dt,
+    const CollectiveCommunicator& comm);
+
 /// evaluateFunctionalForms of every functional declared on @p system
 /// (functionalForms(system)), in declaration order.
 [[nodiscard]] std::vector<FunctionalFormValue> evaluateDeclaredFunctionalForms(
@@ -182,8 +245,8 @@ struct FunctionalFormValue {
  * a count that differs across @p comm throws std::runtime_error(@p count_text)
  * on every rank, before any evaluation (requireWordConsensus).  With no form
  * on any rank nothing is evaluated and the result is empty.  Otherwise the
- * values of evaluateFunctionalForms, in the order of @p forms, with the
- * system's published cut integration context.  Collective over @p comm.
+ * values of evaluateFunctionalFormsOnState, in the order of @p forms, with
+ * the system's published cut integration context.  Collective over @p comm.
  */
 [[nodiscard]] std::vector<FunctionalFormValue> evaluateFunctionalFormsAtLevel(
     const FESystem& system,
@@ -221,8 +284,9 @@ struct NamedFunctionalSumNames {
  *     form 0 dI(@p interface_marker) when there is none.
  * When @p sums or one of its lists is empty, or a name is unresolved on some
  * rank (collectiveAnyTrue), every rank returns nothing and nothing is
- * evaluated.  Collective over the system's active communicator
- * (activeCollectiveCommunicator).
+ * evaluated.  The sums are evaluated on the plain state
+ * (evaluateFunctionalFormsOnState).  Collective over the system's active
+ * communicator (activeCollectiveCommunicator).
  */
 [[nodiscard]] std::optional<std::vector<Real>> evaluateNamedFunctionalSums(
     const FESystem& system,

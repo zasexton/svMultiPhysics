@@ -16,6 +16,7 @@
 #include "Core/AlignedAllocator.h"
 #include "Core/Alignment.h"
 #include "Core/FEException.h"
+#include "Core/WordDigest.h"
 #include "Forms/BoundaryFunctional.h"
 #include "Forms/JIT/ExternalCalls.h"
 #include "Forms/Vocabulary.h"
@@ -24,6 +25,7 @@
 #include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
 #include "Systems/FunctionalForms.h"
+#include "Systems/GeometryTransaction.h"
 #include "Systems/OperatorStageMetadata.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
@@ -33,6 +35,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -776,7 +779,148 @@ std::vector<FunctionalFormValue> evaluateOnSystem(
                             cut_context != nullptr ? cut_context : system.cutIntegrationContext(), comm);
 }
 
+/// The number of plain states whose values a system keeps.
+constexpr std::size_t kKeptStates = 8u;
+
+/// The number of forms whose values a system keeps for one plain state.
+constexpr std::size_t kKeptFormsPerState = 1024u;
+
 } // namespace
+
+struct FunctionalFormValueMemo::Content {
+    /// The values of the forms evaluated on one plain state, and what the
+    /// values depend on besides the forms.
+    struct KeptState {
+        std::vector<Real> state{};
+        Real time{0.0};
+        Real dt{0.0};
+        const assembly::CutIntegrationContext* context{nullptr};
+        std::uint64_t context_epoch{0};
+        OperatorRevisionSnapshot revisions{};
+        /// Each form with its value; the form is kept, so its node outlives
+        /// the entry and no other form can take its address.
+        std::vector<std::pair<forms::FormExpr, FunctionalFormValue>> values{};
+        std::uint64_t last_use{0};
+    };
+    std::vector<KeptState> states{};
+    std::uint64_t clock{0};
+};
+
+FunctionalFormValueMemo::FunctionalFormValueMemo() : content_(std::make_unique<Content>()) {}
+FunctionalFormValueMemo::~FunctionalFormValueMemo() = default;
+FunctionalFormValueMemo::FunctionalFormValueMemo(FunctionalFormValueMemo&&) noexcept = default;
+FunctionalFormValueMemo& FunctionalFormValueMemo::operator=(FunctionalFormValueMemo&&) noexcept = default;
+
+void FunctionalFormValueMemo::clear() noexcept
+{
+    if (content_) {
+        content_->states.clear();
+    }
+}
+
+std::size_t FunctionalFormValueMemo::keptStates() const noexcept
+{
+    return content_ ? content_->states.size() : 0u;
+}
+
+std::vector<FunctionalFormValue> evaluateFunctionalFormsOnState(
+    const FESystem& system,
+    std::span<const forms::FormExpr> forms,
+    std::span<const Real> state,
+    Real time,
+    Real dt,
+    const CollectiveCommunicator& comm)
+{
+    SystemStateView view;
+    view.u = state;
+    view.time = time;
+    view.dt = dt;
+    auto& kept = system.functionalFormValueMemo().content();
+    const auto* context = system.cutIntegrationContext();
+    const auto revisions = system.operatorRevisionSnapshot();
+    const std::uint64_t context_epoch = context != nullptr ? context->contentEpoch() : 0u;
+    // Values that read the system's current global values, or a mesh whose
+    // motion leaves no revision, are not kept.
+    const bool keeps = !system.hasBorderedGlobalFields() && revisions.valid && revisions.mesh.valid;
+    using KeptState = FunctionalFormValueMemo::Content::KeptState;
+    KeptState* entry = nullptr;
+    if (keeps) {
+        for (auto& candidate : kept.states) {
+            if (candidate.context == context && candidate.context_epoch == context_epoch &&
+                canonicalRealWord(candidate.time) == canonicalRealWord(time) &&
+                canonicalRealWord(candidate.dt) == canonicalRealWord(dt) &&
+                candidate.state.size() == state.size() &&
+                (state.empty() || std::memcmp(candidate.state.data(), state.data(), state.size_bytes()) == 0) &&
+                sameOperatorRevisions(candidate.revisions, revisions)) {
+                entry = &candidate;
+                break;
+            }
+        }
+    }
+    const auto find = [&](const forms::FormExpr& form) -> const FunctionalFormValue* {
+        if (entry == nullptr) {
+            return nullptr;
+        }
+        for (const auto& [kept_form, value] : entry->values) {
+            if (kept_form.node() == form.node()) {
+                return &value;
+            }
+        }
+        return nullptr;
+    };
+    // missing[i] = 1 where some rank has no value of form i; the last word is
+    // 1 where some rank keeps nothing.
+    std::vector<double> missing(forms.size() + 1u, 0.0);
+    for (std::size_t i = 0; i < forms.size(); ++i) {
+        missing[i] = find(forms[i]) != nullptr ? 0.0 : 1.0;
+    }
+    missing.back() = keeps ? 0.0 : 1.0;
+    collectiveMaxDoubles(missing, comm);
+    if (missing.back() != 0.0) {
+        return evaluateFunctionalForms(system, forms, view, comm);
+    }
+    std::vector<forms::FormExpr> evaluated;
+    for (std::size_t i = 0; i < forms.size(); ++i) {
+        if (missing[i] != 0.0) {
+            evaluated.push_back(forms[i]);
+        }
+    }
+    std::vector<FunctionalFormValue> fresh;
+    if (!evaluated.empty()) {
+        fresh = evaluateFunctionalForms(system, evaluated, view, comm);
+    }
+    std::vector<FunctionalFormValue> out(forms.size());
+    std::size_t next = 0;
+    for (std::size_t i = 0; i < forms.size(); ++i) {
+        out[i] = missing[i] != 0.0 ? fresh.at(next++) : *find(forms[i]);
+    }
+    if (entry == nullptr) {
+        if (kept.states.size() >= kKeptStates) {
+            const auto oldest = std::min_element(kept.states.begin(), kept.states.end(),
+                                                 [](const KeptState& a, const KeptState& b) {
+                                                     return a.last_use < b.last_use;
+                                                 });
+            kept.states.erase(oldest);
+        }
+        auto& added = kept.states.emplace_back();
+        added.state.assign(state.begin(), state.end());
+        added.time = time;
+        added.dt = dt;
+        added.context = context;
+        added.context_epoch = context_epoch;
+        added.revisions = revisions;
+        entry = &added;
+    }
+    entry->last_use = ++kept.clock;
+    std::size_t taken = 0;
+    for (std::size_t i = 0; i < forms.size(); ++i) {
+        if (missing[i] != 0.0 && entry->values.size() < kKeptFormsPerState && find(forms[i]) == nullptr) {
+            entry->values.emplace_back(forms[i], fresh.at(taken));
+        }
+        taken += missing[i] != 0.0 ? 1u : 0u;
+    }
+    return out;
+}
 
 std::vector<FunctionalFormValue> evaluateFunctionalForms(
     assembly::FunctionalAssembler& assembler, std::span<const forms::FormExpr> forms,
@@ -835,11 +979,7 @@ std::vector<FunctionalFormValue> evaluateFunctionalFormsAtLevel(
     if (forms.empty()) {
         return {};
     }
-    SystemStateView view;
-    view.u = state;
-    view.time = level.state_time;
-    view.dt = step_length;
-    return evaluateFunctionalForms(system, forms, view, comm);
+    return evaluateFunctionalFormsOnState(system, forms, state, level.state_time, step_length, comm);
 }
 
 std::optional<std::vector<Real>> evaluateNamedFunctionalSums(
@@ -907,11 +1047,7 @@ std::optional<std::vector<Real>> evaluateNamedFunctionalSums(
     if (collectiveAnyTrue(!complete, comm)) {
         return std::nullopt;
     }
-    SystemStateView view;
-    view.time = time;
-    view.dt = dt;
-    view.u = state;
-    const auto values = evaluateFunctionalForms(system, forms, view, comm);
+    const auto values = evaluateFunctionalFormsOnState(system, forms, state, time, dt, comm);
     std::vector<Real> out;
     out.reserve(values.size());
     for (const auto& value : values) {

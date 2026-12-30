@@ -38,6 +38,7 @@
 #include "Systems/SystemsExceptions.h"
 #include "Systems/SummationRounding.h"
 #include "Systems/FunctionalForms.h"
+#include "Systems/FunctionalFormEvaluator.h"
  #include "Core/Logger.h"
 #include "Core/LogRecord.h"
 
@@ -6621,30 +6622,44 @@ void FESystem::setInterfaceMeshFromBoundaryLabel(InterfaceId marker,
 }
 #endif
 
-struct FESystem::FunctionalRuleBridge {
-    assembly::StandardAssembler assembler{};
+struct FESystem::FunctionalEvaluationCaches {
+    assembly::StandardAssembler bridge{};
     bool lent{false};
+    FunctionalFormValueMemo values{};
 };
+
+FESystem::FunctionalEvaluationCaches& FESystem::functionalEvaluationCaches() const
+{
+    if (!functional_evaluation_caches_) {
+        functional_evaluation_caches_ = std::make_shared<FunctionalEvaluationCaches>();
+    }
+    return *functional_evaluation_caches_;
+}
 
 std::shared_ptr<assembly::StandardAssembler> FESystem::lendFunctionalRuleBridge() const
 {
-    if (!functional_rule_bridge_) {
-        functional_rule_bridge_ = std::make_shared<FunctionalRuleBridge>();
-    }
-    if (functional_rule_bridge_->lent) {
+    if (functionalEvaluationCaches().lent) {
         return nullptr;
     }
     // The lease holds the bridge, so a new setup meanwhile does not free it,
     // and gives it back when the last copy of the pointer goes.
     struct Lease {
-        explicit Lease(std::shared_ptr<FunctionalRuleBridge> held) : bridge(std::move(held)) { bridge->lent = true; }
-        ~Lease() { bridge->lent = false; }
+        explicit Lease(std::shared_ptr<FunctionalEvaluationCaches> held) : caches(std::move(held))
+        {
+            caches->lent = true;
+        }
+        ~Lease() { caches->lent = false; }
         Lease(const Lease&) = delete;
         Lease& operator=(const Lease&) = delete;
-        std::shared_ptr<FunctionalRuleBridge> bridge;
+        std::shared_ptr<FunctionalEvaluationCaches> caches;
     };
-    auto lease = std::make_shared<Lease>(functional_rule_bridge_);
-    return std::shared_ptr<assembly::StandardAssembler>(lease, &lease->bridge->assembler);
+    auto lease = std::make_shared<Lease>(functional_evaluation_caches_);
+    return std::shared_ptr<assembly::StandardAssembler>(lease, &lease->caches->bridge);
+}
+
+FunctionalFormValueMemo& FESystem::functionalFormValueMemo() const
+{
+    return functionalEvaluationCaches().values;
 }
 
 void FESystem::invalidateAssemblerGeometryCaches()
@@ -6652,8 +6667,9 @@ void FESystem::invalidateAssemblerGeometryCaches()
     if (assembler_) {
         assembler_->invalidateGeometryCaches();
     }
-    if (functional_rule_bridge_) {
-        functional_rule_bridge_->assembler.invalidateGeometryCaches();
+    if (functional_evaluation_caches_) {
+        functional_evaluation_caches_->bridge.invalidateGeometryCaches();
+        functional_evaluation_caches_->values.clear();
     }
 }
 
@@ -6663,7 +6679,7 @@ void FESystem::invalidateSetup() noexcept
     cell_local_condensations_.clear();
     condensed_sparsity_cache_.clear();
     assembler_.reset();
-    functional_rule_bridge_.reset();
+    functional_evaluation_caches_.reset();
     assembler_selection_report_.clear();
     material_state_provider_.reset();
     global_kernel_state_provider_.reset();

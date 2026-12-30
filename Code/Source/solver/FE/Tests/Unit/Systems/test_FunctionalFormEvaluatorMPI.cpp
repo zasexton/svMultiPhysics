@@ -807,6 +807,64 @@ TEST(FunctionalFormEvaluatorMPI, AtAnIssuedLevelTheValuesAreTheSameAtEveryRankCo
     }
 }
 
+TEST(FunctionalFormEvaluatorMPI, KeptValuesOfAPlainStateAreTheSameAtEveryRankCountAndEveryRankDecidesTogether)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    auto distributed = stripSystem(MPI_COMM_WORLD);
+    auto one_rank = stripSystem(MPI_COMM_SELF);
+    constexpr Real time = Real{1.75};
+    constexpr Real dt = Real{0.375};
+    const auto forms_of = [](const StripSystem& strip) {
+        const auto u = FormExpr::discreteField(strip.u, *strip.system->fieldRecord(strip.u).space, "u");
+        const auto x = FormExpr::coordinate().component(0);
+        return std::vector<FormExpr>{(FormExpr::time() * u).dx(),
+                                     (FormExpr::timeStep() * u * u).ds(fixture::kWallMarker),
+                                     (u * x - FormExpr::time() * FormExpr::timeStep()).dx()};
+    };
+    const auto forms = forms_of(distributed);
+    const systems::CollectiveCommunicator world(MPI_COMM_WORLD);
+    auto& sys = *distributed.system;
+    const auto first = systems::evaluateFunctionalFormsOnState(sys, forms, distributed.u_values, time, dt, world);
+    const auto reference = systems::evaluateFunctionalFormsOnState(*one_rank.system, forms_of(one_rank),
+                                                                   one_rank.u_values, time, dt,
+                                                                   systems::CollectiveCommunicator{});
+    const auto bits = [](Real value) { return std::bit_cast<std::uint64_t>(value); };
+    const auto expect_same = [&](const std::vector<systems::FunctionalFormValue>& a,
+                                 const std::vector<systems::FunctionalFormValue>& b) {
+        ASSERT_EQ(a.size(), b.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            EXPECT_EQ(bits(a[i].value), bits(b[i].value)) << i;
+            EXPECT_EQ(bits(a[i].absolute_mass), bits(b[i].absolute_mass)) << i;
+            EXPECT_EQ(a[i].point_count, b[i].point_count) << i;
+        }
+    };
+    expect_same(first, reference);
+    EXPECT_EQ(sys.functionalFormValueMemo().keptStates(), 1u);
+    expect_same(first, systems::evaluateFunctionalFormsOnState(sys, forms, distributed.u_values, time, dt, world));
+    EXPECT_EQ(sys.functionalFormValueMemo().keptStates(), 1u);
+    if (size > 1) {
+        // Rank 0 alone holds another state: it differs at the vertices of the last cell, which another rank owns and
+        // rank 0 never reads.  Rank 0 has no kept value of that state, so every rank evaluates again (alone, rank 0
+        // would enter collectives the others skip), and the values are the same.
+        ASSERT_NE(distributed.mesh->getCellOwnerRank(kCellCount - 1), 0);
+        auto changed = distributed.u_values;
+        if (rank == 0) {
+            const auto* vertex_dofs = sys.fieldDofHandler(distributed.u).getEntityDofMap();
+            ASSERT_NE(vertex_dofs, nullptr);
+            for (const auto vertex : {distributed.mesh->node(kCellCount, 0), distributed.mesh->node(kCellCount, 1)}) {
+                for (const auto dof : vertex_dofs->getVertexDofs(vertex)) {
+                    changed[static_cast<std::size_t>(sys.fieldDofOffset(distributed.u) + dof)] += Real{1.0};
+                }
+            }
+        }
+        expect_same(first, systems::evaluateFunctionalFormsOnState(sys, forms, changed, time, dt, world));
+        EXPECT_EQ(sys.functionalFormValueMemo().keptStates(), rank == 0 ? 2u : 1u);
+    }
+}
+
 TEST(FunctionalFormEvaluatorMPI, AFormCountThatDiffersAcrossRanksThrowsTheCallersTextOnEveryRank)
 {
     int rank = 0;

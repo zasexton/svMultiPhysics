@@ -13,6 +13,7 @@
 #include "Spaces/ProductSpace.h"
 #include "Systems/FESystem.h"
 #include "Systems/GeometricNonlinearity.h"
+#include "Systems/GeometryTransaction.h"
 
 #include "Mesh/Fields/MeshFields.h"
 #include "Mesh/Mesh.h"
@@ -21,6 +22,7 @@
 
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace svmp {
@@ -119,6 +121,65 @@ TEST(GeometricNonlinearity, AssemblyContributionPolicyRequiresConsistentTangents
     EXPECT_STREQ(assembly::geometricNonlinearContributionKindName(
                      assembly::GeometricNonlinearContributionKind::InitialStressStiffness),
                  "InitialStressStiffness");
+}
+
+TEST(GeometricNonlinearity, SameOperatorRevisionsComparesEveryRevisionButTheTransactionState)
+{
+    OperatorRevisionSnapshot base{};
+    base.valid = true;
+    base.mesh.valid = true;
+    base.mesh.geometry = 1u;
+    base.mesh.reference_geometry = 2u;
+    base.mesh.current_geometry = 3u;
+    base.mesh.reference_rebase = 4u;
+    base.mesh.topology = 5u;
+    base.mesh.ownership = 6u;
+    base.mesh.numbering = 7u;
+    base.mesh.field_layout = 8u;
+    base.mesh.labels = 9u;
+    base.mesh.active_configuration = 10u;
+    base.fe_layout = FELayoutRevisionState{11u, 12u, 13u, 14u};
+    base.system_layout_key = 15u;
+    base.geometry_state = GeometryTransactionState::Committed;
+    base.geometry_use = GeometryConfigurationUse::CommittedCurrent;
+
+    EXPECT_TRUE(sameOperatorRevisions(base, base));
+    for (const auto state : {GeometryTransactionState::Trial, GeometryTransactionState::Accepted,
+                             GeometryTransactionState::RolledBack}) {
+        auto other = base;
+        other.geometry_state = state;
+        EXPECT_TRUE(sameOperatorRevisions(base, other));
+        EXPECT_TRUE(decideOperatorInvalidation(base, other).transaction_state_changed);
+    }
+
+    using Change = void (*)(OperatorRevisionSnapshot&);
+    const std::vector<std::pair<const char*, Change>> changes = {
+        {"valid", [](OperatorRevisionSnapshot& s) { s.valid = false; }},
+        {"mesh.valid", [](OperatorRevisionSnapshot& s) { s.mesh.valid = false; }},
+        {"mesh.geometry", [](OperatorRevisionSnapshot& s) { ++s.mesh.geometry; }},
+        {"mesh.reference_geometry", [](OperatorRevisionSnapshot& s) { ++s.mesh.reference_geometry; }},
+        {"mesh.current_geometry", [](OperatorRevisionSnapshot& s) { ++s.mesh.current_geometry; }},
+        {"mesh.reference_rebase", [](OperatorRevisionSnapshot& s) { ++s.mesh.reference_rebase; }},
+        {"mesh.topology", [](OperatorRevisionSnapshot& s) { ++s.mesh.topology; }},
+        {"mesh.ownership", [](OperatorRevisionSnapshot& s) { ++s.mesh.ownership; }},
+        {"mesh.numbering", [](OperatorRevisionSnapshot& s) { ++s.mesh.numbering; }},
+        {"mesh.field_layout", [](OperatorRevisionSnapshot& s) { ++s.mesh.field_layout; }},
+        {"mesh.labels", [](OperatorRevisionSnapshot& s) { ++s.mesh.labels; }},
+        {"mesh.active_configuration", [](OperatorRevisionSnapshot& s) { ++s.mesh.active_configuration; }},
+        {"fe_layout.space", [](OperatorRevisionSnapshot& s) { ++s.fe_layout.space; }},
+        {"fe_layout.dof_layout", [](OperatorRevisionSnapshot& s) { ++s.fe_layout.dof_layout; }},
+        {"fe_layout.constraint_layout", [](OperatorRevisionSnapshot& s) { ++s.fe_layout.constraint_layout; }},
+        {"fe_layout.block_layout", [](OperatorRevisionSnapshot& s) { ++s.fe_layout.block_layout; }},
+        {"system_layout_key", [](OperatorRevisionSnapshot& s) { ++s.system_layout_key; }},
+        {"geometry_use",
+         [](OperatorRevisionSnapshot& s) { s.geometry_use = GeometryConfigurationUse::TrialCurrent; }},
+    };
+    for (const auto& [name, change] : changes) {
+        auto other = base;
+        change(other);
+        EXPECT_FALSE(sameOperatorRevisions(base, other)) << name;
+        EXPECT_FALSE(sameOperatorRevisions(other, base)) << name;
+    }
 }
 
 TEST(GeometricNonlinearity, FESystemTrialAcceptRollbackLifecycleUpdatesMeshCoordinates)

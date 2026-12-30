@@ -136,6 +136,7 @@ using BoundaryId = int;
 using InterfaceId = int;
 class OperatorBackends;
 class BoundaryReductionService;
+class FunctionalFormValueMemo;
 class AuxiliaryStateManager;
 class AuxiliaryOperatorRegistry;
 class AuxiliaryInputRegistry;
@@ -2542,6 +2543,11 @@ public:
      */
     [[nodiscard]] std::shared_ptr<assembly::StandardAssembler> lendFunctionalRuleBridge() const;
 
+    /// The values the system keeps of its functional evaluations on plain
+    /// states (evaluateFunctionalFormsOnState).  Dropped at a new setup and
+    /// emptied with the assemblers' geometry caches.  Not synchronized.
+    [[nodiscard]] FunctionalFormValueMemo& functionalFormValueMemo() const;
+
     /**
      * @brief True when setup determined that an operator's matrix is state-independent.
      *
@@ -2999,12 +3005,14 @@ private:
 		    std::uint64_t sparsity_pattern_revision_{0};
 
 	    std::unique_ptr<assembly::Assembler> assembler_{};
-    /// The rule bridge of the functional evaluations and whether it is lent
-    /// (lendFunctionalRuleBridge); made at the first lending.
-    struct FunctionalRuleBridge;
-    mutable std::shared_ptr<FunctionalRuleBridge> functional_rule_bridge_{};
+    /// What the functional evaluations keep: the rule bridge, whether it is
+    /// lent (lendFunctionalRuleBridge), and the values of plain states
+    /// (functionalFormValueMemo); made at first use.
+    struct FunctionalEvaluationCaches;
+    mutable std::shared_ptr<FunctionalEvaluationCaches> functional_evaluation_caches_{};
+    [[nodiscard]] FunctionalEvaluationCaches& functionalEvaluationCaches() const;
     /// Invalidates the geometry caches of the operator assembler and of the
-    /// functional rule bridge.
+    /// functional evaluations (the rule bridge's, the kept values).
     void invalidateAssemblerGeometryCaches();
         bool use_constraints_in_assembly_{true};
         bool use_backend_row_ownership_for_assembly_{false};
