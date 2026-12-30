@@ -892,6 +892,22 @@ TEST(FsilsBackendLegacyKernels, DotNormAndOmpSumVectorKernelsMatchReferences)
     }
 }
 
+// The fixed order of the FSILS inner products, written out: chunks of 4096
+// entries, entry i to lane i mod 8, the lanes combined pairwise, the chunk
+// sums added in order.
+Real referenceOrderedDot(const Real* a, const Real* b, std::int64_t n)
+{
+    Real total = 0.0;
+    for (std::int64_t c0 = 0; c0 < n; c0 += 4096) {
+        Real lane[8] = {};
+        for (std::int64_t i = c0; i < std::min<std::int64_t>(c0 + 4096, n); ++i) {
+            lane[i % 8] += a[i] * b[i];
+        }
+        total += ((lane[0] + lane[1]) + (lane[2] + lane[3])) + ((lane[4] + lane[5]) + (lane[6] + lane[7]));
+    }
+    return total;
+}
+
 // Values spread over many binary orders of magnitude and both signs, so that
 // any other summation order changes the last bits.
 std::vector<Real> spreadValues(std::size_t n, std::uint64_t seed)
@@ -904,6 +920,42 @@ std::vector<Real> spreadValues(std::size_t n, std::uint64_t seed)
         x = std::ldexp(mant(gen), expo(gen));
     }
     return v;
+}
+
+TEST(FsilsBackendLegacyKernels, InnerProductsFollowTheFixedChunkAndLaneOrderForAnyThreadCount)
+{
+    OmpThreadCountGuard thread_guard;
+    const auto a = spreadValues(40000, 11);
+    const auto b = spreadValues(40000, 12);
+    for (const std::int64_t n : {0, 1, 7, 8, 9, 31, 4095, 4096, 4097, 12289, 40000}) {
+        SCOPED_TRACE(::testing::Message() << "n=" << n);
+        const Real expected = referenceOrderedDot(a.data(), b.data(), n);
+        for (const int threads : {1, 2, 3, 4}) {
+            OmpThreadCountGuard::set(threads);
+            const Real actual = dot::ordered_dot(a.data(), b.data(), n);
+            expectSameBits(&actual, &expected, 1, "threads " + std::to_string(threads));
+            Real sums[2];
+            dot::ordered_sums<2>(n, n, [&](std::int64_t i, Real* v) {
+                v[0] = a[static_cast<std::size_t>(i)] * b[static_cast<std::size_t>(i)];
+                v[1] = b[static_cast<std::size_t>(i)] * b[static_cast<std::size_t>(i)];
+            }, sums);
+            const Real expected_bb = referenceOrderedDot(b.data(), b.data(), n);
+            expectSameBits(&sums[0], &expected, 1, "fused sum 0");
+            expectSameBits(&sums[1], &expected_bb, 1, "fused sum 1");
+        }
+    }
+
+    // The container entry points use the same order over their owned entries.
+    OmpThreadCountGuard::set(1);
+    auto commu = makeSelfCommu();
+    Vector<Real> u(12289), w(12289);
+    std::copy(a.begin(), a.begin() + 12289, u.data());
+    std::copy(b.begin(), b.begin() + 12289, w.data());
+    const Real owned = referenceOrderedDot(a.data(), b.data(), 12000);
+    const Real nc = dot::fsils_nc_dot_s(12000, u, w);
+    const Real global = dot::fsils_dot_s(12000, commu, u, w);
+    expectSameBits(&nc, &owned, 1, "fsils_nc_dot_s");
+    expectSameBits(&global, &owned, 1, "fsils_dot_s");
 }
 
 TEST(FsilsBackendLegacyKernels, ElementwiseVectorKernelsKeepTheirEntrywiseBits)

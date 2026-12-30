@@ -41,6 +41,9 @@
 
 #include "fils_struct.hpp"
 
+#include <algorithm>
+#include <vector>
+
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -49,65 +52,93 @@ namespace dot {
 
 using namespace fe_fsi_linear_solver;
 
-// ---------------------------------------------------------------------------
-// Deterministic parallel dot product helper.
-//
-// Standard OMP reduction(+:) does not guarantee a fixed summation order
-// for the per-thread partial results, causing non-deterministic rounding
-// across runs.  This helper uses a fixed-size partial-sum array indexed
-// by thread ID, then sums the partials in ascending thread order so that
-// the result is bit-reproducible for a given thread count.
-// ---------------------------------------------------------------------------
 namespace {
 
-inline double deterministic_dot(const double* __restrict__ a,
-                                const double* __restrict__ b,
-                                fsils_int n)
+/// The lanes of one stretch [begin, end) of an inner product, begin a multiple
+/// of kSumLanes: lane[i mod kSumLanes] += a[i] * b[i] in increasing i.
+inline void add_to_lanes(const double* __restrict__ a, const double* __restrict__ b,
+                         const fsils_int begin, const fsils_int end, double* __restrict__ lane)
+{
+  double l[kSumLanes];
+  for (int k = 0; k < kSumLanes; ++k) {
+    l[k] = lane[k];
+  }
+  fsils_int i = begin;
+  for (; i + kSumLanes <= end; i += kSumLanes) {
+    for (int k = 0; k < kSumLanes; ++k) {
+      l[k] += a[i + k] * b[i + k];
+    }
+  }
+  for (int k = 0; i < end; ++i, ++k) {
+    l[k] += a[i] * b[i];
+  }
+  for (int k = 0; k < kSumLanes; ++k) {
+    lane[k] = l[k];
+  }
+}
+
+[[nodiscard]] inline fsils_int chunk_count(const fsils_int n) noexcept
+{
+  return (n + kSumChunk - 1) / kSumChunk;
+}
+
+[[nodiscard]] bool threaded(const fsils_int n) noexcept
 {
 #ifdef _OPENMP
-    if (n >= 10000 && omp_get_max_threads() > 1) {
-        const int max_t = omp_get_max_threads();
-        // Stack-allocate for small thread counts, heap for large.
-        constexpr int kStackMax = 64;
-        double stack_partials[kStackMax];
-        double* partials = (max_t <= kStackMax) ? stack_partials : new double[max_t];
-        for (int t = 0; t < max_t; ++t) partials[t] = 0.0;
-
-        #pragma omp parallel
-        {
-            const int tid = omp_get_thread_num();
-            double local_sum = 0.0;
-            #pragma omp for schedule(static)
-            for (fsils_int i = 0; i < n; i++) {
-                local_sum += a[i] * b[i];
-            }
-            partials[tid] = local_sum;
-        }
-
-        // Sum partials in fixed order for determinism.
-        double result = 0.0;
-        for (int t = 0; t < max_t; ++t) {
-            result += partials[t];
-        }
-        if (max_t > kStackMax) delete[] partials;
-        return result;
-    }
+  return n >= kSumThreadedFrom && omp_get_max_threads() > 1;
+#else
+  (void)n;
+  return false;
 #endif
-    double result = 0.0;
-    #pragma omp simd reduction(+:result)
-    for (fsils_int i = 0; i < n; i++) {
-        result += a[i] * b[i];
-    }
-    return result;
 }
 
 } // namespace
+
+void ordered_detail::for_each_chunk(const fsils_int chunks, const fsils_int n_summed,
+                                    void (*chunk)(fsils_int, void*), void* context)
+{
+  if (threaded(n_summed)) {
+    #pragma omp parallel for schedule(static)
+    for (fsils_int c = 0; c < chunks; ++c) {
+      chunk(c, context);
+    }
+    return;
+  }
+  for (fsils_int c = 0; c < chunks; ++c) {
+    chunk(c, context);
+  }
+}
+
+double ordered_dot(const double* a, const double* b, const fsils_int n)
+{
+  const fsils_int chunks = chunk_count(n);
+  double result = 0.0;
+  if (threaded(n)) {
+    std::vector<double> part(static_cast<std::size_t>(chunks));
+    #pragma omp parallel for schedule(static)
+    for (fsils_int c = 0; c < chunks; ++c) {
+      double lane[kSumLanes] = {};
+      add_to_lanes(a, b, c * kSumChunk, std::min((c + 1) * kSumChunk, n), lane);
+      part[static_cast<std::size_t>(c)] = ordered_detail::combine_lanes(lane);
+    }
+    for (fsils_int c = 0; c < chunks; ++c) {
+      result += part[static_cast<std::size_t>(c)];
+    }
+    return result;
+  }
+  for (fsils_int c = 0; c < chunks; ++c) {
+    double lane[kSumLanes] = {};
+    add_to_lanes(a, b, c * kSumChunk, std::min((c + 1) * kSumChunk, n), lane);
+    result += ordered_detail::combine_lanes(lane);
+  }
+  return result;
+}
 
 /// @brief Reproduces 'FUNCTION FSILS_DOTS(nNo, commu, U, V)'.
 //
 double fsils_dot_s(const fsils_int nNo, FSILS_commuType& commu, const Vector<double>& U, const Vector<double>& V)
 {
-  double result = deterministic_dot(U.data(), V.data(), nNo);
+  double result = ordered_dot(U.data(), V.data(), nNo);
 
   if (commu.nTasks == 1) {
     return result;
@@ -124,7 +155,7 @@ double fsils_dot_s(const fsils_int nNo, FSILS_commuType& commu, const Vector<dou
 double fsils_dot_v(const int dof, const fsils_int nNo, FSILS_commuType& commu, const Array<double>& U, const Array<double>& V)
 {
   const fsils_int n = static_cast<fsils_int>(dof) * nNo;
-  double result = deterministic_dot(U.data(), V.data(), n);
+  double result = ordered_dot(U.data(), V.data(), n);
 
   if (commu.nTasks == 1) {
     return result;
@@ -140,7 +171,7 @@ double fsils_dot_v(const int dof, const fsils_int nNo, FSILS_commuType& commu, c
 //
 double fsils_nc_dot_s(const fsils_int nNo, const Vector<double>& U, const Vector<double>& V)
 {
-  return deterministic_dot(U.data(), V.data(), nNo);
+  return ordered_dot(U.data(), V.data(), nNo);
 }
 
 /// @brief Reproduces 'FUNCTION FSILS_NCDOTV(dof, nNo, U, V) RESULT(FSILS_DOTV)'.
@@ -153,7 +184,7 @@ double fsils_nc_dot_s(const fsils_int nNo, const Vector<double>& U, const Vector
 double fsils_nc_dot_v(const int dof, const fsils_int nNo, const Array<double>& U, const Array<double>& V)
 {
   const fsils_int n = static_cast<fsils_int>(dof) * nNo;
-  return deterministic_dot(U.data(), V.data(), n);
+  return ordered_dot(U.data(), V.data(), n);
 }
 
 };
