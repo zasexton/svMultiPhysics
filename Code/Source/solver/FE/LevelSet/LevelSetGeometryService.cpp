@@ -5402,8 +5402,8 @@ struct PlanarMaterialStepParticipant::Attempt {
   std::shared_ptr<const interfaces::PlanarMaterialCut> endpoint_cut{};
   std::shared_ptr<const svmp::FE::dofs::PlanarMaterialP1Layout> endpoint_layout{};
   std::vector<interfaces::PlanarMaterialTriangle> endpoint_motion{};
-  std::vector<svmp::FE::Real> measured_stage_values{};
-  std::vector<svmp::FE::Real> refinement_field{};
+  /// The solved stage field on the stage layout: the refit's field and the first leg's measured values.
+  std::vector<svmp::FE::Real> stage_field{};
   svmp::FE::systems::PlanarMaterialP1Correction refined_update{};
   bool fit_facets{false};
   std::vector<svmp::FE::systems::PlanarMaterialFieldBalance> balances{};
@@ -5549,6 +5549,30 @@ struct PlanarMaterialStepParticipant::Impl {
                                                              : ts::AttemptRefusalKind::Stop,
                               .observed_as = ts::StepRejectReason::CutTopologyChanged,
                               .message = conflict.what()};
+  }
+
+  /// A continued map that folds before the endpoint: the trial is refitted as a folded stage map is, against the
+  /// solved stage, and the interval corrected (observed as an inadmissible endpoint support); with no correction
+  /// left or no admissible refit, the interval cannot be corrected.
+  static svmp::FE::timestepping::AttemptRefusal
+  foldedContinuation(Self& self, std::span<const interfaces::PlanarMaterialSourceId> folded)
+  {
+    namespace ts = svmp::FE::timestepping;
+    namespace sys = svmp::FE::systems;
+    auto& iv = *self.interval_;
+    auto& a = *self.attempt_;
+    const std::string message = "continued material map folds before the endpoint";
+    if (a.solve < self.options_.max_corrections) {
+      auto fit = sys::refitFoldedContinuation(a.trial, *a.arriving, *a.stage.layout, system(self).meshAccess(),
+                                              a.stage_field, iv.path.elapsed, folded, comm(self));
+      if (fit.status == sys::PlanarMaterialTrajectoryRefit::Status::Updated) {
+        iv.refined_trial = std::move(fit.trajectories);
+        return ts::AttemptRefusal{.kind = ts::AttemptRefusalKind::Correct,
+                                  .observed_as = ts::StepRejectReason::CutTopologyChanged,
+                                  .message = message};
+      }
+    }
+    return unresolved(self, message);
   }
 
   /// A proposed interval's endpoint must realize the contact that proposed it.
@@ -5826,12 +5850,7 @@ void PlanarMaterialStepParticipant::onCandidateStage(
   using CorrectionStatus = sys::PlanarMaterialCorrectionStatus;
   a.fit_facets = iv.defect > tolerance && iv.dt * value_change <= tolerance &&
                  a.refined_update.status != CorrectionStatus::MissingTrace && a.solve < options_.max_corrections;
-  if (a.fit_facets ||
-      (a.refined_update.status == CorrectionStatus::Folded && std::max(iv.defect, iv.vertex_correction) > tolerance)) {
-    a.refinement_field = std::move(field);
-  } else if (step_->measure_components && iv.path.elapsed != iv.dt) {
-    a.measured_stage_values = std::move(field);
-  }
+  a.stage_field = std::move(field);
 }
 
 std::optional<svmp::FE::timestepping::AttemptRefusal>
@@ -5862,7 +5881,7 @@ PlanarMaterialStepParticipant::onStageCorrection(const svmp::FE::timestepping::T
             a.stage.layout->volumeRows(fe.meshAccess().getCellGlobalId(cut_region.parent_cell), cut_region.stable_id);
         interfaces::PlanarTriangleCoordinates values{};
         for (std::size_t j = 0; j < 3; ++j)
-          for (std::size_t d = 0; d < 2; ++d) values[j][d] = a.refinement_field.at(2 * static_cast<std::size_t>(rows[j]) + d);
+          for (std::size_t d = 0; d < 2; ++d) values[j][d] = a.stage_field.at(2 * static_cast<std::size_t>(rows[j]) + d);
         return values;
       });
     });
@@ -5871,7 +5890,7 @@ PlanarMaterialStepParticipant::onStageCorrection(const svmp::FE::timestepping::T
   auto* vertex_update = iv.refined_trial && a.solve < options_.max_corrections ? &a.refined_update : nullptr;
   using RefitStatus = sys::PlanarMaterialTrajectoryRefit::Status;
   auto fit = sys::refitPlanarMaterialTrajectories(a.trial, *a.arriving, *a.stage.layout, fe.meshAccess(),
-                                                  a.refinement_field, iv.path.elapsed, std::move(demand),
+                                                  a.stage_field, iv.path.elapsed, std::move(demand),
                                                   vertex_update, c);
   if (fit.status == RefitStatus::Rejected) {
     return Impl::unresolved(*this, std::string(iv.region->texts.step.unmapped_correction));
@@ -5909,10 +5928,11 @@ svmp::FE::timestepping::EndpointSupportDecision PlanarMaterialStepParticipant::o
   // succeed.
   try {
     std::vector<interfaces::PlanarMaterialTriangle> continuation;
-    std::vector<interfaces::PlanarMaterialSourceId> origins;
+    std::vector<interfaces::PlanarMaterialSourceId> origins, folded;
     sys::runCollectivePreparation(c, "continue converged material to the endpoint", [&] {
-      continuation = a.arriving->continueTrajectory(fe.meshAccess(), iv.path.elapsed, iv.dt, &origins);
+      continuation = a.arriving->continueTrajectory(fe.meshAccess(), iv.path.elapsed, iv.dt, &origins, &folded);
     });
+    if (sys::collectiveAnyTrue(!folded.empty(), c)) return Impl::foldedContinuation(*this, folded);
     a.endpoint_install_started = true;
     auto cut = Impl::stageImages(*this, *a.arriving, continuation, iv.path.elapsed, iv.dt, origins);
     if (step_->measure_components) a.endpoint_motion = std::move(continuation);
@@ -5962,7 +5982,7 @@ void PlanarMaterialStepParticipant::onStepCommitReady(svmp::FE::timestepping::Ti
   const bool transferred = static_cast<bool>(a.endpoint_layout);
   const auto& end_layout = transferred ? *a.endpoint_layout : *a.stage.layout;
   const auto endpoint = sys::restrictedFieldComponentValues(fe, &history.u(), iv.region->transport_field, end_layout, c);
-  const auto& first = transferred ? a.measured_stage_values : endpoint;
+  const auto& first = transferred ? a.stage_field : endpoint;
   const auto from_source = [&](auto row, auto d) { return iv.saved->value(iv.transport, row, d); };
   const auto from_first = [&](auto row, auto d) { return first.at(2 * static_cast<std::size_t>(row) + d); };
   const auto first_end = iv.path.elapsed == iv.dt ? iv.end_time : iv.start_time + iv.path.elapsed;
