@@ -540,7 +540,8 @@ std::span<const NameDeclaration> solverCatalogue() noexcept
         {"SVMP_DISABLE_VERTEX_FIELD_FAST_PATH", Performance, kLevelSetGeometry, Flag, "off", NonReference,
          "evaluates vertex fields by point location instead of nodal reads (changes round-off)"},
         {"SVMP_INCREMENTAL_REBUILD_SELF_CHECK", Diagnostic, kLevelSetGeometry, Flag, "off", Reference,
-         "rebuilds each cut snapshot from scratch too and throws unless the two agree"},
+         "rebuilds each cut snapshot from scratch too, and each kept constraint state in full, and throws "
+         "unless the two agree (SVMP_DISABLE_INCREMENTAL_REBUILD turns off only the snapshot check)"},
         {"SVMP_KEEP_FULL_CELL_POINTS", Performance, kLevelSetGeometry, Flag, "off", Reference,
          "keeps every quadrature point of full cells in the cut snapshot"},
         {"SVMP_RETAIN_RESTORED_CUT_CONTEXT", Performance, kLevelSetGeometry, Flag, "off", Reference,

@@ -41,6 +41,7 @@
 #include "Systems/FunctionalFormEvaluator.h"
  #include "Core/Logger.h"
 #include "Core/LogRecord.h"
+#include "Core/WordDigest.h"
 
 #include "Assembly/AssemblyKernel.h"
 #include "Assembly/CutIntegrationContext.h"
@@ -6329,6 +6330,53 @@ FESystem::captureConstraintRevisionSnapshot(
     return snapshot;
 }
 
+std::optional<std::vector<std::uint64_t>> FESystem::constraintStateKeepWords(
+    std::uint64_t system_definition_signature,
+    std::uint64_t plain_definition_signature) const
+{
+    bool tracked = false;
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    tracked = mesh_ != nullptr || (mesh_access_ && mesh_access_->revisionTrackingAvailable());
+#endif
+    if (!tracked) {
+        return std::nullopt;
+    }
+    // Not the mesh field layout or values: they change on every pass, and a
+    // constraint that reads a field keys the part it reads.
+    const auto snapshot = captureConstraintRevisionSnapshot(false, nullptr);
+    std::vector<std::uint64_t> words{
+        fe_layout_revisions_.space,
+        fe_layout_revisions_.dof_layout,
+        fe_layout_revisions_.block_layout,
+        snapshot.geometry,
+        snapshot.reference_rebase,
+        snapshot.topology,
+        snapshot.ownership,
+        snapshot.numbering,
+        snapshot.labels,
+        snapshot.active_configuration,
+        system_definition_signature,
+        plain_definition_signature,
+    };
+    const auto time_dependent = [](const auto& definition) {
+        return definition && definition->isTimeDependent();
+    };
+    if (std::any_of(system_constraint_defs_.begin(), system_constraint_defs_.end(), time_dependent) ||
+        std::any_of(constraint_defs_.begin(), constraint_defs_.end(), time_dependent)) {
+        words.push_back(has_last_constraint_update_time_ ? 1u : 0u);
+        words.push_back(canonicalRealWord(last_constraint_update_time_));
+        words.push_back(canonicalRealWord(last_constraint_update_dt_));
+        words.push_back(constraint_stage_interpolation_.has_value() ? 1u : 0u);
+        if (constraint_stage_interpolation_.has_value()) {
+            words.push_back(canonicalRealWord(constraint_stage_interpolation_->stage_time));
+            words.push_back(canonicalRealWord(constraint_stage_interpolation_->begin_time));
+            words.push_back(canonicalRealWord(constraint_stage_interpolation_->end_time));
+            words.push_back(canonicalRealWord(constraint_stage_interpolation_->end_weight));
+        }
+    }
+    return words;
+}
+
 constraints::ConstraintRevisionSnapshot
 FESystem::constraintRevisionSnapshot() const noexcept
 {
@@ -6676,6 +6724,7 @@ void FESystem::invalidateAssemblerGeometryCaches()
 void FESystem::invalidateSetup() noexcept
 {
     is_setup_ = false;
+    constraint_state_memo_.reset();
     cell_local_condensations_.clear();
     condensed_sparsity_cache_.clear();
     assembler_.reset();

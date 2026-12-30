@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include "Systems/FESystem.h"
+#include "Constraints/SystemConstraint.h"
 #include "Constraints/SystemConstraints.h"
 
 #include "Assembly/AssemblyKernel.h"
@@ -26,12 +27,18 @@
 #include "Mesh/Core/MeshBase.h"
 #include "Mesh/Topology/CellShape.h"
 
+#include "Tests/Unit/Forms/FormsTestHelpers.h"
+
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -461,3 +468,386 @@ INSTANTIATE_TEST_SUITE_P(
         GridCase{"Hex8Q2AllFaces", CellFamily::Hex, 1, 2, FaceRoute::AllFacesAtBuild},
         GridCase{"Hex8Q2BoundaryFaces", CellFamily::Hex, 1, 2, FaceRoute::BoundaryFacesOnly}),
     [](const ::testing::TestParamInfo<GridCase>& info) { return info.param.name; });
+
+// ============================================================================
+// Keeping the closed constraint state of an unchanged rebuild
+// ============================================================================
+
+namespace {
+
+using svmp::FE::constraints::AffineConstraints;
+using svmp::FE::constraints::ConstraintInputKey;
+
+/// What a KeyedPin saw: its input, whether it states a key, and the calls the
+/// system made, in one log shared by every pin of a system.
+struct PinProbe {
+    Real value{1.0};
+    bool keyed{true};
+    bool throw_in_apply{false};
+    int applies{0};
+    int keys{0};
+    int hooks{0};
+    int releases{0};
+    /// For each apply or hook, whether it saw the marker its rebuild's
+    /// inputKey() kept.
+    std::vector<bool> saw_kept_marker{};
+};
+
+/// A pin of one DOF to its probe's value, keyed by that value.
+class KeyedPin final : public svmp::FE::constraints::ISystemConstraint {
+public:
+    KeyedPin(GlobalIndex dof, PinProbe* probe, std::vector<std::string>* order, std::string name,
+             bool states_key = true, bool time_dependent = false)
+        : dof_(dof), probe_(probe), order_(order), name_(std::move(name)), states_key_(states_key),
+          time_dependent_(time_dependent)
+    {
+    }
+
+    void apply(const FESystem&, AffineConstraints& constraints) override
+    {
+        ++probe_->applies;
+        order_->push_back("apply " + name_);
+        probe_->saw_kept_marker.push_back(kept_marker_);
+        if (probe_->throw_in_apply) {
+            throw std::runtime_error("KeyedPin: apply refused");
+        }
+        constraints.addDirichlet(dof_, probe_->value);
+    }
+
+    bool updateValues(const FESystem&, AffineConstraints& constraints, double time, double) override
+    {
+        if (!time_dependent_) {
+            return false;
+        }
+        constraints.updateInhomogeneity(dof_, probe_->value + time);
+        return true;
+    }
+
+    [[nodiscard]] bool isTimeDependent() const noexcept override { return time_dependent_; }
+
+    [[nodiscard]] svmp::FE::systems::SetupStorageRequirements storageRequirements() const noexcept override
+    {
+        return {};
+    }
+
+    [[nodiscard]] std::optional<ConstraintInputKey> inputKey(const FESystem&) override
+    {
+        ++probe_->keys;
+        kept_marker_ = true;
+        if (!probe_->keyed) {
+            return std::nullopt;
+        }
+        return ConstraintInputKey{
+            {std::bit_cast<std::uint64_t>(static_cast<double>(probe_->value)), static_cast<std::uint64_t>(dof_)}};
+    }
+
+    void releaseInputKey() noexcept override
+    {
+        ++probe_->releases;
+        kept_marker_ = false;
+    }
+
+    [[nodiscard]] bool statesInputKey() const noexcept override { return states_key_; }
+
+    void onLinesKept(const FESystem&, const AffineConstraints&) override
+    {
+        ++probe_->hooks;
+        order_->push_back("hook " + name_);
+        probe_->saw_kept_marker.push_back(kept_marker_);
+    }
+
+private:
+    GlobalIndex dof_{-1};
+    PinProbe* probe_{nullptr};
+    std::vector<std::string>* order_{nullptr};
+    std::string name_{};
+    bool states_key_{true};
+    bool time_dependent_{false};
+    bool kept_marker_{false};
+};
+
+/// Every closed line by its bits: slave, value, flag, then masters and weights.
+std::vector<std::vector<std::uint64_t>> closedLineWords(const AffineConstraints& constraints)
+{
+    std::vector<std::vector<std::uint64_t>> lines;
+    constraints.forEach([&](const AffineConstraints::ConstraintView& line) {
+        std::vector<std::uint64_t> words{static_cast<std::uint64_t>(line.slave_dof),
+                                         std::bit_cast<std::uint64_t>(line.inhomogeneity),
+                                         line.instantaneous ? 1u : 0u};
+        for (const auto& entry : line.entries) {
+            words.push_back(static_cast<std::uint64_t>(entry.master_dof));
+            words.push_back(std::bit_cast<std::uint64_t>(entry.weight));
+        }
+        lines.push_back(std::move(words));
+    });
+    return lines;
+}
+
+/// A one-quad system holding pins of DOFs 0 and 1 (and of 2 when @p third is
+/// given), set up.
+struct PinnedQuadSystem {
+    std::shared_ptr<Mesh> mesh{build_single_quad_mesh_with_left_edge_marker(7, "left")};
+    std::unique_ptr<FESystem> system{};
+    std::vector<std::string> order{};
+    PinProbe a{};
+    PinProbe b{};
+    PinProbe c{};
+
+    explicit PinnedQuadSystem(bool third = false, bool third_states_key = true, bool time_dependent = false)
+    {
+        system = std::make_unique<FESystem>(mesh);
+        auto space = std::make_shared<H1Space>(ElementType::Quad4, /*order=*/1);
+        auto u = system->addField(FieldSpec{.name = "u", .space = space, .components = 1});
+        system->addOperator("mass");
+        system->addCellKernel("mass", u, std::make_shared<MassKernel>(1.0));
+        system->addSystemConstraint(std::make_unique<KeyedPin>(0, &a, &order, "a", true, time_dependent));
+        system->addSystemConstraint(std::make_unique<KeyedPin>(1, &b, &order, "b"));
+        if (third) {
+            system->addSystemConstraint(std::make_unique<KeyedPin>(2, &c, &order, "c", third_states_key));
+        }
+        system->setup();
+    }
+
+    [[nodiscard]] std::uint64_t kept() const { return system->constraintStateRebuildStatistics().kept_rebuilds; }
+    [[nodiscard]] std::uint64_t full() const { return system->constraintStateRebuildStatistics().full_rebuilds; }
+};
+
+/// The closed lines a fresh system builds for the same inputs.
+std::vector<std::vector<std::uint64_t>> freshLines(Real a, Real b)
+{
+    PinnedQuadSystem fresh;
+    fresh.a.value = a;
+    fresh.b.value = b;
+    fresh.system->rebuildConstraintState();
+    return closedLineWords(fresh.system->constraints());
+}
+
+} // namespace
+
+TEST(ConstraintStateKeep, AnUnchangedRebuildAppliesNothingAndRefreshesEachConstraintInOrder)
+{
+    PinnedQuadSystem s;
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.full(), 1u);
+    EXPECT_EQ(s.kept(), 0u);
+    const auto applies_a = s.a.applies;
+    const auto applies_b = s.b.applies;
+    const auto object_revision = s.system->constraints().constraintLayoutRevision();
+    const auto snapshot = s.system->constraintRevisionSnapshot();
+
+    s.order.clear();
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 1u);
+    EXPECT_EQ(s.full(), 1u);
+    EXPECT_EQ(s.a.applies, applies_a);
+    EXPECT_EQ(s.b.applies, applies_b);
+    EXPECT_EQ(s.a.hooks, 1);
+    EXPECT_EQ(s.b.hooks, 1);
+    EXPECT_EQ(s.order, (std::vector<std::string>{"hook a", "hook b"}));
+    EXPECT_EQ(closedLineWords(s.system->constraints()), freshLines(1.0, 1.0));
+    // The kept object's content did not change, so its own revision stays; the
+    // system's revision words advance as on a full rebuild.
+    EXPECT_EQ(s.system->constraints().constraintLayoutRevision(), object_revision);
+    EXPECT_GT(s.system->constraintRevisionSnapshot().fe_constraint_layout, snapshot.fe_constraint_layout);
+    EXPECT_FALSE(s.system->constraintRebuildIncomplete());
+    // Every rebuild released what its key pass kept.
+    EXPECT_EQ(s.a.releases, 2);
+    EXPECT_EQ(s.b.releases, 2);
+
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 2u);
+}
+
+TEST(ConstraintStateKeep, AChangedKeyOrAConstraintWithoutAKeyRebuildsInFull)
+{
+    PinnedQuadSystem s;
+    s.system->rebuildConstraintState();
+    s.system->rebuildConstraintState();
+    ASSERT_EQ(s.kept(), 1u);
+
+    s.a.value = 2.5;
+    const auto applies = s.a.applies;
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 1u);
+    EXPECT_EQ(s.full(), 2u);
+    EXPECT_EQ(s.a.applies, applies + 1);
+    EXPECT_EQ(closedLineWords(s.system->constraints()), freshLines(2.5, 1.0));
+
+    s.b.keyed = false;
+    s.system->rebuildConstraintState();
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 1u);
+    EXPECT_EQ(s.full(), 4u);
+
+    // The memo of a rebuild without b's key holds "no key" there, so the first
+    // rebuild with the key again is full and the next one keeps.
+    s.b.keyed = true;
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.full(), 5u);
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 2u);
+    EXPECT_EQ(closedLineWords(s.system->constraints()), freshLines(2.5, 1.0));
+}
+
+TEST(ConstraintStateKeep, TheMemoHoldsTheKeysOfEveryInputThatBuiltTheKeptSet)
+{
+    PinnedQuadSystem s;
+    s.system->rebuildConstraintState();
+    s.system->rebuildConstraintState();
+    ASSERT_EQ(s.kept(), 1u);
+
+    // Both change: a full rebuild that computes every key once.
+    s.a.value = 3.0;
+    s.b.value = 4.0;
+    const auto keys_a = s.a.keys;
+    const auto keys_b = s.b.keys;
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.full(), 2u);
+    EXPECT_EQ(s.a.keys, keys_a + 1);
+    EXPECT_EQ(s.b.keys, keys_b + 1);
+
+    // b changes back, a stays: not a keep against b's key of an older rebuild.
+    s.b.value = 1.0;
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.full(), 3u);
+    EXPECT_EQ(s.kept(), 1u);
+    EXPECT_EQ(closedLineWords(s.system->constraints()), freshLines(3.0, 1.0));
+
+    // Nothing changes: the last full rebuild filled every position.
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 2u);
+    EXPECT_EQ(closedLineWords(s.system->constraints()), freshLines(3.0, 1.0));
+}
+
+TEST(ConstraintStateKeep, AClassThatStatesNoKeyLeavesEveryRebuildFullWithoutAKeyPass)
+{
+    PinnedQuadSystem s(/*third=*/true, /*third_states_key=*/false);
+    const auto keys_a = s.a.keys;
+    s.system->rebuildConstraintState();
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 0u);
+    EXPECT_EQ(s.full(), 2u);
+    EXPECT_EQ(s.a.keys, keys_a);
+    EXPECT_EQ(s.c.keys, 0);
+    EXPECT_EQ(s.a.releases, 0);
+}
+
+TEST(ConstraintStateKeep, SetupAValueUpdateOrARollbackMakeTheNextRebuildFull)
+{
+    PinnedQuadSystem s(/*third=*/false, /*third_states_key=*/true, /*time_dependent=*/true);
+    s.system->rebuildConstraintState();
+    s.system->rebuildConstraintState();
+    ASSERT_EQ(s.kept(), 1u);
+
+    s.system->setup();
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 1u);
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 2u);
+
+    // An in-place value update changes the content epoch (and the clock of the
+    // time-dependent pin).
+    s.system->updateConstraints(0.5);
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 2u);
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 3u);
+    // The kept set holds the value at the constraint clock, as a full rebuild.
+    const auto dof0 = s.system->constraints().getConstraint(0);
+    ASSERT_TRUE(dof0.has_value());
+    EXPECT_EQ(dof0->inhomogeneity, 1.5);
+
+    // A rollback assigns the backed-up set, which has a fresh epoch.
+    s.system->beginCutIntegrationContextTransaction();
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 4u);
+    s.system->rollbackCutIntegrationContextTransaction();
+    const auto full = s.full();
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.full(), full + 1u);
+    EXPECT_EQ(s.kept(), 4u);
+
+    // A mesh geometry change is a change of a system word.
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 5u);
+    const auto geometry = s.mesh->local_mesh().geometry_revision();
+    s.mesh->local_mesh().set_current_coords({0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0});
+    ASSERT_NE(s.mesh->local_mesh().geometry_revision(), geometry);
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 5u);
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.kept(), 6u);
+}
+
+// The mesh revision words are system words of a kept state; a mesh access that
+// tracks no revisions could not show a moved or renumbered mesh, so a system on
+// one rebuilds in full every time, although every constraint states a key.
+TEST(ConstraintStateKeep, ASystemWhoseMeshTracksNoRevisionsNeverKeeps)
+{
+    auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
+    ASSERT_FALSE(mesh->revisionTrackingAvailable());
+    auto space = std::make_shared<H1Space>(ElementType::Tetra4, /*order=*/1);
+    FESystem sys(mesh);
+    const auto u = sys.addField(FieldSpec{.name = "u", .space = space, .components = 1});
+    sys.addOperator("mass");
+    sys.addCellKernel("mass", u, std::make_shared<MassKernel>(1.0));
+    PinProbe a{};
+    PinProbe b{};
+    std::vector<std::string> order;
+    sys.addSystemConstraint(std::make_unique<KeyedPin>(0, &a, &order, "a"));
+    sys.addSystemConstraint(std::make_unique<KeyedPin>(1, &b, &order, "b"));
+    svmp::FE::dofs::MeshTopologyInfo topology;
+    topology.n_cells = 1;
+    topology.n_vertices = 4;
+    topology.dim = 3;
+    topology.cell2vertex_offsets = {0, 4};
+    topology.cell2vertex_data = {0, 1, 2, 3};
+    topology.vertex_gids = {0, 1, 2, 3};
+    topology.cell_gids = {0};
+    topology.cell_owner_ranks = {0};
+    svmp::FE::systems::SetupInputs inputs;
+    inputs.topology_override = std::move(topology);
+    sys.setup({}, inputs);
+    const auto applies_a = a.applies;
+    for (int pass = 0; pass < 3; ++pass) {
+        sys.rebuildConstraintState();
+    }
+    EXPECT_EQ(sys.constraintStateRebuildStatistics().kept_rebuilds, 0u);
+    EXPECT_EQ(sys.constraintStateRebuildStatistics().full_rebuilds, 3u);
+    EXPECT_EQ(a.applies, applies_a + 3);
+    EXPECT_EQ(a.hooks, 0);
+    EXPECT_EQ(b.hooks, 0);
+    // The key pass ran and released what it kept in every rebuild.
+    EXPECT_EQ(a.keys, 3);
+    EXPECT_EQ(a.releases, 3);
+}
+
+TEST(ConstraintStateKeep, WhatAKeyPassKeptReachesOnlyTheApplyOrHookOfItsRebuild)
+{
+    PinnedQuadSystem s;
+    // setup() applies without a key pass.
+    ASSERT_EQ(s.a.saw_kept_marker, std::vector<bool>{false});
+    s.system->rebuildConstraintState();
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.a.saw_kept_marker, (std::vector<bool>{false, true, true}));
+    EXPECT_EQ(s.b.saw_kept_marker, (std::vector<bool>{false, true, true}));
+
+    // A rebuild that fails in b's apply still releases every constraint, and
+    // the following setup() pass sees no kept marker.
+    s.a.value = 2.0;
+    s.b.throw_in_apply = true;
+    EXPECT_ANY_THROW(s.system->rebuildConstraintState());
+    EXPECT_TRUE(s.system->constraintRebuildIncomplete());
+    EXPECT_EQ(s.a.releases, s.a.keys);
+    EXPECT_EQ(s.b.releases, s.b.keys);
+    s.b.throw_in_apply = false;
+    s.system->setup();
+    EXPECT_FALSE(s.a.saw_kept_marker.back());
+    EXPECT_FALSE(s.b.saw_kept_marker.back());
+
+    // After the failure the memo is gone: the next rebuild is full.
+    const auto full = s.full();
+    s.system->rebuildConstraintState();
+    EXPECT_EQ(s.full(), full + 1u);
+    EXPECT_EQ(closedLineWords(s.system->constraints()), freshLines(2.0, 1.0));
+}

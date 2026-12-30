@@ -1361,7 +1361,36 @@ public:
                    ? std::optional<double>(last_constraint_update_time_)
                    : std::nullopt;
     }
+    /**
+     * @brief Rebuild the constraint state for the installed cut-integration
+     * context, or keep it when nothing a constraint reads has changed
+     *
+     * The closed constraint state is kept, and no constraint is applied, when
+     * on every rank every constraint states an input key (statesInputKey(),
+     * inputKey()) equal to the one of the last full rebuild, the FE layout and
+     * mesh revision words are those of that rebuild, and the constraint object
+     * is unmodified since (its content epoch).  Each constraint then refreshes
+     * only its side state and records (onLinesKept()), and the system
+     * revision words advance as on a full rebuild.  Otherwise every constraint
+     * is applied again, as before.  Under SVMP_INCREMENTAL_REBUILD_SELF_CHECK
+     * a rebuild that would keep rebuilds in full and throws unless the two
+     * closed sets agree line for line.
+     */
     void rebuildConstraintState();
+
+    /// Counts of rebuildConstraintState() calls by outcome (read by tests;
+    /// printed by no default record).
+    struct ConstraintStateRebuildStatistics {
+        std::uint64_t kept_rebuilds{0u};
+        std::uint64_t full_rebuilds{0u};
+        /// Rebuilds that would have kept and were rebuilt in full by the
+        /// self-check, which found the two closed sets equal.
+        std::uint64_t self_checked_rebuilds{0u};
+    };
+    [[nodiscard]] const ConstraintStateRebuildStatistics& constraintStateRebuildStatistics() const noexcept
+    {
+        return constraint_state_rebuild_statistics_;
+    }
     /**
      * @brief True while the constraint state of the installed cut-integration
      * context is incomplete: the last rebuildConstraintState() threw (it had
@@ -2865,6 +2894,15 @@ private:
     /// with the mesh-field-value fingerprint limited to its declared scope.
     [[nodiscard]] constraints::ConstraintRevisionSnapshot captureConstraintRevisionSnapshot(
         const constraints::ConstraintDependencyDeclaration& deps) const noexcept;
+    /// The system words a kept constraint state must share with the last full
+    /// rebuild: FE space, DOF and block layout revisions, the mesh geometry,
+    /// rebase, topology, ownership, numbering, label and active-configuration
+    /// revisions, the two definition sequence signatures and, with a
+    /// time-dependent constraint, the constraint clock and stage
+    /// interpolation.  Empty when the mesh revisions are not tracked.
+    [[nodiscard]] std::optional<std::vector<std::uint64_t>> constraintStateKeepWords(
+        std::uint64_t system_definition_signature,
+        std::uint64_t plain_definition_signature) const;
 
     [[nodiscard]] const FieldRecord& singleField() const;
 
@@ -2952,6 +2990,27 @@ private:
     std::vector<FieldConvergenceCriterion> field_convergence_criteria_{};
     std::vector<std::unique_ptr<constraints::Constraint>> constraint_defs_;
     std::vector<std::unique_ptr<constraints::ISystemConstraint>> system_constraint_defs_;
+    // The inputs of the last full constraint rebuild: a pure memo, never
+    // checkpointed or restored; invalidateSetup() and every failed rebuild
+    // reset it.
+    struct ConstraintStateMemo {
+        bool valid{false};
+        std::vector<std::optional<constraints::ConstraintInputKey>> system_keys{};
+        std::vector<std::optional<constraints::ConstraintInputKey>> plain_keys{};
+        std::uint64_t content_epoch{0u};
+        std::vector<std::uint64_t> system_words{};
+
+        void reset() noexcept
+        {
+            valid = false;
+            system_keys.clear();
+            plain_keys.clear();
+            content_epoch = 0u;
+            system_words.clear();
+        }
+    };
+    ConstraintStateMemo constraint_state_memo_{};
+    ConstraintStateRebuildStatistics constraint_state_rebuild_statistics_{};
 
     dofs::DofHandler dof_handler_{};
     std::vector<dofs::DofHandler> field_dof_handlers_{};

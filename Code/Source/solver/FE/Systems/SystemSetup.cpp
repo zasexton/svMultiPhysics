@@ -77,6 +77,9 @@
 #include "Forms/JIT/JITCacheKey.h"
 #include "Forms/JIT/JITKernelWrapper.h"
 #include "Core/EnvironmentNames.h"
+#include "Core/Logger.h"
+#include "Core/LogRecord.h"
+#include "Core/WordDigest.h"
 
 #include <algorithm>
 #include <array>
@@ -207,6 +210,69 @@ struct ExteriorBoundaryMeasurePolicyTableSignature {
     std::uint64_t count{0u};
     std::uint64_t digest{14695981039346656037ull};
 };
+
+// SVMP_INCREMENTAL_REBUILD_SELF_CHECK also checks the kept constraint state:
+// a rebuild that would keep its closed constraint state rebuilds it in full
+// instead and throws unless the two closed sets agree line for line.
+[[nodiscard]] bool constraintStateSelfCheckEnabled()
+{
+    static const bool enabled =
+        environment::enabled("SVMP_INCREMENTAL_REBUILD_SELF_CHECK");
+    return enabled;
+}
+
+// The first difference of two closed constraint sets, line for line (slave,
+// value and flag, then each master and weight, values by their bits), then
+// in their semantic fingerprints; empty when they agree.
+[[nodiscard]] std::string firstClosedConstraintSetDifference(
+    const constraints::AffineConstraints& kept,
+    const constraints::AffineConstraints& rebuilt)
+{
+    struct Line {
+        GlobalIndex slave{-1};
+        std::uint64_t value{0u};
+        bool instantaneous{false};
+        std::vector<std::pair<GlobalIndex, std::uint64_t>> entries{};
+
+        [[nodiscard]] bool operator==(const Line&) const = default;
+    };
+    const auto lines_of = [](const constraints::AffineConstraints& set) {
+        std::vector<Line> lines;
+        set.forEach([&](const constraints::AffineConstraints::ConstraintView& view) {
+            Line line;
+            line.slave = view.slave_dof;
+            line.value = canonicalRealWord(view.inhomogeneity);
+            line.instantaneous = view.instantaneous;
+            line.entries.reserve(view.entries.size());
+            for (const auto& entry : view.entries) {
+                line.entries.emplace_back(entry.master_dof, canonicalRealWord(entry.weight));
+            }
+            lines.push_back(std::move(line));
+        });
+        return lines;
+    };
+    if (!kept.isClosed() || !rebuilt.isClosed()) {
+        return "a set is not closed";
+    }
+    const auto a = lines_of(kept);
+    const auto b = lines_of(rebuilt);
+    if (a.size() != b.size()) {
+        return "line count " + std::to_string(a.size()) + " kept, " +
+               std::to_string(b.size()) + " rebuilt";
+    }
+    for (std::size_t i = 0u; i < a.size(); ++i) {
+        if (!(a[i] == b[i])) {
+            return "line " + std::to_string(i) + " (slave " +
+                   std::to_string(a[i].slave) + " kept, " +
+                   std::to_string(b[i].slave) + " rebuilt)";
+        }
+    }
+    if (!(constraints::constraintSemanticFingerprint(kept) ==
+          constraints::constraintSemanticFingerprint(rebuilt))) {
+        return "semantic fingerprint";
+    }
+    return {};
+}
 
 [[nodiscard]] ExteriorBoundaryMeasurePolicyTableSignature
 exteriorBoundaryMeasurePolicyTableSignature(
@@ -7982,18 +8048,188 @@ void FESystem::rebuildConstraintState()
     // cut-integration context (see constraintRebuildIncomplete()).
     constraint_rebuild_incomplete_ = true;
 
+    const auto system_definition_signature = constraintCallbackSequenceSignature(
+        system_constraint_defs_,
+        0x53595354434f4e53ull);
+    const auto plain_definition_signature = constraintCallbackSequenceSignature(
+        constraint_defs_,
+        0x504c41494e434f4eull);
     requireConsistentConstraintCallbackShape(
         *this,
         system_constraint_defs_.size(),
         constraint_defs_.size(),
         has_last_constraint_update_time_,
-        constraintCallbackSequenceSignature(
-            system_constraint_defs_,
-            0x53595354434f4e53ull),
-        constraintCallbackSequenceSignature(
-            constraint_defs_,
-            0x504c41494e434f4eull),
+        system_definition_signature,
+        plain_definition_signature,
         "rebuild_constraint_callback_preflight");
+
+    // The key pass: the key of every constraint, in registration order and
+    // before anything is cleared, whatever the decision.  Skipped, with the
+    // agreement, on every rank when some class can never state a key (the
+    // preflight agreed the class sequence).  What a constraint kept for its
+    // apply or hook is released when this rebuild ends, on any path.
+    struct InputKeyRelease {
+        std::vector<std::unique_ptr<constraints::ISystemConstraint>>& definitions;
+        bool armed{false};
+        ~InputKeyRelease()
+        {
+            if (!armed) {
+                return;
+            }
+            for (auto& definition : definitions) {
+                if (definition) {
+                    definition->releaseInputKey();
+                }
+            }
+        }
+    } input_key_release{system_constraint_defs_};
+    const auto states_key = [](const auto& definition) {
+        return definition && definition->statesInputKey();
+    };
+    const bool key_pass =
+        std::all_of(system_constraint_defs_.begin(), system_constraint_defs_.end(), states_key) &&
+        std::all_of(constraint_defs_.begin(), constraint_defs_.end(), states_key);
+    std::vector<std::optional<constraints::ConstraintInputKey>> system_keys;
+    std::vector<std::optional<constraints::ConstraintInputKey>> plain_keys;
+    std::optional<std::vector<std::uint64_t>> keep_words;
+    std::string first_miss = "no_key_class";
+    bool keep = false;
+    if (key_pass) {
+        input_key_release.armed = true;
+        system_keys.reserve(system_constraint_defs_.size());
+        plain_keys.reserve(constraint_defs_.size());
+        for (auto& definition : system_constraint_defs_) {
+            std::optional<constraints::ConstraintInputKey> key;
+            try {
+                key = definition->inputKey(*this);
+            } catch (...) {
+                key.reset();
+            }
+            system_keys.push_back(key);
+        }
+        for (const auto& definition : constraint_defs_) {
+            std::optional<constraints::ConstraintInputKey> key;
+            try {
+                key = definition->inputKey();
+            } catch (...) {
+                key.reset();
+            }
+            plain_keys.push_back(key);
+        }
+        keep_words = constraintStateKeepWords(system_definition_signature,
+                                              plain_definition_signature);
+        // The first reason not to keep, for the self-check's record; empty
+        // when every condition holds on this rank.
+        first_miss = [&]() -> std::string {
+            const auto& memo = constraint_state_memo_;
+            const auto key_miss = [](const auto& keys, const auto& memo_keys,
+                                     std::string_view kind) -> std::string {
+                for (std::size_t index = 0u; index < keys.size(); ++index) {
+                    if (!keys[index].has_value()) {
+                        return std::string(kind) + "_" + std::to_string(index) + "_states_no_key";
+                    }
+                    if (!memo_keys[index].has_value() || *memo_keys[index] != *keys[index]) {
+                        return std::string(kind) + "_" + std::to_string(index) + "_changed";
+                    }
+                }
+                return {};
+            };
+            if (!memo.valid) {
+                return "no_full_rebuild_since_setup";
+            }
+            if (memo.system_keys.size() != system_keys.size() ||
+                memo.plain_keys.size() != plain_keys.size()) {
+                return "definitions_changed";
+            }
+            if (auto miss = key_miss(system_keys, memo.system_keys, "system_constraint"); !miss.empty()) {
+                return miss;
+            }
+            if (auto miss = key_miss(plain_keys, memo.plain_keys, "constraint"); !miss.empty()) {
+                return miss;
+            }
+            if (!affine_constraints_.isClosed() ||
+                affine_constraints_.contentEpoch() != memo.content_epoch) {
+                return "constraint_set_modified";
+            }
+            if (!keep_words.has_value()) {
+                return "mesh_revisions_untracked";
+            }
+            if (*keep_words != memo.system_words) {
+                return "system_words_changed";
+            }
+            return {};
+        }();
+        keep = !collectiveAnyTrue(!first_miss.empty(), activeCollectiveCommunicator(*this),
+                                  "FESystem::rebuildConstraintState keep");
+        if (!keep && first_miss.empty()) {
+            first_miss = "another_rank_changed";
+        }
+    } else {
+        constraint_state_memo_.reset();
+    }
+
+    const bool self_check = constraintStateSelfCheckEnabled();
+    if (keep && !self_check) {
+        // Kept: every apply would write the lines it wrote in the last full
+        // rebuild, so the closed set stands.  Each constraint refreshes what
+        // it keeps beside its lines; the memo is withheld until the rebuild
+        // completes, so a failure makes the next rebuild full.
+        auto kept_memo = std::move(constraint_state_memo_);
+        constraint_state_memo_.reset();
+        invalidateGeneratedBoundaryNitscheTraceCertificates();
+        closed_small_cut_aggregation_prolongations_.clear();
+        for (auto& c : system_constraint_defs_) {
+            runCoordinatedConstraintPhase(
+                *this,
+                "rebuild_system_constraint_keep",
+                [&] {
+                    FE_CHECK_NOT_NULL(
+                        c.get(),
+                        "FESystem::rebuildConstraintState: system constraint");
+                    c->onLinesKept(*this, affine_constraints_);
+                });
+        }
+        for (const auto& c : constraint_defs_) {
+            runCoordinatedConstraintPhase(
+                *this,
+                "rebuild_constraint_keep",
+                [&] {
+                    FE_CHECK_NOT_NULL(
+                        c.get(),
+                        "FESystem::rebuildConstraintState: constraint");
+                    c->onLinesKept(affine_constraints_);
+                });
+        }
+        std::exception_ptr local_constraint_refresh_exception;
+        try {
+            bumpConstraintLayoutRevision();
+            const auto deps = constraintDependencyDeclaration();
+            constraint_revision_snapshot_ = captureConstraintRevisionSnapshot(deps);
+        } catch (...) {
+            local_constraint_refresh_exception =
+                std::current_exception();
+        }
+        coordinateConstraintPrepublicationFailure(
+            *this,
+            local_constraint_refresh_exception,
+            "rebuild_constraint_refresh");
+        publishFinalizedSmallCutAggregationProlongations();
+        refreshGeneratedBoundaryNitscheTraceCertificates(
+            cut_integration_context_ == nullptr);
+        invalidateAnalysisCache();
+        constraint_state_memo_ = std::move(kept_memo);
+        ++constraint_state_rebuild_statistics_.kept_rebuilds;
+        constraint_rebuild_incomplete_ = false;
+        return;
+    }
+
+    // Full: the memo is written again, whole, only when this rebuild
+    // succeeds.
+    constraint_state_memo_.reset();
+    std::optional<constraints::AffineConstraints> kept_reference;
+    if (keep) {
+        kept_reference.emplace(affine_constraints_);
+    }
     invalidateGeneratedBoundaryNitscheTraceCertificates();
     closed_small_cut_aggregation_prolongations_.clear();
     affine_constraints_.clear();
@@ -8128,6 +8364,40 @@ void FESystem::rebuildConstraintState()
         cut_integration_context_ == nullptr);
     buildConstraintSummary();
     invalidateAnalysisCache();
+
+    if (kept_reference.has_value()) {
+        const auto difference =
+            firstClosedConstraintSetDifference(*kept_reference, affine_constraints_);
+        const bool differs = collectiveAnyTrue(
+            !difference.empty(), activeCollectiveCommunicator(*this),
+            "FESystem::rebuildConstraintState self-check");
+        FE_THROW_IF(differs, InvalidStateException,
+                    "FESystem::rebuildConstraintState: incremental rebuild self-check: the kept "
+                    "constraint state differs from a full rebuild (rank " +
+                        std::to_string(activeCollectiveCommunicator(*this).rank()) + "): " +
+                        (difference.empty() ? std::string("differs on another rank") : difference));
+        ++constraint_state_rebuild_statistics_.self_checked_rebuilds;
+    }
+    // The detailed decision record, printed (at INFO) only when the logger
+    // admits DEBUG (FE_LOG_LEVEL=DEBUG), as the other detailed diagnostics.
+    if (self_check && Logger::instance().get_level() <= LogLevel::DEBUG) {
+        logRecord(LogRecord("FESystem", "incremental rebuild self-check")
+                      .diagnostic("constraint_state_self_check")
+                      .text("decision", keep ? "kept_and_verified" : "rebuilt")
+                      .text("first_miss", first_miss.empty() ? std::string("none") : first_miss)
+                      .value("lines", affine_constraints_.numConstraints())
+                      .rootOnly());
+    }
+    if (key_pass) {
+        constraint_state_memo_.system_keys = std::move(system_keys);
+        constraint_state_memo_.plain_keys = std::move(plain_keys);
+        constraint_state_memo_.content_epoch = affine_constraints_.contentEpoch();
+        if (keep_words.has_value()) {
+            constraint_state_memo_.system_words = std::move(*keep_words);
+            constraint_state_memo_.valid = true;
+        }
+    }
+    ++constraint_state_rebuild_statistics_.full_rebuilds;
     constraint_rebuild_incomplete_ = false;
 }
 
