@@ -77,6 +77,60 @@ inline void add_to_lanes(const double* __restrict__ a, const double* __restrict_
   }
 }
 
+/// One stretch [begin, end) of ordered_axpy_dot, begin a multiple of kSumLanes:
+/// w[i] = w[i] + c x[i], then lane[i mod kSumLanes] += y[i] * w[i].
+inline void axpy_dot_lanes(double* __restrict__ w, const double* __restrict__ x, const double c,
+                           const double* __restrict__ y, const fsils_int begin, const fsils_int end,
+                           double* __restrict__ lane)
+{
+  double l[kSumLanes];
+  for (int k = 0; k < kSumLanes; ++k) {
+    l[k] = lane[k];
+  }
+  fsils_int i = begin;
+  for (; i + kSumLanes <= end; i += kSumLanes) {
+    for (int k = 0; k < kSumLanes; ++k) {
+      const double wk = w[i + k] + c * x[i + k];
+      w[i + k] = wk;
+      l[k] += y[i + k] * wk;
+    }
+  }
+  for (int k = 0; i < end; ++i, ++k) {
+    const double wi = w[i] + c * x[i];
+    w[i] = wi;
+    l[k] += y[i] * wi;
+  }
+  for (int k = 0; k < kSumLanes; ++k) {
+    lane[k] = l[k];
+  }
+}
+
+/// The same with y = w: lane[i mod kSumLanes] += w[i] * w[i] after the update.
+inline void axpy_self_lanes(double* __restrict__ w, const double* __restrict__ x, const double c,
+                            const fsils_int begin, const fsils_int end, double* __restrict__ lane)
+{
+  double l[kSumLanes];
+  for (int k = 0; k < kSumLanes; ++k) {
+    l[k] = lane[k];
+  }
+  fsils_int i = begin;
+  for (; i + kSumLanes <= end; i += kSumLanes) {
+    for (int k = 0; k < kSumLanes; ++k) {
+      const double wk = w[i + k] + c * x[i + k];
+      w[i + k] = wk;
+      l[k] += wk * wk;
+    }
+  }
+  for (int k = 0; i < end; ++i, ++k) {
+    const double wi = w[i] + c * x[i];
+    w[i] = wi;
+    l[k] += wi * wi;
+  }
+  for (int k = 0; k < kSumLanes; ++k) {
+    lane[k] = l[k];
+  }
+}
+
 [[nodiscard]] inline fsils_int chunk_count(const fsils_int n) noexcept
 {
   return (n + kSumChunk - 1) / kSumChunk;
@@ -130,6 +184,43 @@ double ordered_dot(const double* a, const double* b, const fsils_int n)
     double lane[kSumLanes] = {};
     add_to_lanes(a, b, c * kSumChunk, std::min((c + 1) * kSumChunk, n), lane);
     result += ordered_detail::combine_lanes(lane);
+  }
+  return result;
+}
+
+double ordered_axpy_dot(double* w, const double* x, const double c, const double* y, const fsils_int n_update,
+                        const fsils_int n_sum)
+{
+  const bool self = (y == w);
+  const fsils_int chunks = chunk_count(n_sum);
+  auto chunk_sum = [=](const fsils_int ci) {
+    double lane[kSumLanes] = {};
+    const fsils_int begin = ci * kSumChunk;
+    const fsils_int end = std::min(begin + kSumChunk, n_sum);
+    if (self) {
+      axpy_self_lanes(w, x, c, begin, end, lane);
+    } else {
+      axpy_dot_lanes(w, x, c, y, begin, end, lane);
+    }
+    return ordered_detail::combine_lanes(lane);
+  };
+  double result = 0.0;
+  if (threaded(n_sum)) {
+    std::vector<double> part(static_cast<std::size_t>(chunks));
+    #pragma omp parallel for schedule(static)
+    for (fsils_int ci = 0; ci < chunks; ++ci) {
+      part[static_cast<std::size_t>(ci)] = chunk_sum(ci);
+    }
+    for (fsils_int ci = 0; ci < chunks; ++ci) {
+      result += part[static_cast<std::size_t>(ci)];
+    }
+  } else {
+    for (fsils_int ci = 0; ci < chunks; ++ci) {
+      result += chunk_sum(ci);
+    }
+  }
+  for (fsils_int i = n_sum; i < n_update; ++i) {
+    w[i] = w[i] + c * x[i];
   }
   return result;
 }

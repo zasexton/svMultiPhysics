@@ -3733,6 +3733,30 @@ void gmres_v(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinea
   }
 }
 
+double orthogonalize_against_columns(const double* basis, const fe_fsi_linear_solver::fsils_int ld, const int i,
+    double* w, const fe_fsi_linear_solver::fsils_int n_all, const fe_fsi_linear_solver::fsils_int n_owned,
+    fe_fsi_linear_solver::FSILS_commuType& commu, double* h)
+{
+  const fe_fsi_linear_solver::CollectiveOps collectives(commu);
+  auto column = [basis, ld](const int j) {
+    return basis + static_cast<std::size_t>(j) * static_cast<std::size_t>(ld);
+  };
+  // Pass 0 sums column 0 . w; pass j adds -h[j - 1] times column j - 1 to w
+  // and sums column j . w over the owned entries; pass i + 1 sums w . w.
+  double sum = dot::ordered_dot(column(0), w, n_owned);
+  for (int j = 0; j <= i + 1; ++j) {
+    if (j > 0) {
+      const double* next = (j <= i) ? column(j) : w;
+      sum = dot::ordered_axpy_dot(w, column(j - 1), -h[j - 1], next, n_all, n_owned);
+    }
+    collectives.allreduce_sum_in_place(&sum, 1);
+    if (j <= i) {
+      h[j] = sum;
+    }
+  }
+  return std::sqrt(std::max(0.0, sum));
+}
+
 void gmres_v(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::FSILS_subLsType& ls, const int dof,
              const Array<double>& Val, Array<double>& R)
 {

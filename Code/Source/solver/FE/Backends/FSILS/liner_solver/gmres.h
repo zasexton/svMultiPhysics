@@ -53,6 +53,22 @@ void gmres_v(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinea
 void gmres_v(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::FSILS_subLsType& ls, const int dof,
     const Array<double>& Val, Array<double>& R);
 
+/// The Arnoldi step of a GMRES whose basis columns are flat arrays: column j
+/// starts at basis + j * ld and holds n_all entries, of which the first
+/// n_owned are owned (the others are ghost copies: updated, never summed).
+/// Orthogonalizes w against the columns 0..i by modified Gram-Schmidt: for j
+/// in increasing order, h[j] = column_j . w over the owned entries, then
+/// w = w + (-h[j]) column_j on every entry.  The update by column j - 1 and the
+/// product with column j share one pass over w, and the update by column i
+/// shares one with |w|^2 (dot::ordered_axpy_dot), so the step makes i + 2
+/// passes over w and i + 2 reductions, against 2 (i + 1) + 1 passes for the
+/// separate products and updates.  Each entry gets the operations of that
+/// separate sequence, and every sum is in the fixed order of dot::ordered_dot.
+/// Writes h[0..i] and returns |w| after the projection.
+double orthogonalize_against_columns(const double* basis, fe_fsi_linear_solver::fsils_int ld, int i, double* w,
+    fe_fsi_linear_solver::fsils_int n_all, fe_fsi_linear_solver::fsils_int n_owned,
+    fe_fsi_linear_solver::FSILS_commuType& commu, double* h);
+
 namespace test {
 
 double fused_dot_zz_v_for_test(const int dof,

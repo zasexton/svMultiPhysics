@@ -1019,6 +1019,64 @@ TEST(FsilsBackendLegacyKernels, ElementwiseVectorKernelsKeepTheirEntrywiseBits)
     }
 }
 
+TEST(FsilsBackendLegacyKernels, ArnoldiStepIsModifiedGramSchmidtOverFlatColumnsBitwise)
+{
+    OmpThreadCountGuard thread_guard;
+    auto commu = makeSelfCommu();
+    // More owned entries than the threaded threshold, and ghost entries past
+    // them that are updated but never summed.
+    constexpr std::int64_t n_all = 12500;
+    constexpr std::int64_t n_owned = 12300;
+    constexpr std::int64_t ld = n_all + 3;
+    constexpr int count = 6;
+    std::mt19937_64 gen(41);
+    std::uniform_real_distribution<Real> unit(-1.0, 1.0);
+    // An orthonormal set over the owned entries; the ghost entries carry
+    // arbitrary copies.
+    std::vector<Real> basis(static_cast<std::size_t>(ld * count));
+    for (auto& x : basis) x = unit(gen);
+    auto col = [&](int j) { return basis.data() + static_cast<std::size_t>(j) * ld; };
+    for (int j = 0; j < count; ++j) {
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int k = 0; k < j; ++k) {
+                const Real r = referenceOrderedDot(col(k), col(j), n_owned);
+                for (std::int64_t i = 0; i < n_all; ++i) col(j)[i] -= r * col(k)[i];
+            }
+        }
+        const Real nrm = std::sqrt(referenceOrderedDot(col(j), col(j), n_owned));
+        for (std::int64_t i = 0; i < n_all; ++i) col(j)[i] /= nrm;
+    }
+    const auto w0 = spreadValues(static_cast<std::size_t>(n_all), 43);
+
+    // Modified Gram-Schmidt written out as separate passes: the product with
+    // column j, then the axpy w = w + (-h_j) column_j on every entry, then |w|.
+    std::vector<Real> w_ref = w0;
+    std::vector<Real> h_ref(count, 0.0);
+    for (int j = 0; j < count; ++j) {
+        h_ref[static_cast<std::size_t>(j)] = referenceOrderedDot(col(j), w_ref.data(), n_owned);
+        const Real coefficient = -h_ref[static_cast<std::size_t>(j)];
+        for (std::int64_t i = 0; i < n_all; ++i) {
+            w_ref[static_cast<std::size_t>(i)] = w_ref[static_cast<std::size_t>(i)] + coefficient * col(j)[i];
+        }
+    }
+    const Real norm_ref = std::sqrt(std::max(Real(0), referenceOrderedDot(w_ref.data(), w_ref.data(), n_owned)));
+
+    for (const int threads : {1, 4}) {
+        SCOPED_TRACE(::testing::Message() << "threads=" << threads);
+        OmpThreadCountGuard::set(threads);
+        std::vector<Real> w = w0;
+        std::vector<Real> h(count, 0.0);
+        const Real norm = gmres::orthogonalize_against_columns(basis.data(), ld, count - 1, w.data(), n_all, n_owned,
+                                                               commu, h.data());
+        expectSameBits(h.data(), h_ref.data(), h.size(), "coefficients");
+        expectSameBits(w.data(), w_ref.data(), w.size(), "projected vector, ghost entries included");
+        expectSameBits(&norm, &norm_ref, 1, "returned norm");
+        for (int j = 0; j < count; ++j) {
+            EXPECT_LE(std::abs(referenceOrderedDot(col(j), w.data(), n_owned)), 1e-12 * norm) << "column " << j;
+        }
+    }
+}
+
 // A scalar dense FSILS system on one rank: nNo nodes, all owned, rowPtr and
 // colPtr in the lhs.
 DenseFsilsCsrFixture makeDenseScalarLhs(fe_fsi_linear_solver::fsils_int n)

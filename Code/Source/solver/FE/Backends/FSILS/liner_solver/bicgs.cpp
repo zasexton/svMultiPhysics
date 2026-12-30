@@ -4455,21 +4455,6 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
     auto& errv = ls.ws.err;
 
     Vector<double> residual(nNo), ax(nNo);
-    Vector<double> constant_mode(nNo);
-    constant_mode = 0.0;
-    Vector<double> inv_minv_mode(nNo);
-    inv_minv_mode = 0.0;
-    for (fsils_int node = 0; node < lhs.mynNo; ++node) {
-      constant_mode(node) = 1.0;
-      const double minv = M_inv(node);
-      inv_minv_mode(node) = (std::abs(minv) > 1e-30) ? (1.0 / minv) : 0.0;
-    }
-    // These norms no longer feed any result. They are kept so that the
-    // allreduce sequence of the solve and the per-solve allreduce count
-    // printed by fsils_solve stay unchanged.
-    static_cast<void>(norm::fsi_ls_norms(mynNo, lhs.commu, constant_mode));
-    static_cast<void>(norm::fsi_ls_norms(mynNo, lhs.commu, M_inv));
-    static_cast<void>(norm::fsi_ls_norms(mynNo, lhs.commu, inv_minv_mode));
     ls.callD = fsils_cpu_t();
     ls.suc = false;
     ls.itr = 0;
@@ -4482,7 +4467,7 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
     }
     dump_legacy("gmres_initial_guess", Xg);
 
-    const double rhs_norm = norm::fsi_ls_norms(mynNo, lhs.commu, R);
+    const double rhs_norm = std::sqrt(dot::fsils_dot_s(mynNo, lhs.commu, R, R));
     ls.iNorm = rhs_norm;
     const double gmres_eps = std::max(ls.absTol, ls.relTol * rhs_norm);
     int restart_cycles = 0;
@@ -4511,7 +4496,7 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
         dump_legacy("gmres_initial_operator", ax);
         dump_legacy("gmres_initial_residual", residual);
       }
-      const double beta_gmres = norm::fsi_ls_norms(mynNo, lhs.commu, residual);
+      const double beta_gmres = std::sqrt(dot::fsils_dot_s(mynNo, lhs.commu, residual, residual));
       if (beta_gmres < gmres_eps) {
         ls.suc = true;
         ls.fNorm = beta_gmres;
@@ -4545,12 +4530,8 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
           dump_legacy((std::string("gmres_iter") + std::to_string(i) + "_operator").c_str(), uip1);
         }
 
-        for (int j = 0; j <= i; ++j) {
-          h(j, i) = dot::fsils_dot_s(mynNo, lhs.commu, u.rcol(j), uip1);
-          omp_la::omp_sum_s(nNo, -h(j, i), uip1, u.rcol(j));
-        }
-
-        h(i + 1, i) = norm::fsi_ls_norms(mynNo, lhs.commu, uip1);
+        h(i + 1, i) = gmres::orthogonalize_against_columns(
+            u.col_data(0), nNo, i, uip1.data(), nNo, mynNo, lhs.commu, h.col_data(i));
         const bool breakdown =
             !(h(i + 1, i) >
               std::numeric_limits<double>::epsilon() * std::max(ls.iNorm, 1.0));
@@ -4628,14 +4609,10 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
     if (!ls.suc) {
       apply_schur_operator(Xg, ax);
       omp_la::omp_axpby_s(nNo, residual, R, -1.0, ax);
-      ls.fNorm = norm::fsi_ls_norms(mynNo, lhs.commu, residual);
+      ls.fNorm = std::sqrt(dot::fsils_dot_s(mynNo, lhs.commu, residual, residual));
       ls.suc = (ls.fNorm < gmres_eps);
     }
 
-    // This norm no longer feeds any result. It is kept, like the norms before
-    // the restart loop, so that the allreduce sequence of the solve and the
-    // per-solve allreduce count printed by fsils_solve stay unchanged.
-    static_cast<void>(norm::fsi_ls_norms(mynNo, lhs.commu, residual));
     R = Xg;
     dump_legacy("gmres_solution_final", R);
     ls.callD = fsils_cpu_t() - ls.callD;
@@ -5147,6 +5124,8 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
 
     Array<double> residual(con_ncomp, nNo);
     Array<double> ax(con_ncomp, nNo);
+    const fsils_int entries = static_cast<fsils_int>(con_ncomp) * nNo;
+    const fsils_int owned_entries = static_cast<fsils_int>(con_ncomp) * mynNo;
 
     ls.callD = fe_fsi_linear_solver::fsils_cpu_t();
     ls.suc = false;
@@ -5158,7 +5137,8 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
     }
     dump_schur("gmres_initial_guess", Xg);
 
-    const double rhs_norm = norm::fsi_ls_normv(con_ncomp, mynNo, lhs.commu, rhs_preconditioned);
+    const double rhs_norm =
+        std::sqrt(dot::fsils_dot_v(con_ncomp, mynNo, lhs.commu, rhs_preconditioned, rhs_preconditioned));
     ls.iNorm = rhs_norm;
     const double eps = std::max(ls.absTol, ls.relTol * rhs_norm);
     int restart_cycles = 0;
@@ -5187,7 +5167,7 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
         dump_schur("gmres_initial_operator", ax);
         dump_schur("gmres_initial_residual", residual);
       }
-      const double beta = norm::fsi_ls_normv(con_ncomp, mynNo, lhs.commu, residual);
+      const double beta = std::sqrt(dot::fsils_dot_v(con_ncomp, mynNo, lhs.commu, residual, residual));
       if (beta < eps) {
         ls.suc = true;
         ls.fNorm = beta;
@@ -5222,12 +5202,8 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
           dump_schur(("gmres_iter" + std::to_string(i) + "_operator").c_str(), uip1);
         }
 
-        for (int j = 0; j <= i; ++j) {
-          h(j, i) = dot::fsils_dot_v(con_ncomp, mynNo, lhs.commu, u.rslice(j), uip1);
-          omp_la::omp_sum_v(con_ncomp, nNo, -h(j, i), uip1, u.rslice(j));
-        }
-
-        h(i + 1, i) = norm::fsi_ls_normv(con_ncomp, mynNo, lhs.commu, uip1);
+        h(i + 1, i) = gmres::orthogonalize_against_columns(
+            u.slice_data(0), entries, i, uip1.data(), entries, owned_entries, lhs.commu, h.col_data(i));
         const bool breakdown =
             !(h(i + 1, i) > std::numeric_limits<double>::epsilon() * std::max(ls.iNorm, 1.0));
         if (!breakdown) {
@@ -5304,7 +5280,7 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
       schur_halo.sync_owned_to_ghost_vector(con_ncomp, Xg, skip_post_solve_halo_sync());
       apply_schur_operator(Xg, ax);
       omp_la::omp_axpby_v(con_ncomp, nNo, residual, rhs_preconditioned, -1.0, ax);
-      ls.fNorm = norm::fsi_ls_normv(con_ncomp, mynNo, lhs.commu, residual);
+      ls.fNorm = std::sqrt(dot::fsils_dot_v(con_ncomp, mynNo, lhs.commu, residual, residual));
       ls.suc = (ls.fNorm < eps);
     }
 

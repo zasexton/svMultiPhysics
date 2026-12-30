@@ -149,6 +149,13 @@ void ordered_sums(const fsils_int n_update, const fsils_int n_sum, Body&& body, 
 /// The local inner product of the entries 0..n-1 of a and b, in the order above.
 [[nodiscard]] double ordered_dot(const double* a, const double* b, fsils_int n);
 
+/// w[i] = w[i] + c * x[i] for the entries 0..n_update-1 (w distinct from x), and
+/// in the same pass the inner product of the updated w with y over the entries
+/// 0..n_sum-1, in the order above: the bits of the axpy followed by
+/// ordered_dot(y, w, n_sum).  y may be w itself (then the sum is |w|^2).
+[[nodiscard]] double ordered_axpy_dot(double* w, const double* x, double c, const double* y, fsils_int n_update,
+                                      fsils_int n_sum);
+
 double fsils_dot_s(const fsils_int nNo, FSILS_commuType& commu, const Vector<double>& U, const Vector<double>& V);
 
 double fsils_dot_v(const int dof, const fsils_int nNo, FSILS_commuType& commu, const Array<double>& U, const Array<double>& V);
