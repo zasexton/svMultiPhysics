@@ -15,7 +15,8 @@
  *        its refreshes, and a conservative-phase request that maintains an
  *        interface.
  *
- * quadSystem and triangleSystem cover a tensor-product and a simplex parent
+ * quadSystem and triangleSystem cover a tensor-product and a simplex parent,
+ * tetraSystem a simplex parent in three dimensions
  * (QuadCutSnapshotFixture.h).  A test that needs fields or declarations on
  * the system adds them, and sets the system up, in the callback it passes;
  * the context is installed after the callback.
@@ -170,6 +171,33 @@ inline SnapshotSystem triangleSystemCutBy(const std::array<FE::Real, 3>& values,
 inline SnapshotSystem triangleSystem(const SnapshotSystemPreparation& prepare = {})
 {
     return triangleSystemCutBy({{-0.5, -0.5, 0.5}}, prepare);
+}
+
+/// The cut of the reference tetrahedron by the linear level set with the corner
+/// values @p values at (0,0,0), (1,0,0), (0,1,0), (0,0,1) (tetraCutSnapshot),
+/// its boundary 19 being the faces z = 0 and x + y + z = 1.
+inline SnapshotSystem tetraSystemCutBy(const std::array<FE::Real, 4>& values,
+                                       const SnapshotSystemPreparation& prepare = {})
+{
+    SnapshotSystem s;
+    s.interface_marker = 173;
+    s.boundary_marker = 19;
+    s.mesh = std::make_shared<SingleQuadBoundaryMesh>(
+        s.boundary_marker, 0, 1, 0, true, FE::ElementType::Tetra4,
+        std::vector<std::array<FE::Real, 3>>{
+            {{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}, {{0.0, 0.0, 1.0}}},
+        /*expose_opposite_face=*/true);
+    s.mesh->enableRevisionTracking();
+    s.snapshot = tetraCutSnapshot(*s.mesh, s.interface_marker, s.boundary_marker, values);
+    install(s, prepare);
+    return s;
+}
+
+/// The cut x + y + z = 1/2 of the reference tetrahedron, meeting its boundary
+/// 19 in the segment x + y = 1/2 of the face z = 0.
+inline SnapshotSystem tetraSystem(const SnapshotSystemPreparation& prepare = {})
+{
+    return tetraSystemCutBy({{-0.5, 0.5, 0.5, 0.5}}, prepare);
 }
 
 } // namespace svmp::FE::testing::quad_cut

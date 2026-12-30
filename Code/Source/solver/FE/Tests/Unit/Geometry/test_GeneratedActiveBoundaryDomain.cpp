@@ -787,61 +787,6 @@ interfaces::LevelSetInterfaceDomain linearQuadCutDomain(
     return domain;
 }
 
-interfaces::LevelSetInterfaceDomain linearTetraCutDomain(
-    int marker,
-    const std::array<FE::Real, 4>& level_set_values,
-    FE::Real tolerance = 1.0e-12)
-{
-    auto request = interfaceRequest(marker);
-    request.tolerance = tolerance;
-    request.interface_quadrature_order = 1;
-    interfaces::LevelSetCellCutInput input;
-    input.parent_cell = 0;
-    input.element_type = FE::ElementType::Tetra4;
-    input.node_coordinates.reserve(4u);
-    for (std::size_t node = 0u; node < 4u; ++node) {
-        const auto xi = FE::basis::ReferenceNodeLayout::get_node_coords(
-            FE::ElementType::Tetra4, node);
-        input.node_coordinates.push_back({{xi[0], xi[1], xi[2]}});
-    }
-    input.level_set_values.assign(level_set_values.begin(),
-                                  level_set_values.end());
-    auto cut = interfaces::cutLinearLevelSetCell3D(request, input);
-    interfaces::LevelSetInterfaceDomain domain(request);
-    for (auto& fragment : cut.fragments) {
-        domain.addFragment(std::move(fragment));
-    }
-    for (auto& region : cut.volume_regions) {
-        domain.addVolumeRegion(std::move(region));
-    }
-    return domain;
-}
-
-interfaces::LevelSetGeometryScalarEvaluator affineTetraScalar(
-    std::array<FE::Real, 4> values)
-{
-    interfaces::LevelSetGeometryScalarEvaluator scalar;
-    scalar.value =
-        [values](FE::GlobalIndex,
-                 const std::array<FE::Real, 3>& point,
-                 const FE::geometry::CutQuadratureProvenance&) {
-            return values[0] *
-                       (FE::Real{1.0} - point[0] - point[1] - point[2]) +
-                   values[1] * point[0] + values[2] * point[1] +
-                   values[3] * point[2];
-        };
-    scalar.reference_gradient =
-        [values](FE::GlobalIndex,
-                 const std::array<FE::Real, 3>&,
-                 const FE::geometry::CutQuadratureProvenance&) {
-            return std::array<FE::Real, 3>{{
-                values[1] - values[0],
-                values[2] - values[0],
-                values[3] - values[0]}};
-        };
-    return scalar;
-}
-
 std::size_t expectCanonicalToleranceBandValues(
     const interfaces::LevelSetInterfaceDomain& domain,
     FE::Real tolerance)

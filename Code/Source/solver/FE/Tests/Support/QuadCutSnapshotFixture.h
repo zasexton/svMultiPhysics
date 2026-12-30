@@ -1,6 +1,7 @@
 #pragma once
 
 #include "FE/Assembly/Assembler.h"
+#include "FE/Basis/NodeOrderingConventions.h"
 #include "FE/Interfaces/GeneratedActiveBoundaryDomain.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
 #include "FE/Interfaces/LevelSetInterfaceBuilder.h"
@@ -33,6 +34,9 @@ inline FE::Real ownedRuleMeasure(const interfaces::LevelSetGeometrySnapshot& sna
     return measure;
 }
 
+/// One cell of @p type (a quadrilateral by default) whose boundary @p marker is
+/// its local face 0, and also its local face 2 when @p expose_opposite_face is
+/// set; its dimension is the cell's.
 class SingleQuadBoundaryMesh final : public FE::assembly::IMeshAccess {
 public:
     explicit SingleQuadBoundaryMesh(int marker = 7,
@@ -106,7 +110,7 @@ public:
         return expose_opposite_face_ ? 2 : 1;
     }
     [[nodiscard]] FE::GlobalIndex numInteriorFaces() const override { return 0; }
-    [[nodiscard]] int dimension() const override { return 2; }
+    [[nodiscard]] int dimension() const override { return FE::element_dimension(type_); }
     [[nodiscard]] bool globalEntityIdsAvailable() const override {
         return size_ > 1;
     }
@@ -508,24 +512,83 @@ inline interfaces::LevelSetGeometryScalarEvaluator affineTriangleScalar(
     return scalar;
 }
 
-/// The snapshot of linearTriangleCutDomain(@p interface_marker, @p values) on
-/// @p mesh (a Triangle3 SingleQuadBoundaryMesh with the reference corners), with
-/// the contact domain of the interface on @p wall_marker and both active
-/// sides of that boundary.
-inline std::shared_ptr<const interfaces::LevelSetGeometrySnapshot> triangleCutSnapshot(
+/// The interface domain of the linear level set with @p level_set_values at the
+/// corners of the reference tetrahedron, cut by the generic cutter.
+inline interfaces::LevelSetInterfaceDomain linearTetraCutDomain(
+    int marker,
+    const std::array<FE::Real, 4>& level_set_values,
+    FE::Real tolerance = 1.0e-12)
+{
+    auto request = interfaceRequest(marker);
+    request.tolerance = tolerance;
+    request.interface_quadrature_order = 1;
+    interfaces::LevelSetCellCutInput input;
+    input.parent_cell = 0;
+    input.element_type = FE::ElementType::Tetra4;
+    input.node_coordinates.reserve(4u);
+    for (std::size_t node = 0u; node < 4u; ++node) {
+        const auto xi = FE::basis::ReferenceNodeLayout::get_node_coords(
+            FE::ElementType::Tetra4, node);
+        input.node_coordinates.push_back({{xi[0], xi[1], xi[2]}});
+    }
+    input.level_set_values.assign(level_set_values.begin(),
+                                  level_set_values.end());
+    auto cut = interfaces::cutLinearLevelSetCell3D(request, input);
+    interfaces::LevelSetInterfaceDomain domain(request);
+    for (auto& fragment : cut.fragments) {
+        domain.addFragment(std::move(fragment));
+    }
+    for (auto& region : cut.volume_regions) {
+        domain.addVolumeRegion(std::move(region));
+    }
+    return domain;
+}
+
+/// The affine scalar of linearTetraCutDomain's corner values on the reference tetrahedron.
+inline interfaces::LevelSetGeometryScalarEvaluator affineTetraScalar(
+    std::array<FE::Real, 4> values)
+{
+    interfaces::LevelSetGeometryScalarEvaluator scalar;
+    scalar.value =
+        [values](FE::GlobalIndex,
+                 const std::array<FE::Real, 3>& point,
+                 const FE::geometry::CutQuadratureProvenance&) {
+            return values[0] *
+                       (FE::Real{1.0} - point[0] - point[1] - point[2]) +
+                   values[1] * point[0] + values[2] * point[1] +
+                   values[3] * point[2];
+        };
+    scalar.reference_gradient =
+        [values](FE::GlobalIndex,
+                 const std::array<FE::Real, 3>&,
+                 const FE::geometry::CutQuadratureProvenance&) {
+            return std::array<FE::Real, 3>{{
+                values[1] - values[0],
+                values[2] - values[0],
+                values[3] - values[0]}};
+        };
+    return scalar;
+}
+
+/// The snapshot of the interface @p domain of the linear level set with the
+/// corner values @p values on @p mesh (one cell with those corners), with the
+/// contact domain of the interface on @p wall_marker and both active sides of
+/// that boundary; @p scalar is that level set on the cell.
+inline std::shared_ptr<const interfaces::LevelSetGeometrySnapshot> linearCutSnapshot(
     const SingleQuadBoundaryMesh& mesh,
     int interface_marker,
     int wall_marker,
-    const std::array<FE::Real, 3>& values,
-    interfaces::LevelSetGeometrySnapshotPolicy policy = {})
+    interfaces::LevelSetInterfaceDomain domain,
+    std::vector<FE::Real> values,
+    interfaces::LevelSetGeometryScalarEvaluator scalar,
+    interfaces::LevelSetGeometrySnapshotPolicy policy)
 {
     using Side = FE::geometry::CutIntegrationSide;
-    auto domain = linearTriangleCutDomain(interface_marker, values);
     auto contact =
         interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(
             contactRequest(interface_marker, wall_marker), domain, mesh);
     interfaces::GeneratedActiveBoundaryScalarField field;
-    field.value_at_node = [values](FE::GlobalIndex node) {
+    field.value_at_node = [values = std::move(values)](FE::GlobalIndex node) {
         return values.at(static_cast<std::size_t>(node));
     };
     auto negative = interfaces::buildGeneratedActiveBoundaryDomain(
@@ -537,7 +600,41 @@ inline std::shared_ptr<const interfaces::LevelSetGeometrySnapshot> triangleCutSn
     return interfaces::buildLevelSetGeometrySnapshot(
         std::move(domain), {std::move(contact)},
         {std::move(negative), std::move(positive)}, mesh, policy,
-        affineTriangleScalar(values), "sharp_boundary_test");
+        std::move(scalar), "sharp_boundary_test");
+}
+
+/// The snapshot of linearTriangleCutDomain(@p interface_marker, @p values) on
+/// @p mesh (a Triangle3 SingleQuadBoundaryMesh with the reference corners), with
+/// the contact domain of the interface on @p wall_marker and both active
+/// sides of that boundary.
+inline std::shared_ptr<const interfaces::LevelSetGeometrySnapshot> triangleCutSnapshot(
+    const SingleQuadBoundaryMesh& mesh,
+    int interface_marker,
+    int wall_marker,
+    const std::array<FE::Real, 3>& values,
+    interfaces::LevelSetGeometrySnapshotPolicy policy = {})
+{
+    return linearCutSnapshot(mesh, interface_marker, wall_marker,
+                             linearTriangleCutDomain(interface_marker, values),
+                             {values.begin(), values.end()},
+                             affineTriangleScalar(values), policy);
+}
+
+/// The snapshot of linearTetraCutDomain(@p interface_marker, @p values) on
+/// @p mesh (a Tetra4 SingleQuadBoundaryMesh with the reference corners), with
+/// the contact domain of the interface on @p wall_marker and both active
+/// sides of that boundary.
+inline std::shared_ptr<const interfaces::LevelSetGeometrySnapshot> tetraCutSnapshot(
+    const SingleQuadBoundaryMesh& mesh,
+    int interface_marker,
+    int wall_marker,
+    const std::array<FE::Real, 4>& values,
+    interfaces::LevelSetGeometrySnapshotPolicy policy = {})
+{
+    return linearCutSnapshot(mesh, interface_marker, wall_marker,
+                             linearTetraCutDomain(interface_marker, values),
+                             {values.begin(), values.end()},
+                             affineTetraScalar(values), policy);
 }
 
 } // namespace svmp::FE::testing::quad_cut
