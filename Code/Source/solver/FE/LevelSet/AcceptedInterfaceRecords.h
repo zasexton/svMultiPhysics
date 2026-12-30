@@ -819,6 +819,16 @@ struct InterfaceStageFrameChannels {
     std::string measure{};
 };
 
+/// A per-boundary declared functional a stage block reads on the agreed
+/// snapshot of its interface (systems::declaredBoundaryFunctionalForms): its
+/// quantity, the instance channel it fills, and whether the block keeps its
+/// absolute mass (AcceptedInterfaceStage::declared_functional_masses).
+struct InterfaceStageBoundaryFunctional {
+    std::string quantity{};
+    std::string channel{};
+    bool keeps_mass{false};
+};
+
 /**
  * @brief How the stage blocks of a declared group are evaluated
  *        (evaluateAcceptedInterfaceStages).
@@ -847,9 +857,10 @@ struct InterfaceStageFrameChannels {
  * catalogue's table channels are the @p totals: the block's table row is
  * read from the totals alone (another table channel is a defect of the
  * data, std::logic_error).  The declared
- * per-boundary functionals of @p boundary_functionals (quantity, the
- * instance channel it replaces) are evaluated after the reduction, and the
- * totals are derived again.  @p identity_factor is the factor of the level's
+ * per-boundary functionals of @p boundary_functionals are evaluated after the
+ * reduction, each replacing its channel (its absolute mass kept when the
+ * pairing keeps it), and the totals are derived again.
+ * @p identity_factor is the factor of the level's
  * time identities (systems::operatorStageTimeIdentities).
  */
 struct InterfaceStageData {
@@ -870,7 +881,7 @@ struct InterfaceStageData {
     std::vector<systems::ChannelDeclaration> boundary_derives{};
     std::vector<systems::ChannelDeclaration> totals{};
     std::vector<systems::ChannelDeclaration> total_flags{};
-    std::vector<std::pair<std::string, std::string>> boundary_functionals{};
+    std::vector<InterfaceStageBoundaryFunctional> boundary_functionals{};
     Real identity_factor{0.0};
     InterfaceStageEvaluationTexts texts{};
 };

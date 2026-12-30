@@ -1592,7 +1592,8 @@ void finalizeStageTable(RecordValues& table, const std::vector<std::string>& nam
 
 /// The declared per-boundary functionals of the stage data at the point's
 /// level replace their channels in @p stage, whose totals are then derived
-/// again; their absolute masses are appended in order.  Collective.
+/// again; the absolute masses of those whose pairing keeps it are appended in
+/// order.  Collective.
 void evaluateStageBoundaryFunctionals(const systems::FESystem& system, const FunctionalGroupDeclaration& declaration,
                                       const interfaces::LevelSetGeometrySnapshot& snapshot,
                                       const timestepping::AttemptStageState& point, Real step_length,
@@ -1607,7 +1608,7 @@ void evaluateStageBoundaryFunctionals(const systems::FESystem& system, const Fun
     std::vector<std::string_view> quantities;
     quantities.reserve(data.boundary_functionals.size());
     for (const auto& functional : data.boundary_functionals) {
-        quantities.push_back(functional.first);
+        quantities.push_back(functional.quantity);
     }
     const auto declared = systems::declaredBoundaryFunctionalForms(system, declaration.prefix, snapshot, boundaries,
                                                                    declaration.active_side, quantities);
@@ -1628,16 +1629,17 @@ void evaluateStageBoundaryFunctionals(const systems::FESystem& system, const Fun
     for (std::size_t k = 0; k < declared.size(); ++k) {
         const auto functional = std::find_if(
             data.boundary_functionals.begin(), data.boundary_functionals.end(),
-            [&](const std::pair<std::string, std::string>& entry) { return entry.first == declared[k].quantity; });
+            [&](const InterfaceStageBoundaryFunctional& entry) { return entry.quantity == declared[k].quantity; });
         for (std::size_t i = 0; i < stage.boundaries.size(); ++i) {
             if (stage.boundaries[i].marker == declared[k].boundary) {
-                table.set(RecordValues::instanceText(functional->second, names[i]), values[k].value);
+                table.set(RecordValues::instanceText(functional->channel, names[i]), values[k].value);
             }
         }
-        stage.declared_functional_masses.push_back(DeclaredFunctionalMass{.name = declared[k].name,
-                                                                          .boundary = declared[k].boundary,
-                                                                          .quantity = declared[k].quantity,
-                                                                          .absolute_mass = values[k].absolute_mass});
+        if (functional->keeps_mass) {
+            stage.declared_functional_masses.push_back(
+                DeclaredFunctionalMass{.name = declared[k].name, .boundary = declared[k].boundary,
+                                       .quantity = declared[k].quantity, .absolute_mass = values[k].absolute_mass});
+        }
     }
     systems::deriveChannels(data.totals, table);
     const auto& stage_catalogue = stageCatalogueOf(declaration);

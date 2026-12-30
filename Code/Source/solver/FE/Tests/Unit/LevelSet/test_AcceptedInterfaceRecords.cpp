@@ -1943,7 +1943,7 @@ TEST(AcceptedInterfaceRecords, TheStageEvaluationReducesStampsAndReplacesItsFunc
         group.prefix = "t.";
         group.fields[0].requirement.field = w;
         auto data = *group.stage_evaluation;
-        data.boundary_functionals = {{"clock", "{}law_integral"}};
+        data.boundary_functionals = {{.quantity = "clock", .channel = "{}law_integral", .keeps_mass = true}};
         data.texts.snapshot = {.missing = "snapshot missing",
                                .revision_differs = "snapshot revisions differ",
                                .storage_incomplete = "snapshot not stored",
@@ -2032,6 +2032,28 @@ TEST(AcceptedInterfaceRecords, TheStageEvaluationReducesStampsAndReplacesItsFunc
         EXPECT_TRUE(one[1].stages.empty());
         EXPECT_TRUE(one[0].law_samples.empty());
         expect_block(one[0].stages[0], points[0]);
+
+        // A pairing that does not keep the mass: the channel still takes the functional's value, and the block
+        // holds no mass.
+        auto massless = group;
+        auto massless_data = *group.stage_evaluation;
+        massless_data.boundary_functionals[0].keeps_mass = false;
+        massless.stage_evaluation = std::make_shared<const InterfaceStageData>(std::move(massless_data));
+        const std::array<FunctionalGroupDeclaration, 2> massless_declarations{massless, unstaged};
+        const auto without_mass = evaluateAcceptedInterfaceStages(
+            system, massless_declarations, std::span<const timestepping::AttemptStageState>(points.data(), 1u),
+            nullptr, step_length, previous, endpoint, {});
+        ASSERT_EQ(without_mass[0].stages.size(), 1u);
+        const auto& kept = one[0].stages[0];
+        const auto& dropped = without_mass[0].stages[0];
+        EXPECT_TRUE(dropped.declared_functional_masses.empty());
+        EXPECT_EQ(realBits(dropped.values), realBits(kept.values));
+        ASSERT_EQ(dropped.boundaries.size(), kept.boundaries.size());
+        for (std::size_t i = 0; i < kept.boundaries.size(); ++i) {
+            EXPECT_EQ(dropped.boundaries[i].values, kept.boundaries[i].values);
+            EXPECT_EQ(realBits(dropped.boundaries[i].values), realBits(kept.boundaries[i].values));
+        }
+        EXPECT_EQ(dropped.stage_state_revision, kept.stage_state_revision);
 
         // Two points, each installed through the transaction before it is evaluated.
         system.clearCutIntegrationContext();

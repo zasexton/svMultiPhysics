@@ -1273,7 +1273,8 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
                             {.name = "contact_stage_line_friction_dissipation"},
                             {.name = "contact_stage_wall_slip_dissipation"},
                             {.name = "contact_stage_total_dissipation"}},
-            .boundary_functionals = {{"wall_slip_dissipation", "{}contact_wall_slip_dissipation"}},
+            .boundary_functionals = {{.quantity = "wall_slip_dissipation", .channel = "{}contact_wall_slip_dissipation",
+                                      .keeps_mass = true}},
             .identity_factor = 512.0,
             .texts = free_surface::contactStageEvaluationTexts,
         });
