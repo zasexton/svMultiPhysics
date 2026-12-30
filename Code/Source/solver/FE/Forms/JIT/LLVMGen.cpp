@@ -2374,6 +2374,42 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             return llvm::ConstantFP::get(f64, v);
         };
 
+        // Literal zeros: values the generator knows to be +0.0 or -0.0 (a constant, or a splat of
+        // one), such as the components of a vector-valued basis function that its dof does not
+        // carry. No arithmetic is emitted on them: a product with one is +0.0, a sum with one is the
+        // other operand, x - 0 is x and 0 - x is -x. For finite operands no nonzero result changes
+        // by a bit (adding a zero to a nonzero value is exact); only the sign of an exact zero can
+        // (+0.0 + -0.0 is +0.0, while -0.0 kept alone stays -0.0). A non-finite operand times a
+        // literal zero gives +0.0 instead of NaN.
+        auto isLiteralZero = [](const llvm::Value* v) -> bool {
+            const auto* c = llvm::dyn_cast_or_null<llvm::Constant>(v);
+            return c != nullptr && c->getType()->isFPOrFPVectorTy() && c->isZeroValue();
+        };
+        auto mulReal = [&](llvm::Value* a, llvm::Value* b) -> llvm::Value* {
+            if (isLiteralZero(a) || isLiteralZero(b)) {
+                return llvm::Constant::getNullValue(a->getType());
+            }
+            return builder.CreateFMul(a, b);
+        };
+        auto addReal = [&](llvm::Value* a, llvm::Value* b) -> llvm::Value* {
+            if (isLiteralZero(a)) {
+                return b;
+            }
+            if (isLiteralZero(b)) {
+                return a;
+            }
+            return builder.CreateFAdd(a, b);
+        };
+        auto subReal = [&](llvm::Value* a, llvm::Value* b) -> llvm::Value* {
+            if (isLiteralZero(b)) {
+                return a;
+            }
+            if (isLiteralZero(a)) {
+                return builder.CreateFNeg(b);
+            }
+            return builder.CreateFSub(a, b);
+        };
+
         auto loadRealPtrAt = [&](llvm::Value* base_ptr,
                                  llvm::Value* index64) -> llvm::Value* {
             if (simd_active) {
@@ -3635,11 +3671,16 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             })[0];
         };
 
+        // A literal-zero contribution is not added: the element outputs start at +0.0 and only
+        // accumulate, so an entry is never -0.0, and adding +0.0 or -0.0 leaves it unchanged.
         auto emitMatrixAccum = [&](llvm::Value* element_matrix_ptr,
                                    llvm::Value* n_trial_dofs,
                                    llvm::Value* i_idx,
                                    llvm::Value* j_idx,
                                    llvm::Value* contrib) -> void {
+            if (isLiteralZero(contrib)) {
+                return;
+            }
             auto* off_i = builder.CreateMul(i_idx, n_trial_dofs);
             auto* off = builder.CreateAdd(off_i, j_idx);
             auto* off64 = builder.CreateZExt(off, i64);
@@ -3672,6 +3713,9 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
         auto emitVectorAccum = [&](llvm::Value* element_vector_ptr,
                                    llvm::Value* i_idx,
                                    llvm::Value* contrib) -> void {
+            if (isLiteralZero(contrib)) {
+                return;
+            }
             auto* off64 = builder.CreateZExt(i_idx, i64);
 
             if (simd_active) {
@@ -3805,6 +3849,10 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	            auto* lhs_val = values[lhs_idx].elems[0];
 	            auto* rhs_val = values[rhs_idx].elems[0];
 	            if (lhs_val == nullptr || rhs_val == nullptr) {
+	                return nullptr;
+	            }
+	            // A literal zero among the operands: the plain sum skips its arithmetic.
+	            if (isLiteralZero(lhs_val) || isLiteralZero(rhs_val)) {
 	                return nullptr;
 	            }
 
@@ -4071,7 +4119,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             out.elems.fill(nullptr);
             const auto n = elemCount(a.shape);
             for (std::size_t i = 0; i < n; ++i) {
-                out.elems[i] = builder.CreateFAdd(a.elems[i], b.elems[i]);
+                out.elems[i] = addReal(a.elems[i], b.elems[i]);
             }
             return out;
         };
@@ -4085,7 +4133,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             out.elems.fill(nullptr);
             const auto n = elemCount(a.shape);
             for (std::size_t i = 0; i < n; ++i) {
-                out.elems[i] = builder.CreateFSub(a.elems[i], b.elems[i]);
+                out.elems[i] = subReal(a.elems[i], b.elems[i]);
             }
             return out;
         };
@@ -4103,7 +4151,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 
         auto mul = [&](const CodeValue& a, const CodeValue& b) -> CodeValue {
             if (a.shape.kind == Shape::Kind::Scalar && b.shape.kind == Shape::Kind::Scalar) {
-                return makeScalar(builder.CreateFMul(a.elems[0], b.elems[0]));
+                return makeScalar(mulReal(a.elems[0], b.elems[0]));
             }
             if (a.shape.kind == Shape::Kind::Scalar) {
                 CodeValue out;
@@ -4111,7 +4159,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                 out.elems.fill(nullptr);
                 const auto n = elemCount(b.shape);
                 for (std::size_t i = 0; i < n; ++i) {
-                    out.elems[i] = builder.CreateFMul(a.elems[0], b.elems[i]);
+                    out.elems[i] = mulReal(a.elems[0], b.elems[i]);
                 }
                 return out;
             }
@@ -4121,7 +4169,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                 out.elems.fill(nullptr);
                 const auto n = elemCount(a.shape);
                 for (std::size_t i = 0; i < n; ++i) {
-                    out.elems[i] = builder.CreateFMul(a.elems[i], b.elems[0]);
+                    out.elems[i] = mulReal(a.elems[i], b.elems[0]);
                 }
                 return out;
             }
@@ -4139,7 +4187,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     llvm::Value* sumv = rc(0.0);
                     for (std::size_t c = 0; c < cols; ++c) {
                         const auto aidx = matIndex(a, r, c);
-                        sumv = builder.CreateFAdd(sumv, builder.CreateFMul(a.elems[aidx], getVecComp(b, c)));
+                        sumv = addReal(sumv, mulReal(a.elems[aidx], getVecComp(b, c)));
                     }
                     out.elems[r] = sumv;
                 }
@@ -4159,7 +4207,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     llvm::Value* sumv = rc(0.0);
                     for (std::size_t r = 0; r < rows; ++r) {
                         const auto bidx = matIndex(b, r, c);
-                        sumv = builder.CreateFAdd(sumv, builder.CreateFMul(getVecComp(a, r), b.elems[bidx]));
+                        sumv = addReal(sumv, mulReal(getVecComp(a, r), b.elems[bidx]));
                     }
                     out.elems[c] = sumv;
                 }
@@ -4183,7 +4231,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         for (std::size_t k = 0; k < a_cols; ++k) {
                             const auto aidx = matIndex(a, r, k);
                             const auto bidx = matIndex(b, k, c);
-                            sumv = builder.CreateFAdd(sumv, builder.CreateFMul(a.elems[aidx], b.elems[bidx]));
+                            sumv = addReal(sumv, mulReal(a.elems[aidx], b.elems[bidx]));
                         }
                         out.elems[r * b_cols + c] = sumv;
                     }
@@ -4198,15 +4246,22 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             if (b.shape.kind != Shape::Kind::Scalar) {
                 throw std::runtime_error("LLVMGen: Divide requires scalar denominator");
             }
+            // A literal-zero numerator over a value that is not one is +0.0 (as for products).
+            auto divReal = [&](llvm::Value* x, llvm::Value* y) -> llvm::Value* {
+                if (isLiteralZero(x) && !isLiteralZero(y)) {
+                    return llvm::Constant::getNullValue(x->getType());
+                }
+                return builder.CreateFDiv(x, y);
+            };
             if (a.shape.kind == Shape::Kind::Scalar) {
-                return makeScalar(builder.CreateFDiv(a.elems[0], b.elems[0]));
+                return makeScalar(divReal(a.elems[0], b.elems[0]));
             }
             CodeValue out;
             out.shape = a.shape;
             out.elems.fill(nullptr);
             const auto n = elemCount(a.shape);
             for (std::size_t i = 0; i < n; ++i) {
-                out.elems[i] = builder.CreateFDiv(a.elems[i], b.elems[0]);
+                out.elems[i] = divReal(a.elems[i], b.elems[0]);
             }
             return out;
         };
@@ -4229,7 +4284,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             llvm::Value* sumv = rc(0.0);
             const auto n = elemCount(a.shape);
             for (std::size_t i = 0; i < n; ++i) {
-                sumv = builder.CreateFAdd(sumv, builder.CreateFMul(a.elems[i], b.elems[i]));
+                sumv = addReal(sumv, mulReal(a.elems[i], b.elems[i]));
             }
             return makeScalar(sumv);
         };
@@ -4247,7 +4302,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                             for (std::size_t l = 0; l < dim; ++l) {
                                 const std::size_t idx4 = ((i * 3 + j) * 3 + k) * 3 + l;
                                 const auto midx = matIndex(b, k, l);
-                                sumv = builder.CreateFAdd(sumv, builder.CreateFMul(a.elems[idx4], b.elems[midx]));
+                                sumv = addReal(sumv, mulReal(a.elems[idx4], b.elems[midx]));
                             }
                         }
                         out.elems[i * dim + j] = sumv;
@@ -4267,7 +4322,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                             for (std::size_t j = 0; j < dim; ++j) {
                                 const auto midx = matIndex(a, i, j);
                                 const std::size_t idx4 = ((i * 3 + j) * 3 + k) * 3 + l;
-                                sumv = builder.CreateFAdd(sumv, builder.CreateFMul(a.elems[midx], b.elems[idx4]));
+                                sumv = addReal(sumv, mulReal(a.elems[midx], b.elems[idx4]));
                             }
                         }
                         out.elems[k * dim + l] = sumv;
@@ -4289,7 +4344,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             out.elems.fill(nullptr);
             for (std::size_t r = 0; r < rows; ++r) {
                 for (std::size_t c = 0; c < cols; ++c) {
-                    out.elems[r * cols + c] = builder.CreateFMul(getVecComp(a, r), getVecComp(b, c));
+                    out.elems[r * cols + c] = mulReal(getVecComp(a, r), getVecComp(b, c));
                 }
             }
             return out;
@@ -4305,9 +4360,9 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             const auto bx = getVecComp(b, 0);
             const auto by = getVecComp(b, 1);
             const auto bz = getVecComp(b, 2);
-            auto* cx = builder.CreateFSub(builder.CreateFMul(ay, bz), builder.CreateFMul(az, by));
-            auto* cy = builder.CreateFSub(builder.CreateFMul(az, bx), builder.CreateFMul(ax, bz));
-            auto* cz = builder.CreateFSub(builder.CreateFMul(ax, by), builder.CreateFMul(ay, bx));
+            auto* cx = subReal(mulReal(ay, bz), mulReal(az, by));
+            auto* cy = subReal(mulReal(az, bx), mulReal(ax, bz));
+            auto* cz = subReal(mulReal(ax, by), mulReal(ay, bx));
             return makeVector(3u, cx, cy, cz);
         };
 
@@ -4352,7 +4407,10 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             out.elems.fill(nullptr);
             const auto n = elemCount(a.shape);
             for (std::size_t i = 0; i < n; ++i) {
-                out.elems[i] = builder.CreateSelect(pick_a, a.elems[i], b.elems[i]);
+                // Both branches literal zeros: the choice is a literal zero.
+                out.elems[i] = (isLiteralZero(a.elems[i]) && isLiteralZero(b.elems[i]))
+                                   ? rc(0.0)
+                                   : builder.CreateSelect(pick_a, a.elems[i], b.elems[i]);
             }
             return out;
         };
@@ -4382,7 +4440,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             const auto n = static_cast<std::size_t>(a.shape.dims[0]);
             llvm::Value* tr = rc(0.0);
             for (std::size_t d = 0; d < n; ++d) {
-                tr = builder.CreateFAdd(tr, a.elems[matIndex(a, d, d)]);
+                tr = addReal(tr, a.elems[matIndex(a, d, d)]);
             }
             return makeScalar(tr);
         };
@@ -4899,8 +4957,8 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                 for (std::size_t c = 0; c < n; ++c) {
                     auto* art = a.elems[matIndex(a, r, c)];
                     auto* atr = a.elems[matIndex(a, c, r)];
-                    auto* sum = symmetric ? builder.CreateFAdd(art, atr) : builder.CreateFSub(art, atr);
-                    out.elems[matIndex(out, r, c)] = builder.CreateFMul(rc(0.5), sum);
+                    auto* sum = symmetric ? addReal(art, atr) : subReal(art, atr);
+                    out.elems[matIndex(out, r, c)] = mulReal(rc(0.5), sum);
                 }
             }
             return out;
@@ -4912,11 +4970,11 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             }
             const auto n = static_cast<std::size_t>(a.shape.dims[0]);
             auto tr = trace(a).elems[0];
-            auto mean = builder.CreateFDiv(tr, rc(static_cast<double>(n)));
+            auto* mean = isLiteralZero(tr) ? tr : builder.CreateFDiv(tr, rc(static_cast<double>(n)));
             CodeValue out = a;
             for (std::size_t d = 0; d < n; ++d) {
                 const auto idx = matIndex(out, d, d);
-                out.elems[idx] = builder.CreateFSub(out.elems[idx], mean);
+                out.elems[idx] = subReal(out.elems[idx], mean);
             }
             return out;
         };
@@ -8068,13 +8126,13 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	                                    }
 	                                    llvm::Value* lap = rc(0.0);
 	                                    for (std::size_t d = 0; d < dim; ++d) {
-	                                        lap = builder.CreateFAdd(lap, H[r].elems[d * dim + d]);
+	                                        lap = addReal(lap, H[r].elems[d * dim + d]);
 	                                    }
 	                                    llvm::Value* gd = rc(0.0);
 	                                    for (std::size_t d = 0; d < n; ++d) {
-	                                        gd = builder.CreateFAdd(gd, H[d].elems[r * dim + d]);
+	                                        gd = addReal(gd, H[d].elems[r * dim + d]);
 	                                    }
-	                                    out.elems[r] = builder.CreateFMul(rc(0.5), builder.CreateFAdd(lap, gd));
+	                                    out.elems[r] = mulReal(rc(0.5), addReal(lap, gd));
 	                                }
 	                                return out;
 	                            };
@@ -15473,19 +15531,19 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         emitForLoop(side_single.n_test_dofs, "hi" + std::to_string(t), [&](llvm::Value* i) {
                             emitForLoop(side_single.n_trial_dofs, "hj" + std::to_string(t), [&](llvm::Value* j) {
                                 auto* val = evalKernelIRSingle(terms[t], q_zero, i, j, side_single, cached_ptr);
-                                auto* contrib = builder.CreateFMul(scaled_vol, val);
+                                auto* contrib = mulReal(scaled_vol, val);
                                 emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
                             }, /*is_dof_loop=*/true);
                         }, /*is_dof_loop=*/true);
                     } else if (is_functional) {
                         auto* val = evalKernelIRSingle(terms[t], q_zero, builder.getInt32(0),
                                                         builder.getInt32(0), side_single, cached_ptr);
-                        auto* contrib = builder.CreateFMul(scaled_vol, val);
+                        auto* contrib = mulReal(scaled_vol, val);
                         emitVectorAccum(element_vector_single, builder.getInt32(0), contrib);
                     } else {
                         emitForLoop(side_single.n_test_dofs, "hi" + std::to_string(t), [&](llvm::Value* i) {
                             auto* val = evalKernelIRSingle(terms[t], q_zero, i, builder.getInt32(0), side_single, cached_ptr);
-                            auto* contrib = builder.CreateFMul(scaled_vol, val);
+                            auto* contrib = mulReal(scaled_vol, val);
                             emitVectorAccum(element_vector_single, i, contrib);
                         }, /*is_dof_loop=*/true);
                     }
@@ -15555,7 +15613,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                 emitForLoop(side_single.n_test_dofs, "i" + std::to_string(t), [&](llvm::Value* i) {
                                     auto* val = evalKernelIRSingle(terms[t], q, i, j, side_single, cached_ptr,
                                                                     tc_ptr, /*partial_cached_mask=*/0x2u);
-                                    auto* contrib = builder.CreateFMul(scaled_w, val);
+                                    auto* contrib = mulReal(scaled_w, val);
                                     emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
                                 }, /*is_dof_loop=*/true);
                             }, /*is_dof_loop=*/true);
@@ -15599,7 +15657,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                     emitForLoop(side_single.n_trial_dofs, "j" + std::to_string(t), [&](llvm::Value* j) {
                                         auto* val = evalKernelIRSingle(terms[t], q, i, j, side_single, cached_ptr,
                                                                         tc_ptr, /*partial_cached_mask=*/0x1u);
-                                        auto* contrib = builder.CreateFMul(scaled_w, val);
+                                        auto* contrib = mulReal(scaled_w, val);
                                         emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
                                     }, /*is_dof_loop=*/true);
                                 }, /*is_dof_loop=*/true);
@@ -15607,7 +15665,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                 emitForLoop(side_single.n_test_dofs, "i" + std::to_string(t), [&](llvm::Value* i) {
                                     emitForLoop(side_single.n_trial_dofs, "j" + std::to_string(t), [&](llvm::Value* j) {
                                         auto* val = evalKernelIRSingle(terms[t], q, i, j, side_single, cached_ptr);
-                                        auto* contrib = builder.CreateFMul(scaled_w, val);
+                                        auto* contrib = mulReal(scaled_w, val);
                                         emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
                                     }, /*is_dof_loop=*/true);
                                 }, /*is_dof_loop=*/true);
@@ -15616,12 +15674,12 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     } else if (is_functional) {
                         auto* val = evalKernelIRSingle(terms[t], q, builder.getInt32(0),
                                                         builder.getInt32(0), side_single, cached_ptr);
-                        auto* contrib = builder.CreateFMul(scaled_w, val);
+                        auto* contrib = mulReal(scaled_w, val);
                         emitVectorAccum(element_vector_single, builder.getInt32(0), contrib);
                     } else {
                         emitForLoop(side_single.n_test_dofs, "i" + std::to_string(t), [&](llvm::Value* i) {
                             auto* val = evalKernelIRSingle(terms[t], q, i, builder.getInt32(0), side_single, cached_ptr);
-                            auto* contrib = builder.CreateFMul(scaled_w, val);
+                            auto* contrib = mulReal(scaled_w, val);
                             emitVectorAccum(element_vector_single, i, contrib);
                         }, /*is_dof_loop=*/true);
                     }
@@ -16970,14 +17028,14 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                 emitForLoop(side_single.n_test_dofs, "chi" + ts, [&](llvm::Value* i) {
                                     emitForLoop(side_single.n_trial_dofs, "chj" + ts, [&](llvm::Value* j) {
                                         auto* val = evalKernelIRSingle(term, q_zero, i, j, side_single, cached_ptr);
-                                        auto* contrib = builder.CreateFMul(scaled_vol, val);
+                                        auto* contrib = mulReal(scaled_vol, val);
                                         emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
                                     }, /*is_dof_loop=*/true);
                                 }, /*is_dof_loop=*/true);
                             } else {
                                 emitForLoop(side_single.n_test_dofs, "chi" + ts, [&](llvm::Value* i) {
                                     auto* val = evalKernelIRSingle(term, q_zero, i, builder.getInt32(0), side_single, cached_ptr);
-                                    auto* contrib = builder.CreateFMul(scaled_vol, val);
+                                    auto* contrib = mulReal(scaled_vol, val);
                                     emitVectorAccum(element_vector_single, i, contrib);
                                 }, /*is_dof_loop=*/true);
                             }
@@ -17034,7 +17092,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                         emitForLoop(side_single.n_test_dofs, "ci" + ts, [&](llvm::Value* i) {
                                             auto* val = evalKernelIRSingle(term, q, i, j, side_single, cached_ptr,
                                                                             tc_ptr, /*partial_cached_mask=*/0x2u);
-                                            auto* contrib = builder.CreateFMul(scaled_w, val);
+                                            auto* contrib = mulReal(scaled_w, val);
                                             emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
                                         }, /*is_dof_loop=*/true);
                                     }, /*is_dof_loop=*/true);
@@ -17072,7 +17130,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                             emitForLoop(side_single.n_trial_dofs, "cj" + ts, [&](llvm::Value* j) {
                                                 auto* val = evalKernelIRSingle(term, q, i, j, side_single, cached_ptr,
                                                                                 tc_ptr, /*partial_cached_mask=*/0x1u);
-                                                auto* contrib = builder.CreateFMul(scaled_w, val);
+                                                auto* contrib = mulReal(scaled_w, val);
                                                 emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
                                             }, /*is_dof_loop=*/true);
                                         }, /*is_dof_loop=*/true);
@@ -17080,7 +17138,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                         emitForLoop(side_single.n_test_dofs, "ci" + ts, [&](llvm::Value* i) {
                                             emitForLoop(side_single.n_trial_dofs, "cj" + ts, [&](llvm::Value* j) {
                                                 auto* val = evalKernelIRSingle(term, q, i, j, side_single, cached_ptr);
-                                                auto* contrib = builder.CreateFMul(scaled_w, val);
+                                                auto* contrib = mulReal(scaled_w, val);
                                                 emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
                                             }, /*is_dof_loop=*/true);
                                         }, /*is_dof_loop=*/true);
@@ -17089,7 +17147,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                             } else {
                                 emitForLoop(side_single.n_test_dofs, "ci" + ts, [&](llvm::Value* i) {
                                     auto* val = evalKernelIRSingle(term, q, i, builder.getInt32(0), side_single, cached_ptr);
-                                    auto* contrib = builder.CreateFMul(scaled_w, val);
+                                    auto* contrib = mulReal(scaled_w, val);
                                     emitVectorAccum(element_vector_single, i, contrib);
                                 }, /*is_dof_loop=*/true);
                             }
@@ -20704,7 +20762,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                                                  test_active_plus,
                                                                  trial_active_plus,
                                                                  cached_ptr);
-                                    auto* contrib = builder.CreateFMul(scaled_w, val);
+                                    auto* contrib = mulReal(scaled_w, val);
                                     emitMatrixAccum(element_matrix, n_trial, i, j, contrib);
                                 });
                             });
@@ -20798,7 +20856,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                                              test_active_plus,
                                                              /*trial_active_plus=*/false,
                                                              cached_ptr);
-                                auto* contrib = builder.CreateFMul(scaled_w, val);
+                                auto* contrib = mulReal(scaled_w, val);
                                 emitVectorAccum(element_vector, i, contrib);
                             });
                         });
