@@ -663,6 +663,58 @@ TEST(PlanarMaterialP1VertexTraceMPI, ReturnsTheReceivingTraceToTheOriginalOwner)
         }
     }
 }
+
+TEST(PlanarMaterialP1VertexTraceMPI, AFoldedContinuationNamedOnAReceivingRankRefitsTheOwnersSource)
+{
+    // A continuation folds on the rank that receives the stage material, but the trial source belongs to its
+    // publisher: wherever the donor is named, its owner refits the same children.
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two triangle owners";
+    auto native = projectedSquare(1, comm.rank());
+    assembly::MeshAccess mesh(*native);
+    GlobalIndex parent = -1;
+    mesh.forEachOwnedCell([&](GlobalIndex c) { parent = mesh.getCellGlobalId(c); });
+    const bool publishes = parent == 0;
+    std::vector<interfaces::PlanarMaterialTriangle> owned;
+    if (publishes) {
+        auto& t = owned.emplace_back();
+        t.source_parent_global_id = 0;
+        t.source_region = 71;
+        t.source_simplex = 17;
+        t.source_coordinates = t.departure = {{{.125, .125, 0}, {.25, .125, 0}, {.125, .3125, 0}}};
+        t.arrival = {{{.5, .5, 0}, {.375, .375, 0}, {.875, .375, 0}}};
+        t.interface_edges = {31, 32, 33};
+    }
+    const auto cut = buildDistributedPlanarMaterialCut(projectionRequest(7), mesh, owned, comm);
+    const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
+    const std::vector<Real> velocity(2 * static_cast<std::size_t>(layout.numRows()));
+    const std::vector<interfaces::PlanarMaterialSourceId> donor{{0, 71, 17}}, none;
+    const auto refit = [&](bool named_here) {
+        return refitFoldedContinuation(owned, cut, layout, mesh, velocity, 1., named_here ? donor : none, comm);
+    };
+    using Status = PlanarMaterialTrajectoryRefit::Status;
+    const auto by_both = refit(true);
+    ASSERT_FALSE(collectiveAnyTrue(by_both.status != Status::Updated, comm));
+    EXPECT_EQ(by_both.trajectories.empty(), !publishes);
+    if (publishes) {
+        EXPECT_GT(by_both.trajectories.size(), 1u);
+    }
+    for (const bool on_receiver : {true, false}) {
+        SCOPED_TRACE(on_receiver ? "named by the receiving rank" : "named by the owner");
+        const auto result = refit(on_receiver != publishes);
+        ASSERT_FALSE(collectiveAnyTrue(result.status != Status::Updated, comm));
+        ASSERT_EQ(result.trajectories.size(), by_both.trajectories.size());
+        for (std::size_t i = 0; i < result.trajectories.size(); ++i) {
+            EXPECT_EQ(result.trajectories[i].departure, by_both.trajectories[i].departure);
+            EXPECT_EQ(result.trajectories[i].arrival, by_both.trajectories[i].arrival);
+            EXPECT_EQ(result.trajectories[i].source_chart_words, by_both.trajectories[i].source_chart_words);
+        }
+    }
+    const auto unnamed = refit(false);
+    EXPECT_EQ(unnamed.status, Status::Rejected);
+    EXPECT_TRUE(unnamed.trajectories.empty());
+}
 } // namespace
 } // namespace svmp::FE::systems
 #endif

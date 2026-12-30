@@ -562,6 +562,39 @@ TEST(PlanarMaterialP1VertexTrace, RefitRetainsTheFoldedGroupWithoutTryingTheVert
     }
 }
 
+TEST(PlanarMaterialP1VertexTrace, AFoldedContinuationRefitsTheGroupsOfItsDonorsAsAFoldedProposal)
+{
+    const RefitFixture f{};
+    using Id = interfaces::PlanarMaterialSourceId;
+    using Status = PlanarMaterialTrajectoryRefit::Status;
+    const std::vector<Id> donor{{f.trial.source_parent_global_id, f.trial.source_region, f.trial.source_simplex}};
+    // The donor's group is subdivided at its receiving facets and corrected against the solved field.
+    const auto facets = gatherPlanarMaterialSourceFacets(f.arriving, donor, {});
+    ASSERT_FALSE(facets.empty());
+    const auto expected = correctSubdivided({&f.trial, 1}, facets, f.mesh, f.affine);
+    ASSERT_EQ(expected.status, PlanarMaterialCorrectionStatus::Ready);
+    ASSERT_GT(expected.trajectories.size(), 1u);
+    const auto refit = [&](const std::vector<Id>& donors) {
+        return refitFoldedContinuation({&f.trial, 1}, f.arriving, f.layout, f.mesh, f.affine, 1., donors, {});
+    };
+    const auto result = refit(donor);
+    ASSERT_EQ(result.status, Status::Updated);
+    expectSameTrajectories(result.trajectories, expected.trajectories);
+    // The same as the refit of a vertex update that names the donor as folded.
+    PlanarMaterialP1Correction update;
+    update.status = PlanarMaterialCorrectionStatus::Folded;
+    update.owned_folded_sources = donor;
+    const auto named = f.refit(f.affine, {}, &update);
+    ASSERT_EQ(named.status, Status::Updated);
+    expectSameTrajectories(named.trajectories, result.trajectories);
+    // A donor that is no source of the trial selects no group, and nothing is refitted.
+    for (const auto& stranger : {std::vector<Id>{}, std::vector<Id>{{donor[0].parent, donor[0].region + 1, 0}}}) {
+        const auto rejected = refit(stranger);
+        EXPECT_EQ(rejected.status, Status::Rejected);
+        EXPECT_TRUE(rejected.trajectories.empty());
+    }
+}
+
 TEST(PlanarMaterialP1VertexTrace, RejectsDifferentIncidentSupportsEvenForIdenticalFieldValues)
 {
     const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};

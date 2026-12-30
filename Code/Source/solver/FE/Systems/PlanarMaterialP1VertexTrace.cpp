@@ -366,4 +366,27 @@ PlanarMaterialTrajectoryRefit refitPlanarMaterialTrajectories(
     result.status = RefitStatus::Rejected;
     return result;
 }
+
+PlanarMaterialTrajectoryRefit refitFoldedContinuation(
+    std::span<const Triangle> trial, const interfaces::PlanarMaterialCut& arriving,
+    const dofs::PlanarMaterialP1Layout& layout, const assembly::IMeshAccess& mesh,
+    std::span<const Real> coefficients, Real elapsed, std::span<const SourceId> donors,
+    const CollectiveCommunicator& comm)
+{
+    Words local;
+    for (const auto& id : donors)
+        local.insert(local.end(), {static_cast<std::uint64_t>(id.parent), id.region, static_cast<std::uint64_t>(id.simplex)});
+    const auto named = collectiveGatherWords(local, comm, "exchange folded continued material sources");
+    PlanarMaterialP1Correction folded;
+    folded.status = PlanarMaterialCorrectionStatus::Folded;
+    runCollectivePreparation(comm, "select owned material sources with folded continuations", [&] {
+        if (named.size() % 3 != 0) throw std::invalid_argument("invalid folded material source record");
+        std::set<SourceId> ids;
+        for (std::size_t i = 0; i < named.size(); i += 3)
+            ids.insert({static_cast<GlobalIndex>(named[i]), named[i + 1], static_cast<LocalIndex>(named[i + 2])});
+        for (const auto& t : trial)
+            if (const auto id = interfaces::detail::sourceId(t); ids.contains(id)) folded.owned_folded_sources.push_back(id);
+    });
+    return refitPlanarMaterialTrajectories(trial, arriving, layout, mesh, coefficients, elapsed, {}, &folded, comm);
+}
 } // namespace svmp::FE::systems

@@ -97,5 +97,17 @@ struct PlanarMaterialTrajectoryRefit {
     const dofs::PlanarMaterialP1Layout& layout, const assembly::IMeshAccess& mesh,
     std::span<const Real> coefficients, Real elapsed, std::vector<std::uint64_t> demand,
     PlanarMaterialP1Correction* vertex_update, const CollectiveCommunicator& comm);
+
+/// Refit a trial whose maps, continued past its interval, fold. donors names the
+/// trial sources, supplied on any rank, whose continued maps do not keep their
+/// orientation (PlanarMaterialCut::continueTrajectory). Each owner takes its own
+/// donors as the folded sources of a vertex update, so the trial is subdivided at
+/// the receiving facets of their original groups and corrected against the solved
+/// field, as refitPlanarMaterialTrajectories does for a fold. Collective on comm.
+[[nodiscard]] PlanarMaterialTrajectoryRefit refitFoldedContinuation(
+    std::span<const interfaces::PlanarMaterialTriangle> trial, const interfaces::PlanarMaterialCut& arriving,
+    const dofs::PlanarMaterialP1Layout& layout, const assembly::IMeshAccess& mesh,
+    std::span<const Real> coefficients, Real elapsed, std::span<const interfaces::PlanarMaterialSourceId> donors,
+    const CollectiveCommunicator& comm);
 } // namespace svmp::FE::systems
 #endif
