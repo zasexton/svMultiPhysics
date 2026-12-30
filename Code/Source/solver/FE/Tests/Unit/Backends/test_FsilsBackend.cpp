@@ -2740,6 +2740,70 @@ TEST(FsilsBackend, GmresTimingBlocksPrintOnlyUnderTheTimingGate)
     }
 }
 
+// The aggregation multigrid's smoother degree and strength threshold are
+// numerical overrides that the environment can set: a set name replaces the
+// solver option of the same setting, also when the options are set again from
+// getOptions(); an unset or empty name keeps it; a value outside the
+// setting's range is refused.  The other multigrid settings stay the options'.
+TEST(FsilsBackend, EnvironmentReplacesTheMultigridSmootherDegreeAndStrengthThreshold)
+{
+    constexpr const char* kDegree = "SVMP_FSILS_AMG_SMOOTHER_DEGREE";
+    constexpr const char* kThreshold = "SVMP_FSILS_AMG_STRENGTH_THRESHOLD";
+    SolverOptions opts;
+    opts.method = SolverMethod::GMRES;
+    opts.preconditioner = PreconditionerType::RowColumnScaling;
+    opts.fsils_use_rcs = true;
+    opts.right_preconditioner = RightPreconditionerType::Amg;
+    opts.amg_smoother_degree = 3;
+    opts.amg_strength_threshold = 0.0;
+    opts.amg_coarse_nodes = 40;
+    {
+        const ScopedUnsetEnvVar no_degree(kDegree);
+        const ScopedUnsetEnvVar no_threshold(kThreshold);
+        const FsilsLinearSolver solver(opts);
+        EXPECT_EQ(solver.getOptions().amg_smoother_degree, 3);
+        EXPECT_EQ(solver.getOptions().amg_strength_threshold, 0.0);
+    }
+    {
+        const ScopedEnvVar degree(kDegree, "");
+        const ScopedEnvVar threshold(kThreshold, "");
+        const FsilsLinearSolver solver(opts);
+        EXPECT_EQ(solver.getOptions().amg_smoother_degree, 3);
+        EXPECT_EQ(solver.getOptions().amg_strength_threshold, 0.0);
+    }
+    {
+        const ScopedEnvVar degree(kDegree, "1");
+        const ScopedEnvVar threshold(kThreshold, "0.08");
+        FsilsLinearSolver solver(opts);
+        EXPECT_EQ(solver.getOptions().amg_smoother_degree, 1);
+        EXPECT_EQ(solver.getOptions().amg_strength_threshold, 0.08);
+        EXPECT_EQ(solver.getOptions().amg_coarse_nodes, 40);
+        EXPECT_EQ(solver.getOptions().amg_max_levels, opts.amg_max_levels);
+        EXPECT_EQ(solver.getOptions().amg_smooth_prolongator, opts.amg_smooth_prolongator);
+        EXPECT_EQ(solver.getOptions().amg_lambda_iterations, opts.amg_lambda_iterations);
+        solver.setOptions(solver.getOptions());
+        EXPECT_EQ(solver.getOptions().amg_smoother_degree, 1);
+        EXPECT_EQ(solver.getOptions().amg_strength_threshold, 0.08);
+    }
+    {
+        const ScopedEnvVar degree(kDegree, "2");
+        const ScopedUnsetEnvVar no_threshold(kThreshold);
+        const FsilsLinearSolver solver(opts);
+        EXPECT_EQ(solver.getOptions().amg_smoother_degree, 2);
+        EXPECT_EQ(solver.getOptions().amg_strength_threshold, 0.0);
+    }
+    for (const char* bad : {"0", "-1", "2.5", "two"}) {
+        const ScopedEnvVar degree(kDegree, bad);
+        const ScopedUnsetEnvVar no_threshold(kThreshold);
+        EXPECT_THROW(FsilsLinearSolver{opts}, InvalidArgumentException) << kDegree << "=" << bad;
+    }
+    for (const char* bad : {"-0.1", "inf", "nan", "strong"}) {
+        const ScopedUnsetEnvVar no_degree(kDegree);
+        const ScopedEnvVar threshold(kThreshold, bad);
+        EXPECT_THROW(FsilsLinearSolver{opts}, InvalidArgumentException) << kThreshold << "=" << bad;
+    }
+}
+
 TEST(FsilsBackend, SolveBlockSchurDof3SingleNode)
 {
     FsilsFactory factory(/*dof_per_node=*/3);

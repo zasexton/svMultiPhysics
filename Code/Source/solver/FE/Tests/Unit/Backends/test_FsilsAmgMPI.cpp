@@ -251,10 +251,10 @@ struct SolveResult {
     std::vector<long long> roots{};     // root key of each point's aggregate (Amg only)
 };
 
-SolveResult solveGrid(bool row_major, RightPreconditionerType pc, int rank, int size)
+SolveResult solveGrid(bool row_major, const SolverOptions& options, int rank, int size)
 {
     auto sys = buildGrid(row_major, rank, size);
-    FsilsLinearSolver solver(gmresOptions(pc));
+    FsilsLinearSolver solver(options);
     solver.setDirichletDofs(sys.dirichlet);
     const auto rep = solver.solve(*sys.A, *sys.x, *sys.b);
     SolveResult out;
@@ -280,7 +280,7 @@ SolveResult solveGrid(bool row_major, RightPreconditionerType pc, int rank, int 
         }
     }
     MPI_Allreduce(local.data(), out.x.data(), static_cast<int>(local.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    if (pc == RightPreconditionerType::Amg) {
+    if (options.right_preconditioner == RightPreconditionerType::Amg) {
         const auto* kp = solver.krylovPreconditioner();
         EXPECT_NE(kp, nullptr);
         if (kp != nullptr && kp->amgHierarchy() != nullptr) {
@@ -300,6 +300,11 @@ SolveResult solveGrid(bool row_major, RightPreconditionerType pc, int rank, int 
         }
     }
     return out;
+}
+
+SolveResult solveGrid(bool row_major, RightPreconditionerType pc, int rank, int size)
+{
+    return solveGrid(row_major, gmresOptions(pc), rank, size);
 }
 
 double maxRelDiff(const std::vector<Real>& a, const std::vector<Real>& b)
@@ -359,6 +364,52 @@ TEST(FsilsAmgMPI, AggregatesAndSolutionDoNotDependOnThePartition)
                   << " rel_diff_splits=" << maxRelDiff(amg_rows.x, amg_cols.x)
                   << " rel_diff_rcs=" << maxRelDiff(rcs_rows.x, amg_rows.x)
                   << " rel_err_amg=" << maxRelDiff(amg_rows.exact, amg_rows.x) << std::endl;
+    }
+}
+
+// The cheaper smoother and the strength threshold keep the hierarchy
+// partition-independent.  With degree 1 and threshold 0.22 the two numberings
+// and every split give the same aggregates, the same iterations and the same
+// solution up to round-off, within the linear tolerance of the exact one.  The
+// threshold lies between the relative block norms of the operator's
+// neighbour blocks (about 0.205 and 0.211 for -x and +y, 0.233 and 0.238 for
+// -y and +x), so each row keeps two of its four couplings and the aggregates
+// differ from those that keep every nonzero block.
+TEST(FsilsAmgMPI, LowerSmootherDegreeAndStrengthThresholdStayPartitionIndependent)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    auto opts = gmresOptions(RightPreconditionerType::Amg);
+    opts.amg_smoother_degree = 1;
+    opts.amg_strength_threshold = 0.22;
+    const auto rows = solveGrid(true, opts, rank, size);
+    const auto cols = solveGrid(false, opts, rank, size);
+    const auto every_block = solveGrid(true, RightPreconditionerType::Amg, rank, size);
+
+    EXPECT_TRUE(rows.converged);
+    EXPECT_TRUE(cols.converged);
+    ASSERT_EQ(rows.roots.size(), static_cast<std::size_t>(kNodes));
+    ASSERT_EQ(cols.roots.size(), static_cast<std::size_t>(kNodes));
+    ASSERT_EQ(every_block.roots.size(), static_cast<std::size_t>(kNodes));
+    std::size_t differing = 0, changed_by_threshold = 0;
+    for (std::size_t i = 0; i < rows.roots.size(); ++i) {
+        differing += rows.roots[i] != cols.roots[i] ? 1u : 0u;
+        changed_by_threshold += rows.roots[i] != every_block.roots[i] ? 1u : 0u;
+    }
+    EXPECT_EQ(differing, 0u);
+    EXPECT_GT(changed_by_threshold, 0u);
+
+    EXPECT_EQ(rows.iterations, cols.iterations);
+    EXPECT_LT(maxRelDiff(rows.x, cols.x), 1e-11);
+    EXPECT_LT(maxRelDiff(rows.exact, rows.x), 1e-7);
+    if (rank == 0) {
+        std::cout << "[FsilsAmgMPI] ranks=" << size << " degree 1 threshold 0.22 iterations rows=" << rows.iterations
+                  << " cols=" << cols.iterations << " (degree 3, every block: " << every_block.iterations
+                  << ") points with another aggregate=" << changed_by_threshold
+                  << " rel_diff_splits=" << maxRelDiff(rows.x, cols.x) << std::endl;
     }
 }
 

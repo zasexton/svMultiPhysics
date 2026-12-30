@@ -24,6 +24,7 @@
 #include "Backends/FSILS/liner_solver/fsils_api.hpp"
 #include "Backends/FSILS/liner_solver/fils_struct.hpp"
 #include "Core/EnvironmentNames.h"
+#include "Core/OptionSchema.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -786,7 +787,38 @@ void copyVectorInternalToOld(std::span<const Real> src_internal, FsilsVector& ds
     }
 }
 
-
+/// The aggregation multigrid's smoother degree and strength threshold, as
+/// numerical overrides read through the environment-name registry (a run
+/// that sets one is a non-reference run).  A set name replaces the solver
+/// option of the same setting and an unset one keeps it; a value outside the
+/// setting's range is refused.  The first replacement in a process is logged.
+void applyMultigridEnvironmentOverrides(SolverOptions& solver_options)
+{
+    std::ostringstream replaced;
+    if (const char* text = environment::value("SVMP_FSILS_AMG_SMOOTHER_DEGREE");
+        text != nullptr && *text != '\0') {
+        std::string error;
+        const int degree = options::IntCodec{.minimum = 1}.parse(text, error);
+        FE_THROW_IF(!error.empty(), InvalidArgumentException,
+                    "FsilsLinearSolver: SVMP_FSILS_AMG_SMOOTHER_DEGREE: " + error);
+        replaced << " amg_smoother_degree=" << degree << " (options: " << solver_options.amg_smoother_degree << ")";
+        solver_options.amg_smoother_degree = degree;
+    }
+    if (const char* text = environment::value("SVMP_FSILS_AMG_STRENGTH_THRESHOLD");
+        text != nullptr && *text != '\0') {
+        std::string error;
+        const double threshold = options::RealCodec{.minimum = 0.0}.parse(text, error);
+        FE_THROW_IF(!error.empty(), InvalidArgumentException,
+                    "FsilsLinearSolver: SVMP_FSILS_AMG_STRENGTH_THRESHOLD: " + error);
+        replaced << " amg_strength_threshold=" << threshold << " (options: " << solver_options.amg_strength_threshold
+                 << ")";
+        solver_options.amg_strength_threshold = threshold;
+    }
+    static std::atomic<bool> logged{false};
+    if (!replaced.str().empty() && !logged.exchange(true)) {
+        FE_LOG_INFO("FsilsLinearSolver: environment overrides" + replaced.str());
+    }
+}
 
 } // namespace
 
@@ -833,6 +865,7 @@ void FsilsLinearSolver::setOptions(const SolverOptions& options)
     FE_THROW_IF(options.fsils_blockschur_min_outer_iterations < 0, InvalidArgumentException,
                 "FsilsLinearSolver: fsils_blockschur_min_outer_iterations must be >= 0");
     options_ = normalizeSolverOptionsForBackend(options, BackendKind::FSILS);
+    applyMultigridEnvironmentOverrides(options_);
     invalidateReusableBlockSchurState();
 }
 
