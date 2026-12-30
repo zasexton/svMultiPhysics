@@ -1717,8 +1717,8 @@ struct GroupFunctionalPoint {
 /// The values of @p forms at @p point on @p state, evaluated in one call
 /// after every rank agrees on their count (@p count_text): at a level
 /// systems::evaluateFunctionalFormsAtLevel, at a clock the same agreement
-/// (systems::requireWordConsensus) and then systems::evaluateFunctionalForms.
-/// Collective.
+/// (systems::requireWordConsensus) and then
+/// systems::evaluateFunctionalFormsOnState.  Collective.
 std::vector<systems::FunctionalFormValue> evaluateGroupFunctionals(const systems::FESystem& system,
                                                                    std::span<const forms::FormExpr> forms,
                                                                    std::span<const Real> state,
@@ -1732,11 +1732,7 @@ std::vector<systems::FunctionalFormValue> evaluateGroupFunctionals(const systems
     }
     const auto count = static_cast<std::uint64_t>(forms.size());
     systems::requireWordConsensus(std::span<const std::uint64_t>(&count, 1u), comm, count_text);
-    systems::SystemStateView view;
-    view.time = point.time;
-    view.dt = point.step;
-    view.u = state;
-    return systems::evaluateFunctionalForms(system, forms, view, comm);
+    return systems::evaluateFunctionalFormsOnState(system, forms, state, point.time, point.step, comm);
 }
 
 /// The stage block of the group @p declaration at @p point.  Collective.
@@ -4315,11 +4311,8 @@ LawQuadraticTerms lawQuadraticTerms(const systems::FESystem& system, const forms
                                     const systems::CollectiveCommunicator& comm, bool newest_too)
 {
     const auto value_at = [&](std::span<const Real> state, Real at) {
-        systems::SystemStateView view;
-        view.time = at;
-        view.dt = dt;
-        view.u = state;
-        return systems::evaluateFunctionalForms(system, std::vector<forms::FormExpr>{form}, view, comm).front();
+        return systems::evaluateFunctionalFormsOnState(system, std::vector<forms::FormExpr>{form}, state, at, dt, comm)
+            .front();
     };
     if (levels.states.size() < 2u) {
         throw std::logic_error(
@@ -4605,16 +4598,8 @@ std::vector<DeclaredMasses> evaluateDeclaredQuantities(const systems::FESystem& 
                 change[i] = state[i] - previous[i];
             }
             const std::vector<forms::FormExpr> form{difference_form->form};
-            systems::SystemStateView before_view;
-            before_view.time = time - dt;
-            before_view.dt = dt;
-            before_view.u = previous;
-            const auto before = systems::evaluateFunctionalForms(system, form, before_view, comm);
-            systems::SystemStateView change_view;
-            change_view.time = time;
-            change_view.dt = dt;
-            change_view.u = change;
-            const auto loss = systems::evaluateFunctionalForms(system, form, change_view, comm);
+            const auto before = systems::evaluateFunctionalFormsOnState(system, form, previous, time - dt, dt, comm);
+            const auto loss = systems::evaluateFunctionalFormsOnState(system, form, change, time, dt, comm);
             table.set(difference.previous_value, before.front().value);
             table.set(difference.difference_value, loss.front().value);
             masses.push_back(groupMass(prefix, prefix + difference.previous_mass, before.front().absolute_mass));
