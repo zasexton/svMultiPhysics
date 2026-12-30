@@ -64,6 +64,15 @@ public:
         return pinned_dof_;
     }
 
+    /// A constant key: the pinned DOF follows from the two fields' DOF
+    /// layouts, the ownership and the earlier lines alone.
+    [[nodiscard]] std::optional<ConstraintInputKey> inputKey(const systems::FESystem& /*system*/) override
+    {
+        return ConstraintInputKey{
+            {static_cast<std::uint64_t>(first_field_), static_cast<std::uint64_t>(second_field_)}};
+    }
+    [[nodiscard]] bool statesInputKey() const noexcept override { return true; }
+
 private:
     FieldId first_field_{INVALID_FIELD_ID};
     FieldId second_field_{INVALID_FIELD_ID};

@@ -145,14 +145,18 @@ struct SmallCutAggregationClosedProlongation {
  *    rules as the classification reads them (cell, retained/full/cut flags,
  *    availability of the stable rule identity);
  *  - `inputs`: the field and its DOF layout content, the system DOF
- *    partition and assembly ghost policy, the mesh revision tuple, the set
- *    of DOFs already constrained when apply() runs, the excluded markers and
- *    vertices, the guards and the runtime options.
- * Each word is mixed into two independent 64-bit digests.
+ *    partition and assembly ghost policy, the mesh revision tuple, the
+ *    excluded markers and vertices, the guards and the runtime options;
+ *  - `incoming`: the set of DOFs already constrained when apply() runs
+ *    (count, avalanched sum and xor of the slaves), the only part read from
+ *    the incoming constraint set.
+ * `topology` and `inputs` are two-word digests of their word streams; none
+ * of them reads the incoming lines but `incoming`.
  */
 struct SmallCutAggregationReuseKey {
     std::array<std::uint64_t, 2> topology{};
     std::array<std::uint64_t, 2> inputs{};
+    std::array<std::uint64_t, 3> incoming{};
 
     [[nodiscard]] bool operator==(
         const SmallCutAggregationReuseKey&) const noexcept = default;
@@ -4586,7 +4590,6 @@ buildCanonicalTopologyTransitionReport(
 computeAggregationReuseInputs(
     const systems::FESystem& system,
     const assembly::CutIntegrationContext& cut_context,
-    const AffineConstraints& constraints,
     FieldId field,
     geometry::CutIntegrationSide active_side,
     int interface_marker,
@@ -4756,21 +4759,6 @@ computeAggregationReuseInputs(
     inputs.append(static_cast<std::uint64_t>(mesh.parallelRank()));
     inputs.append(static_cast<std::uint64_t>(mesh.parallelSize()));
 
-    // apply() queries the incoming constraints only through isConstrained(),
-    // so the constrained set (order-independent) is the complete dependency.
-    std::uint64_t constrained_count = 0u;
-    std::uint64_t constrained_sum = 0u;
-    std::uint64_t constrained_xor = 0u;
-    constraints.forEach([&](const AffineConstraints::ConstraintView& line) {
-        const auto word = static_cast<std::uint64_t>(line.slave_dof);
-        ++constrained_count;
-        constrained_sum += aggregationReuseAvalanche(word);
-        constrained_xor ^= aggregationReuseAvalanche(word ^ 0x5a5a5a5aull);
-    });
-    inputs.append(constrained_count);
-    inputs.append(constrained_sum);
-    inputs.append(constrained_xor);
-
     inputs.append(static_cast<std::uint64_t>(excluded_boundary_markers.size()));
     for (const auto marker : excluded_boundary_markers) {
         inputs.append(static_cast<std::uint64_t>(static_cast<std::uint32_t>(marker)));
@@ -4794,6 +4782,25 @@ computeAggregationReuseInputs(
     result.key.topology = result.classification;
     result.key.inputs = inputs.value();
     return result;
+}
+
+// The incoming part of the reuse key: apply() queries the incoming
+// constraints only through isConstrained(), so the constrained set
+// (order-independent: count, avalanched sum and xor) is the complete
+// dependency.
+[[nodiscard]] std::array<std::uint64_t, 3> aggregationIncomingConstrainedSet(
+    const AffineConstraints& constraints)
+{
+    std::uint64_t constrained_count = 0u;
+    std::uint64_t constrained_sum = 0u;
+    std::uint64_t constrained_xor = 0u;
+    constraints.forEach([&](const AffineConstraints::ConstraintView& line) {
+        const auto word = static_cast<std::uint64_t>(line.slave_dof);
+        ++constrained_count;
+        constrained_sum += aggregationReuseAvalanche(word);
+        constrained_xor ^= aggregationReuseAvalanche(word ^ 0x5a5a5a5aull);
+    });
+    return {{constrained_count, constrained_sum, constrained_xor}};
 }
 
 // Collective reuse decision: a rank reuses only when every rank of the field
@@ -6382,6 +6389,215 @@ makeAggregationReuseRecord(
     return record;
 }
 
+// The checks apply() makes before it refreshes, each coordinated over the
+// field communicator: a consistently installed cut context, global cell IDs,
+// current level-set snapshots, the volume marker, the runtime options and
+// guards, the field and its DOF map.  Returns the runtime options, or nullopt
+// when setup() applies the constraint before any cut context exists (nothing
+// to refresh then).
+[[nodiscard]] std::optional<AggregationRuntimeOptions> prepareAggregationRefresh(
+    const systems::FESystem& system,
+    const assembly::CutIntegrationContext* cut_context,
+    const systems::CollectiveCommunicator& collective,
+    FieldId field,
+    int interface_marker,
+    const SmallCutAggregationGuardOptions& guards)
+{
+    const bool distributed_aggregation = collective.isParallel();
+#if FE_HAS_MPI
+    // A rank-local early return would let another rank enter the declaration
+    // collectives below alone.  More importantly, a cut context installed on
+    // only part of the communicator is itself an incomplete distributed
+    // aggregation stencil, so diagnose it collectively before doing any work.
+    if (distributed_aggregation) {
+        const double local_has_context = cut_context != nullptr ? 1.0 : 0.0;
+        const double minimum_has_context = systems::collectiveMinDouble(local_has_context, collective);
+        const double maximum_has_context = systems::collectiveMaxDouble(local_has_context, collective);
+        if (minimum_has_context != maximum_has_context) {
+            throw InsufficientGhostHaloError(
+                "SmallCutAggregationConstraint: diagnostic="
+                "incomplete_distributed_aggregation_halo cut integration "
+                "context is not installed consistently across the field "
+                "communicator");
+        }
+    }
+#endif
+    if (cut_context == nullptr) {
+        // setup() applies registered constraints before generated level-set
+        // quadrature exists. Permit only that initial lifecycle pass. Once
+        // setup is complete, an explicit rebuild/refresh without its required
+        // cut context would silently disable aggregation and must fail closed.
+        if (!system.isSetup()) {
+            return std::nullopt;
+        }
+        throw std::runtime_error(
+            "SmallCutAggregationConstraint: diagnostic="
+            "missing_cut_integration_context aggregation requires a generated "
+            "cut context before post-setup constraint rebuild");
+    }
+
+#if FE_HAS_MPI
+    if (distributed_aggregation) {
+        const bool all_have_global_entity_ids = !systems::collectiveAnyTrue(
+            !system.meshAccess().globalEntityIdsAvailable(), collective);
+        if (!all_have_global_entity_ids) {
+            throw std::runtime_error(
+                "SmallCutAggregationConstraint: diagnostic="
+                "missing_distributed_global_cell_ids physical root selection "
+                "requires globally unique cell IDs on every field-communicator "
+                "rank");
+        }
+    }
+#else
+    static_cast<void>(distributed_aggregation);
+#endif
+
+    // This validation is rank-local and may throw. Coordinate its outcome
+    // before any rank can enter the marker collective below.
+    std::exception_ptr local_snapshot_exception;
+    try {
+        cut_context->assertAllLevelSetGeometrySnapshotsCurrent(
+            system.meshAccess());
+    } catch (...) {
+        local_snapshot_exception = std::current_exception();
+    }
+    coordinateDistributedLocalFailure(
+        system,
+        local_snapshot_exception,
+        level_set::levelSetRecordLabels(system).snapshot_validation);
+
+    // Contexts may be ownership-filtered, so an empty-work rank need not
+    // retain this marker locally. At least one rank in the field communicator
+    // must, however, prove that the installed aggregation constraint refers
+    // to a generated volume marker; otherwise a spelling/configuration error
+    // would silently disable the stabilization.
+    const bool communicator_has_volume_marker = systems::collectiveAnyTrue(
+        cut_context->hasGeneratedVolumeMarker(interface_marker), collective);
+    if (!communicator_has_volume_marker) {
+        throw std::runtime_error(
+            "SmallCutAggregationConstraint: diagnostic="
+            "missing_marker_cell_classification interface_marker=" +
+            std::to_string(interface_marker) +
+            " is absent from the generated cut-volume context");
+    }
+
+    auto coordinateLocalPhaseFailure =
+        [&](const std::exception_ptr& local_exception,
+            std::string_view phase) {
+            coordinateDistributedLocalFailure(system, local_exception, phase);
+        };
+
+    auto runtime_options = readAggregationRuntimeOptions();
+#if FE_HAS_MPI
+    if (distributed_aggregation) {
+        const auto comm = collective.native();
+        const std::array<int, 3> local_flags{
+            runtime_options.slave_all_cut ? 1 : 0,
+            runtime_options.linear_extension ? 1 : 0,
+            runtime_options.allow_unaggregated ? 1 : 0};
+        std::array<int, 3> minimum_flags{};
+        std::array<int, 3> maximum_flags{};
+        MPI_Allreduce(local_flags.data(),
+                      minimum_flags.data(),
+                      static_cast<int>(local_flags.size()),
+                      MPI_INT,
+                      MPI_MIN,
+                      comm);
+        MPI_Allreduce(local_flags.data(),
+                      maximum_flags.data(),
+                      static_cast<int>(local_flags.size()),
+                      MPI_INT,
+                      MPI_MAX,
+                      comm);
+        const bool all_valid = !systems::collectiveAnyTrue(
+            !(runtime_options.flags_valid && runtime_options.max_lines_valid), collective);
+        const auto [minimum_max_lines, maximum_max_lines] = systems::collectiveMinMaxUint64(
+            static_cast<std::uint64_t>(runtime_options.max_lines), collective);
+        const auto [minimum_root_path, maximum_root_path] = systems::collectiveMinMaxUint64(
+            static_cast<std::uint64_t>(guards.maximum_root_path_length), collective);
+        const std::array<double, 4> local_guard_values{{
+            static_cast<double>(
+                guards.maximum_reference_extrapolation_distance),
+            static_cast<double>(guards.maximum_absolute_coefficient),
+            static_cast<double>(guards.maximum_row_l1_norm),
+            static_cast<double>(guards.minimum_cut_root_relative_mass),
+        }};
+        std::array<double, 4> minimum_guard_values{};
+        std::array<double, 4> maximum_guard_values{};
+        MPI_Allreduce(local_guard_values.data(),
+                      minimum_guard_values.data(),
+                      static_cast<int>(local_guard_values.size()),
+                      MPI_DOUBLE,
+                      MPI_MIN,
+                      comm);
+        MPI_Allreduce(local_guard_values.data(),
+                      maximum_guard_values.data(),
+                      static_cast<int>(local_guard_values.size()),
+                      MPI_DOUBLE,
+                      MPI_MAX,
+                      comm);
+        if (!all_valid) {
+            throw std::invalid_argument(
+                "SmallCutAggregationConstraint: aggregation boolean "
+                "environment knobs must be exactly 0 or 1 and "
+                "SVMP_AGGREGATION_MAX_LINES must be an unsigned decimal "
+                "integer in the local size_t range on every rank");
+        }
+        if (minimum_flags != maximum_flags ||
+            minimum_max_lines != maximum_max_lines ||
+            minimum_root_path != maximum_root_path ||
+            minimum_guard_values != maximum_guard_values) {
+            throw std::runtime_error(
+                "SmallCutAggregationConstraint: diagnostic="
+                "inconsistent_distributed_runtime_options; aggregation "
+                "environment knobs and guard limits must have identical "
+                "values on every field-communicator rank");
+        }
+    }
+#endif
+    if (!runtime_options.flags_valid || !runtime_options.max_lines_valid) {
+        throw std::invalid_argument(
+            "SmallCutAggregationConstraint: aggregation boolean environment "
+            "knobs must be exactly 0 or 1 and "
+            "SVMP_AGGREGATION_MAX_LINES must be an unsigned decimal integer "
+            "in the local size_t range");
+    }
+
+    std::exception_ptr local_preflight_exception;
+    try {
+        const auto& candidate_record = system.fieldRecord(field);
+        if (!candidate_record.space) {
+            throw std::invalid_argument(
+                "SmallCutAggregationConstraint: field has no function space");
+        }
+        const bool candidate_scalar_or_product_h1 =
+            candidate_record.space->space_type() == spaces::SpaceType::H1 ||
+            candidate_record.space->space_type() == spaces::SpaceType::Product;
+        if (!candidate_scalar_or_product_h1 ||
+            candidate_record.space->continuity() != Continuity::C0 ||
+            candidate_record.space->value_dimension() !=
+                candidate_record.components ||
+            candidate_record.space->element().basis().is_vector_valued()) {
+            throw std::invalid_argument(
+                "SmallCutAggregationConstraint requires an H1/C0 scalar "
+                "field or Product H1 vector field");
+        }
+        const auto& candidate_dh = system.fieldDofHandler(field);
+        if (candidate_dh.getEntityDofMap() == nullptr) {
+            throw std::invalid_argument(
+                "SmallCutAggregationConstraint: field DofHandler has no "
+                "EntityDofMap");
+        }
+        static_cast<void>(system.meshAccess());
+        static_cast<void>(system.fieldDofOffset(field));
+    } catch (...) {
+        local_preflight_exception = std::current_exception();
+    }
+    coordinateLocalPhaseFailure(local_preflight_exception,
+                                "field_and_dof_preflight");
+    return runtime_options;
+}
+
 } // namespace
 
 bool validSmallCutAggregationGuards(
@@ -6450,197 +6666,17 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
     const auto* cut_context = system.cutIntegrationContext();
     const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
     const bool distributed_aggregation = collective.isParallel();
-#if FE_HAS_MPI
-    // A rank-local early return would let another rank enter the declaration
-    // collectives below alone.  More importantly, a cut context installed on
-    // only part of the communicator is itself an incomplete distributed
-    // aggregation stencil, so diagnose it collectively before doing any work.
-    if (distributed_aggregation) {
-        const double local_has_context = cut_context != nullptr ? 1.0 : 0.0;
-        const double minimum_has_context = systems::collectiveMinDouble(local_has_context, collective);
-        const double maximum_has_context = systems::collectiveMaxDouble(local_has_context, collective);
-        if (minimum_has_context != maximum_has_context) {
-            throw InsufficientGhostHaloError(
-                "SmallCutAggregationConstraint: diagnostic="
-                "incomplete_distributed_aggregation_halo cut integration "
-                "context is not installed consistently across the field "
-                "communicator");
-        }
+    const auto prepared = prepareAggregationRefresh(
+        system, cut_context, collective, field_, interface_marker_, guards_);
+    if (!prepared.has_value()) {
+        return;
     }
-#endif
-    if (cut_context == nullptr) {
-        // setup() applies registered constraints before generated level-set
-        // quadrature exists. Permit only that initial lifecycle pass. Once
-        // setup is complete, an explicit rebuild/refresh without its required
-        // cut context would silently disable aggregation and must fail closed.
-        if (!system.isSetup()) {
-            return;
-        }
-        throw std::runtime_error(
-            "SmallCutAggregationConstraint: diagnostic="
-            "missing_cut_integration_context aggregation requires a generated "
-            "cut context before post-setup constraint rebuild");
-    }
-
-#if FE_HAS_MPI
-    if (distributed_aggregation) {
-        const bool all_have_global_entity_ids = !systems::collectiveAnyTrue(
-            !system.meshAccess().globalEntityIdsAvailable(), collective);
-        if (!all_have_global_entity_ids) {
-            throw std::runtime_error(
-                "SmallCutAggregationConstraint: diagnostic="
-                "missing_distributed_global_cell_ids physical root selection "
-                "requires globally unique cell IDs on every field-communicator "
-                "rank");
-        }
-    }
-#else
-    static_cast<void>(distributed_aggregation);
-#endif
-
-    // This validation is rank-local and may throw. Coordinate its outcome
-    // before any rank can enter the marker collective below.
-    std::exception_ptr local_snapshot_exception;
-    try {
-        cut_context->assertAllLevelSetGeometrySnapshotsCurrent(
-            system.meshAccess());
-    } catch (...) {
-        local_snapshot_exception = std::current_exception();
-    }
-    coordinateDistributedLocalFailure(
-        system,
-        local_snapshot_exception,
-        level_set::levelSetRecordLabels(system).snapshot_validation);
-
-    // Contexts may be ownership-filtered, so an empty-work rank need not
-    // retain this marker locally. At least one rank in the field communicator
-    // must, however, prove that the installed aggregation constraint refers
-    // to a generated volume marker; otherwise a spelling/configuration error
-    // would silently disable the stabilization.
-    const bool communicator_has_volume_marker = systems::collectiveAnyTrue(
-        cut_context->hasGeneratedVolumeMarker(interface_marker_), collective);
-    if (!communicator_has_volume_marker) {
-        throw std::runtime_error(
-            "SmallCutAggregationConstraint: diagnostic="
-            "missing_marker_cell_classification interface_marker=" +
-            std::to_string(interface_marker_) +
-            " is absent from the generated cut-volume context");
-    }
-
+    auto runtime_options = *prepared;
     auto coordinateLocalPhaseFailure =
         [&](const std::exception_ptr& local_exception,
             std::string_view phase) {
             coordinateDistributedLocalFailure(system, local_exception, phase);
         };
-
-    auto runtime_options = readAggregationRuntimeOptions();
-#if FE_HAS_MPI
-    if (distributed_aggregation) {
-        const auto comm = collective.native();
-        const std::array<int, 3> local_flags{
-            runtime_options.slave_all_cut ? 1 : 0,
-            runtime_options.linear_extension ? 1 : 0,
-            runtime_options.allow_unaggregated ? 1 : 0};
-        std::array<int, 3> minimum_flags{};
-        std::array<int, 3> maximum_flags{};
-        MPI_Allreduce(local_flags.data(),
-                      minimum_flags.data(),
-                      static_cast<int>(local_flags.size()),
-                      MPI_INT,
-                      MPI_MIN,
-                      comm);
-        MPI_Allreduce(local_flags.data(),
-                      maximum_flags.data(),
-                      static_cast<int>(local_flags.size()),
-                      MPI_INT,
-                      MPI_MAX,
-                      comm);
-        const bool all_valid = !systems::collectiveAnyTrue(
-            !(runtime_options.flags_valid && runtime_options.max_lines_valid), collective);
-        const auto [minimum_max_lines, maximum_max_lines] = systems::collectiveMinMaxUint64(
-            static_cast<std::uint64_t>(runtime_options.max_lines), collective);
-        const auto [minimum_root_path, maximum_root_path] = systems::collectiveMinMaxUint64(
-            static_cast<std::uint64_t>(guards_.maximum_root_path_length), collective);
-        const std::array<double, 4> local_guard_values{{
-            static_cast<double>(
-                guards_.maximum_reference_extrapolation_distance),
-            static_cast<double>(guards_.maximum_absolute_coefficient),
-            static_cast<double>(guards_.maximum_row_l1_norm),
-            static_cast<double>(guards_.minimum_cut_root_relative_mass),
-        }};
-        std::array<double, 4> minimum_guard_values{};
-        std::array<double, 4> maximum_guard_values{};
-        MPI_Allreduce(local_guard_values.data(),
-                      minimum_guard_values.data(),
-                      static_cast<int>(local_guard_values.size()),
-                      MPI_DOUBLE,
-                      MPI_MIN,
-                      comm);
-        MPI_Allreduce(local_guard_values.data(),
-                      maximum_guard_values.data(),
-                      static_cast<int>(local_guard_values.size()),
-                      MPI_DOUBLE,
-                      MPI_MAX,
-                      comm);
-        if (!all_valid) {
-            throw std::invalid_argument(
-                "SmallCutAggregationConstraint: aggregation boolean "
-                "environment knobs must be exactly 0 or 1 and "
-                "SVMP_AGGREGATION_MAX_LINES must be an unsigned decimal "
-                "integer in the local size_t range on every rank");
-        }
-        if (minimum_flags != maximum_flags ||
-            minimum_max_lines != maximum_max_lines ||
-            minimum_root_path != maximum_root_path ||
-            minimum_guard_values != maximum_guard_values) {
-            throw std::runtime_error(
-                "SmallCutAggregationConstraint: diagnostic="
-                "inconsistent_distributed_runtime_options; aggregation "
-                "environment knobs and guard limits must have identical "
-                "values on every field-communicator rank");
-        }
-    }
-#endif
-    if (!runtime_options.flags_valid || !runtime_options.max_lines_valid) {
-        throw std::invalid_argument(
-            "SmallCutAggregationConstraint: aggregation boolean environment "
-            "knobs must be exactly 0 or 1 and "
-            "SVMP_AGGREGATION_MAX_LINES must be an unsigned decimal integer "
-            "in the local size_t range");
-    }
-
-    std::exception_ptr local_preflight_exception;
-    try {
-        const auto& candidate_record = system.fieldRecord(field_);
-        if (!candidate_record.space) {
-            throw std::invalid_argument(
-                "SmallCutAggregationConstraint: field has no function space");
-        }
-        const bool candidate_scalar_or_product_h1 =
-            candidate_record.space->space_type() == spaces::SpaceType::H1 ||
-            candidate_record.space->space_type() == spaces::SpaceType::Product;
-        if (!candidate_scalar_or_product_h1 ||
-            candidate_record.space->continuity() != Continuity::C0 ||
-            candidate_record.space->value_dimension() !=
-                candidate_record.components ||
-            candidate_record.space->element().basis().is_vector_valued()) {
-            throw std::invalid_argument(
-                "SmallCutAggregationConstraint requires an H1/C0 scalar "
-                "field or Product H1 vector field");
-        }
-        const auto& candidate_dh = system.fieldDofHandler(field_);
-        if (candidate_dh.getEntityDofMap() == nullptr) {
-            throw std::invalid_argument(
-                "SmallCutAggregationConstraint: field DofHandler has no "
-                "EntityDofMap");
-        }
-        static_cast<void>(system.meshAccess());
-        static_cast<void>(system.fieldDofOffset(field_));
-    } catch (...) {
-        local_preflight_exception = std::current_exception();
-    }
-    coordinateLocalPhaseFailure(local_preflight_exception,
-                                "field_and_dof_preflight");
 
     const auto& rec = system.fieldRecord(field_);
     if (!rec.space) {
@@ -6761,22 +6797,35 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
     // retained volumes and rule identities, or every rank recomputes. A key
     // failure only disables reuse.
     profile.mark(AggregationProfilePhase::Preflight);
+    // The reuse inputs inputKey() computed for this rebuild, when it did, or
+    // this apply's own; then the incoming constrained set, which only the
+    // apply sees.
     std::optional<detail::SmallCutAggregationReuseInputs> reuse_inputs;
     try {
-        reuse_inputs = computeAggregationReuseInputs(
-            system,
-            *cut_context,
-            constraints,
-            field_,
-            active_side_,
-            interface_marker_,
-            excluded_boundary_markers_,
-            excluded_vertices_,
-            guards_,
-            runtime_options);
+        if (reuse_inputs_kept_) {
+            if (kept_reuse_inputs_) {
+                reuse_inputs = *kept_reuse_inputs_;
+            }
+        } else {
+            reuse_inputs = computeAggregationReuseInputs(
+                system,
+                *cut_context,
+                field_,
+                active_side_,
+                interface_marker_,
+                excluded_boundary_markers_,
+                excluded_vertices_,
+                guards_,
+                runtime_options);
+        }
+        if (reuse_inputs.has_value()) {
+            reuse_inputs->key.incoming =
+                aggregationIncomingConstrainedSet(constraints);
+        }
     } catch (...) {
         reuse_inputs.reset();
     }
+    releaseInputKey();
     {
         const bool local_record_matches =
             reuse_inputs.has_value() && previous_reuse_record != nullptr &&
@@ -6815,7 +6864,8 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                     measures);
             }
             publishReusedRefresh(system,
-                                 constraints,
+                                 &constraints,
+                                 nullptr,
                                  *cut_context,
                                  std::move(previous_reuse_record),
                                  std::move(previous_completed_refresh_report),
@@ -12469,7 +12519,8 @@ void SmallCutAggregationConstraint::restoreLifecycleCheckpoint(
 
 void SmallCutAggregationConstraint::publishReusedRefresh(
     const systems::FESystem& system,
-    AffineConstraints& constraints,
+    AffineConstraints* constraints,
+    const AffineConstraints* kept_lines,
     const assembly::CutIntegrationContext& cut_context,
     std::shared_ptr<const detail::SmallCutAggregationReuseRecord> record,
     std::optional<SmallCutAggregationRefreshReport>
@@ -12502,11 +12553,22 @@ void SmallCutAggregationConstraint::publishReusedRefresh(
                 "SmallCutAggregationConstraint: reused refresh record is "
                 "incomplete");
         }
-        next_constraints.emplace(constraints);
-        auto& staged_constraints = *next_constraints;
-        for (const auto& line : record->added_lines) {
-            staged_constraints.addConstraintLine(line);
+        // The recorded lines join the incoming set, unless the system kept
+        // the closed set that already holds them; the lineage reads the
+        // staged or the kept set.
+        if ((constraints == nullptr) == (kept_lines == nullptr)) {
+            throw std::logic_error(
+                "SmallCutAggregationConstraint: a reused refresh stages its "
+                "lines or keeps them, not both");
         }
+        if (constraints != nullptr) {
+            next_constraints.emplace(*constraints);
+            for (const auto& line : record->added_lines) {
+                next_constraints->addConstraintLine(line);
+            }
+        }
+        const AffineConstraints& staged_constraints =
+            constraints != nullptr ? *next_constraints : *kept_lines;
 
         // Retained volumes: per active cell, then per feature and the
         // rootless total, each the exact sum rounded once as in apply(), so
@@ -12696,7 +12758,9 @@ void SmallCutAggregationConstraint::publishReusedRefresh(
         next_geometry_fingerprint,
         next_successful_publication_ordinal);
 
-    constraints = std::move(*next_constraints);
+    if (constraints != nullptr) {
+        *constraints = std::move(*next_constraints);
+    }
     next_completed_report->geometry_identity
         .communicator_fingerprint_consensus_validated =
             next_completed_report->geometry_identity.available;
@@ -12715,6 +12779,131 @@ void SmallCutAggregationConstraint::publishReusedRefresh(
     previous_canonical_slaves_.swap(next_previous_canonical_slaves);
     successful_publication_ordinal_ = next_successful_publication_ordinal;
     reuse_record_ = std::move(record);
+}
+
+std::optional<ConstraintInputKey> SmallCutAggregationConstraint::inputKey(
+    const systems::FESystem& system)
+{
+    releaseInputKey();
+    const auto* cut_context = system.cutIntegrationContext();
+    if (cut_context == nullptr) {
+        return std::nullopt;
+    }
+    std::optional<detail::SmallCutAggregationReuseInputs> inputs;
+    try {
+        inputs = computeAggregationReuseInputs(
+            system,
+            *cut_context,
+            field_,
+            active_side_,
+            interface_marker_,
+            excluded_boundary_markers_,
+            excluded_vertices_,
+            guards_,
+            readAggregationRuntimeOptions());
+    } catch (...) {
+        inputs.reset();
+    }
+    if (inputs.has_value()) {
+        kept_reuse_inputs_ =
+            std::make_shared<const detail::SmallCutAggregationReuseInputs>(
+                std::move(*inputs));
+    }
+    reuse_inputs_kept_ = true;
+    if (!kept_reuse_inputs_ || !reuse_record_) {
+        return std::nullopt;
+    }
+    WordPairDigest key(kWordsStandardBasis);
+    for (const auto word : kept_reuse_inputs_->key.topology) {
+        key.append(word);
+    }
+    for (const auto word : kept_reuse_inputs_->key.inputs) {
+        key.append(word);
+    }
+    return ConstraintInputKey{key.value()};
+}
+
+void SmallCutAggregationConstraint::releaseInputKey() noexcept
+{
+    reuse_inputs_kept_ = false;
+    kept_reuse_inputs_.reset();
+}
+
+void SmallCutAggregationConstraint::onLinesKept(
+    const systems::FESystem& system,
+    const AffineConstraints& closed)
+{
+    auto& profile = aggregationRefreshProfile();
+    profile.begin();
+    auto previous_completed_refresh_report =
+        std::move(completed_refresh_report_);
+    completed_refresh_report_.reset();
+    pending_prolongation_.reset();
+    auto previous_reuse_record = std::move(reuse_record_);
+    reuse_record_.reset();
+    const auto* cut_context = system.cutIntegrationContext();
+    const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
+    const auto prepared = prepareAggregationRefresh(
+        system, cut_context, collective, field_, interface_marker_, guards_);
+    // The system keeps only when this constraint stated a key, which needs
+    // the reuse inputs and the record of its last apply, and when that key
+    // equals the key of the last full rebuild; so the record is that key's.
+    // The agreement below runs on every rank either way, and an invariant
+    // broken on any rank fails every rank.
+    const auto kept_inputs = kept_reuse_inputs_;
+    releaseInputKey();
+    const bool record_of_key =
+        prepared.has_value() && cut_context != nullptr && kept_inputs &&
+        previous_reuse_record && previous_reuse_record->pending &&
+        previous_reuse_record->key.topology == kept_inputs->key.topology &&
+        previous_reuse_record->key.inputs == kept_inputs->key.inputs;
+    profile.mark(AggregationProfilePhase::Preflight);
+    std::optional<detail::SmallCutAggregationRetainedMeasures> shared_measures;
+    if (record_of_key) {
+        shared_measures = lookupSharedRetainedMeasures(
+            system,
+            *kept_inputs,
+            interface_marker_,
+            active_side_,
+            previous_reuse_record->pending->active_cells);
+    }
+    const auto [reuse_record, reuse_shared_measures] =
+        agreeOnAggregationReuse(system, record_of_key, shared_measures.has_value());
+    profile.mark(AggregationProfilePhase::ReuseKey);
+    if (!reuse_record) {
+        throw std::logic_error(
+            "SmallCutAggregationConstraint: kept lines without the reuse "
+            "record of their key (on this or another rank)");
+    }
+    detail::SmallCutAggregationRetainedMeasures measures;
+    if (reuse_shared_measures) {
+        measures = std::move(*shared_measures);
+    } else {
+        measures = refreshRetainedActiveCellMeasures(
+            system,
+            *cut_context,
+            interface_marker_,
+            active_side_,
+            previous_reuse_record->pending->active_cells);
+        storeSharedRetainedMeasures(
+            system,
+            *kept_inputs,
+            interface_marker_,
+            active_side_,
+            previous_reuse_record->pending->active_cells,
+            measures);
+    }
+    const auto& field_name = system.fieldRecord(field_).name;
+    publishReusedRefresh(system,
+                         nullptr,
+                         &closed,
+                         *cut_context,
+                         std::move(previous_reuse_record),
+                         std::move(previous_completed_refresh_report),
+                         measures,
+                         reuse_shared_measures);
+    profile.mark(AggregationProfilePhase::ReusePublication);
+    profile.report(system, field_name, "reused");
 }
 
 bool SmallCutAggregationConstraint::updateValues(const systems::FESystem& /*system*/,

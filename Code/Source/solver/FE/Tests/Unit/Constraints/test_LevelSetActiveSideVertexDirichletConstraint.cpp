@@ -20,6 +20,8 @@
 #include "Spaces/H1Space.h"
 #include "Spaces/ProductSpace.h"
 #include "Systems/FESystem.h"
+#include "Core/Logger.h"
+#include "Tests/Support/CapturedLogLines.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -374,6 +376,106 @@ TEST(LevelSetActiveSideVertexDirichletConstraint,
     EXPECT_FALSE(constraints.isConstrained(vertexDof(system, pressure, 3)));
     EXPECT_FALSE(constraints.isConstrained(vertexDof(system, pressure, 4)));
     EXPECT_TRUE(constraints.isConstrained(vertexDof(system, pressure, 5)));
+#endif
+}
+
+// A kept rebuild prints again the record of the last apply; the sign of a
+// vertex against the isovalue, the logger level and the support check make
+// the next rebuild apply again.
+TEST(LevelSetActiveSideVertexDirichletConstraint,
+     AKeptRebuildPrintsTheRecordOfItsLastApplyAndFollowsTheSigns)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+    GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+    const auto build = [](std::shared_ptr<Mesh> mesh) {
+        auto space = std::make_shared<spaces::H1Space>(ElementType::Quad4, /*order=*/1);
+        auto system = std::make_unique<systems::FESystem>(std::move(mesh));
+        const auto field = system->addField(
+            systems::FieldSpec{.name = "p", .space = space, .components = 1});
+        system->addOperator("operator");
+        system->addSystemConstraint(std::make_unique<LevelSetActiveSideVertexDirichletConstraint>(
+            field, "phi", LevelSetConstraintSide::Negative, Real{0.0}, Real{0.0}));
+        system->setup();
+        return system;
+    };
+    const auto record_lines = [](systems::FESystem& system) {
+        testing::internal::CaptureStdout();
+        system.rebuildConstraintState();
+        std::vector<std::string> lines;
+        for (auto& line : svmp::FE::test::capturedLogLines(testing::internal::GetCapturedStdout())) {
+            if (line.find("diagnostic=level_set_active_side_vertex_constraint ") != std::string::npos) {
+                lines.push_back(std::move(line));
+            }
+        }
+        return lines;
+    };
+    const auto lines_of = [](const systems::FESystem& system) {
+        std::vector<std::pair<GlobalIndex, Real>> lines;
+        for (const auto dof : system.constraints().getConstrainedDofs()) {
+            lines.emplace_back(dof, system.constraints().getInhomogeneity(dof));
+        }
+        return lines;
+    };
+    auto mesh = buildTwoQuadStripWithCutLeftCell();
+    auto* phi = MeshFields::field_data_as<real_t>(
+        mesh->local_mesh(), MeshFields::get_field_handle(mesh->local_mesh(), EntityKind::Vertex, "phi"));
+    const auto system = build(mesh);
+    const auto kept = [&] { return system->constraintStateRebuildStatistics().kept_rebuilds; };
+    const auto prior_level = Logger::instance().get_level();
+    Logger::instance().set_level(LogLevel::INFO);
+
+    const auto full_record = record_lines(*system);
+    ASSERT_EQ(full_record.size(), 1u);
+    const auto kept_record = record_lines(*system);
+    EXPECT_EQ(kept(), 1u);
+    EXPECT_EQ(kept_record, full_record);
+    const auto kept_lines = lines_of(*system);
+
+    // Vertex 1 reaches the isovalue: the record's non-strict count changes,
+    // although no cell gains strict active measure.
+    phi[1] = 0.0;
+    const auto touching = record_lines(*system);
+    EXPECT_EQ(kept(), 1u);
+    ASSERT_EQ(touching.size(), 1u);
+    EXPECT_NE(touching, full_record);
+    EXPECT_EQ(lines_of(*system), kept_lines);
+    EXPECT_EQ(record_lines(*system), touching);
+    EXPECT_EQ(kept(), 2u);
+    phi[1] = 1.0;
+    EXPECT_EQ(record_lines(*system), full_record);
+    EXPECT_EQ(lines_of(*system), kept_lines);
+
+    // Below INFO the record is not printed and the key changes: the next
+    // rebuild applies, and a kept one prints nothing.
+    Logger::instance().set_level(LogLevel::WARNING);
+    const auto before = kept();
+    EXPECT_TRUE(record_lines(*system).empty());
+    EXPECT_EQ(kept(), before);
+    EXPECT_TRUE(record_lines(*system).empty());
+    EXPECT_EQ(kept(), before + 1u);
+    Logger::instance().set_level(LogLevel::INFO);
+    EXPECT_EQ(record_lines(*system), full_record);
+    EXPECT_EQ(kept(), before + 1u);
+    EXPECT_EQ(record_lines(*system), full_record);
+    EXPECT_EQ(kept(), before + 2u);
+
+    // The support check runs a collective and may throw: no key.
+    {
+        ScopedEnvVar check("SVMP_ACTIVE_SIDE_SUPPORT_CHECK", "1");
+        EXPECT_EQ(record_lines(*system), full_record);
+        EXPECT_EQ(record_lines(*system), full_record);
+        EXPECT_EQ(kept(), before + 2u);
+    }
+    // Sample records of chosen DOFs are printed by the apply alone: no key.
+    {
+        ScopedEnvVar sample_dofs("SVMP_LEVEL_SET_ACTIVE_CONSTRAINT_SAMPLE_DOFS", "2");
+        EXPECT_EQ(record_lines(*system), full_record);
+        EXPECT_EQ(record_lines(*system), full_record);
+        EXPECT_EQ(kept(), before + 2u);
+    }
+    EXPECT_EQ(lines_of(*system), kept_lines);
+    Logger::instance().set_level(prior_level);
 #endif
 }
 

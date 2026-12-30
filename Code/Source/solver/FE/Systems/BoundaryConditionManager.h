@@ -62,6 +62,18 @@ public:
         return {};
     }
 
+    // A constant key: besides their immutable definitions, the conditions'
+    // affine lines read only mesh geometry, numbering, ownership and the DOF
+    // layout, which are system words of the kept state, and a new setup()
+    // (which rebinds a condition's system) resets the system's memo.
+    [[nodiscard]] std::optional<constraints::ConstraintInputKey>
+    inputKey(const FESystem& /*system*/) override
+    {
+        return constraints::ConstraintInputKey{
+            {static_cast<std::uint64_t>(field_id_), static_cast<std::uint64_t>(bcs_.size())}};
+    }
+    [[nodiscard]] bool statesInputKey() const noexcept override { return true; }
+
     [[nodiscard]] std::string manifestDescription() const override
     {
         std::string out = "field=" + std::to_string(field_id_) + " bcs=";

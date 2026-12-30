@@ -414,6 +414,90 @@ TEST(SmallCutAggregationReuseMPI, ReuseDecisionIsCollective)
 #endif
 }
 
+// The system keeps its closed constraint state only when every rank keeps:
+// a key missing on one rank makes every rank apply again, and the agreement
+// is the same traced collective on every rank.
+TEST(SmallCutAggregationReuseMPI, AKeptConstraintStateIsDecidedOnEveryRank)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+    GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+    int rank = 0;
+    int world_size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+    if (world_size != 2) {
+        GTEST_SKIP() << "Run with exactly two MPI ranks";
+    }
+
+    auto mesh = std::make_shared<TwoQuadRevisionTrackedMeshAccess>(rank);
+    auto space = std::make_shared<spaces::H1Space>(ElementType::Quad4, 1);
+    systems::FESystem system(mesh);
+    const auto field = system.addField(
+        systems::FieldSpec{.name = "p", .space = space, .components = 1});
+    system.addOperator("operator");
+    system.addSystemConstraint(std::make_unique<SmallCutAggregationConstraint>(
+        field,
+        geometry::CutIntegrationSide::Negative,
+        kReuseInterfaceMarker));
+    systems::SetupInputs inputs;
+    inputs.topology_override = twoQuadTopology();
+    system.setup(twoRankSetupOptions(rank, world_size), inputs);
+    const auto kept = [&] { return system.constraintStateRebuildStatistics().kept_rebuilds; };
+    const auto refresh = [&](Real cut_fraction) {
+        system.setCutIntegrationContext(cutLeftContext(cut_fraction));
+        return rebuildCollectively(system);
+    };
+
+    const auto first = refresh(Real{0.25});
+    ASSERT_TRUE(first.all_succeeded);
+    ASSERT_TRUE(refresh(Real{0.25}).all_succeeded);
+    EXPECT_EQ(kept(), 0u);
+    // A new retained volume of the same cut topology keeps the lines and
+    // refreshes the volumes on every rank.
+    const auto moved = refresh(Real{0.375});
+    ASSERT_TRUE(moved.all_succeeded);
+    ASSERT_TRUE(moved.digest_consistent);
+    EXPECT_EQ(kept(), 1u);
+    EXPECT_NE(moved.log.find("decision=reused"), std::string::npos) << moved.log;
+    EXPECT_EQ(moved.cut_cell_volume_bits, std::bit_cast<std::uint64_t>(0.375));
+
+    {
+        const ScopedReuseEnvVar trace("SVMP_MPI_COLLECTIVE_TRACE", "1");
+        std::optional<ScopedReuseEnvVar> disable;
+        if (rank == 1) {
+            disable.emplace("SVMP_DISABLE_SMALL_CUT_AGGREGATION_REUSE", "1");
+        }
+        const auto split = refresh(Real{0.375});
+        ASSERT_TRUE(split.all_succeeded);
+        ASSERT_TRUE(split.digest_consistent);
+        EXPECT_EQ(kept(), 1u);
+        EXPECT_EQ(split.digest, moved.digest);
+        EXPECT_NE(split.log.find("label=FESystem::rebuildConstraintState keep"), std::string::npos)
+            << split.log;
+        EXPECT_NE(split.log.find(rank == 0 ? "decision=rebuilt reason=another_rank_changed"
+                                           : "decision=rebuilt reason=not_admissible"),
+                  std::string::npos)
+            << split.log;
+    }
+
+    // Rank 1 recorded nothing while its reuse was disabled, so it states no
+    // key at the next rebuild and its memo position holds none at the one
+    // after: both are full, and the third keeps on both ranks.
+    ASSERT_TRUE(refresh(Real{0.375}).all_succeeded);
+    ASSERT_TRUE(refresh(Real{0.375}).all_succeeded);
+    EXPECT_EQ(kept(), 1u);
+    const auto again = refresh(Real{0.375});
+    ASSERT_TRUE(again.all_succeeded);
+    EXPECT_EQ(kept(), 2u);
+    EXPECT_EQ(again.digest, moved.digest);
+    std::array<std::uint64_t, 2> local{{kept(), ~kept()}};
+    std::array<std::uint64_t, 2> minimum{};
+    MPI_Allreduce(local.data(), minimum.data(), 2, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+    EXPECT_EQ(minimum[0], ~minimum[1]) << "every rank kept as often";
+#endif
+}
+
 TEST(SmallCutAggregationReuseMPI,
      ReusedVolumeRefreshMatchesFullRecomputation)
 {

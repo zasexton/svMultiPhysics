@@ -16,6 +16,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -127,6 +128,30 @@ TEST(CoupledFieldGaugeConstraint, PinsOneCommonModeInFirstFreeField)
     EXPECT_TRUE(system.constraints().isConstrained(selected));
     EXPECT_DOUBLE_EQ(system.constraints().getInhomogeneity(selected), 2.5);
     EXPECT_EQ(system.constraints().getConstrainedDofs().size(), 1u);
+#endif
+}
+
+// The pin follows from the two fields' DOF layouts, the ownership and the
+// earlier lines alone: an unchanged rebuild keeps it.
+TEST(CoupledFieldGaugeConstraint, AnUnchangedRebuildKeepsThePin)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+    GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+    systems::FESystem system(buildSingleQuad());
+    const auto fields = addScalarFields(system);
+    auto gauge = std::make_unique<CoupledFieldGaugeConstraint>(fields.first, fields.second, Real{2.5});
+    const auto* gauge_view = gauge.get();
+    system.addSystemConstraint(std::move(gauge));
+    ASSERT_NO_THROW(system.setup());
+    ASSERT_NO_THROW(system.rebuildConstraintState());
+    ASSERT_TRUE(gauge_view->pinnedDof().has_value());
+    const auto selected = *gauge_view->pinnedDof();
+    ASSERT_NO_THROW(system.rebuildConstraintState());
+    EXPECT_EQ(system.constraintStateRebuildStatistics().kept_rebuilds, 1u);
+    EXPECT_EQ(gauge_view->pinnedDof(), std::optional<GlobalIndex>(selected));
+    EXPECT_EQ(system.constraints().getConstrainedDofs(), std::vector<GlobalIndex>{selected});
+    EXPECT_DOUBLE_EQ(system.constraints().getInhomogeneity(selected), 2.5);
 #endif
 }
 

@@ -13,8 +13,12 @@
 #include <gtest/gtest.h>
 
 #include "Systems/FESystem.h"
+#include "Systems/BoundaryConditionManager.h"
 #include "Constraints/SystemConstraint.h"
 #include "Constraints/SystemConstraints.h"
+#include "Constraints/StrongDirichletConstraint.h"
+#include "Forms/ConstraintBCs.h"
+#include "Forms/FormExpr.h"
 
 #include "Assembly/AssemblyKernel.h"
 #include "Assembly/GlobalSystemView.h"
@@ -822,6 +826,54 @@ TEST(ConstraintStateKeep, ASystemWhoseMeshTracksNoRevisionsNeverKeeps)
     EXPECT_EQ(a.releases, 3);
 }
 
+// The affine conditions' lines read only their definitions and system words:
+// a periodic condition keeps its lines until the mesh geometry changes, then
+// rebuilds in full once and keeps again.
+TEST(ConstraintStateKeep, APeriodicConditionKeepsUntilTheMeshGeometryChanges)
+{
+    const GridCase c{"Quad4Q1", CellFamily::Quad, 1, 1, FaceRoute::AllFacesAtBuild};
+    const auto grid = buildGrid(c, 2);
+    auto space = std::make_shared<H1Space>(grid.linear_type, c.field_order);
+    FESystem sys(grid.mesh);
+    const auto u = sys.addField(FieldSpec{.name = "u", .space = space, .components = 1});
+    sys.addOperator("mass");
+    sys.addCellKernel("mass", u, std::make_shared<MassKernel>(1.0));
+    svmp::FE::systems::BoundaryConditionManager bcs;
+    // The side x = 1 maps onto the side x = 0.
+    bcs.add(std::make_unique<svmp::FE::forms::bc::PeriodicBC>(sideLabel(0, false), sideLabel(0, true),
+                                                              std::vector<double>{-1.0, 0.0, 0.0}));
+    bcs.applyAll(sys, u);
+    sys.setup();
+    const auto statistics = [&] { return sys.constraintStateRebuildStatistics(); };
+
+    sys.rebuildConstraintState();
+    const auto full = closedLineWords(sys.constraints());
+    ASSERT_EQ(full.size(), 3u);
+    sys.rebuildConstraintState();
+    EXPECT_EQ(statistics().kept_rebuilds, 1u);
+    EXPECT_EQ(closedLineWords(sys.constraints()), full);
+
+    // The grid moves by half its width: its geometry revision changes, so the
+    // next rebuild pairs the moved nodes again (the same pairs), and the one
+    // after it keeps.
+    std::vector<svmp::real_t> moved;
+    for (const auto& x : grid.points) {
+        moved.push_back(static_cast<svmp::real_t>(x[0] + Real(0.5)));
+        moved.push_back(static_cast<svmp::real_t>(x[1]));
+    }
+    const auto geometry = grid.mesh->local_mesh().geometry_revision();
+    grid.mesh->local_mesh().set_current_coords(moved);
+    ASSERT_NE(grid.mesh->local_mesh().geometry_revision(), geometry);
+    const auto full_rebuilds = statistics().full_rebuilds;
+    sys.rebuildConstraintState();
+    EXPECT_EQ(statistics().full_rebuilds, full_rebuilds + 1u);
+    EXPECT_EQ(statistics().kept_rebuilds, 1u);
+    EXPECT_EQ(closedLineWords(sys.constraints()), full);
+    sys.rebuildConstraintState();
+    EXPECT_EQ(statistics().kept_rebuilds, 2u);
+    EXPECT_EQ(closedLineWords(sys.constraints()), full);
+}
+
 TEST(ConstraintStateKeep, WhatAKeyPassKeptReachesOnlyTheApplyOrHookOfItsRebuild)
 {
     PinnedQuadSystem s;
@@ -851,3 +903,47 @@ TEST(ConstraintStateKeep, WhatAKeyPassKeptReachesOnlyTheApplyOrHookOfItsRebuild)
     EXPECT_EQ(s.full(), full + 1u);
     EXPECT_EQ(closedLineWords(s.system->constraints()), freshLines(2.0, 1.0));
 }
+
+// The kept path is element-generic: strong conditions on two opposite sides of
+// a grid of each linear family keep, on an unchanged rebuild, the closed set a
+// full rebuild builds.
+class ConstraintStateKeepOnGrids : public ::testing::TestWithParam<GridCase> {};
+
+TEST_P(ConstraintStateKeepOnGrids, AKeptSetIsTheSetAFullRebuildBuilds)
+{
+    const auto& c = GetParam();
+    const auto grid = buildGrid(c, 2);
+    auto space = std::make_shared<H1Space>(grid.linear_type, c.field_order);
+    const auto make = [&] {
+        auto sys = std::make_unique<FESystem>(grid.mesh);
+        auto u = sys->addField(FieldSpec{.name = "u", .space = space, .components = 1});
+        sys->addOperator("mass");
+        sys->addCellKernel("mass", u, std::make_shared<MassKernel>(1.0));
+        sys->addSystemConstraint(std::make_unique<svmp::FE::constraints::StrongDirichletConstraint>(
+            u, sideLabel(0, false), svmp::FE::forms::FormExpr::constant(2.0)));
+        sys->addSystemConstraint(std::make_unique<svmp::FE::constraints::StrongDirichletConstraint>(
+            u, sideLabel(0, true), svmp::FE::forms::FormExpr::constant(3.0)));
+        sys->setup();
+        return sys;
+    };
+    auto sys = make();
+    sys->rebuildConstraintState();
+    const auto full = closedLineWords(sys->constraints());
+    EXPECT_FALSE(full.empty());
+    sys->rebuildConstraintState();
+    EXPECT_EQ(sys->constraintStateRebuildStatistics().kept_rebuilds, 1u);
+    EXPECT_EQ(closedLineWords(sys->constraints()), full);
+    auto fresh = make();
+    fresh->rebuildConstraintState();
+    EXPECT_EQ(closedLineWords(fresh->constraints()), full);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SystemConstraints,
+    ConstraintStateKeepOnGrids,
+    ::testing::Values(
+        GridCase{"Triangle3P1", CellFamily::Triangle, 1, 1, FaceRoute::AllFacesAtBuild},
+        GridCase{"Quad4Q1", CellFamily::Quad, 1, 1, FaceRoute::AllFacesAtBuild},
+        GridCase{"Tetra4P1", CellFamily::Tetra, 1, 1, FaceRoute::AllFacesAtBuild},
+        GridCase{"Hex8Q1", CellFamily::Hex, 1, 1, FaceRoute::AllFacesAtBuild}),
+    [](const ::testing::TestParamInfo<GridCase>& param_info) { return param_info.param.name; });

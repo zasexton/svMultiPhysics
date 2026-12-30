@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -1078,6 +1079,90 @@ TEST(StrongDirichletConstraint, WettedSubsetHoldsOnlyTheNodesOfWettedFaces)
         u, {{floor, floor_wet, {tank.floor_left, tank.floor_right}}, {right, right_wet, {tank.right_wall}}}));
     ASSERT_NO_THROW(sys.rebuildConstraintState());
     expect_holds({1.0, 1.0, 2.0, free, free, 2.0}, "wet corner");
+}
+
+// While the faces of each generated subset stay, a rebuild keeps the
+// holdings; a face that enters or leaves (its own subset or the one it yields
+// to) rebuilds them.
+TEST(StrongDirichletConstraint, ActiveSubsetHoldingsAreKeptWhileItsFacesStay)
+{
+    constexpr int floor = 11;
+    constexpr int right = 12;
+    constexpr int floor_subset = 3000111;
+    constexpr int right_subset = 3000112;
+    const auto tank = buildTwoQuadTank(floor, right);
+    auto space = std::make_shared<H1Space>(ElementType::Quad4, /*order=*/1);
+    FESystem sys(tank.mesh);
+    const auto u = sys.addField(FieldSpec{.name = "u", .space = space, .components = 1});
+    sys.addOperator("mass");
+    sys.addCellKernel("mass", u, std::make_shared<MassKernel>(1.0));
+    auto floor_bc = strongDirichlet(u, floor, FormExpr::constant(1.0), "u");
+    floor_bc.active_boundary_marker = floor_subset;
+    auto right_bc = strongDirichlet(u, right, FormExpr::constant(2.0), "u");
+    right_bc.active_boundary_marker = right_subset;
+    right_bc.precedence = 1;
+    svmp::FE::systems::installStrongDirichlet(sys, std::vector{floor_bc, right_bc});
+    ASSERT_NO_THROW(sys.setup());
+
+    const auto held = [&](GlobalIndex vertex) -> std::optional<double> {
+        const auto dof = vertexDof(sys, u, vertex);
+        if (!sys.constraints().isConstrained(dof)) {
+            return std::nullopt;
+        }
+        return sys.constraints().getInhomogeneity(dof);
+    };
+    const auto expect_holds = [&](const std::array<std::optional<double>, 6>& expected, const char* stage) {
+        for (GlobalIndex v = 0; v < 6; ++v) {
+            EXPECT_EQ(held(v), expected[static_cast<std::size_t>(v)]) << stage << ": vertex " << v;
+        }
+    };
+    const auto kept = [&] { return sys.constraintStateRebuildStatistics().kept_rebuilds; };
+    const std::optional<double> free;
+    using Subsets = std::vector<WettedWall>;
+    const Subsets one_face{{floor, floor_subset, {tank.floor_left}}, {right, right_subset, {}}};
+    const Subsets two_faces{{floor, floor_subset, {tank.floor_left, tank.floor_right}}, {right, right_subset, {}}};
+    const Subsets corner{{floor, floor_subset, {tank.floor_left, tank.floor_right}},
+                         {right, right_subset, {tank.right_wall}}};
+    const auto rebuild = [&](const Subsets& subsets) {
+        sys.setCutIntegrationContext(wettedWallContext(u, subsets));
+        ASSERT_NO_THROW(sys.rebuildConstraintState());
+    };
+
+    // The first rebuild after setup is full and leaves the memo.
+    rebuild(one_face);
+    EXPECT_EQ(kept(), 0u);
+    expect_holds({1.0, 1.0, free, free, free, free}, "one floor face");
+    rebuild(one_face);
+    EXPECT_EQ(kept(), 1u);
+    expect_holds({1.0, 1.0, free, free, free, free}, "one floor face, kept");
+
+    rebuild(two_faces);
+    EXPECT_EQ(kept(), 1u);
+    expect_holds({1.0, 1.0, 1.0, free, free, free}, "two floor faces");
+    rebuild(two_faces);
+    EXPECT_EQ(kept(), 2u);
+    expect_holds({1.0, 1.0, 1.0, free, free, free}, "two floor faces, kept");
+
+    // Only the subset the floor yields to changes.
+    rebuild(corner);
+    EXPECT_EQ(kept(), 2u);
+    expect_holds({1.0, 1.0, 2.0, free, free, 2.0}, "corner");
+    rebuild(corner);
+    EXPECT_EQ(kept(), 3u);
+    expect_holds({1.0, 1.0, 2.0, free, free, 2.0}, "corner, kept");
+
+    // While the strong-condition trace prints, no key: every rebuild applies.
+    ASSERT_EQ(std::getenv("SVMP_TRACE_STRONG_DIRICHLET"), nullptr);
+    ::setenv("SVMP_TRACE_STRONG_DIRICHLET", "1", 1);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    rebuild(corner);
+    rebuild(corner);
+    const auto log = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    ::unsetenv("SVMP_TRACE_STRONG_DIRICHLET");
+    EXPECT_NE(log.find("StrongDirichletConstraint[apply]"), std::string::npos) << log;
+    EXPECT_EQ(kept(), 3u);
+    expect_holds({1.0, 1.0, 2.0, free, free, 2.0}, "corner, traced");
 }
 
 TEST(NormalComponentConstraint, AChangingNormalPreservesHistoryAtItsOwnTime)

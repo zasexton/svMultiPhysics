@@ -4869,6 +4869,8 @@ struct AggregationPublicationSummary {
 struct AggregationReuseRun {
     std::vector<AggregationPublicationSummary> summaries{};
     std::vector<std::string> logs{};
+    /// The system's kept constraint-state rebuilds after each step.
+    std::vector<std::uint64_t> kept_rebuilds{};
 };
 
 // Velocity (two components) and pressure on a four-cell strip, both with
@@ -4909,6 +4911,7 @@ struct AggregationReuseRun {
         log += testing::internal::GetCapturedStderr();
         run.logs.push_back(std::move(log));
         run.summaries.push_back(summarizeAggregationPublication(system));
+        run.kept_rebuilds.push_back(system.constraintStateRebuildStatistics().kept_rebuilds);
     }
     return run;
 }
@@ -4979,6 +4982,14 @@ TEST(SmallCutAggregationConstraint,
                                    "diagnostic=small_cut_aggregation_churn"),
                   2u);
     }
+
+    // The system keeps the closed constraint state where both aggregations
+    // state a key equal to the one of the last full rebuild (steps 2, 3 and
+    // 5; step 1 is full because no key existed at step 0), and the kept steps
+    // publish what the recomputation publishes, bit for bit (above).  With
+    // reuse disabled no aggregation states a key.
+    EXPECT_EQ(reused.kept_rebuilds, (std::vector<std::uint64_t>{0u, 0u, 1u, 2u, 2u, 3u, 3u}));
+    EXPECT_EQ(recomputed.kept_rebuilds, (std::vector<std::uint64_t>(sequence.size(), 0u)));
 
     const auto expect_decisions = [&](std::size_t step,
                                       const std::string& velocity,

@@ -77,6 +77,16 @@ public:
     [[nodiscard]] std::string manifestDescription() const override;
     [[nodiscard]] std::string manifestDescription(std::string_view active_subset_label) const;
 
+    /**
+     * The sorted active faces of the subset and of each yielded subset in the
+     * installed cut context (or that the whole marker holds).  No key when
+     * the value samples prescribed fields or reads time functions of the
+     * system, while the strong-condition trace prints, or when the context
+     * binds field DOF maps (the face rules are then matched by region).
+     */
+    [[nodiscard]] std::optional<ConstraintInputKey> inputKey(const systems::FESystem& system) override;
+    [[nodiscard]] bool statesInputKey() const noexcept override { return true; }
+
 private:
     /// The value of each parameter of the value at @p time.
     [[nodiscard]] std::vector<Real> parameterValues(const systems::FESystem& system, double time) const;

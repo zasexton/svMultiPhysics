@@ -929,6 +929,23 @@ public:
     [[nodiscard]] systems::SetupStorageRequirements storageRequirements() const noexcept override;
 
     /**
+     * The topology and input parts of the reuse key (everything apply() reads
+     * but the incoming constrained set, which the system's induction over the
+     * registration order holds fixed), stated only while this constraint
+     * holds the reuse record of its last apply.  Keeps the reuse inputs it
+     * computed (or that they were not admissible) for this rebuild's apply()
+     * or onLinesKept().
+     */
+    [[nodiscard]] std::optional<ConstraintInputKey> inputKey(const systems::FESystem& system) override;
+    void releaseInputKey() noexcept override;
+    [[nodiscard]] bool statesInputKey() const noexcept override { return true; }
+    /// The side state of the reused refresh (retained volumes and rule
+    /// identities, report, provenance, transition, churn, publication ordinal
+    /// and its consensus), with the records the reuse prints; the lines are
+    /// those of the kept closed set.
+    void onLinesKept(const systems::FESystem& system, const AffineConstraints& closed) override;
+
+    /**
      * Report for the current successful canonical refresh, if one exists.
      *
      * A refresh clears the prior report before validation. Failed refreshes,
@@ -1000,9 +1017,13 @@ private:
      * rule identities, provenance, transition, churn and the publication
      * sequence are recomputed exactly as a full refresh would.
      */
+    /// Exactly one of @p constraints (apply: the recorded lines are staged
+    /// into it) and @p kept_lines (a kept rebuild: the closed set already
+    /// holds them) is given.
     void publishReusedRefresh(
         const systems::FESystem& system,
-        AffineConstraints& constraints,
+        AffineConstraints* constraints,
+        const AffineConstraints* kept_lines,
         const assembly::CutIntegrationContext& cut_context,
         std::shared_ptr<const detail::SmallCutAggregationReuseRecord> record,
         std::optional<SmallCutAggregationRefreshReport>
@@ -1029,6 +1050,12 @@ private:
     // every lifecycle-dependent field.
     std::shared_ptr<const detail::SmallCutAggregationReuseRecord>
         reuse_record_{};
+    // What inputKey() computed for the apply() or onLinesKept() of the same
+    // rebuild: the reuse inputs, or null when they were not admissible.
+    // releaseInputKey() drops both.
+    bool reuse_inputs_kept_{false};
+    std::shared_ptr<const detail::SmallCutAggregationReuseInputs>
+        kept_reuse_inputs_{};
 };
 
 } // namespace constraints

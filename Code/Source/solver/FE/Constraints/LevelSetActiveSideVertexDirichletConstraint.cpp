@@ -13,6 +13,7 @@
 #include "Dofs/EntityDofMap.h"
 #include "Core/Logger.h"
 #include "Core/LogRecord.h"
+#include "Core/WordDigest.h"
 #include "Spaces/FunctionSpace.h"
 #include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
@@ -313,6 +314,7 @@ void LevelSetActiveSideVertexDirichletConstraint::apply(
     const systems::FESystem& system,
     AffineConstraints& constraints)
 {
+    last_record_.reset();
     const auto& rec = system.fieldRecord(field_);
     if (!rec.space) {
         throw std::invalid_argument(
@@ -813,7 +815,7 @@ void LevelSetActiveSideVertexDirichletConstraint::apply(
     if (!log_constraint_diagnostic) {
         return;
     }
-    svmp::FE::logRecord(
+    last_record_.emplace(
         svmp::FE::LogRecord("LevelSetActiveSideVertexDirichletConstraint", "active-side vertex constraint")
             .diagnostic("level_set_active_side_vertex_constraint")
             .quoted("field", rec.name)
@@ -852,6 +854,101 @@ void LevelSetActiveSideVertexDirichletConstraint::apply(
             .value("constrained_owned_unknown_dofs", constrained_owned_by_entity.unknown)
             .value("inactive_vertex_runs", formatRuns(inactive_vertices))
             .value("inactive_dof_runs", formatRuns(inactive_dofs)));
+    svmp::FE::logRecord(*last_record_);
+}
+
+std::optional<ConstraintInputKey> LevelSetActiveSideVertexDirichletConstraint::inputKey(
+    const systems::FESystem& system)
+{
+    if (!sampledConstraintDofs().empty() ||
+        activeSideSupportEnvFlag("SVMP_ACTIVE_SIDE_SUPPORT_CHECK")) {
+        return std::nullopt;
+    }
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    const auto* entity_map = system.fieldDofHandler(field_).getEntityDofMap();
+    if (entity_map == nullptr) {
+        return std::nullopt;
+    }
+    const auto level_set =
+        levelSetVertexView(system, level_set_field_name_, entity_map->numVertices());
+    WordPairDigest key(kWordsStandardBasis);
+    key.append(activeSideSupportEnvFlag("SVMP_ACTIVE_SIDE_LOCAL_SUPPORT") ? 1u : 0u);
+    key.append(Logger::instance().get_level() <= LogLevel::INFO ? 1u : 0u);
+    key.append(static_cast<std::uint64_t>(level_set.components));
+    key.append(static_cast<std::uint64_t>(level_set.entity_count));
+    // Two bits per vertex, 32 vertices per word: the non-strict sign test of
+    // the record and the strict one of the cell-patch support both follow.
+    std::uint64_t packed = 0u;
+    for (std::size_t vertex = 0u; vertex < level_set.entity_count; ++vertex) {
+        const auto phi = level_set.values[vertex * level_set.components];
+        const std::uint64_t sign = phi < isovalue_    ? 0u
+                                   : phi > isovalue_  ? 2u
+                                   : phi == isovalue_ ? 1u
+                                                      : 3u;
+        packed |= sign << (2u * (vertex % 32u));
+        if (vertex % 32u == 31u) {
+            key.append(packed);
+            packed = 0u;
+        }
+    }
+    key.append(packed);
+
+    const auto* cut_context = system.cutIntegrationContext();
+    if (cut_context != nullptr) {
+        cut_context->assertAllLevelSetGeometrySnapshotsCurrent(system.meshAccess());
+    }
+    const bool has_retained_generated_volume_support =
+        interface_marker_ >= 0 && cut_context != nullptr &&
+        cut_context->hasGeneratedVolumeMarker(interface_marker_);
+    key.append(has_retained_generated_volume_support ? 1u : 0u);
+    if (has_retained_generated_volume_support) {
+        const auto active_rule_indices =
+            cut_context->generatedVolumeRuleIndexSpanForMarkerAndSide(
+                interface_marker_, toCutIntegrationSide(active_side_));
+        const auto& metadata = cut_context->metadata();
+        key.append(static_cast<std::uint64_t>(active_rule_indices.size()));
+        for (const auto index : active_rule_indices) {
+            if (index >= metadata.size()) {
+                key.append(~std::uint64_t{0u});
+                continue;
+            }
+            const auto& rule_metadata = metadata[index];
+            const auto cell = rule_metadata.parent_entity >= 0 ? rule_metadata.parent_entity
+                                                               : rule_metadata.cell;
+            key.append(static_cast<std::uint64_t>(cell));
+        }
+        const auto* facet_set = cut_context->facetSetHandleForMarkerAndSide(
+            interface_marker_, toCutIntegrationSide(active_side_));
+        const bool facets = facet_set != nullptr && facet_set->hasFacetMetadata();
+        key.append(facets ? 1u : 0u);
+        if (facets) {
+            key.append(static_cast<std::uint64_t>(facet_set->facet_metadata.size()));
+            for (const auto& facet : facet_set->facet_metadata) {
+                key.append(static_cast<std::uint64_t>(facet.first_cell));
+                key.append(static_cast<std::uint64_t>(facet.second_cell));
+            }
+        }
+    } else {
+        key.append(interface_marker_ >= 0 && cut_context != nullptr &&
+                           cut_context->facetSetHandleForMarkerAndSide(
+                               interface_marker_, toCutIntegrationSide(active_side_)) != nullptr
+                       ? 1u
+                       : 0u);
+    }
+    return ConstraintInputKey{key.value()};
+#else
+    (void)system;
+    return std::nullopt;
+#endif
+}
+
+void LevelSetActiveSideVertexDirichletConstraint::onLinesKept(
+    const systems::FESystem& /*system*/,
+    const AffineConstraints& /*closed*/)
+{
+    if (last_record_.has_value() && Logger::instance().get_level() <= LogLevel::INFO) {
+        svmp::FE::logRecord(*last_record_);
+    }
 }
 
 bool LevelSetActiveSideVertexDirichletConstraint::updateValues(

@@ -27,6 +27,7 @@
 #include "Math/DenseLinearAlgebra.h"
 #include "Systems/SystemCollectives.h"
 #include "Core/EnvironmentNames.h"
+#include "Core/WordDigest.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -700,6 +701,37 @@ void StrongDirichletConstraint::assignValues(const FESystem& system, AffineConst
     }
     traceStrongDirichletEvent(updating ? "update" : "apply", boundary_marker_, component_, dofs_.size(), count,
                               count - missing, missing, time, dt, count ? min_value : 0, count ? max_value : 0, sample.str());
+}
+
+std::optional<ConstraintInputKey> StrongDirichletConstraint::inputKey(const FESystem& system)
+{
+    if (!sampled_fields_.empty() || !parameter_names_.empty() || strongDirichletTraceEnabled()) {
+        return std::nullopt;
+    }
+    const auto* context = system.cutIntegrationContext();
+    if (context != nullptr && context->fieldDofMaps()) {
+        return std::nullopt;
+    }
+    WordPairDigest key(kWordsStandardBasis);
+    const auto append_faces = [&](int boundary_marker, int active_boundary_marker) {
+        const auto faces = activeBoundaryFaces(system, boundary_marker, active_boundary_marker);
+        key.append(faces.has_value() ? 1u : 0u);
+        if (!faces.has_value()) {
+            return;
+        }
+        std::vector<GlobalIndex> sorted(faces->begin(), faces->end());
+        std::sort(sorted.begin(), sorted.end());
+        key.append(static_cast<std::uint64_t>(sorted.size()));
+        for (const auto face : sorted) {
+            key.append(static_cast<std::uint64_t>(face));
+        }
+    };
+    append_faces(boundary_marker_, active_boundary_marker_);
+    key.append(static_cast<std::uint64_t>(yields_.size()));
+    for (const auto& yield : yields_) {
+        append_faces(yield.boundary_marker, yield.active_boundary_marker);
+    }
+    return ConstraintInputKey{key.value()};
 }
 
 ConstraintDependencyDeclaration StrongDirichletConstraint::dependencyDeclaration() const

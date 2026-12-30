@@ -14,8 +14,10 @@
  */
 
 #include "Constraints/SystemConstraint.h"
+#include "Core/LogRecord.h"
 #include "Core/Types.h"
 
+#include <optional>
 #include <string>
 
 namespace svmp {
@@ -51,6 +53,19 @@ public:
 
     [[nodiscard]] std::string manifestDescription() const override;
 
+    /**
+     * The sign of every level-set vertex value against the isovalue (below,
+     * equal, above or unordered), the support mode and the support cells of
+     * each source in order (the retained volume rules' cells, then the
+     * cut-adjacent facets' cell pairs), SVMP_ACTIVE_SIDE_LOCAL_SUPPORT, and
+     * whether the logger admits the INFO record.  No key while sample DOFs
+     * are requested or SVMP_ACTIVE_SIDE_SUPPORT_CHECK is set.
+     */
+    [[nodiscard]] std::optional<ConstraintInputKey> inputKey(const systems::FESystem& system) override;
+    [[nodiscard]] bool statesInputKey() const noexcept override { return true; }
+    /// Prints again the INFO record of the last apply, when the logger admits it.
+    void onLinesKept(const systems::FESystem& system, const AffineConstraints& closed) override;
+
 private:
     FieldId field_{INVALID_FIELD_ID};
     std::string level_set_field_name_{};
@@ -58,6 +73,9 @@ private:
     Real isovalue_{Real{0.0}};
     Real inactive_value_{Real{0.0}};
     int interface_marker_{-1};
+    // The INFO record of the last apply, when the logger admitted it; a kept
+    // rebuild prints it again.
+    std::optional<LogRecord> last_record_{};
 };
 
 } // namespace constraints
