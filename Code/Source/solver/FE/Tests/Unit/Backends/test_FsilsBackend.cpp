@@ -24,8 +24,11 @@
 #include "Backends/FSILS/FsilsLinearSolver.h"
 #include "Backends/FSILS/FsilsSystemDump.h"
 #include "FsilsDirectSolveTestUtils.h"
+#include "Backends/FSILS/liner_solver/add_bc_mul.h"
 #include "Backends/FSILS/liner_solver/bcast.h"
+#include "Backends/FSILS/liner_solver/bicgs.h"
 #include "Backends/FSILS/liner_solver/block_schur_strategy_selector.h"
+#include "Backends/FSILS/liner_solver/cgrad.h"
 #include "Backends/FSILS/liner_solver/dot.h"
 #include "Backends/FSILS/liner_solver/ge.h"
 #include "Backends/FSILS/liner_solver/gmres.h"
@@ -43,7 +46,9 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <random>
@@ -884,6 +889,206 @@ TEST(FsilsBackendLegacyKernels, DotNormAndOmpSumVectorKernelsMatchReferences)
                     << "zero-scale node=" << node << " comp=" << comp;
             }
         }
+    }
+}
+
+// A scalar dense FSILS system on one rank: nNo nodes, all owned, rowPtr and
+// colPtr in the lhs.
+DenseFsilsCsrFixture makeDenseScalarLhs(fe_fsi_linear_solver::fsils_int n)
+{
+    auto fixture = makeDenseFsilsCsr(n, n);
+    fixture.lhs.rowPtr = fixture.row_ptr;
+    fixture.lhs.colPtr = fixture.col_ptr;
+    fixture.lhs.diagPtr = fixture.diag_ptr;
+    return fixture;
+}
+
+void addCoupledFace(fe_fsi_linear_solver::FSILS_lhsType& lhs, int nsd, const std::vector<int>& nodes, Real res)
+{
+    lhs.face.emplace_back();
+    lhs.nFaces = static_cast<int>(lhs.face.size());
+    auto& face = lhs.face.back();
+    face.coupledFlag = true;
+    face.sharedFlag = false;
+    face.incFlag = true;
+    face.bGrp = fe_fsi_linear_solver::BcType::BC_TYPE_Neu;
+    face.dof = nsd;
+    face.res = res;
+    face.nNo = static_cast<int>(nodes.size());
+    face.glob = Vector<int>(face.nNo);
+    face.valM = Array<Real>(nsd, face.nNo);
+    for (int a = 0; a < face.nNo; ++a) {
+        face.glob(a) = nodes[static_cast<std::size_t>(a)];
+        for (int c = 0; c < nsd; ++c) {
+            face.valM(c, a) = 0.1 * Real(c + 1) * Real(a + 1) * (lhs.nFaces % 2 == 0 ? -1.0 : 1.0);
+        }
+    }
+}
+
+struct ScalarSchurFixture {
+    DenseFsilsCsrFixture csr;
+    int nsd = 2;
+    Array<Real> K{}, D{}, G{};
+    Vector<Real> L{};
+    Vector<Real> rhs{};
+};
+
+// L diagonally dominant, D and G small, K a dominant block diagonal: the
+// approximate Schur complement L - D (I + faces)^-1 G is well conditioned.
+ScalarSchurFixture makeScalarSchurFixture(int n_nodes, int faces)
+{
+    ScalarSchurFixture f{.csr = makeDenseScalarLhs(n_nodes)};
+    const int nnz = n_nodes * n_nodes;
+    f.K = Array<Real>(f.nsd * f.nsd, nnz);
+    f.D = Array<Real>(f.nsd, nnz);
+    f.G = Array<Real>(f.nsd, nnz);
+    f.L = Vector<Real>(nnz);
+    for (int e = 0; e < nnz; ++e) {
+        const int row = static_cast<int>(f.csr.entry_row[static_cast<std::size_t>(e)]);
+        const int colv = static_cast<int>(f.csr.col_ptr(e));
+        const Real off = Real(1) / Real(1 + std::abs(row - colv));
+        for (int a = 0; a < f.nsd; ++a) {
+            for (int b = 0; b < f.nsd; ++b) {
+                f.K(a * f.nsd + b, e) = (a == b) ? ((row == colv) ? 6.0 : -0.3 * off) : 0.0;
+            }
+            f.D(a, e) = 0.05 * Real(a + 1) * std::sin(Real(row + 2 * colv + a));
+            f.G(a, e) = 0.04 * Real(a + 2) * std::cos(Real(2 * row + colv - a));
+        }
+        f.L(e) = (row == colv) ? 4.0 + 0.1 * Real(row) : -0.2 * off;
+    }
+    if (faces >= 1) addCoupledFace(f.csr.lhs, f.nsd, {0, 1, 2}, 2.0);
+    if (faces >= 2) addCoupledFace(f.csr.lhs, f.nsd, {n_nodes - 3, n_nodes - 2, n_nodes - 1}, 3.0);
+    ns_solver::bc_pre(f.csr.lhs, f.nsd, f.nsd + 1, f.csr.lhs.nNo, f.csr.lhs.mynNo);
+    f.rhs = Vector<Real>(n_nodes);
+    for (int i = 0; i < n_nodes; ++i) f.rhs(i) = arrayValue(i, 0, 0.3);
+    return f;
+}
+
+// The operator the face-only scalar Schur solve inverts: L p - D (G p with the
+// coupled faces' Sherman-Morrison correction).
+Vector<Real> applyScalarSchurOperator(ScalarSchurFixture& f, const Vector<Real>& p)
+{
+    auto& lhs = f.csr.lhs;
+    Array<Real> gp(f.nsd, lhs.nNo);
+    Vector<Real> sp(lhs.nNo), dgp(lhs.nNo), out(lhs.nNo);
+    spar_mul::fsils_spar_mul_sv(lhs, lhs.rowPtr, lhs.colPtr, f.nsd, f.G, p, gp);
+    add_bc_mul::add_bc_mul(lhs, fe_fsi_linear_solver::BcopType::BCOP_TYPE_PRE, f.nsd, gp, gp);
+    spar_mul::fsils_spar_mul_vs(lhs, lhs.rowPtr, lhs.colPtr, f.nsd, f.D, gp, dgp);
+    spar_mul::fsils_spar_mul_ss(lhs, lhs.rowPtr, lhs.colPtr, f.L, p, sp);
+    for (int i = 0; i < lhs.nNo; ++i) out(i) = sp(i) - dgp(i);
+    return out;
+}
+
+fe_fsi_linear_solver::FSILS_subLsType makeSubLs(int max_iterations, Real rel_tol)
+{
+    fe_fsi_linear_solver::FSILS_subLsType ls{};
+    ls.mItr = max_iterations;
+    ls.sD = 0;
+    ls.relTol = rel_tol;
+    ls.absTol = 1e-30;
+    ls.itr = 0;
+    ls.callD = 0.0;
+    return ls;
+}
+
+// Two calls of a kernel record two calls, the sum of the calls' own counts and
+// the sum of their own durations.
+void expectStatsOfTwoCalls(const fe_fsi_linear_solver::FSILS_subLsType& ls, int itr1, Real time1, int itr2,
+                           Real time2)
+{
+    EXPECT_EQ(ls.stats.solve_calls, 2);
+    EXPECT_EQ(ls.stats.iterations_total, itr1 + itr2);
+    EXPECT_EQ(ls.stats.max_iterations, std::max(itr1, itr2));
+    EXPECT_GT(itr1, 1);
+    EXPECT_GE(time1, 0.0);
+    EXPECT_GE(time2, 0.0);
+    EXPECT_DOUBLE_EQ(ls.stats.solve_time, time1 + time2);
+}
+
+TEST(FsilsBackendLegacyKernels, ScalarSchurSolvesConvergeAndRecordEachCallsOwnCountAndTime)
+{
+    // 2 coupled faces: GMRES; 1 face: BiCGSTAB (face-only scalar solve);
+    // 0 faces: the multi-component BiCGSTAB with its Schur preconditioner.
+    for (const int faces : {2, 1, 0}) {
+        SCOPED_TRACE(::testing::Message() << "faces=" << faces);
+        auto f = makeScalarSchurFixture(10, faces);
+        auto ls = makeSubLs(60, 1e-12);
+        auto momentum_ls = makeSubLs(60, 1e-12);
+        int itr[2] = {};
+        Real time[2] = {};
+        Vector<Real> x;
+        for (int call = 0; call < 2; ++call) {
+            x = f.rhs;
+            bicgs::schur(f.csr.lhs, ls, momentum_ls, f.nsd, f.K, f.D, f.G, f.L, x);
+            itr[call] = ls.itr;
+            time[call] = ls.callD;
+            EXPECT_TRUE(ls.suc) << "call " << call;
+        }
+        bicgs::reset_schur_cache(ls);
+        expectStatsOfTwoCalls(ls, itr[0], time[0], itr[1], time[1]);
+        EXPECT_EQ(itr[0], itr[1]);
+        if (faces > 0) {
+            const auto ax = applyScalarSchurOperator(f, x);
+            Real res = 0.0, ref = 0.0;
+            for (int i = 0; i < f.rhs.size(); ++i) {
+                res += (ax(i) - f.rhs(i)) * (ax(i) - f.rhs(i));
+                ref += f.rhs(i) * f.rhs(i);
+            }
+            EXPECT_LE(std::sqrt(res), 1e-9 * std::sqrt(ref));
+        }
+    }
+}
+
+TEST(FsilsBackendLegacyKernels, KrylovKernelsRecordEachCallsOwnCountAndTime)
+{
+    constexpr int n = 12;
+    auto fixture = makeDenseScalarLhs(n);
+    auto& lhs = fixture.lhs;
+    const int nnz = n * n;
+    // Symmetric, diagonally dominant: every kernel converges.
+    Vector<Real> Ks(nnz);
+    constexpr int dof = 2;
+    Array<Real> Kv(dof * dof, nnz);
+    for (int e = 0; e < nnz; ++e) {
+        const int row = static_cast<int>(fixture.entry_row[static_cast<std::size_t>(e)]);
+        const int colv = static_cast<int>(fixture.col_ptr(e));
+        const Real value = (row == colv) ? 5.0 + 0.25 * Real(row) : -0.4 / Real(1 + std::abs(row - colv));
+        Ks(e) = value;
+        for (int a = 0; a < dof; ++a) {
+            for (int b = 0; b < dof; ++b) {
+                Kv(a * dof + b, e) = (a == b) ? value : 0.0;
+            }
+        }
+    }
+    Vector<Real> rs(n);
+    Array<Real> rv(dof, n);
+    for (int i = 0; i < n; ++i) {
+        rs(i) = arrayValue(i, 0, 0.7);
+        for (int a = 0; a < dof; ++a) rv(a, i) = arrayValue(i, a, 0.2);
+    }
+    struct Kernel {
+        const char* name;
+        std::function<void(fe_fsi_linear_solver::FSILS_subLsType&)> run;
+    };
+    const std::vector<Kernel> kernels = {
+        {"gmres_s", [&](auto& ls) { Vector<Real> r = rs; ls.sD = 5; gmres::gmres_s(lhs, ls, 1, Ks, r); }},
+        {"gmres_v", [&](auto& ls) { Array<Real> r = rv; ls.sD = 5; gmres::gmres_v(lhs, ls, dof, Kv, r); }},
+        {"bicgss", [&](auto& ls) { Vector<Real> r = rs; bicgs::bicgss(lhs, ls, Ks, r); }},
+        {"bicgsv", [&](auto& ls) { Array<Real> r = rv; bicgs::bicgsv(lhs, ls, dof, Kv, r); }},
+        {"cgrad_s", [&](auto& ls) { Vector<Real> r = rs; cgrad::cgrad_s(lhs, ls, Ks, r); }},
+        {"cgrad_v", [&](auto& ls) { Array<Real> r = rv; cgrad::cgrad_v(lhs, ls, dof, Kv, r); }},
+    };
+    for (const auto& kernel : kernels) {
+        SCOPED_TRACE(kernel.name);
+        auto ls = makeSubLs(40, 1e-12);
+        int itr[2] = {};
+        Real time[2] = {};
+        for (int call = 0; call < 2; ++call) {
+            kernel.run(ls);
+            itr[call] = ls.itr;
+            time[call] = ls.callD;
+        }
+        expectStatsOfTwoCalls(ls, itr[0], time[0], itr[1], time[1]);
     }
 }
 

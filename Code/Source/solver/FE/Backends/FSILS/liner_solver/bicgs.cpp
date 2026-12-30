@@ -105,8 +105,6 @@ void bicgsv(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinear
   auto& T = ls.ws.bicgs_T;
 
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t();
-  const int itr_before = ls.itr;
-  const double callD_before = ls.callD;
   const auto collective_before = lhs.commu.collective_stats;
   ls.suc = false;
   const CollectiveOps collectives(lhs.commu);
@@ -233,11 +231,11 @@ void bicgsv(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinear
   } else {
      ls.dB = 10.0 * std::log(res / resO);
   }
-  ls.stats.record_call(ls.itr - itr_before,
+  ls.stats.record_call(ls.itr,
                        /*restart_cycles=*/1,
                        fe_fsi_linear_solver::fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                        /*setup_seconds=*/0.0,
-                       ls.callD - callD_before);
+                       ls.callD);
 
 }
 
@@ -283,8 +281,6 @@ void bicgss(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinear
   auto& T = ls.ws.bicgs_Ts;
 
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t();
-  const int itr_before = ls.itr;
-  const double callD_before = ls.callD;
   const auto collective_before = lhs.commu.collective_stats;
   ls.suc = false;
   const CollectiveOps collectives(lhs.commu);
@@ -411,11 +407,11 @@ void bicgss(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinear
   } else {
      ls.dB = 10.0 * std::log(res / resO);
   }
-  ls.stats.record_call(ls.itr - itr_before,
+  ls.stats.record_call(ls.itr,
                        /*restart_cycles=*/1,
                        fe_fsi_linear_solver::fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                        /*setup_seconds=*/0.0,
-                       ls.callD - callD_before);
+                       ls.callD);
 }
 
 void bicgss(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::FSILS_subLsType& ls,
@@ -4064,8 +4060,6 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
 
   const fsils_int nNo = lhs.nNo;
   const fsils_int mynNo = lhs.mynNo;
-  const int itr_before = ls.itr;
-  const double callD_before = ls.callD;
   const auto collective_before = lhs.commu.collective_stats;
 
   ls.ws.ensure_bicgs_s(nNo);
@@ -4500,11 +4494,11 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
       ls.callD = fsils_cpu_t() - ls.callD;
       ls.dB = 0.0;
       ls.suc = true;
-      ls.stats.record_call(ls.itr - itr_before,
+      ls.stats.record_call(ls.itr,
                            restart_cycles,
                            fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                            /*setup_seconds=*/0.0,
-                           ls.callD - callD_before);
+                           ls.callD);
       return;
     }
 
@@ -4648,11 +4642,11 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
     ls.dB = (rhs_norm < std::numeric_limits<double>::epsilon() || ls.fNorm <= 0.0)
                 ? 0.0
                 : 10.0 * std::log(ls.fNorm / rhs_norm);
-    ls.stats.record_call(ls.itr - itr_before,
+    ls.stats.record_call(ls.itr,
                          restart_cycles,
                          fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                          /*setup_seconds=*/0.0,
-                         ls.callD - callD_before);
+                         ls.callD);
     return;
   }
 
@@ -4754,11 +4748,11 @@ void schur_face_only_legacy(const dsb::ScalarBlockSchurSystem& system,
   ls.dB = (errO < std::numeric_limits<double>::epsilon() || err <= 0.0)
               ? 0.0
               : 10.0 * std::log(err / errO);
-  ls.stats.record_call(ls.itr - itr_before,
+  ls.stats.record_call(ls.itr,
                        /*restart_cycles=*/1,
                        fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                        /*setup_seconds=*/0.0,
-                       ls.callD - callD_before);
+                       ls.callD);
   if (err_initial <= ls.absTol) {
     ls.suc = true;
   }
@@ -4831,8 +4825,6 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
   Array<double> HGP(mom_ncomp, nNo);
   Array<double> SP(con_ncomp, nNo);
   Array<double> DGP(con_ncomp, nNo);
-  const int itr_before = ls.itr;
-  const double callD_before = ls.callD;
   const auto collective_before = lhs.commu.collective_stats;
   const CollectiveOps collectives(lhs.commu);
 
@@ -5177,11 +5169,11 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
       ls.fNorm = rhs_norm;
       ls.callD = fe_fsi_linear_solver::fsils_cpu_t() - ls.callD;
       ls.dB = 0.0;
-      ls.stats.record_call(ls.itr - itr_before,
+      ls.stats.record_call(ls.itr,
                            restart_cycles,
                            fe_fsi_linear_solver::fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                            pc_setup_time,
-                           ls.callD - callD_before);
+                           ls.callD);
       return;
     }
 
@@ -5322,11 +5314,11 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
     ls.dB = (rhs_norm < std::numeric_limits<double>::epsilon() || ls.fNorm <= 0.0)
                 ? 0.0
                 : 10.0 * std::log(ls.fNorm / rhs_norm);
-    ls.stats.record_call(ls.itr - itr_before,
+    ls.stats.record_call(ls.itr,
                          restart_cycles,
                          fe_fsi_linear_solver::fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                          pc_setup_time,
-                         ls.callD - callD_before);
+                         ls.callD);
     return;
   }
 
@@ -5453,11 +5445,11 @@ void schur_impl(const dsb::MultiConstraintBlockSchurSystem& system,
   ls.fNorm = err;
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t() - ls.callD;
   ls.dB = (errO < std::numeric_limits<double>::epsilon()) ? 0.0 : 10.0 * std::log(err / errO);
-  ls.stats.record_call(ls.itr - itr_before,
+  ls.stats.record_call(ls.itr,
                        /*restart_cycles=*/1,
                        fe_fsi_linear_solver::fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                        pc_setup_time,
-                       ls.callD - callD_before);
+                       ls.callD);
 }
 
 } // namespace

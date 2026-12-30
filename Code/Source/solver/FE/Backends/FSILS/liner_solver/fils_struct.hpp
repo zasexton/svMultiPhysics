@@ -462,6 +462,8 @@ class FSILS_subLsType
         *this = SolverStats{};
       }
 
+      /// One kernel call: @p iterations and @p solve_seconds are that call's
+      /// own count and duration, not totals carried over from earlier calls.
       void record_call(int iterations,
                        int restart_cycles,
                        const FSILS_commuType::CollectiveStats& collective_delta,

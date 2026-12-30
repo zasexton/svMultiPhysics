@@ -229,8 +229,6 @@ void cgrad_v(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinea
   auto& X = ls.ws.cg_X;
 
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t();
-  const int itr_before = ls.itr;
-  const double callD_before = ls.callD;
   const auto collective_before = lhs.commu.collective_stats;
   ls.suc = false;
   // err is the squared scaled residual norm the iteration needs; res, the
@@ -312,11 +310,11 @@ void cgrad_v(const fe_fsi_linear_solver::distributed_solver_bundles::VectorLinea
   } else {
     ls.dB = 5.0 * log(err/errO);
   }
-  ls.stats.record_call(ls.itr - itr_before,
+  ls.stats.record_call(ls.itr,
                        /*restart_cycles=*/1,
                        fe_fsi_linear_solver::fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                        /*setup_seconds=*/0.0,
-                       ls.callD - callD_before);
+                       ls.callD);
 
   #ifdef debug_cgrad_v
   double exec_time = fe_fsi_linear_solver::fsils_cpu_t() - time;
@@ -361,8 +359,6 @@ void cgrad_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
   auto& X = ls.ws.cg_Xs;
 
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t();
-  const int itr_before = ls.itr;
-  const double callD_before = ls.callD;
   const auto collective_before = lhs.commu.collective_stats;
   ls.suc = false;
   // err is the squared scaled residual norm the iteration needs; res, the
@@ -443,11 +439,11 @@ void cgrad_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
   } else {
     ls.dB = 5.0 * log(err/errO);
   }
-  ls.stats.record_call(ls.itr - itr_before,
+  ls.stats.record_call(ls.itr,
                        /*restart_cycles=*/1,
                        fe_fsi_linear_solver::fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                        /*setup_seconds=*/0.0,
-                       ls.callD - callD_before);
+                       ls.callD);
 
   #ifdef debug_cgrad_s
   double exec_time = fe_fsi_linear_solver::fsils_cpu_t() - time;

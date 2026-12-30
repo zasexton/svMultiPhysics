@@ -919,7 +919,6 @@ bool ns_solver_coupled_fgmres_scalar(
 
   const auto rhs = Ri;
   const auto collective_before_total = lhs.commu.collective_stats;
-  const double callD_before = ls.RI.callD;
 
   auto apply_blockschur_preconditioner = [&](const Array<double>& in_vec, Array<double>& out_vec) {
     split_scalar_block_vector(in_vec, mom_start, mom_ncomp, con_start, mom_rhs, con_rhs);
@@ -1003,7 +1002,7 @@ bool ns_solver_coupled_fgmres_scalar(
                             /*restart_cycles=*/1,
                             fsils_collective_delta(collective_before_total, lhs.commu.collective_stats),
                             /*setup_seconds=*/0.0,
-                            ls.RI.callD - callD_before);
+                            ls.RI.callD);
     return true;
   }
   if (!(outer_initial_norm > std::numeric_limits<double>::epsilon())) {
@@ -1133,7 +1132,7 @@ bool ns_solver_coupled_fgmres_scalar(
                           /*restart_cycles=*/1,
                           fsils_collective_delta(collective_before_total, lhs.commu.collective_stats),
                           /*setup_seconds=*/0.0,
-                          ls.RI.callD - callD_before);
+                          ls.RI.callD);
   if (lhs.commu.masF && fsilsTraceEnabled()) {
     const double outer_residual_est =
         (last_i + 1 < err.size()) ? std::abs(err(last_i + 1)) : 0.0;

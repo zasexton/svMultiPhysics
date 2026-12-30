@@ -2380,8 +2380,6 @@ void gmres_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
 
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t();
   ls.suc = false;
-  const int itr_before = ls.itr;
-  const double callD_before = ls.callD;
   const auto collective_before = lhs.commu.collective_stats;
 
   const double scaled_initial_norm = norm::fsi_ls_norms(mynNo, lhs.commu, R);
@@ -2402,11 +2400,11 @@ void gmres_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
     ls.suc = true;
     ls.callD = std::numeric_limits<double>::epsilon();
     ls.dB = 0.0;
-    ls.stats.record_call(ls.itr - itr_before,
+    ls.stats.record_call(ls.itr,
                          restart_cycles,
                          fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                          /*setup_seconds=*/0.0,
-                         ls.callD - callD_before);
+                         ls.callD);
     return;
   }
 
@@ -2570,11 +2568,11 @@ void gmres_s(const fe_fsi_linear_solver::distributed_solver_bundles::ScalarLinea
   R = X;
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t() - ls.callD;
   ls.dB  = 10.0 * std::log(ls.fNorm / ls.dB);
-  ls.stats.record_call(ls.itr - itr_before,
+  ls.stats.record_call(ls.itr,
                        restart_cycles,
                        fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                        /*setup_seconds=*/0.0,
-                       ls.callD - callD_before);
+                       ls.callD);
 }
 
 void gmres_s(fe_fsi_linear_solver::FSILS_lhsType& lhs, fe_fsi_linear_solver::FSILS_subLsType& ls, const int dof,
@@ -2630,8 +2628,6 @@ void gmres_v_impl(const fe_fsi_linear_solver::distributed_solver_bundles::Vector
 
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t();
   ls.suc = false;
-  const int itr_before = ls.itr;
-  const double callD_before = ls.callD;
   const auto collective_before = lhs.commu.collective_stats;
 
   // ===== TIMING PROFILE =====
@@ -2672,11 +2668,11 @@ void gmres_v_impl(const fe_fsi_linear_solver::distributed_solver_bundles::Vector
     ls.suc = true;
     ls.callD = std::numeric_limits<double>::epsilon();
     ls.dB = 0.0;
-    ls.stats.record_call(ls.itr - itr_before,
+    ls.stats.record_call(ls.itr,
                          restart_cycles,
                          fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                          /*setup_seconds=*/0.0,
-                         ls.callD - callD_before);
+                         ls.callD);
     return;
   }
 
@@ -3636,11 +3632,11 @@ void gmres_v_impl(const fe_fsi_linear_solver::distributed_solver_bundles::Vector
   R = X;
   ls.callD = fe_fsi_linear_solver::fsils_cpu_t() - ls.callD;
   ls.dB  = 10.0 * std::log(ls.fNorm / ls.dB);
-  ls.stats.record_call(ls.itr - itr_before,
+  ls.stats.record_call(ls.itr,
                        restart_cycles,
                        fsils_collective_delta(collective_before, lhs.commu.collective_stats),
                        /*setup_seconds=*/0.0,
-                       ls.callD - callD_before);
+                       ls.callD);
 
   // ===== PRINT TIMING PROFILE =====
   double tp_total = tp_spmv + tp_bc_mul + tp_dot_gs + tp_allreduce +
