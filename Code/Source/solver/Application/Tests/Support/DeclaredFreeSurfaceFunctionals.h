@@ -68,7 +68,7 @@ inline void declareFreeSurfaceFunctionalWithForms(
             system, {.name = post::freeSurfaceFunctionalName(m, "liquid_gas_surface_energy"), .kind = Kind::Stored,
                      .form = FormExpr::constant(gamma).dI(m), .owner = owner});
         for (auto& measure : post::freeSurfaceWallMeasureFunctionals(m, gamma, walls)) {
-            svmp::FE::systems::declareWallFunctionalForm(system, std::move(measure));
+            svmp::FE::systems::declareBoundaryFunctionalForm(system, std::move(measure));
         }
         return;
     }
@@ -80,7 +80,7 @@ inline void declareFreeSurfaceFunctionalWithForms(
         svmp::FE::systems::declareFunctionalForm(system, std::move(functional));
     }
     for (auto& measure : post::freeSurfaceWallMeasureFunctionals(statement.interface_marker, statement.surface_tension, walls)) {
-        svmp::FE::systems::declareWallFunctionalForm(system, std::move(measure));
+        svmp::FE::systems::declareBoundaryFunctionalForm(system, std::move(measure));
     }
 }
 

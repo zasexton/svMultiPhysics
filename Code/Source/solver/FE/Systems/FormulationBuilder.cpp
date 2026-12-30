@@ -166,12 +166,12 @@ FormulationBuilder& FormulationBuilder::record(FieldId field)
     return *this;
 }
 
-FormulationBuilder& FormulationBuilder::wallFunctional(WallFunctionalFormDeclaration declaration)
+FormulationBuilder& FormulationBuilder::perBoundaryFunctional(BoundaryFunctionalFormDeclaration declaration)
 {
     if (declaration.owner.empty()) {
         declaration.owner = operator_tag_;
     }
-    declareWallFunctionalForm(*system_, std::move(declaration));
+    declareBoundaryFunctionalForm(*system_, std::move(declaration));
     return *this;
 }
 

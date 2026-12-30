@@ -153,9 +153,9 @@ public:
     FormulationBuilder& record(const Quantity& quantity);
     FormulationBuilder& record(FieldId field);
 
-    /// Declares the wall functional @p declaration (declareWallFunctionalForm),
+    /// Declares the per-boundary functional @p declaration (declareBoundaryFunctionalForm),
     /// owned by operatorTag() when its owner is empty.  Installs nothing.
-    FormulationBuilder& wallFunctional(WallFunctionalFormDeclaration declaration);
+    FormulationBuilder& perBoundaryFunctional(BoundaryFunctionalFormDeclaration declaration);
 
     [[nodiscard]] FormInstallOptions& options() noexcept { return options_; }
     [[nodiscard]] const FormInstallOptions& options() const noexcept { return options_; }

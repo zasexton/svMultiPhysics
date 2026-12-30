@@ -1899,12 +1899,13 @@ FieldId addStageFieldAndFunctional(systems::FESystem& system, ElementType type)
     const auto vector = std::make_shared<spaces::ProductSpace>(scalar, 2);
     const FieldId w = system.addField(systems::FieldSpec{.name = "w", .space = vector, .components = 2});
     const auto field = forms::FormExpr::discreteField(w, *vector, "w");
-    systems::declareWallFunctionalForm(system, {.prefix = "t.",
-                                                .quantity = "clock",
-                                                .kind = systems::FunctionalKind::Integral,
-                                                .measure = systems::WallMeasure::ActiveBoundarySubset,
-                                                .integrand = forms::FormExpr::time() * forms::inner(field, field),
-                                                .owner = "test"});
+    systems::declareBoundaryFunctionalForm(system, {.prefix = "t.",
+                                                    .boundary_entry = "wall.{}.",
+                                                    .quantity = "clock",
+                                                    .kind = systems::FunctionalKind::Integral,
+                                                    .measure = systems::BoundaryFunctionalMeasure::ActiveBoundarySubset,
+                                                    .integrand = forms::FormExpr::time() * forms::inner(field, field),
+                                                    .owner = "test"});
     system.setup();
     return w;
 }
@@ -2387,12 +2388,13 @@ EvaluatedSystem evaluatedSystem(ElementType type, const MakeSystem& make_system,
         declare("rate", Kind::Power, forms::inner(field, field).dCutVolume(marker, negative));
         declare("kinetic", Kind::Stored,
                 (forms::FormExpr::constant(0.5) * forms::inner(field, field)).dCutVolume(marker, negative));
-        systems::declareWallFunctionalForm(system, {.prefix = e.prefix,
-                                                    .quantity = "measure",
-                                                    .kind = Kind::Measure,
-                                                    .measure = systems::WallMeasure::ActiveBoundarySubset,
-                                                    .integrand = one,
-                                                    .owner = "test"});
+        systems::declareBoundaryFunctionalForm(system, {.prefix = e.prefix,
+                                                        .boundary_entry = "wall.{}.",
+                                                        .quantity = "measure",
+                                                        .kind = Kind::Measure,
+                                                        .measure = systems::BoundaryFunctionalMeasure::ActiveBoundarySubset,
+                                                        .integrand = one,
+                                                        .owner = "test"});
         auto texts = groupTexts();
         texts.declaration_layout = RecordLayout{.owner = "TestOwner", .message = "declared group",
                                                 .entries = {recordField("interface_marker")}};

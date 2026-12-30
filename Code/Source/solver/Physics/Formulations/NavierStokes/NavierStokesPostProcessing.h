@@ -1964,6 +1964,10 @@ struct FreeSurfaceEnergyStatement {
     return "free_surface." + std::to_string(interface_marker) + "." + std::string(quantity);
 }
 
+/// The entry of a wall's functional before its quantity, "{}" taking the wall's boundary marker
+/// (FE::systems::BoundaryFunctionalFormDeclaration::boundary_entry).
+inline constexpr const char* kFreeSurfaceWallFunctionalEntry = "wall.{}.";
+
 /// The energy functionals of one free surface, in this order:
 ///   active_measure                  Measure          int_L 1
 ///   liquid_gas_area                Measure          int_Gamma 1
@@ -2123,13 +2127,13 @@ struct FreeSurfaceContactWallStatement {
 /// power, on the accepted state; the dissipations are evaluated on the
 /// accepted contact-stage state (its stage velocity), as the contact stage
 /// is.  A channel without a wall that states it is not declared.
-[[nodiscard]] inline std::vector<FE::systems::WallFunctionalFormDeclaration> freeSurfaceWallFunctionals(
+[[nodiscard]] inline std::vector<FE::systems::BoundaryFunctionalFormDeclaration> freeSurfaceWallFunctionals(
     const FreeSurfaceEnergyStatement& statement,
     std::span<const FreeSurfaceContactWallStatement> walls)
 {
     using namespace FE::forms;
     using Kind = FE::systems::FunctionalKind;
-    using Measure = FE::systems::WallMeasure;
+    using Measure = FE::systems::BoundaryFunctionalMeasure;
     const std::string owner = "IncompressibleNavierStokesVMSModule.FreeSurfaceBoundary";
     const std::string prefix = freeSurfaceFunctionalName(statement.interface_marker, "");
     const FE::Real orientation =
@@ -2158,19 +2162,20 @@ struct FreeSurfaceContactWallStatement {
         }
     }
 
-    std::vector<FE::systems::WallFunctionalFormDeclaration> out;
+    std::vector<FE::systems::BoundaryFunctionalFormDeclaration> out;
     const auto add = [&](std::string quantity, Kind kind, Measure measure, FormExpr every_wall,
                          std::vector<std::pair<int, FormExpr>> by_wall) {
         if (!every_wall.isValid() && by_wall.empty()) {
             return;
         }
-        out.push_back(FE::systems::WallFunctionalFormDeclaration{.prefix = prefix,
-                                                                 .quantity = std::move(quantity),
-                                                                 .kind = kind,
-                                                                 .measure = measure,
-                                                                 .integrand = std::move(every_wall),
-                                                                 .by_wall = std::move(by_wall),
-                                                                 .owner = owner});
+        out.push_back(FE::systems::BoundaryFunctionalFormDeclaration{.prefix = prefix,
+                                                                     .boundary_entry = kFreeSurfaceWallFunctionalEntry,
+                                                                     .quantity = std::move(quantity),
+                                                                     .kind = kind,
+                                                                     .measure = measure,
+                                                                     .integrand = std::move(every_wall),
+                                                                     .by_boundary = std::move(by_wall),
+                                                                     .owner = owner});
     };
     add("wetted_area_rate", Kind::Power, Measure::ContactLines, contact_speed, {});
     add("young_energy_rate", Kind::Power, Measure::ContactLines, FormExpr{}, std::move(young));
@@ -2187,12 +2192,12 @@ struct FreeSurfaceContactWallStatement {
 ///   contact_measure  Measure  int_CL 1                          (every wall)
 /// with W_L the wall's part on the liquid side and CL its contact lines.  They
 /// read no field, so a declaration without a velocity space states them too.
-[[nodiscard]] inline std::vector<FE::systems::WallFunctionalFormDeclaration> freeSurfaceWallMeasureFunctionals(
+[[nodiscard]] inline std::vector<FE::systems::BoundaryFunctionalFormDeclaration> freeSurfaceWallMeasureFunctionals(
     int interface_marker, FE::Real surface_tension, std::span<const FreeSurfaceContactWallStatement> walls)
 {
     using FE::forms::FormExpr;
     using Kind = FE::systems::FunctionalKind;
-    using Measure = FE::systems::WallMeasure;
+    using Measure = FE::systems::BoundaryFunctionalMeasure;
     const std::string owner = "IncompressibleNavierStokesVMSModule.FreeSurfaceBoundary";
     const std::string prefix = freeSurfaceFunctionalName(interface_marker, "");
     const auto one = FormExpr::constant(1.0);
@@ -2203,14 +2208,15 @@ struct FreeSurfaceContactWallStatement {
                                FormExpr::constant(-surface_tension * std::cos(*wall.equilibrium_contact_angle_radians)));
         }
     }
-    std::vector<FE::systems::WallFunctionalFormDeclaration> out{
-        {.prefix = prefix, .quantity = "wetted_area", .kind = Kind::Measure, .measure = Measure::ActiveBoundarySubset,
-         .integrand = one, .owner = owner}};
+    const char* entry = kFreeSurfaceWallFunctionalEntry;
+    std::vector<FE::systems::BoundaryFunctionalFormDeclaration> out{
+        {.prefix = prefix, .boundary_entry = entry, .quantity = "wetted_area", .kind = Kind::Measure,
+         .measure = Measure::ActiveBoundarySubset, .integrand = one, .owner = owner}};
     if (!young.empty()) {
-        out.push_back({.prefix = prefix, .quantity = "young_energy", .kind = Kind::Stored,
-                       .measure = Measure::ActiveBoundarySubset, .by_wall = std::move(young), .owner = owner});
+        out.push_back({.prefix = prefix, .boundary_entry = entry, .quantity = "young_energy", .kind = Kind::Stored,
+                       .measure = Measure::ActiveBoundarySubset, .by_boundary = std::move(young), .owner = owner});
     }
-    out.push_back({.prefix = prefix, .quantity = "contact_measure", .kind = Kind::Measure,
+    out.push_back({.prefix = prefix, .boundary_entry = entry, .quantity = "contact_measure", .kind = Kind::Measure,
                    .measure = Measure::ContactLines, .integrand = one, .owner = owner});
     return out;
 }
@@ -2257,11 +2263,11 @@ inline void declareFreeSurfaceEnergyFunctionals(FE::systems::FormulationBuilder&
         }
         const auto walls = freeSurfaceContactWallStatements(*record);
         for (auto& declaration : freeSurfaceWallFunctionals(statement, walls)) {
-            F.wallFunctional(std::move(declaration));
+            F.perBoundaryFunctional(std::move(declaration));
         }
         for (auto& declaration : freeSurfaceWallMeasureFunctionals(statement.interface_marker,
                                                                    statement.surface_tension, walls)) {
-            F.wallFunctional(std::move(declaration));
+            F.perBoundaryFunctional(std::move(declaration));
         }
     }
 }

@@ -948,7 +948,7 @@ TEST(FunctionalFormEvaluatorMPI, NamedSumsAreTheSameAtEveryRankCountAndAllOrNone
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
     using Kind = systems::FunctionalKind;
-    using Measure = systems::WallMeasure;
+    using Measure = systems::BoundaryFunctionalMeasure;
     // Every rank declares the functionals u and t*u*u on the boundary, and two per-boundary
     // functionals; "local" is declared on rank 0 of the distributed system only.
     const auto declare = [](bool local) {
@@ -961,12 +961,14 @@ TEST(FunctionalFormEvaluatorMPI, NamedSumsAreTheSameAtEveryRankCountAndAllOrNone
             if (local) {
                 systems::declareFunctionalForm(sys, {.name = "t.local", .kind = Kind::Integral, .form = u.dx(), .owner = "t"});
             }
-            systems::declareWallFunctionalForm(sys, {.prefix = "t.", .quantity = "points", .kind = Kind::Measure,
-                                                     .measure = Measure::ContactLines, .integrand = FormExpr::constant(1.0),
-                                                     .owner = "t"});
-            systems::declareWallFunctionalForm(sys, {.prefix = "t.", .quantity = "u_subset", .kind = Kind::Integral,
-                                                     .measure = Measure::ActiveBoundarySubset, .integrand = u,
-                                                     .owner = "t"});
+            systems::declareBoundaryFunctionalForm(sys, {.prefix = "t.", .boundary_entry = "wall.{}.",
+                                                         .quantity = "points", .kind = Kind::Measure,
+                                                         .measure = Measure::ContactLines,
+                                                         .integrand = FormExpr::constant(1.0), .owner = "t"});
+            systems::declareBoundaryFunctionalForm(sys, {.prefix = "t.", .boundary_entry = "wall.{}.",
+                                                         .quantity = "u_subset", .kind = Kind::Integral,
+                                                         .measure = Measure::ActiveBoundarySubset, .integrand = u,
+                                                         .owner = "t"});
         };
     };
     auto distributed = stripSystem(MPI_COMM_WORLD, -1, declare(rank == 0));

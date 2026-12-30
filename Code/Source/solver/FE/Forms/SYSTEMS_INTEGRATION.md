@@ -11,7 +11,7 @@ How `FE/Forms` weak-form expressions become assembled operators in `FE/Systems`.
 | Terms of a residual-work channel | `FormulationBuilder::tag()` / `tagged()` | `FormulationBuilder.h` |
 | Residual physics (single or multi-field) | `FormulationBuilder::install()`; direct `installFormulation()` | `FormulationBuilder.h` / `FormsInstaller.h` |
 | Phase-ordered constraints and immediate BC application | `ConstraintPlan` | `ConstraintPlan.h` |
-| Measured functionals and residual-work channels | `functional()` / `wallFunctional()` / `workChannel()` | `FormulationBuilder.h` / `FunctionalForms.h` |
+| Measured functionals and residual-work channels | `functional()` / `perBoundaryFunctional()` / `workChannel()` | `FormulationBuilder.h` / `FunctionalForms.h` |
 | Mixed bilinear operator | `installMixedBilinear()` | `FormsInstaller.h` |
 | Mixed linear operator | `installMixedLinear()` | `FormsInstaller.h` |
 | Strong Dirichlet BCs | `installStrongDirichlet()` | `FormsInstaller.h` |
@@ -179,7 +179,7 @@ empty form: the work channel shares its subtrees with the residual, and both
 are what an explicit term-by-term sum gives.
 
 Observations only collect expressions. Declare measured 0-forms with
-`FormulationBuilder::functional()` / `wallFunctional()` (or the corresponding
+`FormulationBuilder::functional()` / `perBoundaryFunctional()` (or the corresponding
 `FunctionalForms.h` functions), and install exact residual-work groups through
 `workChannel()`. Those declarations and operator records remain authoritative;
 a sink does not create functionals, work channels, certification, or applicability

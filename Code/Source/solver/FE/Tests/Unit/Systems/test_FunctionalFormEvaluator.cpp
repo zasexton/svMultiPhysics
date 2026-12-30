@@ -15,6 +15,7 @@
 #include "Forms/IntegrationDomain.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Spaces/H1Space.h"
+#include "Systems/EnergyBalanceLedger.h"
 #include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
 #include "Systems/FunctionalFormEvaluator.h"
@@ -545,30 +546,35 @@ TEST(FunctionalFormEvaluator, EvaluatesTheDeclaredFunctionalsOfASystemInOrder)
         sys, {.name = "interface_u", .kind = systems::FunctionalKind::Power, .form = u.dI(fixture::kInterfaceMarker), .owner = "t"});
     // Two wall functionals: u on the contact lines of every wall, x on the
     // wetted part of the wall kWallMarker.
-    systems::declareWallFunctionalForm(sys, {.prefix = "t.",
-                                             .quantity = "contact_u",
-                                             .kind = systems::FunctionalKind::Power,
-                                             .measure = systems::WallMeasure::ContactLines,
-                                             .integrand = u,
-                                             .owner = "t"});
-    systems::declareWallFunctionalForm(sys, {.prefix = "t.",
-                                             .quantity = "wetted_x",
-                                             .kind = systems::FunctionalKind::Measure,
-                                             .measure = systems::WallMeasure::ActiveBoundarySubset,
-                                             .by_wall = {{fixture::kWallMarker, coordinateX()}},
-                                             .owner = "t"});
-    const auto rejects = [&](systems::WallFunctionalFormDeclaration declaration, const std::string& reason) {
+    systems::declareBoundaryFunctionalForm(sys, {.prefix = "t.",
+                                                 .boundary_entry = "wall.{}.",
+                                                 .quantity = "contact_u",
+                                                 .kind = systems::FunctionalKind::Power,
+                                                 .measure = systems::BoundaryFunctionalMeasure::ContactLines,
+                                                 .integrand = u,
+                                                 .owner = "t"});
+    systems::declareBoundaryFunctionalForm(sys, {.prefix = "t.",
+                                                 .boundary_entry = "wall.{}.",
+                                                 .quantity = "wetted_x",
+                                                 .kind = systems::FunctionalKind::Measure,
+                                                 .measure = systems::BoundaryFunctionalMeasure::ActiveBoundarySubset,
+                                                 .by_boundary = {{fixture::kWallMarker, coordinateX()}},
+                                                 .owner = "t"});
+    const auto rejects = [&](systems::BoundaryFunctionalFormDeclaration declaration, const std::string& reason) {
         try {
-            systems::declareWallFunctionalForm(sys, std::move(declaration));
+            systems::declareBoundaryFunctionalForm(sys, std::move(declaration));
             ADD_FAILURE() << "expected a rejection: " << reason;
         } catch (const svmp::FE::InvalidArgumentException& error) {
             EXPECT_NE(std::string(error.what()).find(reason), std::string::npos) << error.what();
         }
     };
-    rejects({.prefix = "t.", .quantity = "measured", .integrand = one().dx(), .owner = "t"}, "has a measure");
-    rejects({.prefix = "t.", .quantity = "contact_u", .integrand = u, .owner = "t"}, "already declared");
-    rejects({.prefix = "t.", .quantity = "none", .owner = "t"}, "no integrand");
-    ASSERT_EQ(systems::wallFunctionalForms(sys).size(), 2u);
+    const std::string entry = "wall.{}.";
+    rejects({.prefix = "t.", .boundary_entry = entry, .quantity = "measured", .integrand = one().dx(), .owner = "t"},
+            "has a measure");
+    rejects({.prefix = "t.", .boundary_entry = entry, .quantity = "contact_u", .integrand = u, .owner = "t"},
+            "already declared");
+    rejects({.prefix = "t.", .boundary_entry = entry, .quantity = "none", .owner = "t"}, "no integrand");
+    ASSERT_EQ(systems::boundaryFunctionalForms(sys).size(), 2u);
 
     // u = 1 + 2x + 3y at the vertex DOFs.
     std::vector<Real> u_values;
@@ -638,12 +644,13 @@ TEST(FunctionalFormEvaluator, LooksUpADeclaredFunctionalByPrefixAndName)
     systems::declareFunctionalForm(
         sys, {.name = "tt.energy", .kind = systems::FunctionalKind::Measure, .form = other, .owner = "t"});
     // A per-marker functional is not a declared functional.
-    systems::declareWallFunctionalForm(sys, {.prefix = "t.",
-                                             .quantity = "points",
-                                             .kind = systems::FunctionalKind::Measure,
-                                             .measure = systems::WallMeasure::ContactLines,
-                                             .integrand = one(),
-                                             .owner = "t"});
+    systems::declareBoundaryFunctionalForm(sys, {.prefix = "t.",
+                                                 .boundary_entry = "wall.{}.",
+                                                 .quantity = "points",
+                                                 .kind = systems::FunctionalKind::Measure,
+                                                 .measure = systems::BoundaryFunctionalMeasure::ContactLines,
+                                                 .integrand = one(),
+                                                 .owner = "t"});
 
     const auto expect_form = [&](std::string_view prefix, std::string_view name, const FormExpr& expected) {
         const auto found = systems::functionalForm(sys, prefix, name);
@@ -665,6 +672,51 @@ TEST(FunctionalFormEvaluator, LooksUpADeclaredFunctionalByPrefixAndName)
     for (const auto& [prefix, name] : misses) {
         EXPECT_FALSE(systems::functionalForm(sys, prefix, name).has_value()) << prefix << name;
     }
+}
+
+// A per-boundary functional is named by the catalogue entry of its declared entry and quantity under its prefix, the
+// entry's {} taking the boundary marker.  With the entry "wall.{}." that is, byte for byte, the name
+// "<prefix>wall.<b>.<quantity>" composed before the entry was declared.  A declaration whose entry holds no {} is refused
+// before it is stored.
+TEST(FunctionalFormEvaluator, APerBoundaryFunctionalIsNamedByTheCatalogueEntryOfItsEntryAndQuantity)
+{
+    const systems::BoundaryFunctionalFormDeclaration declaration{
+        .prefix = "free_surface.3.",
+        .boundary_entry = "wall.{}.",
+        .quantity = "contact_measure",
+        .kind = systems::FunctionalKind::Measure,
+        .measure = systems::BoundaryFunctionalMeasure::ContactLines,
+        .integrand = one(),
+        .owner = "t"};
+    EXPECT_EQ(systems::boundaryFunctionalName(declaration, 5), "free_surface.3.wall.5.contact_measure");
+    EXPECT_EQ(systems::boundaryFunctionalName(declaration, 5),
+              systems::catalogueEntryName("wall.{}.contact_measure", "free_surface.3.", "5"));
+    for (const int boundary : {0, 5, 17, 1234, -1}) {
+        EXPECT_EQ(systems::boundaryFunctionalName(declaration, boundary),
+                  declaration.prefix + "wall." + std::to_string(boundary) + "." + declaration.quantity);
+    }
+    // The first {} of another entry takes the marker wherever it stands.
+    auto other = declaration;
+    other.boundary_entry = "b{}/";
+    EXPECT_EQ(systems::boundaryFunctionalName(other, 5), "free_surface.3.b5/contact_measure");
+
+    auto mesh = std::make_shared<fixture::QuadStripMeshAccess>(0, 1, kCellCount, kExtent);
+    systems::FESystem sys(mesh);
+    for (const std::string entry : {"", "wall.", "wall.{.", "wall.}{."}) {
+        auto refused = declaration;
+        refused.boundary_entry = entry;
+        try {
+            systems::declareBoundaryFunctionalForm(sys, std::move(refused));
+            ADD_FAILURE() << "expected a refusal of the entry '" << entry << "'";
+        } catch (const svmp::FE::InvalidArgumentException& error) {
+            EXPECT_NE(std::string(error.what()).find("the boundary entry must hold {}"), std::string::npos)
+                << error.what();
+        }
+    }
+    EXPECT_TRUE(systems::boundaryFunctionalForms(sys).empty());
+    systems::declareBoundaryFunctionalForm(sys, declaration);
+    ASSERT_EQ(systems::boundaryFunctionalForms(sys).size(), 1u);
+    EXPECT_EQ(systems::boundaryFunctionalForms(sys).front().boundary_entry, "wall.{}.");
 }
 
 TEST(FunctionalFormEvaluator, EvaluatesAtTheClockOfAnIssuedLevelOnSimplexAndQuadSnapshots)
@@ -691,14 +743,15 @@ TEST(FunctionalFormEvaluator, EvaluatesAtTheClockOfAnIssuedLevelOnSimplexAndQuad
         systems::FESystem sys(mesh);
         const auto u_field = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
         const auto u = FormExpr::discreteField(u_field, *space, "u");
-        using Measure = systems::WallMeasure;
+        using Measure = systems::BoundaryFunctionalMeasure;
         const auto declare = [&](const char* quantity, Measure measure, FormExpr integrand) {
-            systems::declareWallFunctionalForm(sys, {.prefix = "t.",
-                                                     .quantity = quantity,
-                                                     .kind = systems::FunctionalKind::Integral,
-                                                     .measure = measure,
-                                                     .integrand = std::move(integrand),
-                                                     .owner = "t"});
+            systems::declareBoundaryFunctionalForm(sys, {.prefix = "t.",
+                                                         .boundary_entry = "wall.{}.",
+                                                         .quantity = quantity,
+                                                         .kind = systems::FunctionalKind::Integral,
+                                                         .measure = measure,
+                                                         .integrand = std::move(integrand),
+                                                         .owner = "t"});
         };
         declare("clock", Measure::ContactLines, FormExpr::time());
         declare("points", Measure::ContactLines, one());
@@ -839,14 +892,15 @@ TEST(FunctionalFormEvaluator, EvaluatesNamedSumsOfDeclaredFunctionalsOnSimplexAn
         systems::declareFunctionalForm(sys, {.name = "t.area", .kind = Kind::Measure, .form = one().dx(), .owner = "t"});
         systems::declareFunctionalForm(sys, {.name = "t.clock", .kind = Kind::Integral, .form = clock, .owner = "t"});
         systems::declareFunctionalForm(sys, {.name = "t.u", .kind = Kind::Integral, .form = u.dx(), .owner = "t"});
-        using Measure = systems::WallMeasure;
+        using Measure = systems::BoundaryFunctionalMeasure;
         const auto declare = [&](const char* quantity, Measure measure, FormExpr integrand) {
-            systems::declareWallFunctionalForm(sys, {.prefix = "t.",
-                                                     .quantity = quantity,
-                                                     .kind = Kind::Measure,
-                                                     .measure = measure,
-                                                     .integrand = std::move(integrand),
-                                                     .owner = "t"});
+            systems::declareBoundaryFunctionalForm(sys, {.prefix = "t.",
+                                                         .boundary_entry = "wall.{}.",
+                                                         .quantity = quantity,
+                                                         .kind = Kind::Measure,
+                                                         .measure = measure,
+                                                         .integrand = std::move(integrand),
+                                                         .owner = "t"});
         };
         declare("points", Measure::ContactLines, one());
         declare("subset", Measure::ActiveBoundarySubset, one());
@@ -1483,18 +1537,20 @@ TEST(FunctionalFormEvaluator, APerBoundaryFormIsTheSameExpressionForTheSameDecla
     systems::FESystem sys(mesh);
     const auto u_field = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
     const auto u = FormExpr::discreteField(u_field, *space, "u");
-    systems::declareWallFunctionalForm(sys, {.prefix = "t.",
-                                             .quantity = "contact_u",
-                                             .kind = systems::FunctionalKind::Power,
-                                             .measure = systems::WallMeasure::ContactLines,
-                                             .integrand = u,
-                                             .owner = "t"});
-    systems::declareWallFunctionalForm(sys, {.prefix = "t.",
-                                             .quantity = "wetted_x",
-                                             .kind = systems::FunctionalKind::Measure,
-                                             .measure = systems::WallMeasure::ActiveBoundarySubset,
-                                             .by_wall = {{fixture::kWallMarker, coordinateX()}},
-                                             .owner = "t"});
+    systems::declareBoundaryFunctionalForm(sys, {.prefix = "t.",
+                                                 .boundary_entry = "wall.{}.",
+                                                 .quantity = "contact_u",
+                                                 .kind = systems::FunctionalKind::Power,
+                                                 .measure = systems::BoundaryFunctionalMeasure::ContactLines,
+                                                 .integrand = u,
+                                                 .owner = "t"});
+    systems::declareBoundaryFunctionalForm(sys, {.prefix = "t.",
+                                                 .boundary_entry = "wall.{}.",
+                                                 .quantity = "wetted_x",
+                                                 .kind = systems::FunctionalKind::Measure,
+                                                 .measure = systems::BoundaryFunctionalMeasure::ActiveBoundarySubset,
+                                                 .by_boundary = {{fixture::kWallMarker, coordinateX()}},
+                                                 .owner = "t"});
     const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
     const std::vector<int> walls{fixture::kWallMarker};
     const std::vector<std::string_view> quantities{"contact_u", "wetted_x"};

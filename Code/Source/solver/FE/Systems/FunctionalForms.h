@@ -166,65 +166,72 @@ private:
  */
 [[nodiscard]] forms::BoundaryFunctional inputFunctional(const Quantity& quantity);
 
-/// The generated domains of a wall that a wall functional is integrated over.
-enum class WallMeasure : std::uint8_t {
+/// The generated domains of a boundary that a per-boundary functional is integrated over.
+enum class BoundaryFunctionalMeasure : std::uint8_t {
     ContactLines,        ///< the intersection of the interface with the boundary (dL)
     ActiveBoundarySubset ///< the part of the physical boundary on the chosen side (ds)
 };
 
 /**
- * @brief A functional of every wall an interface meets, stated by its integrand.
+ * @brief A functional of every boundary an interface meets, stated by its integrand.
  *
- * Which walls an interface meets, and their intersections and active boundary subsets,
+ * Which boundaries an interface meets, and their intersections and active boundary subsets,
  * follow the interface, so a formulation cannot name these domains when it
  * is set up.  It states the integrand instead (a scalar without a test or
- * trial function and without a measure) and which domains of a wall it is
+ * trial function and without a measure) and which domains of a boundary it is
  * integrated over; an evaluator integrates it over those domains of each
- * wall in the interface's geometry snapshot (wallFunctionalForm).  The
- * functional of wall b is named "<prefix>wall.<b>.<quantity>".
+ * boundary in the interface's geometry snapshot (boundaryFunctionalForm).  The
+ * functional of boundary b is named by boundaryFunctionalName.
  */
-struct WallFunctionalFormDeclaration {
+struct BoundaryFunctionalFormDeclaration {
     std::string prefix{};   ///< the name of the interface's functionals, e.g. "interface.<marker>."
+    /// The entry of one boundary's functional before its quantity; {} takes
+    /// the boundary marker (catalogueEntryName).
+    std::string boundary_entry{};
     std::string quantity{};
     FunctionalKind kind{FunctionalKind::Stored};
-    WallMeasure measure{WallMeasure::ContactLines};
-    forms::FormExpr integrand{};                            ///< of every wall not in by_wall (none when invalid)
-    std::vector<std::pair<int, forms::FormExpr>> by_wall{}; ///< the integrand of a wall, by boundary marker
+    BoundaryFunctionalMeasure measure{BoundaryFunctionalMeasure::ContactLines};
+    /// The integrand of every boundary not in by_boundary (none when invalid).
+    forms::FormExpr integrand{};
+    /// The integrand of one boundary, by its marker.
+    std::vector<std::pair<int, forms::FormExpr>> by_boundary{};
     std::string owner{};
 };
 
-/// The wall functionals declared on an FE system (its attachment), in order.
-struct WallFunctionalFormStore {
-    std::vector<WallFunctionalFormDeclaration> declarations{};
+/// The per-boundary functionals declared on an FE system (its attachment), in order.
+struct BoundaryFunctionalFormStore {
+    std::vector<BoundaryFunctionalFormDeclaration> declarations{};
 };
 
 /**
- * @brief Declares one wall functional on @p system.
+ * @brief Declares one per-boundary functional on @p system.
  *
  * Throws InvalidArgumentException, before the system is set up, when the
  * prefix, quantity or owner is empty, the pair (prefix, quantity) is already
- * declared, no integrand is given, a wall is listed twice, or an integrand
- * is not a scalar integrand of a 0-form (it must not contain a measure, a
- * test or a trial function).  Throws after setup.
+ * declared, no integrand is given, a boundary is listed twice, the boundary
+ * entry lacks {}, or an integrand is not a scalar integrand of a 0-form (it
+ * must not contain a measure, a test or a trial function).  Throws after setup.
  */
-void declareWallFunctionalForm(FESystem& system, WallFunctionalFormDeclaration declaration);
+void declareBoundaryFunctionalForm(FESystem& system, BoundaryFunctionalFormDeclaration declaration);
 
-/// The wall functionals declared on @p system, in declaration order (empty when none).
-[[nodiscard]] std::span<const WallFunctionalFormDeclaration> wallFunctionalForms(const FESystem& system) noexcept;
+/// The per-boundary functionals declared on @p system, in declaration order (empty when none).
+[[nodiscard]] std::span<const BoundaryFunctionalFormDeclaration> boundaryFunctionalForms(
+    const FESystem& system) noexcept;
 
-/// "<prefix>wall.<wall>.<quantity>".
-[[nodiscard]] std::string wallFunctionalName(const WallFunctionalFormDeclaration& declaration, int wall);
+/// catalogueEntryName(boundary_entry + quantity, prefix, boundary): the entry, its {} taking the boundary
+/// marker, under the prefix.
+[[nodiscard]] std::string boundaryFunctionalName(const BoundaryFunctionalFormDeclaration& declaration, int boundary);
 
 /**
- * @brief The functional of one wall as a measured 0-form.
+ * @brief The functional of one boundary as a measured 0-form.
  *
- * The integrand of @p wall (its by_wall entry, else the integrand of every
- * wall) integrated over @p contact_lines (dL) or @p active_boundary_subsets (ds), as the
+ * The integrand of @p boundary (its by_boundary entry, else the integrand of every
+ * boundary) integrated over @p contact_lines (dL) or @p active_boundary_subsets (ds), as the
  * declaration's measure says, summed in the order given.  Invalid when the
- * wall has no integrand or no domain of that kind.
+ * boundary has no integrand or no domain of that kind.
  */
-[[nodiscard]] forms::FormExpr wallFunctionalForm(const WallFunctionalFormDeclaration& declaration,
-                                                 int wall,
+[[nodiscard]] forms::FormExpr boundaryFunctionalForm(const BoundaryFunctionalFormDeclaration& declaration,
+                                                 int boundary,
                                                  std::span<const forms::ContactLineDomain> contact_lines,
                                                  std::span<const forms::BoundaryDomain> active_boundary_subsets);
 
@@ -232,7 +239,7 @@ void declareWallFunctionalForm(FESystem& system, WallFunctionalFormDeclaration d
 struct DeclaredBoundaryFunctionalForm {
     int boundary{-1};
     std::string quantity{};
-    std::string name{};   ///< "<prefix>wall.<wall>.<quantity>"
+    std::string name{};   ///< boundaryFunctionalName(declaration, boundary)
     forms::FormExpr form{};
 };
 
@@ -266,11 +273,11 @@ struct DeclaredBoundaryFunctionalFormCache {
 /**
  * @brief The declared per-boundary functionals of one interface on a snapshot.
  *
- * The per-boundary functionals declared on @p system (declareWallFunctionalForm)
+ * The per-boundary functionals declared on @p system (declareBoundaryFunctionalForm)
  * under @p prefix whose quantity is one of @p quantities, as measured
  * 0-forms of each boundary of @p boundaries over its domains in @p snapshot:
  * the interface's contact lines with the boundary and the boundary's parts on
- * @p active_side.  Named by wallFunctionalName, by boundary in the order
+ * @p active_side.  Named by boundaryFunctionalName, by boundary in the order
  * of @p boundaries and then in declaration order; a boundary without an
  * integrand or without a domain of that kind has none.  A form built before
  * for the same declaration, boundary and domain markers is returned again

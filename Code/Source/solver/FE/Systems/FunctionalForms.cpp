@@ -9,6 +9,7 @@
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 
 #include "Core/FEException.h"
+#include "Systems/EnergyBalanceLedger.h"
 #include "Systems/FESystem.h"
 
 #include <algorithm>
@@ -243,7 +244,7 @@ std::optional<forms::FormExpr> functionalForm(const FESystem& system, std::strin
     return std::nullopt;
 }
 
-void declareWallFunctionalForm(FESystem& system, WallFunctionalFormDeclaration declaration)
+void declareBoundaryFunctionalForm(FESystem& system, BoundaryFunctionalFormDeclaration declaration)
 {
     const std::string where = "FE::systems::declareWallFunctionalForm('" + declaration.prefix + "wall.<b>." +
                               declaration.quantity + "'): ";
@@ -251,10 +252,12 @@ void declareWallFunctionalForm(FESystem& system, WallFunctionalFormDeclaration d
                 where + "functionals cannot be declared after setup");
     FE_THROW_IF(isBlank(declaration.prefix) || isBlank(declaration.quantity), InvalidArgumentException,
                 where + "the prefix and the quantity must be nonempty");
+    FE_THROW_IF(declaration.boundary_entry.find("{}") == std::string::npos, InvalidArgumentException,
+                where + "the boundary entry must hold {}");
     FE_THROW_IF(isBlank(declaration.owner), InvalidArgumentException, where + "the owner must be nonempty");
     FE_THROW_IF(std::string_view(functionalKindName(declaration.kind)) == "unknown", InvalidArgumentException,
                 where + "the kind is invalid");
-    FE_THROW_IF(!declaration.integrand.isValid() && declaration.by_wall.empty(), InvalidArgumentException,
+    FE_THROW_IF(!declaration.integrand.isValid() && declaration.by_boundary.empty(), InvalidArgumentException,
                 where + "no integrand is given");
     const auto require_integrand = [&](const forms::FormExpr& integrand, const std::string& which) {
         FE_THROW_IF(!integrand.isValid() || integrand.node() == nullptr, InvalidArgumentException,
@@ -269,17 +272,17 @@ void declareWallFunctionalForm(FESystem& system, WallFunctionalFormDeclaration d
     if (declaration.integrand.isValid()) {
         require_integrand(declaration.integrand, "every wall");
     }
-    for (std::size_t i = 0; i < declaration.by_wall.size(); ++i) {
-        const int wall = declaration.by_wall[i].first;
-        require_integrand(declaration.by_wall[i].second, "wall " + std::to_string(wall));
+    for (std::size_t i = 0; i < declaration.by_boundary.size(); ++i) {
+        const int boundary = declaration.by_boundary[i].first;
+        require_integrand(declaration.by_boundary[i].second, "wall " + std::to_string(boundary));
         for (std::size_t j = 0; j < i; ++j) {
-            FE_THROW_IF(declaration.by_wall[j].first == wall, InvalidArgumentException,
-                        where + "wall " + std::to_string(wall) + " is listed twice");
+            FE_THROW_IF(declaration.by_boundary[j].first == boundary, InvalidArgumentException,
+                        where + "wall " + std::to_string(boundary) + " is listed twice");
         }
     }
-    auto& store = system.attachment<WallFunctionalFormStore>();
+    auto& store = system.attachment<BoundaryFunctionalFormStore>();
     FE_THROW_IF(std::any_of(store.declarations.begin(), store.declarations.end(),
-                            [&](const WallFunctionalFormDeclaration& existing) {
+                            [&](const BoundaryFunctionalFormDeclaration& existing) {
                                 return existing.prefix == declaration.prefix &&
                                        existing.quantity == declaration.quantity;
                             }),
@@ -288,34 +291,36 @@ void declareWallFunctionalForm(FESystem& system, WallFunctionalFormDeclaration d
     (void)system.attachment<DeclaredBoundaryFunctionalFormCache>();
 }
 
-std::span<const WallFunctionalFormDeclaration> wallFunctionalForms(const FESystem& system) noexcept
+std::span<const BoundaryFunctionalFormDeclaration> boundaryFunctionalForms(const FESystem& system) noexcept
 {
-    const auto* store = system.findAttachment<WallFunctionalFormStore>();
+    const auto* store = system.findAttachment<BoundaryFunctionalFormStore>();
     if (store == nullptr) {
         return {};
     }
     return store->declarations;
 }
 
-std::string wallFunctionalName(const WallFunctionalFormDeclaration& declaration, int wall)
+std::string boundaryFunctionalName(const BoundaryFunctionalFormDeclaration& declaration, int boundary)
 {
-    return declaration.prefix + "wall." + std::to_string(wall) + "." + declaration.quantity;
+    return catalogueEntryName(declaration.boundary_entry + declaration.quantity, declaration.prefix,
+                              std::to_string(boundary));
 }
 
-forms::FormExpr wallFunctionalForm(const WallFunctionalFormDeclaration& declaration,
-                                   int wall,
+forms::FormExpr boundaryFunctionalForm(const BoundaryFunctionalFormDeclaration& declaration,
+                                   int boundary,
                                    std::span<const forms::ContactLineDomain> contact_lines,
                                    std::span<const forms::BoundaryDomain> active_boundary_subsets)
 {
-    const auto listed = std::find_if(declaration.by_wall.begin(), declaration.by_wall.end(),
-                                     [&](const auto& entry) { return entry.first == wall; });
-    const forms::FormExpr& integrand = listed != declaration.by_wall.end() ? listed->second : declaration.integrand;
+    const auto listed = std::find_if(declaration.by_boundary.begin(), declaration.by_boundary.end(),
+                                     [&](const auto& entry) { return entry.first == boundary; });
+    const forms::FormExpr& integrand =
+        listed != declaration.by_boundary.end() ? listed->second : declaration.integrand;
     forms::FormExpr sum{};
     if (!integrand.isValid()) {
         return sum;
     }
     const auto add = [&sum](forms::FormExpr term) { sum = sum.isValid() ? sum + term : std::move(term); };
-    if (declaration.measure == WallMeasure::ContactLines) {
+    if (declaration.measure == BoundaryFunctionalMeasure::ContactLines) {
         for (const auto& line : contact_lines) {
             add(integrand.dL(line));
         }
@@ -336,7 +341,7 @@ std::vector<DeclaredBoundaryFunctionalForm> declaredBoundaryFunctionalForms(
     std::span<const std::string_view> quantities)
 {
   std::vector<DeclaredBoundaryFunctionalForm> out;
-  const auto declarations = svmp::FE::systems::wallFunctionalForms(system);
+  const auto declarations = svmp::FE::systems::boundaryFunctionalForms(system);
   if (declarations.empty()) {
     return out;
   }
@@ -386,13 +391,13 @@ std::vector<DeclaredBoundaryFunctionalForm> declaredBoundaryFunctionalForms(
         }
       }
       const std::size_t listed = out.size();
-      auto form = svmp::FE::systems::wallFunctionalForm(
+      auto form = svmp::FE::systems::boundaryFunctionalForm(
           declaration, boundary, contact_lines, active_parts);
       if (form.isValid()) {
         out.push_back(DeclaredBoundaryFunctionalForm{
             .boundary = boundary,
             .quantity = declaration.quantity,
-            .name = svmp::FE::systems::wallFunctionalName(declaration, boundary),
+            .name = svmp::FE::systems::boundaryFunctionalName(declaration, boundary),
             .form = std::move(form)});
       }
       if (cache != nullptr) {

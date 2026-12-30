@@ -6141,7 +6141,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
     ASSERT_TRUE(time_scaled);
     for (auto& measure : post::freeSurfaceWallMeasureFunctionals(
              interface_marker, gamma, post::freeSurfaceContactWallStatements(svmp::Physics::test::groupDeclarations(*system).front()))) {
-      svmp::FE::systems::declareWallFunctionalForm(*system, std::move(measure));
+      svmp::FE::systems::declareBoundaryFunctionalForm(*system, std::move(measure));
     }
   }
   ASSERT_NO_THROW(system->setup({}));
@@ -6360,7 +6360,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
     }
     for (auto& measure : post::freeSurfaceWallMeasureFunctionals(
              interface_marker, gamma, post::freeSurfaceContactWallStatements(svmp::Physics::test::groupDeclarations(*system).front()))) {
-      svmp::FE::systems::declareWallFunctionalForm(*system, std::move(measure));
+      svmp::FE::systems::declareBoundaryFunctionalForm(*system, std::move(measure));
     }
   }
   ASSERT_NO_THROW(system->setup({}));
@@ -9136,11 +9136,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
   // endpoint times, where the ordinary slip-dissipation identity also holds.
   const auto clock = FormExpr::time();
   const auto clock_term = (clock - 0.10) * (clock - 0.15) * (clock + 2.0 * FormExpr::timeStep());
-  svmp::FE::systems::declareWallFunctionalForm(*system, {
+  svmp::FE::systems::declareBoundaryFunctionalForm(*system, {
       .prefix = "free_surface." + std::to_string(interface_marker) + ".",
+      .boundary_entry = "wall.{}.",
       .quantity = "wall_slip_dissipation",
       .kind = svmp::FE::systems::FunctionalKind::DissipationRate,
-      .measure = svmp::FE::systems::WallMeasure::ActiveBoundarySubset,
+      .measure = svmp::FE::systems::BoundaryFunctionalMeasure::ActiveBoundarySubset,
       .integrand = 2.0 * inner(slip, slip) + clock_term,
       .owner = "stage-clock-test"});
 
@@ -11334,12 +11335,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto wall_normal = FormExpr::boundaryNormal();
   const auto slip =
       stage_velocity - inner(stage_velocity, wall_normal) * wall_normal;
-  svmp::FE::systems::declareWallFunctionalForm(
+  svmp::FE::systems::declareBoundaryFunctionalForm(
       *system,
       {.prefix = "free_surface." + std::to_string(interface_marker) + ".",
+       .boundary_entry = "wall.{}.",
        .quantity = "wall_slip_dissipation",
        .kind = svmp::FE::systems::FunctionalKind::DissipationRate,
-       .measure = svmp::FE::systems::WallMeasure::ActiveBoundarySubset,
+       .measure = svmp::FE::systems::BoundaryFunctionalMeasure::ActiveBoundarySubset,
        .integrand = 2.0 * inner(slip, slip),
        .owner = "mass-golden"});
   svmp::FE::interfaces::GeneratedInterfaceBoundaryIntersectionMarkerKey key{};
