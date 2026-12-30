@@ -8962,8 +8962,8 @@ Subfolders · [Extension](#fe-inventory-levelset-extension) · [Maintenance](#fe
   - **File contract and boundary behavior** · `discardAttempt@161`, `observe@166`, `revisitPending@230`, `attemptTainted@299` → `attempt_tainted_`, `firstMismatchProvenance@338`, `merge@435`.
   - **Field, units and API contract** · `acknowledgeNonlinearRestart@210` → `logic_error`, `endpointPhase@304` → `endpoint_phase_`.
   - **State time, convergence and rollback** · `requireAcceptedBaseline@249`, `candidateMustReject@258`, `completeAttempt@282` → `logic_error`.
-  - **Active sets, constraints and DOF layout** · `attemptActive@294` → `attempt_active_`, `acceptedTopologyKey@314` → `accepted_topology_key_`, `attemptTopologyKey@320` → `attempt_topology_key_`, `lastObservedTopologyKey@326` → `last_observed_topology_key_`, `firstMismatchedTopologyKey@332` → `first_mismatched_topology_key_`, `avalancheCutTopologyFingerprint@406`.
-  - **Active sets, constraints and DOF layout** · `insert@424` → `avalancheCutTopologyFingerprint`.
+  - **Active sets, constraints and DOF layout** · `attemptActive@294` → `attempt_active_`, `acceptedTopologyKey@314` → `accepted_topology_key_`, `attemptTopologyKey@320` → `attempt_topology_key_`, `lastObservedTopologyKey@326` → `last_observed_topology_key_`, `firstMismatchedTopologyKey@332` → `first_mismatched_topology_key_`; the finaliser it held is `splitMix64Finalizer` in FE/Core/WordDigest.h.
+  - **Active sets, constraints and DOF layout** · `insert@424` → `splitMix64Finalizer`.
   - **Declarations** · `cutContextTopologyKey@403`, `finalizeCutTopologyFingerprintMultiset@446`, `collectiveCutTopologyFingerprintMultiset@451`, `collectivePartitionIndependentCutTopologyFingerprint@457`, `activeCutTopologyRequestIdentity@463`, `freeSurfaceRuleSemanticTopologyFingerprint@468`, `cutStructureCellKeys@490`, `activeCutContextTopologyFingerprint@497`.
   - **Declarations** · `transientCutTopologyFingerprintSupportsRequests@505`.
 

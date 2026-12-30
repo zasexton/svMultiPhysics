@@ -171,6 +171,32 @@ TEST(AffineConstraintsTest, SemanticFingerprintTracksEveryConstraintValue) {
             make_constraints(5, 10, 2.0, 0.75)));
 }
 
+// The fingerprint keeps the words its own mixer gave at 144d59cb8.
+TEST(AffineConstraintsTest, SemanticFingerprintKeepsItsRecordedWords) {
+    const ConstraintSemanticFingerprint start;
+    EXPECT_EQ(start.hash_a, 1469598103934665603ULL);
+    EXPECT_EQ(start.hash_b, 0x9e3779b97f4a7c15ULL);
+
+    AffineConstraints empty;
+    empty.close();
+    const auto empty_words = constraintSemanticFingerprint(empty);
+    EXPECT_EQ(empty_words.hash_a, 0x9a691300c548b8fbULL);
+    EXPECT_EQ(empty_words.hash_b, 0x02922000cf71ef0bULL);
+
+    AffineConstraints constraints;
+    constraints.addDirichlet(3, 2.5);
+    constraints.addLine(7);
+    constraints.addEntry(7, 1, 0.5);
+    constraints.addEntry(7, 2, 0.25);
+    constraints.setInhomogeneity(7, 1.0);
+    constraints.close();
+    const auto words = constraintSemanticFingerprint(constraints);
+    EXPECT_EQ(words.hash_a, 0xbe814b7a6764fe26ULL);
+    EXPECT_EQ(words.hash_b, 0x8b2488775457c4fdULL);
+    EXPECT_EQ(words.line_count, 2u);
+    EXPECT_EQ(words.entry_count, 2u);
+}
+
 TEST(AffineConstraintsTest, AddDirichletDuplicateSameValueIsIdempotent) {
     AffineConstraints constraints;
 

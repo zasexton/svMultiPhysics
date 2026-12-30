@@ -32,7 +32,8 @@
  *
  * An identity that is never printed is a digest of an ordered word stream; an
  * identity that is printed or persisted keeps its digest variant.  Every
- * variant is the FNV xor-then-multiply step over 64-bit words, configured by
+ * single-word variant is the FNV xor-then-multiply step over 64-bit words,
+ * configured by
  *
  *  - the starting basis (the standard FNV-1a offset basis, or the short basis
  *    in use since the cut-context keys);
@@ -40,6 +41,14 @@
  *    first;
  *  - the finaliser: none, or a 64-bit avalanche;
  *  - whether a real equal to zero is written as +0 before its bits are taken.
+ *
+ * A pair digest (WordPairDigest) carries one such variant as its first word,
+ * plus a second word over the same stream.  The second word's step is not an
+ * FNV step: it rotates the splitmix64 finaliser of each word into its
+ * accumulator, then multiplies by and adds two fixed odd constants.  The two
+ * words are compared together, as a 128-bit key, or printed together, as the
+ * semantic fingerprint of a closed constraint set.  A pair's configuration is
+ * its first word's; its second step never changes.
  *
  * The named configurations below are the ones in use; a persisted format names
  * its configuration and never changes it.  A digest folds a stream to one
@@ -49,6 +58,7 @@
 
 #include "Core/Types.h"
 
+#include <array>
 #include <bit>
 #include <concepts>
 #include <cstdint>
@@ -205,6 +215,7 @@ struct WordDigestConfig {
     bool normalize_negative_zero;  ///< a real equal to zero is appended as the bits of +0
 };
 
+inline constexpr WordDigestConfig kWordsStandardBasis{kFnvOffsetBasis, WordMix::Word, DigestFinalizer::None, false};
 inline constexpr WordDigestConfig kWordsShortBasis{kShortOffsetBasis, WordMix::Word, DigestFinalizer::None, false};
 inline constexpr WordDigestConfig kWordsShortBasisCanonicalZero{kShortOffsetBasis, WordMix::Word,
                                                                 DigestFinalizer::None, true};
@@ -261,6 +272,9 @@ public:
     /// The accumulator, without the finaliser.
     [[nodiscard]] constexpr std::uint64_t state() const noexcept { return state_; }
 
+    /// The configuration this digest was built with.
+    [[nodiscard]] constexpr const WordDigestConfig& config() const noexcept { return config_; }
+
     /// The accumulator after the configured finaliser.
     [[nodiscard]] constexpr std::uint64_t value() const noexcept
     {
@@ -283,6 +297,59 @@ public:
 private:
     WordDigestConfig config_;
     std::uint64_t state_;
+};
+
+/// The splitmix64 finaliser: a bijective 64-bit avalanche of one word (0 maps to 0).
+[[nodiscard]] constexpr std::uint64_t splitMix64Finalizer(std::uint64_t word) noexcept
+{
+    word ^= word >> 30u;
+    word *= 0xbf58476d1ce4e5b9ull;
+    word ^= word >> 27u;
+    word *= 0x94d049bb133111ebull;
+    word ^= word >> 31u;
+    return word;
+}
+
+/// Two independent 64-bit digests of one word stream: the first is a WordDigest
+/// of the stated configuration, the second rotates the splitmix64 finaliser of
+/// each word into its own accumulator.  Both words digest the same stream.
+class WordPairDigest {
+public:
+    /// The second word's starting value.
+    static constexpr std::uint64_t kSecondBasis = 0x9e3779b97f4a7c15ull;
+
+    explicit constexpr WordPairDigest(const WordDigestConfig& config) noexcept : first_(config) {}
+
+    /// The second word's step.
+    [[nodiscard]] static constexpr std::uint64_t mixSecond(std::uint64_t h, std::uint64_t word) noexcept
+    {
+        return std::rotl(h ^ splitMix64Finalizer(word), 27) * 0x9e3779b185ebca87ull + 0x632be59bd9b4e019ull;
+    }
+
+    constexpr void append(std::uint64_t word) noexcept
+    {
+        first_.append(word);
+        second_ = mixSecond(second_, word);
+    }
+
+    /// The bits of @p value, after the first configuration's zero rule, appended to both words.
+    template <std::floating_point T>
+    void append(T value) noexcept
+    {
+        static_assert(std::is_same_v<T, Real>, "WordPairDigest appends the bits of a Real");
+        if (first_.config().normalize_negative_zero && value == Real{0}) value = Real{0};
+        append(canonicalRealWord(value));
+    }
+
+    /// The first word's value() and the second word.
+    [[nodiscard]] constexpr std::array<std::uint64_t, 2> value() const noexcept
+    {
+        return {{first_.value(), second_}};
+    }
+
+private:
+    WordDigest first_;
+    std::uint64_t second_{kSecondBasis};
 };
 
 /// The value() of a digest of @p config after each of @p words in order (a word stream's checksum).

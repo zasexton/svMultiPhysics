@@ -2446,10 +2446,7 @@ template <class Partition>
 [[nodiscard]] std::uint64_t ownerSourcedMix(std::uint64_t digest,
                                             std::uint64_t word) noexcept
 {
-    word += 0x9e3779b97f4a7c15ull;
-    word = (word ^ (word >> 30)) * 0xbf58476d1ce4e5b9ull;
-    word = (word ^ (word >> 27)) * 0x94d049bb133111ebull;
-    word ^= word >> 31;
+    word = splitMix64Finalizer(word + 0x9e3779b97f4a7c15ull);
     digest ^= word;
     digest = std::rotl(digest, 23) * 0x9e3779b185ebca87ull;
     return digest;
@@ -4570,47 +4567,10 @@ buildCanonicalTopologyTransitionReport(
     return set(value) || set(dump);
 }
 
-// Two independent 64-bit digests of one word sequence.
-class AggregationReuseDigest {
-public:
-    void mix(std::uint64_t word) noexcept
-    {
-        a_ ^= word;
-        a_ *= 1099511628211ull;
-        word ^= word >> 30;
-        word *= 0xbf58476d1ce4e5b9ull;
-        word ^= word >> 27;
-        word *= 0x94d049bb133111ebull;
-        word ^= word >> 31;
-        b_ = std::rotl(b_ ^ word, 27) * 0x9e3779b185ebca87ull +
-             0x632be59bd9b4e019ull;
-    }
-
-    void mixReal(double value) noexcept
-    {
-        mix(std::bit_cast<std::uint64_t>(value));
-    }
-
-    [[nodiscard]] std::array<std::uint64_t, 2> value() const noexcept
-    {
-        return {{a_, b_}};
-    }
-
-private:
-    std::uint64_t a_{14695981039346656037ull};
-    std::uint64_t b_{0x9e3779b97f4a7c15ull};
-};
-
 [[nodiscard]] std::uint64_t aggregationReuseAvalanche(
     std::uint64_t word) noexcept
 {
-    word += 0x9e3779b97f4a7c15ull;
-    word ^= word >> 30;
-    word *= 0xbf58476d1ce4e5b9ull;
-    word ^= word >> 27;
-    word *= 0x94d049bb133111ebull;
-    word ^= word >> 31;
-    return word;
+    return splitMix64Finalizer(word + 0x9e3779b97f4a7c15ull);
 }
 
 /**
@@ -4647,8 +4607,8 @@ computeAggregationReuseInputs(
         return std::nullopt;
     }
 
-    AggregationReuseDigest classification;
-    AggregationReuseDigest geometry_digest;
+    WordPairDigest classification(kWordsStandardBasis);
+    WordPairDigest geometry_digest(kWordsStandardBasis);
     const auto& metadata = cut_context.metadata();
     const auto& rules = cut_context.volumeRules();
     const auto inactive_side =
@@ -4657,16 +4617,16 @@ computeAggregationReuseInputs(
             : geometry::CutIntegrationSide::Negative;
     const bool global_ids = mesh.globalEntityIdsAvailable();
     std::vector<GlobalIndex> nodes;
-    classification.mix(static_cast<std::uint64_t>(
+    classification.append(static_cast<std::uint64_t>(
         static_cast<std::uint32_t>(interface_marker)));
     for (const auto side : {active_side, inactive_side}) {
         const bool active = side == active_side;
-        classification.mix(active ? 0x41435456u : 0x494e4143u);
+        classification.append(active ? 0x41435456u : 0x494e4143u);
         for (const auto index :
              cut_context.generatedVolumeRuleIndexSpanForMarkerAndSide(
                  interface_marker, side)) {
             if (index >= rules.size() || index >= metadata.size()) {
-                classification.mix(0x534b4950u);
+                classification.append(0x534b4950u);
                 continue;
             }
             const auto& meta = metadata[index];
@@ -4684,14 +4644,14 @@ computeAggregationReuseInputs(
             }
             const auto cell = meta.cell >= 0 ? meta.cell : meta.parent_entity;
             if (cell < 0) {
-                classification.mix(0x4e4f4345u);
+                classification.append(0x4e4f4345u);
                 continue;
             }
             const bool full = rule.full_cell_equivalent;
             const bool partial = retainedPartialVolumeRule(full, fraction);
             const bool retained = active && (full || partial);
-            classification.mix(static_cast<std::uint64_t>(cell));
-            classification.mix((full ? 1u : 0u) | (partial ? 2u : 0u) |
+            classification.append(static_cast<std::uint64_t>(cell));
+            classification.append((full ? 1u : 0u) | (partial ? 2u : 0u) |
                                (retained ? 4u : 0u) | (active ? 8u : 0u));
             if (!retained) {
                 continue;
@@ -4700,101 +4660,101 @@ computeAggregationReuseInputs(
             // change with every rebuild; only their availability is part of
             // the classification. The identities themselves are refreshed on
             // reuse together with the retained volumes.
-            classification.mix(
+            classification.append(
                 rule.provenance.cut_topology_revision == 0u ? 0u : 1u);
 
             const auto local_cell = static_cast<GlobalIndex>(cell);
-            geometry_digest.mix(static_cast<std::uint64_t>(local_cell));
-            geometry_digest.mix(static_cast<std::uint64_t>(
+            geometry_digest.append(static_cast<std::uint64_t>(local_cell));
+            geometry_digest.append(static_cast<std::uint64_t>(
                 global_ids ? mesh.getCellGlobalId(local_cell) : local_cell));
-            geometry_digest.mix(
+            geometry_digest.append(
                 static_cast<std::uint64_t>(mesh.getCellType(local_cell)));
             mesh.getCellNodes(local_cell, nodes);
-            geometry_digest.mix(static_cast<std::uint64_t>(nodes.size()));
+            geometry_digest.append(static_cast<std::uint64_t>(nodes.size()));
             for (const auto node : nodes) {
                 const auto xyz = mesh.getNodeCoordinates(node);
-                geometry_digest.mixReal(static_cast<double>(xyz[0]));
-                geometry_digest.mixReal(static_cast<double>(xyz[1]));
-                geometry_digest.mixReal(static_cast<double>(xyz[2]));
+                geometry_digest.append(static_cast<double>(xyz[0]));
+                geometry_digest.append(static_cast<double>(xyz[1]));
+                geometry_digest.append(static_cast<double>(xyz[2]));
             }
-            geometry_digest.mix(rule.provenance.cut_topology_revision);
-            geometry_digest.mix(static_cast<std::uint64_t>(rule.kind));
-            geometry_digest.mix(static_cast<std::uint64_t>(rule.frame));
-            geometry_digest.mix(full ? 1u : 0u);
-            geometry_digest.mixReal(static_cast<double>(rule.measure));
-            geometry_digest.mix(static_cast<std::uint64_t>(rule.points.size()));
+            geometry_digest.append(rule.provenance.cut_topology_revision);
+            geometry_digest.append(static_cast<std::uint64_t>(rule.kind));
+            geometry_digest.append(static_cast<std::uint64_t>(rule.frame));
+            geometry_digest.append(full ? 1u : 0u);
+            geometry_digest.append(static_cast<double>(rule.measure));
+            geometry_digest.append(static_cast<std::uint64_t>(rule.points.size()));
             for (const auto& point : rule.points) {
                 for (std::size_t d = 0; d < 3u; ++d) {
-                    geometry_digest.mixReal(static_cast<double>(point.point[d]));
-                    geometry_digest.mixReal(
+                    geometry_digest.append(static_cast<double>(point.point[d]));
+                    geometry_digest.append(
                         static_cast<double>(point.parent_coordinate[d]));
                 }
-                geometry_digest.mixReal(static_cast<double>(point.weight));
+                geometry_digest.append(static_cast<double>(point.weight));
             }
         }
     }
 
-    AggregationReuseDigest inputs;
+    WordPairDigest inputs(kWordsStandardBasis);
     const auto& record = system.fieldRecord(field);
     const auto& dofs = system.fieldDofHandler(field);
     const auto* entity_map = dofs.getEntityDofMap();
     if (!record.space || entity_map == nullptr) {
         return std::nullopt;
     }
-    inputs.mix(static_cast<std::uint64_t>(field));
-    inputs.mix(system.spaceRevision());
-    inputs.mix(static_cast<std::uint64_t>(system.fieldDofOffset(field)));
-    inputs.mix(static_cast<std::uint64_t>(record.components));
-    inputs.mix(static_cast<std::uint64_t>(
+    inputs.append(static_cast<std::uint64_t>(field));
+    inputs.append(system.spaceRevision());
+    inputs.append(static_cast<std::uint64_t>(system.fieldDofOffset(field)));
+    inputs.append(static_cast<std::uint64_t>(record.components));
+    inputs.append(static_cast<std::uint64_t>(
         record.space->element().basis().size()));
-    inputs.mix(static_cast<std::uint64_t>(dofs.getNumDofs()));
+    inputs.append(static_cast<std::uint64_t>(dofs.getNumDofs()));
     const auto n_cells = dofs.getDofMap().getNumCells();
-    inputs.mix(static_cast<std::uint64_t>(n_cells));
+    inputs.append(static_cast<std::uint64_t>(n_cells));
     for (GlobalIndex cell = 0; cell < n_cells; ++cell) {
         const auto cell_dofs = dofs.getCellDofs(cell);
-        inputs.mix(static_cast<std::uint64_t>(cell_dofs.size()));
+        inputs.append(static_cast<std::uint64_t>(cell_dofs.size()));
         for (const auto dof : cell_dofs) {
-            inputs.mix(static_cast<std::uint64_t>(dof));
+            inputs.append(static_cast<std::uint64_t>(dof));
         }
     }
     const auto n_vertices = entity_map->numVertices();
-    inputs.mix(static_cast<std::uint64_t>(n_vertices));
+    inputs.append(static_cast<std::uint64_t>(n_vertices));
     for (GlobalIndex vertex = 0; vertex < n_vertices; ++vertex) {
         const auto vertex_dofs = entity_map->getVertexDofs(vertex);
-        inputs.mix(static_cast<std::uint64_t>(vertex_dofs.size()));
+        inputs.append(static_cast<std::uint64_t>(vertex_dofs.size()));
         for (const auto dof : vertex_dofs) {
-            inputs.mix(static_cast<std::uint64_t>(dof));
+            inputs.append(static_cast<std::uint64_t>(dof));
         }
     }
     const auto& partition = system.dofHandler().getPartition();
-    inputs.mix(static_cast<std::uint64_t>(partition.locallyOwned().size()));
+    inputs.append(static_cast<std::uint64_t>(partition.locallyOwned().size()));
     for (const auto dof : partition.locallyOwned()) {
-        inputs.mix(static_cast<std::uint64_t>(dof));
+        inputs.append(static_cast<std::uint64_t>(dof));
     }
-    inputs.mix(static_cast<std::uint64_t>(partition.ghost().size()));
+    inputs.append(static_cast<std::uint64_t>(partition.ghost().size()));
     for (const auto dof : partition.ghost()) {
-        inputs.mix(static_cast<std::uint64_t>(dof));
+        inputs.append(static_cast<std::uint64_t>(dof));
     }
     // The assembly ghost policy selects which non-owned candidate DOFs this
     // rank condenses. It cannot change the result when every relevant DOF is
     // owned (one rank), and it differs between the constraint pass inside
     // setup() and later rebuilds, so it is keyed only where ghosts exist.
-    inputs.mix(partition.ghost().size() > 0
+    inputs.append(partition.ghost().size() > 0
                    ? static_cast<std::uint64_t>(system.assemblyGhostPolicy()) +
                          1u
                    : 0u);
 
-    inputs.mix(mesh.geometryRevision());
-    inputs.mix(mesh.topologyRevision());
-    inputs.mix(mesh.ownershipRevision());
-    inputs.mix(mesh.numberingRevision());
-    inputs.mix(mesh.labelRevision());
-    inputs.mix(mesh.activeConfigurationEpoch());
-    inputs.mix(mesh.coordinateConfigurationKey());
-    inputs.mix(static_cast<std::uint64_t>(mesh.numCells()));
-    inputs.mix(global_ids ? 1u : 0u);
-    inputs.mix(static_cast<std::uint64_t>(mesh.parallelRank()));
-    inputs.mix(static_cast<std::uint64_t>(mesh.parallelSize()));
+    inputs.append(mesh.geometryRevision());
+    inputs.append(mesh.topologyRevision());
+    inputs.append(mesh.ownershipRevision());
+    inputs.append(mesh.numberingRevision());
+    inputs.append(mesh.labelRevision());
+    inputs.append(mesh.activeConfigurationEpoch());
+    inputs.append(mesh.coordinateConfigurationKey());
+    inputs.append(static_cast<std::uint64_t>(mesh.numCells()));
+    inputs.append(global_ids ? 1u : 0u);
+    inputs.append(static_cast<std::uint64_t>(mesh.parallelRank()));
+    inputs.append(static_cast<std::uint64_t>(mesh.parallelSize()));
 
     // apply() queries the incoming constraints only through isConstrained(),
     // so the constrained set (order-independent) is the complete dependency.
@@ -4807,26 +4767,26 @@ computeAggregationReuseInputs(
         constrained_sum += aggregationReuseAvalanche(word);
         constrained_xor ^= aggregationReuseAvalanche(word ^ 0x5a5a5a5aull);
     });
-    inputs.mix(constrained_count);
-    inputs.mix(constrained_sum);
-    inputs.mix(constrained_xor);
+    inputs.append(constrained_count);
+    inputs.append(constrained_sum);
+    inputs.append(constrained_xor);
 
-    inputs.mix(static_cast<std::uint64_t>(excluded_boundary_markers.size()));
+    inputs.append(static_cast<std::uint64_t>(excluded_boundary_markers.size()));
     for (const auto marker : excluded_boundary_markers) {
-        inputs.mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(marker)));
+        inputs.append(static_cast<std::uint64_t>(static_cast<std::uint32_t>(marker)));
     }
-    inputs.mix(static_cast<std::uint64_t>(excluded_vertices.size()));
+    inputs.append(static_cast<std::uint64_t>(excluded_vertices.size()));
     for (const auto vertex : excluded_vertices) {
-        inputs.mix(static_cast<std::uint64_t>(vertex));
+        inputs.append(static_cast<std::uint64_t>(vertex));
     }
-    inputs.mix(static_cast<std::uint64_t>(guards.maximum_root_path_length));
-    inputs.mixReal(static_cast<double>(
+    inputs.append(static_cast<std::uint64_t>(guards.maximum_root_path_length));
+    inputs.append(static_cast<double>(
         guards.maximum_reference_extrapolation_distance));
-    inputs.mixReal(static_cast<double>(guards.maximum_absolute_coefficient));
-    inputs.mixReal(static_cast<double>(guards.maximum_row_l1_norm));
-    inputs.mixReal(static_cast<double>(guards.minimum_cut_root_relative_mass));
-    inputs.mix(runtime_options.slave_all_cut ? 1u : 0u);
-    inputs.mix(runtime_options.linear_extension ? 1u : 0u);
+    inputs.append(static_cast<double>(guards.maximum_absolute_coefficient));
+    inputs.append(static_cast<double>(guards.maximum_row_l1_norm));
+    inputs.append(static_cast<double>(guards.minimum_cut_root_relative_mass));
+    inputs.append(runtime_options.slave_all_cut ? 1u : 0u);
+    inputs.append(runtime_options.linear_extension ? 1u : 0u);
 
     detail::SmallCutAggregationReuseInputs result;
     result.classification = classification.value();

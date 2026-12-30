@@ -2870,7 +2870,7 @@ std::uint64_t activeCutLevelSetDofLayoutKey(
     const std::vector<ActiveCutVolumeRequest>& requests)
 {
   const auto mix = [](std::uint64_t& h, std::uint64_t value) noexcept {
-    mixCutContextHash(h, avalancheCutTopologyFingerprint(value));
+    mixCutContextHash(h, splitMix64Finalizer(value));
   };
   std::set<std::string> field_names;
   for (const auto& request : requests) {

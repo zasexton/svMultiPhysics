@@ -38,6 +38,7 @@
 
 #include "Core/Types.h"
 #include "Core/FEException.h"
+#include "Core/WordDigest.h"
 
 #include <cstdint>
 #include <vector>
@@ -73,8 +74,8 @@ class AffineConstraints;
  * evaluations.
  */
 struct ConstraintSemanticFingerprint {
-    std::uint64_t hash_a{1469598103934665603ULL};
-    std::uint64_t hash_b{0x9e3779b97f4a7c15ULL};
+    std::uint64_t hash_a{kShortOffsetBasis};
+    std::uint64_t hash_b{WordPairDigest::kSecondBasis};
     std::uint64_t line_count{0u};
     std::uint64_t entry_count{0u};
 

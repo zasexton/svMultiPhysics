@@ -1326,7 +1326,6 @@ using svmp::FE::level_set::ActiveCutTopologySnapshotBinding;
 using svmp::FE::level_set::CutTopologyFingerprintMultiset;
 using svmp::FE::level_set::TransientCutTopologyAttemptTracker;
 using svmp::FE::level_set::activeCutTopologyRequestIdentity;
-using svmp::FE::level_set::avalancheCutTopologyFingerprint;
 using svmp::FE::level_set::cutContextTopologyKey;
 using svmp::FE::level_set::finalizeCutTopologyFingerprintMultiset;
 using svmp::FE::level_set::freeSurfaceRuleSemanticTopologyFingerprint;
@@ -2760,17 +2759,6 @@ std::uint64_t collectiveLevelSetMaintenanceAlgebraicRevision(
       state, feCollectiveCommunicator(comm));
 }
 
-std::uint64_t avalancheMeshBoundaryStateWord(
-    std::uint64_t value) noexcept
-{
-  value ^= value >> 30u;
-  value *= 0xbf58476d1ce4e5b9ull;
-  value ^= value >> 27u;
-  value *= 0x94d049bb133111ebull;
-  value ^= value >> 31u;
-  return value;
-}
-
 std::uint64_t meshBoundaryExpectedOwnedIndexSum(
     std::uint64_t size) noexcept
 {
@@ -2853,14 +2841,14 @@ std::uint64_t collectiveMeshBoundaryStateFingerprint(
       for (std::size_t i = 0u; i < count; ++i) {
         const auto dof = static_cast<std::uint64_t>(dofs[i]);
         const auto bits = std::bit_cast<std::uint64_t>(chunk[i]);
-        const auto first = avalancheMeshBoundaryStateWord(
-            bits ^ avalancheMeshBoundaryStateWord(
+        const auto first = svmp::FE::splitMix64Finalizer(
+            bits ^ svmp::FE::splitMix64Finalizer(
                        dof ^ 0x243f6a8885a308d3ull));
-        const auto second = avalancheMeshBoundaryStateWord(
+        const auto second = svmp::FE::splitMix64Finalizer(
             std::rotl(bits, 23) ^
-            avalancheMeshBoundaryStateWord(
+            svmp::FE::splitMix64Finalizer(
                 dof ^ 0x13198a2e03707344ull));
-        const auto third = avalancheMeshBoundaryStateWord(
+        const auto third = svmp::FE::splitMix64Finalizer(
             first + std::rotl(second, 31) +
             0xa4093822299f31d0ull);
         ++local_sums[0];

@@ -403,17 +403,6 @@ inline void mixCutContextHash(std::uint64_t& h, const std::string& value) noexce
 [[nodiscard]] std::uint64_t cutContextTopologyKey(
     const svmp::FE::interfaces::LevelSetInterfaceDomain& domain) noexcept;
 
-inline std::uint64_t avalancheCutTopologyFingerprint(
-    std::uint64_t value) noexcept
-{
-  value ^= value >> 30u;
-  value *= 0xbf58476d1ce4e5b9ull;
-  value ^= value >> 27u;
-  value *= 0x94d049bb133111ebull;
-  value ^= value >> 31u;
-  return value;
-}
-
 struct CutTopologyFingerprintMultiset {
   // This is a bounded probabilistic fingerprint, not an exact set-equality
   // certificate.  Count plus two independently mixed sums and xors makes the
@@ -424,7 +413,7 @@ struct CutTopologyFingerprintMultiset {
   void insert(std::uint64_t fingerprint) noexcept
   {
     fingerprint = fingerprint == 0u ? 1u : fingerprint;
-    const auto mixed = avalancheCutTopologyFingerprint(fingerprint);
+    const auto mixed = splitMix64Finalizer(fingerprint);
     ++sums[0];
     sums[1] += fingerprint;
     sums[2] += mixed;

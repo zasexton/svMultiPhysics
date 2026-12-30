@@ -236,8 +236,6 @@ TEST(LevelSetCutTopologyFingerprint, HashMixersAreFnv1a)
   ls::mixCutContextHash(expected, std::uint64_t{0x61u});
   ls::mixCutContextHash(expected, std::uint64_t{0xffu});
   EXPECT_EQ(s, expected);
-  EXPECT_EQ(ls::avalancheCutTopologyFingerprint(0u), 0u);
-  EXPECT_NE(ls::avalancheCutTopologyFingerprint(1u), 1u);
 }
 
 // The owned-rule revision of a snapshot keeps the values of the formulation's

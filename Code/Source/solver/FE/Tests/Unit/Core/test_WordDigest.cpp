@@ -159,6 +159,92 @@ CanonicalWords wordsOf(Append&& append)
     return words;
 }
 
+// The splitmix64 finaliser keeps the values of the two bodies it replaces
+// (level_set::avalancheCutTopologyFingerprint and the driver's mesh-boundary
+// state word, identical bodies), recorded at 144d59cb8; after the splitmix64
+// increment it keeps the values of the aggregation's reuse avalanche.
+TEST(WordDigest, SplitMix64FinalizerKeepsTheValuesOfTheBodiesItReplaces)
+{
+    EXPECT_EQ(splitMix64Finalizer(0u), 0u);
+    EXPECT_NE(splitMix64Finalizer(1u), 1u);
+    constexpr std::array<std::pair<std::uint64_t, std::uint64_t>, 5> finalized{{
+        {0x0ull, 0x0ull},
+        {0x1ull, 0x5692161d100b05e5ull},
+        {0x61ull, 0xaeff7d4b5b72ec99ull},
+        {0xdeadbeefcafebabeull, 0x7ad6664f09ffe52cull},
+        {0xffffffffffffffffull, 0xb4d055fcf2cbbd7bull},
+    }};
+    for (const auto& [word, value] : finalized) EXPECT_EQ(splitMix64Finalizer(word), value) << word;
+    constexpr std::array<std::pair<std::uint64_t, std::uint64_t>, 5> stepped{{
+        {0x0ull, 0xe220a8397b1dcdafull},
+        {0x1ull, 0x910a2dec89025cc1ull},
+        {0x61ull, 0x4f5da978776a9db1ull},
+        {0xdeadbeefcafebabeull, 0x0d7d93560d1929d2ull},
+        {0xffffffffffffffffull, 0xe4d971771b652c20ull},
+    }};
+    for (const auto& [word, value] : stepped) {
+        EXPECT_EQ(splitMix64Finalizer(word + 0x9e3779b97f4a7c15ull), value) << word;
+    }
+    static_assert(splitMix64Finalizer(0u) == 0u);
+}
+
+// The pair keeps the values of the two pair bodies it replaces (the
+// aggregation's reuse digest on the standard basis, the semantic fingerprint's
+// mixer on the short basis), recorded at 144d59cb8 on one word and real stream.
+TEST(WordPairDigest, KeepsTheValuesOfTheTwoBodiesItReplaces)
+{
+    constexpr std::array<std::uint64_t, 5> words{{0u, 1u, 0x61u, 0xffffffffffffffffull, 0x123456789abcdef0ull}};
+    constexpr std::array<Real, 4> reals{{1.5, -0.0, 0.0, -2.75e-300}};
+    const auto digest_of = [&](const WordDigestConfig& config) {
+        WordPairDigest pair(config);
+        for (const auto word : words) pair.append(word);
+        for (const auto real : reals) pair.append(real);
+        return pair.value();
+    };
+    EXPECT_EQ(digest_of(kWordsStandardBasis),
+              (std::array<std::uint64_t, 2>{{0x034dfae7ce882150ull, 0xfb581b6a5d7e9a27ull}}));
+    EXPECT_EQ(digest_of(kWordsShortBasis),
+              (std::array<std::uint64_t, 2>{{0xec682c2d12874ee2ull, 0xfb581b6a5d7e9a27ull}}));
+}
+
+TEST(WordPairDigest, FirstWordIsAWordDigestOfTheSameConfiguration)
+{
+    for (const auto& config : {kWordsStandardBasis, kWordsShortBasis, kBytesShortBasis, kBytesStandardAvalanche}) {
+        WordPairDigest pair(config);
+        WordDigest single(config);
+        EXPECT_EQ(pair.value()[1], WordPairDigest::kSecondBasis);
+        EXPECT_EQ(pair.value()[0], single.value());
+        for (const auto word : std::array<std::uint64_t, 3>{{7u, 0u, 0x8000000000000000ull}}) {
+            pair.append(word);
+            single.append(word);
+        }
+        pair.append(Real{-3.5});
+        single.append(Real{-3.5});
+        EXPECT_EQ(pair.value()[0], single.value());
+    }
+}
+
+TEST(WordPairDigest, ARealIsOneWordInBothAccumulatorsAfterTheFirstConfigurationsZeroRule)
+{
+    WordPairDigest by_value(kWordsShortBasis);
+    WordPairDigest by_word(kWordsShortBasis);
+    by_value.append(Real{1.25});
+    by_word.append(canonicalRealWord(Real{1.25}));
+    EXPECT_EQ(by_value.value(), by_word.value());
+
+    WordPairDigest kept(kWordsShortBasis);
+    WordPairDigest positive(kWordsShortBasis);
+    kept.append(Real{-0.0});
+    positive.append(Real{0.0});
+    EXPECT_NE(kept.value(), positive.value());
+
+    WordPairDigest written(kWordsShortBasisCanonicalZero);
+    WordPairDigest plus(kWordsShortBasisCanonicalZero);
+    written.append(Real{-0.0});
+    plus.append(Real{0.0});
+    EXPECT_EQ(written.value(), plus.value());
+}
+
 TEST(CanonicalWords, WordAndBoolAreTheWordItselfAndOneOrZero)
 {
     EXPECT_EQ(wordsOf([](CanonicalWords& w) {
