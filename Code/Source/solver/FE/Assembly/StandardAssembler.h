@@ -856,6 +856,43 @@ private:
                                     InsertSink& sink,
                                     AssemblyResult& result);
 
+    /**
+     * @brief A run of a cut-volume loop's rules: ordinals [begin, end).
+     *
+     * Its whole-cell rules of the active side (at most one cell batch of
+     * them, `full_side_count` entries of the loop's full-side ordinals from
+     * `full_side_begin`) are integrated together with the batched cell
+     * kernels; every rule of the run is then inserted in the loop's rule
+     * order, so the global sums are those of the rule-by-rule loop.
+     */
+    struct CutVolumeRuleRun {
+        std::size_t begin{0u};
+        std::size_t end{0u};
+        std::size_t full_side_begin{0u};
+        std::size_t full_side_count{0u};
+    };
+    /// One run of assembleCutVolumesFused: its whole-cell rules as one cell
+    /// batch, its other rules by assembleCutVolumeFusedRule, all inserted in
+    /// rule order.
+    void assembleCutVolumeFusedRun(const CutVolumeFusedLoop& loop,
+                                   CutVolumeFusedThreadState& state,
+                                   std::size_t run,
+                                   InsertSink& sink,
+                                   AssemblyResult& result);
+    /// Integrates the whole-cell rules `ordinals` (one cell batch) of every
+    /// fused term with the terms' batched cell kernels; the outputs wait in
+    /// this assembler's cut-volume batch scratch for their insertion.
+    void computeCutVolumeFullSideBatch(const CutVolumeFusedLoop& loop,
+                                       CutVolumeFusedThreadState& state,
+                                       std::span<const std::size_t> ordinals);
+    /// Inserts the outputs of batch slot `slot` of the last
+    /// computeCutVolumeFullSideBatch call, term by term.
+    void insertCutVolumeFullSideRule(const CutVolumeFusedLoop& loop,
+                                     CutVolumeFusedThreadState& state,
+                                     std::size_t slot,
+                                     InsertSink& sink,
+                                     AssemblyResult& result);
+
     /// The assembler-level state a cell's prepareGeometry leaves for its
     /// prepareBasis calls (node coordinates, entity measures, mapping kind),
     /// saved for one slot of a cell batch and restored before that slot's
@@ -1637,6 +1674,30 @@ private:
     std::size_t scratch_batch_reserved_dofs_{0};
     std::size_t scratch_batch_reserved_qpts_{0};
     int scratch_batch_reserved_dim_{0};
+
+    /// Scratch of the whole-cell batches of the cut-volume loops
+    /// (computeCutVolumeFullSideBatch): one context, saved geometry, cell
+    /// rule, JIT constant block and solution gather per slot, and one output
+    /// and DOF pair per fused term and slot until the rule is inserted.
+    struct CutVolumeBatchSlot {
+        AssemblyContext context;
+        SavedCellNodeCoords geometry{};
+        std::shared_ptr<const quadrature::QuadratureRule> cell_rule{};
+        std::shared_ptr<const quadrature::QuadratureRule> geometry_rule{};
+        std::vector<Real> jit_constants{};
+        std::vector<Real> solution_coeffs{};
+        std::vector<std::vector<Real>> previous_solution_coeffs{};
+        GlobalIndex cell_id{-1};
+        std::size_t rule_index{0u};
+    };
+    std::vector<CutVolumeBatchSlot> scratch_cut_batch_slots_;
+    std::vector<KernelOutput> scratch_cut_batch_outputs_;
+    std::vector<SlotDofs> scratch_cut_batch_dofs_;
+    std::vector<const AssemblyContext*> scratch_cut_batch_context_ptrs_;
+    std::size_t scratch_cut_batch_count_{0u};  ///< slots of the last batch
+    LocalIndex scratch_cut_batch_reserved_dofs_{0};
+    LocalIndex scratch_cut_batch_reserved_qpts_{0};
+    int scratch_cut_batch_reserved_dim_{0};
 
     // Scratch for fused coupled block insertion (combines per-block outputs
     // into a single combined matrix/vector per cell to hit the FSILS fast path).

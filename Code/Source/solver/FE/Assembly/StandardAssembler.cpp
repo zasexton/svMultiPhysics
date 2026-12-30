@@ -9835,6 +9835,42 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
     bool assemble_matrix,
     bool assemble_vector)
 {
+    // A call that inserts what it assembles is the fused loop with this one
+    // term, whose rule-by-rule body is this loop's and which integrates the
+    // whole cells of the side as cell batches (assembleCutVolumesFused).  This
+    // loop keeps the calls the two bodies would not treat alike: a material
+    // trajectory on the side, material state, the cut field maps of a rule's
+    // source, the opt-in basis cache, or an output computed but not inserted;
+    // and the calls of an assembler that does not batch.
+    if (options_.use_batching && options_.batch_size > 1 && kernel.hasCell() &&
+        (assemble_matrix || assemble_vector) &&
+        (!assemble_matrix || matrix_view != nullptr) && (!assemble_vector || vector_view != nullptr) &&
+        !hasFlag(kernel.getRequiredData(), RequiredData::MaterialState) &&
+        !(side == geometry::CutIntegrationSide::Negative &&
+          cut_context.materialTrajectoryElapsed(interface_marker).has_value()) &&
+        cut_context.fieldDofMaps() == nullptr && cutVolumeBasisCacheMaxEntries() == 0u) {
+        FE_CHECK_NOT_NULL(row_dof_map_, "StandardAssembler::assembleCutVolumes: row_dof_map");
+        if (!col_dof_map_) {
+            col_dof_map_ = row_dof_map_;
+            col_dof_offset_ = row_dof_offset_;
+            col_dof_scope_ = row_dof_scope_;
+        }
+        FusedCellTerm term;
+        term.test_space = &test_space;
+        term.trial_space = &trial_space;
+        term.kernel = &kernel;
+        term.row_dof_map = row_dof_map_;
+        term.col_dof_map = col_dof_map_;
+        term.row_dof_offset = row_dof_offset_;
+        term.col_dof_offset = col_dof_offset_;
+        term.matrix_view = matrix_view;
+        term.vector_view = vector_view;
+        term.assemble_matrix = assemble_matrix;
+        term.assemble_vector = assemble_vector;
+        return assembleCutVolumesFused(mesh, cut_context, interface_marker, side,
+                                       std::span<const FusedCellTerm>(&term, 1u));
+    }
+
     AssemblyResult result;
     const auto start_time = std::chrono::steady_clock::now();
     const bool cut_timing = cutVolumeTimingEnabled();
@@ -10386,6 +10422,19 @@ struct StandardAssembler::CutVolumeFusedLoop {
     const FusedCellTerm& first_active_term;
     bool owned_rows_only;
     bool cut_timing;
+    /// The runs of the loop, in rule order, when its whole-cell rules are
+    /// integrated as cell batches; empty when every rule is integrated alone.
+    std::span<const CutVolumeRuleRun> runs{};
+    /// The ordinals of the whole-cell rules of every run, in rule order.
+    std::span<const std::size_t> full_side_ordinals{};
+    /// The JIT constant block of the call (the system constants and their
+    /// positional aliases), which every rule's cut-volume constants extend.
+    std::span<const Real> jit_constants{};
+    std::size_t jit_positional_aliases{0u};
+    /// The context reservation of the call: the most DOFs per cell of any
+    /// term's maps and the most points of a selected rule.
+    LocalIndex max_dofs{0};
+    LocalIndex reserve_qpts{0};
 };
 
 // Per-thread mutable state of one assembleCutVolumesFused call.
@@ -10422,6 +10471,9 @@ struct alignas(64) StandardAssembler::CutVolumeFusedThreadState {
     std::size_t cut_partial_rules{0u};
     std::size_t cut_quadrature_points{0u};
     std::size_t cut_basis_cacheable_rules{0u};
+    double cut_full_rule_time{0.0};
+    double cut_partial_rule_time{0.0};
+    std::size_t cut_full_side_batches{0u};
 
     void reset(const CutVolumeFusedLoop& loop,
                std::span<const Real> jit_constants,
@@ -10459,6 +10511,9 @@ struct alignas(64) StandardAssembler::CutVolumeFusedThreadState {
         cut_partial_rules += o.cut_partial_rules;
         cut_quadrature_points += o.cut_quadrature_points;
         cut_basis_cacheable_rules += o.cut_basis_cacheable_rules;
+        cut_full_rule_time += o.cut_full_rule_time;
+        cut_partial_rule_time += o.cut_partial_rule_time;
+        cut_full_side_batches += o.cut_full_side_batches;
     }
 };
 
@@ -10682,6 +10737,79 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
         std::any_of(term_data.begin(), term_data.end(), [](const auto& data) {
             return data.need_fraction_derivative;
         }));
+
+    // Whole cells of the active side through the batched cell kernels.  The
+    // rule-by-rule body integrates a whole-cell rule as a cell, with each
+    // term's standard cell rule (isFullSideVolumeRule), so the loop computes
+    // such rules in cell batches of the assembler's batch size and inserts
+    // every rule in rule order (assembleCutVolumeFusedRun): the insertions
+    // and global sums are the rule-by-rule loop's.  A rule whose integration
+    // needs per-rule data that a cell batch does not carry stays rule by rule:
+    // a material trajectory, the cut field maps of a rule's source, or
+    // material state.  A batch holds cells of one type and geometry order.
+    const auto reserve_qpts =
+        selectedVolumeRuleReserveCount(cut_context, indexed_rule_indices, interface_marker, side);
+    const std::size_t full_side_batch_size =
+        (options_.use_batching && options_.batch_size > 1) ? static_cast<std::size_t>(options_.batch_size) : 0u;
+    std::vector<CutVolumeRuleRun> runs;
+    std::vector<std::size_t> full_side_ordinals;
+    if (full_side_batch_size > 1u && !material_trajectory && cut_field_maps_ == nullptr &&
+        std::none_of(term_data.begin(), term_data.end(), [](const auto& td) { return td.need_material_state; })) {
+        std::size_t run_begin = 0u;
+        std::size_t batch_count = 0u;
+        std::pair<ElementType, int> batch_key{};
+        const auto close_run = [&](std::size_t end) {
+            runs.push_back(CutVolumeRuleRun{run_begin, end, full_side_ordinals.size() - batch_count, batch_count});
+            run_begin = end;
+            batch_count = 0u;
+        };
+        for (std::size_t ordinal = 0u; ordinal < iteration_count; ++ordinal) {
+            const auto rule_index = use_indexed_rules ? indexed_rule_indices[ordinal] : ordinal;
+            bool whole_cell = false;
+            GlobalIndex cell_id = -1;
+            if (rule_index < rules.size() && cut_context.materialTrajectory(rule_index) == nullptr) {
+                const auto& rule = rules[rule_index];
+                cell_id = static_cast<GlobalIndex>(rule.provenance.parent_entity);
+                if (rule_index < metadata.size() && metadata[rule_index].parent_entity >= 0) {
+                    cell_id = static_cast<GlobalIndex>(metadata[rule_index].parent_entity);
+                }
+                whole_cell = (use_indexed_rules ||
+                              (rule.kind == geometry::CutQuadratureKind::Volume &&
+                               rule.provenance.marker == interface_marker && rule.side == side)) &&
+                             rule.frame == geometry::CutGeometryFrame::Reference && !rule.points.empty() &&
+                             cell_id >= 0 && cell_id < mesh.numCells() &&
+                             (owned_rows_only || mesh.isOwnedCell(cell_id)) &&
+                             isFullSideVolumeRule(rule);
+            }
+            if (!whole_cell) {
+                if (batch_count == 0u) {
+                    // Outside a batch's span a rule is a run of its own.
+                    runs.push_back(CutVolumeRuleRun{ordinal, ordinal + 1u, full_side_ordinals.size(), 0u});
+                    run_begin = ordinal + 1u;
+                }
+                continue;
+            }
+            const std::pair<ElementType, int> key{mesh.getCellType(cell_id), mesh.getCellGeometryOrder(cell_id)};
+            if (batch_count > 0u && key != batch_key) {
+                close_run(ordinal);
+            }
+            if (batch_count == 0u) {
+                batch_key = key;
+            }
+            full_side_ordinals.push_back(ordinal);
+            ++batch_count;
+            if (batch_count == full_side_batch_size) {
+                close_run(ordinal + 1u);
+            }
+        }
+        if (batch_count > 0u) {
+            close_run(iteration_count);
+        }
+        if (full_side_ordinals.empty()) {
+            runs.clear();
+        }
+    }
+
     const CutVolumeFusedLoop loop{mesh,
                                   cut_context,
                                   phase_rules,
@@ -10698,7 +10826,24 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
                                   cut_context_basis_signature,
                                   first_active_term,
                                   owned_rows_only,
-                                  cut_timing};
+                                  cut_timing,
+                                  std::span<const CutVolumeRuleRun>(runs),
+                                  std::span<const std::size_t>(full_side_ordinals),
+                                  jit_constants_,
+                                  jit_positional_aliases_,
+                                  max_dofs,
+                                  reserve_qpts};
+    // Items of the loop: its runs when whole cells are batched, else its rules.
+    const bool by_runs = !runs.empty();
+    const std::size_t item_count = by_runs ? runs.size() : iteration_count;
+    const auto assemble_item = [&](StandardAssembler& assembler, CutVolumeFusedThreadState& state,
+                                   std::size_t item, InsertSink& sink, AssemblyResult& item_result) {
+        if (by_runs) {
+            assembler.assembleCutVolumeFusedRun(loop, state, item, sink, item_result);
+        } else {
+            assembler.assembleCutVolumeFusedRule(loop, state, item, sink, item_result);
+        }
+    };
 
     CutVolumeFusedThreadState serial_state;
     serial_state.reset(loop, jit_constants_, jit_positional_aliases_, use_epoch_cache);
@@ -10737,8 +10882,6 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
         }
         prepareThreadWorkers(n_threads);
         thread_states.resize(static_cast<std::size_t>(n_threads));
-        const auto reserve_qpts =
-            selectedVolumeRuleReserveCount(cut_context, indexed_rule_indices, interface_marker, side);
         for (int t = 0; t < n_threads; ++t) {
             auto& worker = *thread_workers_[static_cast<std::size_t>(t)];
             const bool worker_epoch =
@@ -10748,25 +10891,26 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
             thread_states[static_cast<std::size_t>(t)].reset(loop, jit_constants_, jit_positional_aliases_, worker_epoch);
         }
         InsertSink owner_sink(*this);
+        // A run holds about one cell batch of rules: one run per block.
+        const std::size_t block_size = by_runs ? 1u : kThreadedAssemblyBlockSize;
         serial_begin = runThreadedItems(
-            "cut_volumes_fused", iteration_count, n_threads, kThreadedAssemblyBlockSize,
+            "cut_volumes_fused", item_count, n_threads, block_size,
             [&](StandardAssembler& worker, int thread, std::size_t item, InsertSink& sink,
                 AssemblyResult& item_result) {
-                worker.assembleCutVolumeFusedRule(
-                    loop, thread_states[static_cast<std::size_t>(thread)], item, sink, item_result);
+                assemble_item(worker, thread_states[static_cast<std::size_t>(thread)], item, sink, item_result);
             },
             result,
-            [&](std::size_t ordinal) {
-                assembleCutVolumeFusedRule(loop, serial_state, ordinal, owner_sink, result);
+            [&](std::size_t item) {
+                assemble_item(*this, serial_state, item, owner_sink, result);
             });
     }
-    if (serial_begin < iteration_count) {
+    if (serial_begin < item_count) {
         InsertSink sink(*this);
-        for (std::size_t ordinal = serial_begin; ordinal < iteration_count; ++ordinal) {
-            assembleCutVolumeFusedRule(loop, serial_state, ordinal, sink, result);
+        for (std::size_t item = serial_begin; item < item_count; ++item) {
+            assemble_item(*this, serial_state, item, sink, result);
         }
     }
-    loop_timer.report("cut_volumes_fused", iteration_count, n_threads, serial_begin);
+    loop_timer.report("cut_volumes_fused", item_count, n_threads, serial_begin);
     for (const auto& state : thread_states) {
         serial_state.addTimingAndCounters(state);
     }
@@ -10813,7 +10957,8 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
             "qpts=%zu total=%9.6f setup=%9.6f filter=%9.6f "
             "dofs=%9.6f rule=%9.6f geometry=%9.6f basis=%9.6f frame=%9.6f "
             "context=%9.6f jit=%9.6f solution=%9.6f field=%9.6f material=%9.6f "
-            "kernel=%9.6f orient=%9.6f insert=%9.6f\n",
+            "kernel=%9.6f orient=%9.6f insert=%9.6f "
+            "full_rule_time=%9.6f partial_rule_time=%9.6f full_batches=%zu\n",
             rank,
             interface_marker,
             cutVolumeTimingSideName(side),
@@ -10857,7 +11002,10 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
             cut_material_time,
             cut_kernel_time,
             cut_orientation_time,
-            cut_insert_time);
+            cut_insert_time,
+            serial_state.cut_full_rule_time,
+            serial_state.cut_partial_rule_time,
+            serial_state.cut_full_side_batches);
         logCutVolumeEpochCacheTiming(rank, interface_marker, side, use_epoch_cache,
                                      epoch_statistics_before,
                                      cut_volume_epoch_cache_.statistics());
@@ -10954,7 +11102,8 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
         return;
     }
 
-    stage_start = cut_now();
+    const double rule_start = cut_now();
+    stage_start = rule_start;
     const ScopedCutFieldSource field_source(active_cut_field_source_, rule.provenance.source_stable_id);
     const auto cell_type = mesh.getCellType(cell_id);
     std::shared_ptr<const quadrature::QuadratureRule> full_cell_rule;
@@ -11262,6 +11411,363 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
         result.elements_assembled++;
         ++cut_rules_assembled;
     }
+    (active_rule_is_full_side ? state.cut_full_rule_time : state.cut_partial_rule_time) +=
+        cut_now() - rule_start;
+}
+
+void StandardAssembler::assembleCutVolumeFusedRun(const CutVolumeFusedLoop& loop,
+                                                  CutVolumeFusedThreadState& state,
+                                                  std::size_t run_index,
+                                                  InsertSink& sink,
+                                                  AssemblyResult& result)
+{
+    // One run of assembleCutVolumesFused: its whole-cell rules are computed
+    // first, as one cell batch; then every rule of the run is inserted in rule
+    // order, a batched rule from its batch outputs and any other rule by the
+    // rule-by-rule body.  The insertions, and so every global sum, are those
+    // of the rule-by-rule loop.
+    const auto& run = loop.runs[run_index];
+    const auto batch = loop.full_side_ordinals.subspan(run.full_side_begin, run.full_side_count);
+    if (!batch.empty()) {
+        computeCutVolumeFullSideBatch(loop, state, batch);
+    }
+    std::size_t slot = 0u;
+    for (std::size_t ordinal = run.begin; ordinal < run.end; ++ordinal) {
+        if (slot < batch.size() && batch[slot] == ordinal) {
+            insertCutVolumeFullSideRule(loop, state, slot, sink, result);
+            ++slot;
+        } else {
+            assembleCutVolumeFusedRule(loop, state, ordinal, sink, result);
+        }
+    }
+}
+
+void StandardAssembler::computeCutVolumeFullSideBatch(const CutVolumeFusedLoop& loop,
+                                                      CutVolumeFusedThreadState& state,
+                                                      std::span<const std::size_t> ordinals)
+{
+    // The whole-cell rules of one run (cells of one type and geometry order),
+    // each fused term integrated over them with one computeCellBatch call of
+    // its kernel.  Every slot is prepared as assembleCutVolumeFusedRule
+    // prepares a whole-cell rule: the term's standard cell rule, then the
+    // geometry, basis, frame, context state, cut-volume constants, solution,
+    // field data and fraction derivative of that rule; the batch computes
+    // each slot as the kernel's computeCell computes the rule.  The outputs
+    // wait in the batch scratch for insertCutVolumeFullSideRule.
+    const IMeshAccess& mesh = loop.mesh;
+    const auto& rules = loop.rules;
+    const std::span<const FusedCellTerm> terms = loop.terms;
+    const auto& term_data = loop.term_data;
+    const auto& first_active_term = loop.first_active_term;
+    const bool cut_timing = loop.cut_timing;
+    auto cut_now = [&]() -> double {
+        if (!cut_timing) {
+            return 0.0;
+        }
+        return std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const double batch_start = cut_now();
+    double stage_start = batch_start;
+    constexpr forms::CutCellParameterSlots cut_parameter_slots{};
+    const std::size_t n = ordinals.size();
+    const std::size_t n_terms = terms.size();
+
+    // The batch scratch only grows; a context keeps its reservation.
+    const bool grow_reservation = loop.max_dofs > scratch_cut_batch_reserved_dofs_ ||
+                                  loop.reserve_qpts > scratch_cut_batch_reserved_qpts_ ||
+                                  mesh.dimension() != scratch_cut_batch_reserved_dim_;
+    if (grow_reservation) {
+        scratch_cut_batch_reserved_dofs_ = std::max(loop.max_dofs, scratch_cut_batch_reserved_dofs_);
+        scratch_cut_batch_reserved_qpts_ = std::max(loop.reserve_qpts, scratch_cut_batch_reserved_qpts_);
+        scratch_cut_batch_reserved_dim_ = mesh.dimension();
+    }
+    const auto old_slot_count = scratch_cut_batch_slots_.size();
+    if (old_slot_count < n) {
+        scratch_cut_batch_slots_.resize(n);
+    }
+    for (std::size_t s = grow_reservation ? 0u : old_slot_count; s < scratch_cut_batch_slots_.size(); ++s) {
+        scratch_cut_batch_slots_[s].context.reserve(scratch_cut_batch_reserved_dofs_,
+                                                    scratch_cut_batch_reserved_qpts_,
+                                                    scratch_cut_batch_reserved_dim_);
+    }
+    if (scratch_cut_batch_outputs_.size() < n_terms * n) {
+        scratch_cut_batch_outputs_.resize(n_terms * n);
+    }
+    if (scratch_cut_batch_dofs_.size() < n_terms * n) {
+        scratch_cut_batch_dofs_.resize(n_terms * n);
+    }
+    scratch_cut_batch_context_ptrs_.assign(n, nullptr);
+    scratch_cut_batch_count_ = n;
+
+    // Each slot's cell, the first active term's cell rule and its geometry,
+    // and the rule's cut-volume constants.
+    for (std::size_t s = 0; s < n; ++s) {
+        const auto ordinal = ordinals[s];
+        const auto rule_index = loop.use_indexed_rules ? loop.indexed_rule_indices[ordinal] : ordinal;
+        const auto& rule = rules[rule_index];
+        GlobalIndex cell_id = static_cast<GlobalIndex>(rule.provenance.parent_entity);
+        if (rule_index < loop.metadata.size() && loop.metadata[rule_index].parent_entity >= 0) {
+            cell_id = static_cast<GlobalIndex>(loop.metadata[rule_index].parent_entity);
+        }
+        ++state.cut_rules_considered;
+        ++state.cut_full_rules;
+        auto& slot = scratch_cut_batch_slots_[s];
+        slot.cell_id = cell_id;
+        slot.rule_index = rule_index;
+        const auto cell_type = mesh.getCellType(cell_id);
+
+        stage_start = cut_now();
+        slot.cell_rule = resolveQuadratureRule(
+            first_active_term.kernel->cellRuleSpaceOr(*first_active_term.test_space), cell_id, cell_type,
+            first_active_term.kernel->minimumCellQuadratureOrder());
+        state.cut_quadrature_points += slot.cell_rule->num_points();
+        state.cut_rule_time += cut_now() - stage_start;
+
+        stage_start = cut_now();
+        prepareGeometry(slot.context, mesh, cell_id, *slot.cell_rule);
+        savePreparedCellGeometry(slot.geometry);
+        slot.geometry_rule = slot.cell_rule;
+        state.cut_geometry_time += cut_now() - stage_start;
+
+        stage_start = cut_now();
+        initializeCutVolumeConstants(slot.jit_constants, loop.jit_constants, loop.jit_positional_aliases);
+        slot.jit_constants[cut_parameter_slots.volume_fraction] = rule.volume_fraction;
+        slot.jit_constants[cut_parameter_slots.side_indicator] = forms::cutSideIndicatorValue(rule.side);
+        slot.jit_constants[cut_parameter_slots.embedded_normal[0]] = rule.points.front().normal[0];
+        slot.jit_constants[cut_parameter_slots.embedded_normal[1]] = rule.points.front().normal[1];
+        slot.jit_constants[cut_parameter_slots.embedded_normal[2]] = rule.points.front().normal[2];
+        slot.jit_constants[cut_parameter_slots.stabilization_scale] = Real{0.0};
+        slot.jit_constants[cut_parameter_slots.quadrature_weight_sensitivity] = Real{0.0};
+        state.cut_jit_time += cut_now() - stage_start;
+    }
+
+    std::vector<std::unique_ptr<forms::cut_surface::Binding>> fraction_bindings;
+    for (std::size_t ti = 0; ti < n_terms; ++ti) {
+        const auto& t = terms[ti];
+        const auto& td = term_data[ti];
+        const auto& ts = state.term_scratch[ti];
+        if (!t.kernel->hasCell() || (!t.assemble_matrix && !t.assemble_vector)) {
+            continue;
+        }
+        const bool want_matrix = t.assemble_matrix && ts.insert_matrix != nullptr;
+        const bool want_vector = t.assemble_vector && ts.insert_vector != nullptr;
+        const bool own_cell_rule = &t != &first_active_term;
+        if (td.need_fraction_derivative) {
+            fraction_bindings.clear();
+            fraction_bindings.resize(n);
+        }
+
+        for (std::size_t s = 0; s < n; ++s) {
+            auto& slot = scratch_cut_batch_slots_[s];
+            auto& ctx = slot.context;
+            const auto cell_id = slot.cell_id;
+            const auto& rule = rules[slot.rule_index];
+            const auto cell_type = mesh.getCellType(cell_id);
+            auto& dofs = scratch_cut_batch_dofs_[ti * n + s];
+
+            stage_start = cut_now();
+            dofs.row_dofs = getCellDofsCached(mesh, cell_id, t.row_dof_map, t.row_dof_offset);
+            dofs.col_dofs = getCellDofsCached(mesh, cell_id, t.col_dof_map, t.col_dof_offset);
+            state.cut_dof_time += cut_now() - stage_start;
+
+            std::shared_ptr<const quadrature::QuadratureRule> term_rule = slot.cell_rule;
+            if (own_cell_rule) {
+                term_rule = resolveQuadratureRule(t.kernel->cellRuleSpaceOr(*t.test_space), cell_id, cell_type,
+                                                  t.kernel->minimumCellQuadratureOrder());
+            }
+            requireCutVolumeRuleOrder(*term_rule, true, t.kernel->minimumCellQuadratureOrder(), cell_type, cell_id,
+                                      "StandardAssembler::assembleCutVolumesFused");
+            stage_start = cut_now();
+            if (!term_rule->same_cache_identity(*slot.geometry_rule)) {
+                prepareGeometry(ctx, mesh, cell_id, *term_rule);
+                savePreparedCellGeometry(slot.geometry);
+                slot.geometry_rule = term_rule;
+            } else {
+                restorePreparedCellGeometry(slot.geometry);
+            }
+            state.cut_geometry_time += cut_now() - stage_start;
+
+            stage_start = cut_now();
+            prepareBasis(ctx, mesh, cell_id, *t.test_space, *t.trial_space, td.required_data, *term_rule);
+            state.cut_basis_time += cut_now() - stage_start;
+
+            stage_start = cut_now();
+            prepareFrameExplicitGeometry(ctx, mesh, cell_id, cell_type, *term_rule, td.required_data);
+            state.cut_frame_time += cut_now() - stage_start;
+
+            stage_start = cut_now();
+            ctx.setCutVolumeDomain(loop.interface_marker, rule.side);
+            ctx.setMaterialState(nullptr, nullptr, 0u, 0u);
+            ctx.setTimeIntegrationContext(time_integration_);
+            ctx.setHistoryWeights(history_weights_);
+            ctx.setTime(time_);
+            ctx.setTimeStep(dt_);
+            ctx.setRealParameterGetter(get_real_param_);
+            ctx.setParameterGetter(get_param_);
+            ctx.setUserData(user_data_);
+            ctx.setAuxiliaryValues(auxiliary_inputs_, auxiliary_state_, auxiliary_outputs_);
+            ctx.setLegacyCoupledValues(coupled_integrals_, coupled_aux_state_);
+            ctx.setAuxiliaryOutputBindings(auxiliary_output_bindings_);
+            ctx.clearAllPreviousSolutionData();
+            state.cut_context_time += cut_now() - stage_start;
+
+            ctx.setJITConstants(slot.jit_constants);
+
+            FE_THROW_IF(dofs.row_dofs.size() != static_cast<std::size_t>(ctx.numTestDofs()), FEException,
+                        "StandardAssembler::assembleCutVolumesFused: row DOF count does not match test space element DOFs");
+            FE_THROW_IF(dofs.col_dofs.size() != static_cast<std::size_t>(ctx.numTrialDofs()), FEException,
+                        "StandardAssembler::assembleCutVolumesFused: column DOF count does not match trial space element DOFs");
+
+            if (td.need_solution) {
+                stage_start = cut_now();
+                FE_THROW_IF(current_solution_view_ == nullptr && current_solution_.empty(), FEException,
+                            "StandardAssembler::assembleCutVolumesFused: kernel requires solution but no solution was set");
+                slot.solution_coeffs.resize(dofs.col_dofs.size());
+                gatherCellVectorCoefficients(cell_id, t.col_dof_map, t.col_dof_offset,
+                                             dofs.col_dofs, current_solution_view_,
+                                             current_solution_, slot.solution_coeffs,
+                                             "StandardAssembler::assembleCutVolumesFused", true);
+                if (ctx.trialUsesVectorBasis()) {
+                    applyVectorBasisGlobalToLocal(mesh, cell_id, *t.trial_space,
+                                                  std::span<Real>(slot.solution_coeffs));
+                }
+                ctx.setSolutionCoefficients(slot.solution_coeffs);
+
+                if (time_integration_ != nullptr) {
+                    const int required = requiredHistoryStates(time_integration_);
+                    if (required > 0) {
+                        FE_THROW_IF(previous_solutions_.size() < static_cast<std::size_t>(required), FEException,
+                                    "StandardAssembler::assembleCutVolumesFused: time integration requires " +
+                                        std::to_string(required) + " history states, but only " +
+                                        std::to_string(previous_solutions_.size()) + " were provided");
+                        if (slot.previous_solution_coeffs.size() < static_cast<std::size_t>(required)) {
+                            slot.previous_solution_coeffs.resize(static_cast<std::size_t>(required));
+                        }
+                        for (int k = 1; k <= required; ++k) {
+                            const auto& prev = previous_solutions_[static_cast<std::size_t>(k - 1)];
+                            const auto* prev_view =
+                                (static_cast<std::size_t>(k - 1) < previous_solution_views_.size())
+                                    ? previous_solution_views_[static_cast<std::size_t>(k - 1)]
+                                    : nullptr;
+                            FE_THROW_IF(prev.empty() && prev_view == nullptr, FEException,
+                                        "StandardAssembler::assembleCutVolumesFused: previous solution (k=" +
+                                            std::to_string(k) + ") not set");
+                            auto& local_prev = slot.previous_solution_coeffs[static_cast<std::size_t>(k - 1)];
+                            gatherCellVectorCoefficients(cell_id, t.col_dof_map,
+                                                         t.col_dof_offset,
+                                                         dofs.col_dofs, prev_view, prev,
+                                                         local_prev,
+                                                         "StandardAssembler::assembleCutVolumesFused", true);
+                            if (ctx.trialUsesVectorBasis()) {
+                                applyVectorBasisGlobalToLocal(mesh, cell_id, *t.trial_space,
+                                                              std::span<Real>(local_prev));
+                            }
+                            ctx.setPreviousSolutionCoefficientsK(k, local_prev);
+                        }
+                    }
+                }
+                state.cut_solution_time += cut_now() - stage_start;
+            }
+
+            stage_start = cut_now();
+            if (td.need_field_solutions) {
+                populateFieldSolutionData(ctx, mesh, cell_id, td.field_requirements);
+            }
+            // A batched rule has no material trajectory: its moving-domain data
+            // are those of the term's own requirements.
+            populateMovingDomainFieldData(ctx, td.required_data, "StandardAssembler::assembleCutVolumesFused");
+            state.cut_field_time += cut_now() - stage_start;
+
+            stage_start = cut_now();
+            auto& output = scratch_cut_batch_outputs_[ti * n + s];
+            prepareKernelOutputRequest(output, ctx.numTestDofs(), ctx.numTrialDofs(), want_matrix, want_vector);
+            if (td.need_fraction_derivative) {
+                auto [field, derivative] = cutFractionDerivative(mesh, cell_id, rule,
+                    loop.phase_rules.get(rule.provenance.marker, cell_id).surface, *t.trial_space);
+                fraction_bindings[s] = std::make_unique<forms::cut_surface::Binding>(ctx, field, std::move(derivative));
+            }
+            scratch_cut_batch_context_ptrs_[s] = &ctx;
+            state.cut_kernel_time += cut_now() - stage_start;
+        }
+
+        stage_start = cut_now();
+        t.kernel->computeCellBatch(
+            std::span<const AssemblyContext* const>(scratch_cut_batch_context_ptrs_.data(), n),
+            std::span<KernelOutput>(scratch_cut_batch_outputs_.data() + ti * n, n));
+        fraction_bindings.clear();
+        state.cut_kernel_time += cut_now() - stage_start;
+
+        stage_start = cut_now();
+        for (std::size_t s = 0; s < n; ++s) {
+            const auto& slot = scratch_cut_batch_slots_[s];
+            if (slot.context.testUsesVectorBasis() || slot.context.trialUsesVectorBasis()) {
+                applyVectorBasisOutputOrientation(mesh, slot.cell_id, *t.test_space,
+                                                  slot.cell_id, *t.trial_space,
+                                                  scratch_cut_batch_outputs_[ti * n + s]);
+            }
+        }
+        state.cut_orientation_time += cut_now() - stage_start;
+        if (own_cell_rule) {
+            // As after a term's own rule in the rule-by-rule body: the basis
+            // cache must not keep a rule this batch held.
+            cached_quad_rule_ptr_ = nullptr;
+        }
+    }
+    ++state.cut_full_side_batches;
+    state.cut_full_rule_time += cut_now() - batch_start;
+}
+
+void StandardAssembler::insertCutVolumeFullSideRule(const CutVolumeFusedLoop& loop,
+                                                    CutVolumeFusedThreadState& state,
+                                                    std::size_t slot_index,
+                                                    InsertSink& sink,
+                                                    AssemblyResult& result)
+{
+    // The insertions of one batched whole-cell rule, term by term, as
+    // assembleCutVolumeFusedRule inserts that rule.
+    const bool cut_timing = loop.cut_timing;
+    auto cut_now = [&]() -> double {
+        if (!cut_timing) {
+            return 0.0;
+        }
+        return std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const double insert_start = cut_now();
+    const std::span<const FusedCellTerm> terms = loop.terms;
+    const std::size_t n = scratch_cut_batch_count_;
+    const auto& slot = scratch_cut_batch_slots_[slot_index];
+    bool assembled_rule = false;
+    for (std::size_t ti = 0; ti < terms.size(); ++ti) {
+        const auto& t = terms[ti];
+        const auto& ts = state.term_scratch[ti];
+        if (!t.kernel->hasCell() || (!t.assemble_matrix && !t.assemble_vector)) {
+            continue;
+        }
+        const bool want_matrix = t.assemble_matrix && ts.insert_matrix != nullptr;
+        const bool want_vector = t.assemble_vector && ts.insert_vector != nullptr;
+        const auto& output = scratch_cut_batch_outputs_[ti * n + slot_index];
+        const auto& dofs = scratch_cut_batch_dofs_[ti * n + slot_index];
+        insertCutRule(sink, slot.cell_id, t.row_dof_map, t.row_dof_offset, t.col_dof_map, t.col_dof_offset,
+                      output, dofs.row_dofs, dofs.col_dofs, want_matrix ? ts.insert_matrix : nullptr,
+                      want_vector ? ts.insert_vector : nullptr);
+        assembled_rule = true;
+        if (output.has_matrix) {
+            result.matrix_entries_inserted +=
+                static_cast<GlobalIndex>(dofs.row_dofs.size() * dofs.col_dofs.size());
+        }
+        if (output.has_vector) {
+            result.vector_entries_inserted += static_cast<GlobalIndex>(dofs.row_dofs.size());
+        }
+    }
+    if (assembled_rule) {
+        result.elements_assembled++;
+        ++state.cut_rules_assembled;
+    }
+    const double insert_time = cut_now() - insert_start;
+    state.cut_insert_time += insert_time;
+    state.cut_full_rule_time += insert_time;
 }
 
 // Shared, read-only state of one assembleCutInterfaces call.

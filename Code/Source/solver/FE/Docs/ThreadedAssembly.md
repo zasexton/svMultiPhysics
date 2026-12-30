@@ -65,20 +65,23 @@ geometry mapping, the cut-volume epoch cache, the basis-cache handles) are
 exact: a hit returns the arrays a miss would compute, and the state after a
 hit equals the state after a miss.  The per-thread caches therefore change
 hit rates but not values.  The batched cell path keeps its batch boundaries,
-because block boundaries are multiples of the batch size.
+because block boundaries are multiples of the batch size.  The cut-volume
+loop's whole cells of the side are computed as cell batches within one item
+(a run) and inserted in rule order, so its insertions do not depend on the
+batch size or the thread count.
 
 ## What is threaded
 
 | Loop | Function | Item | Status |
 |---|---|---|---|
-| Cut volumes (fused terms; full and partial rules) | `assembleCutVolumesFused` | rule | threaded |
+| Cut volumes (fused terms, and single-kernel calls that insert their outputs; full and partial rules) | `assembleCutVolumesFused` | run of rules (one batch of whole cells of the side and the rules between them), or rule when no whole cell is batched | threaded |
 | Interior faces (ghost penalty, DG) | `assembleInteriorFaces` | face | threaded |
 | Cut interfaces | `assembleCutInterfaces` | interface rule | threaded |
 | Cells, monolithic kernel, matrix and vector | `assembleCellsFused` | batch of 32 cells | threaded with the coupled scalar-basis cache (affine simplices) |
 | Cells, monolithic kernel, residual only | `assembleCellsFused` | cell | threaded after the first cell |
 | Cells, mixed-block kernel | `assembleCellsFused` | batch of 32 cells | threaded, also by OpenMP threads (below) |
 | Cells, other `assembleCellsFused` paths (fused batches) | | | serial |
-| Boundary faces, interface faces, single-kernel cut volumes | | | serial (small share) |
+| Boundary faces, interface faces, single-kernel cut volumes that insert nothing (functional bridges) or need per-rule handling | | | serial (small share) |
 
 The free-surface runs use the first five rows; together they are the
 assembly time of the profiles (cut volumes about half of it).

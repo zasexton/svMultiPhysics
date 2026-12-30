@@ -32,6 +32,7 @@
 #include "Core/DeterministicParallel.h"
 #include "Dofs/DofMap.h"
 #include "Elements/ReferenceElement.h"
+#include "Forms/CutCellForms.h"
 #include "Forms/FormCompiler.h"
 #include "Forms/FormExpr.h"
 #include "Forms/FormKernels.h"
@@ -599,13 +600,14 @@ struct FusedSetup {
     CutIntegrationContext cut_context{makeCutContext(mesh, marker)};
 };
 
+template <class Kernel>
 std::vector<FusedCellTerm> makeFusedTerms(FusedSetup& s,
-                                          std::array<ProbeKernel*, 4> kernels,
+                                          std::array<Kernel*, 4> kernels,
                                           DenseSystemView& system)
 {
     const auto term = [&](const spaces::FunctionSpace& test,
                           const spaces::FunctionSpace& trial,
-                          ProbeKernel* kernel,
+                          Kernel* kernel,
                           const dofs::DofMap& row_map,
                           GlobalIndex row_offset,
                           const dofs::DofMap& col_map,
@@ -1278,7 +1280,7 @@ TEST(ThreadedAssembly, KernelErrorIsRaisedByTheSerialContinuation)
         assembler.setDofMap(s.u_map);
         assembler.setCurrentSolution(s.solution);
         DenseSystemView system(s.n_total);
-        auto terms = makeFusedTerms(s, {&uu, &up, &pu_throwing, &pp}, system);
+        auto terms = makeFusedTerms<ProbeKernel>(s, {&uu, &up, &pu_throwing, &pp}, system);
         EXPECT_THROW((void)assembler.assembleCutVolumesFused(
                          s.mesh, s.cut_context, FusedSetup::marker,
                          geometry::CutIntegrationSide::Negative, terms),
@@ -1856,6 +1858,481 @@ TEST(ThreadedAssembly, JITKernelDefersCompilesAndMatchesSerialBitwise)
             differences += std::memcmp(&m[i], &rm[i], sizeof(Real)) != 0 ? 1u : 0u;
         }
         EXPECT_EQ(differences, 0u);
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Whole cells of a cut-volume side through the batched cell kernels
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// ProbeKernel's integrand plus a term in the rule's cut-volume constants (its
+// volume fraction and normal, which differ from rule to rule); it counts its
+// batched calls, which compute each context as computeCell does.
+class RuleProbeKernel final : public AssemblyKernel {
+public:
+    explicit RuleProbeKernel(Real weight, GlobalIndex defer_cell = -1) : probe_(weight, defer_cell) {}
+
+    void computeCell(const AssemblyContext& ctx, KernelOutput& output) override
+    {
+        probe_.computeCell(ctx, output);
+        const auto constants = ctx.jitConstants();
+        if (constants.empty()) {
+            return;
+        }
+        const forms::CutCellParameterSlots slots{};
+        const Real rule_term = Real{1.0e8} * (constants[slots.volume_fraction] - Real{1.0}) +
+                               Real{0.1} * constants[slots.embedded_normal[0]] +
+                               Real{0.05} * constants[slots.embedded_normal[1]] +
+                               Real{0.02} * constants[slots.embedded_normal[2]];
+        for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
+            for (LocalIndex i = 0; i < ctx.numTestDofs(); ++i) {
+                output.local_vector[static_cast<std::size_t>(i)] +=
+                    ctx.integrationWeight(q) * ctx.basisValue(i, q) * rule_term;
+            }
+        }
+    }
+
+    [[nodiscard]] RequiredData getRequiredData() const override { return probe_.getRequiredData(); }
+    [[nodiscard]] bool supportsCellBatch() const noexcept override { return true; }
+
+    void computeCellBatch(std::span<const AssemblyContext* const> contexts,
+                          std::span<KernelOutput> outputs) override
+    {
+        batch_calls_.fetch_add(1, std::memory_order_relaxed);
+        AssemblyKernel::computeCellBatch(contexts, outputs);
+    }
+
+    [[nodiscard]] int cellBatchCalls() const { return batch_calls_.load(); }
+    [[nodiscard]] int deferralChecks() const { return probe_.deferralChecks(); }
+
+private:
+    ProbeKernel probe_;
+    std::atomic<int> batch_calls_{0};
+};
+
+// The context of `partial` (one rule per cell, cell c's rule at index c, as
+// makeCutContext's) with the rules of the cells where `whole(c)` turned into
+// whole cells of the side: full_cell_equivalent, the parent's measure and a
+// volume fraction of one up to a few ulps (isFullSideVolumeRule), one point
+// with a normal that varies from cell to cell.  The rule-by-rule loop
+// integrates such a rule with the kernel's standard cell rule, and its volume
+// fraction and normal reach the kernel as the rule's cut-volume constants.
+// The partial rules advertise degree 4, so a kernel may ask for degree 3.
+template <class Whole>
+CutIntegrationContext withWholeCells(const CutIntegrationContext& partial, int marker, Whole whole)
+{
+    CutIntegrationContext context;
+    const auto& rules = partial.volumeRules();
+    const auto& metadata = partial.metadata();
+    for (std::size_t c = 0; c < rules.size(); ++c) {
+        auto rule = rules[c];
+        auto meta = metadata[c];
+        rule.exact_polynomial_order = std::max(rule.exact_polynomial_order, 4);
+        if (whole(static_cast<GlobalIndex>(c))) {
+            const auto centroid = rule.points.front().point;
+            rule.full_cell_equivalent = true;
+            rule.volume_fraction = Real{1.0} - static_cast<Real>(c % 5u) * std::numeric_limits<Real>::epsilon();
+            rule.measure = rule.parent_measure * rule.volume_fraction;
+            geometry::CutQuadraturePoint qp;
+            qp.point = centroid;
+            qp.parent_coordinate = centroid;
+            const Real a = Real{0.37} * static_cast<Real>(c);
+            qp.normal = {{std::cos(a), Real{0.6} * std::sin(a), Real{0.8} * std::sin(a)}};
+            qp.weight = rule.measure;
+            rule.points.assign(1u, qp);
+            meta.volume_fraction = rule.volume_fraction;
+        }
+        context.addGeneratedVolumeRule(marker, std::move(meta), std::move(rule));
+    }
+    return context;
+}
+
+// Partial rules at cells with c % 7 in {2, 3} (pairs) and c % 11 == 5, whole
+// cells elsewhere: runs of whole cells of several lengths between partial
+// rules, inserted in cell order.
+[[nodiscard]] bool wholeCellOfMixedContext(GlobalIndex c)
+{
+    return !(c % 7 == 2 || c % 7 == 3 || c % 11 == 5);
+}
+
+AssemblyOptions batchOptions(int threads, int batch_size)
+{
+    AssemblyOptions options = threadOptions(threads);
+    options.use_batching = batch_size > 1;
+    options.batch_size = batch_size;
+    return options;
+}
+
+// The fused cut-volume system of makeFusedTerms on `context` with `options`;
+// returns the number of elements assembled.
+GlobalIndex assembleFusedWith(FusedSetup& s, const CutIntegrationContext& context,
+                              const AssemblyOptions& options, std::array<RuleProbeKernel*, 4> kernels,
+                              DenseSystemView& system)
+{
+    StandardAssembler assembler(options);
+    assembler.setDofMap(s.u_map);
+    assembler.setCurrentSolution(s.solution);
+    auto terms = makeFusedTerms(s, kernels, system);
+    const auto result = assembler.assembleCutVolumesFused(
+        s.mesh, context, FusedSetup::marker, geometry::CutIntegrationSide::Negative, terms);
+    EXPECT_TRUE(result.success);
+    return result.elements_assembled;
+}
+
+// Structured mesh of n x n Quad4 cells of the unit square with perturbed
+// interior vertices: no cell is a parallelogram, so every mapping is
+// non-affine.  Cells only (the cut-volume loops need no faces).
+class StructuredQuadMesh final : public IMeshAccess {
+public:
+    explicit StructuredQuadMesh(int n)
+    {
+        const int np = n + 1;
+        const Real h = Real{1.0} / static_cast<Real>(n);
+        coords_.resize(static_cast<std::size_t>(np * np));
+        for (int j = 0; j < np; ++j) {
+            for (int i = 0; i < np; ++i) {
+                std::array<Real, 3> x{h * i, h * j, Real{0.0}};
+                if (i > 0 && j > 0 && i < n && j < n) {
+                    x[0] += Real{0.13} * h * std::sin(Real{1.3} * i + Real{0.7} * j);
+                    x[1] += Real{0.11} * h * std::cos(Real{0.4} * i + Real{1.1} * j);
+                }
+                coords_[static_cast<std::size_t>(i + np * j)] = x;
+            }
+        }
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < n; ++i) {
+                const auto v = [&](int a, int b) { return static_cast<GlobalIndex>(a + np * b); };
+                cells_.push_back({v(i, j), v(i + 1, j), v(i + 1, j + 1), v(i, j + 1)});
+            }
+        }
+    }
+
+    [[nodiscard]] GlobalIndex numCells() const override { return static_cast<GlobalIndex>(cells_.size()); }
+    [[nodiscard]] GlobalIndex numOwnedCells() const override { return numCells(); }
+    [[nodiscard]] GlobalIndex numBoundaryFaces() const override { return 0; }
+    [[nodiscard]] GlobalIndex numInteriorFaces() const override { return 0; }
+    [[nodiscard]] int dimension() const override { return 2; }
+    [[nodiscard]] bool isOwnedCell(GlobalIndex) const override { return true; }
+    [[nodiscard]] ElementType getCellType(GlobalIndex) const override { return ElementType::Quad4; }
+    void getCellNodes(GlobalIndex cell_id, std::vector<GlobalIndex>& nodes) const override
+    {
+        const auto& c = cells_.at(static_cast<std::size_t>(cell_id));
+        nodes.assign(c.begin(), c.end());
+    }
+    [[nodiscard]] std::array<Real, 3> getNodeCoordinates(GlobalIndex node_id) const override
+    {
+        return coords_.at(static_cast<std::size_t>(node_id));
+    }
+    void getCellCoordinates(GlobalIndex cell_id, std::vector<std::array<Real, 3>>& coords) const override
+    {
+        coords.clear();
+        for (const auto v : cells_.at(static_cast<std::size_t>(cell_id))) {
+            coords.push_back(coords_[static_cast<std::size_t>(v)]);
+        }
+    }
+    [[nodiscard]] LocalIndex getLocalFaceIndex(GlobalIndex, GlobalIndex) const override
+    {
+        throw std::invalid_argument("StructuredQuadMesh: no faces");
+    }
+    [[nodiscard]] int getBoundaryFaceMarker(GlobalIndex) const override { return 1; }
+    [[nodiscard]] std::pair<GlobalIndex, GlobalIndex> getInteriorFaceCells(GlobalIndex) const override
+    {
+        throw std::invalid_argument("StructuredQuadMesh: no faces");
+    }
+    void forEachCell(std::function<void(GlobalIndex)> callback) const override
+    {
+        for (GlobalIndex c = 0; c < numCells(); ++c) {
+            callback(c);
+        }
+    }
+    void forEachOwnedCell(std::function<void(GlobalIndex)> callback) const override
+    {
+        forEachCell(std::move(callback));
+    }
+    void forEachBoundaryFace(int, std::function<void(GlobalIndex, GlobalIndex)>) const override {}
+    void forEachInteriorFace(std::function<void(GlobalIndex, GlobalIndex, GlobalIndex)>) const override {}
+
+    // DOF map with `components` components per vertex, as makeVertexDofMap's.
+    [[nodiscard]] dofs::DofMap vertexDofMap(int components) const
+    {
+        const auto n_nodes = static_cast<GlobalIndex>(coords_.size());
+        dofs::DofMap dof_map(numCells(), n_nodes * components, static_cast<LocalIndex>(4 * components));
+        std::vector<GlobalIndex> dofs(static_cast<std::size_t>(4 * components));
+        for (GlobalIndex c = 0; c < numCells(); ++c) {
+            const auto& cell = cells_[static_cast<std::size_t>(c)];
+            for (int comp = 0; comp < components; ++comp) {
+                for (int v = 0; v < 4; ++v) {
+                    dofs[static_cast<std::size_t>(comp * 4 + v)] =
+                        static_cast<GlobalIndex>(comp) * n_nodes + cell[static_cast<std::size_t>(v)];
+                }
+            }
+            dof_map.setCellDofs(c, dofs);
+        }
+        dof_map.setNumDofs(n_nodes * components);
+        dof_map.setNumLocalDofs(n_nodes * components);
+        dof_map.finalize();
+        return dof_map;
+    }
+
+private:
+    std::vector<std::array<Real, 3>> coords_{};
+    std::vector<std::array<GlobalIndex, 4>> cells_{};
+};
+
+// One partial rule per Quad4 cell (reference square [-1, 1]^2), with points
+// and weights that vary from cell to cell.
+CutIntegrationContext makeQuadCutContext(const StructuredQuadMesh& mesh, int marker)
+{
+    CutIntegrationContext context;
+    for (GlobalIndex c = 0; c < mesh.numCells(); ++c) {
+        const Real s = Real{0.03} * static_cast<Real>(c % 5);
+        const std::array<std::array<Real, 3>, 4> points{{
+            {{Real{-0.5} + s, Real{-0.4}, Real{0.0}}},
+            {{Real{0.3}, Real{-0.6} + s, Real{0.0}}},
+            {{Real{0.2}, Real{0.4}, Real{0.0}}},
+            {{Real{-0.3}, Real{0.1} + s, Real{0.0}}},
+        }};
+        geometry::CutQuadratureRule rule;
+        rule.kind = geometry::CutQuadratureKind::Volume;
+        rule.side = geometry::CutIntegrationSide::Negative;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            geometry::CutQuadraturePoint qp;
+            qp.point = points[i];
+            qp.parent_coordinate = qp.point;
+            qp.normal = {{Real{0.6}, Real{0.8}, Real{0.0}}};
+            qp.weight = Real{0.2} + Real{0.04} * static_cast<Real>(i) + Real{0.002} * static_cast<Real>(c % 11);
+            rule.measure += qp.weight;
+            rule.points.push_back(qp);
+        }
+        rule.parent_measure = Real{4.0};
+        rule.volume_fraction = rule.measure / rule.parent_measure;
+        rule.exact_polynomial_order = 4;
+        rule.provenance.parent_entity = static_cast<MeshIndex>(c);
+        rule.provenance.marker = marker;
+        rule.provenance.cut_topology_revision = 71u;
+        rule.provenance.predicate_policy_key = 59u;
+        rule.provenance.source_value_revision = 61u;
+
+        CutCellAssemblyMetadata metadata;
+        metadata.cell = static_cast<MeshIndex>(c);
+        metadata.parent_entity = static_cast<MeshIndex>(c);
+        metadata.volume_fraction = rule.volume_fraction;
+        metadata.side = rule.side;
+        metadata.provenance_id = "unit-threaded-assembly";
+        metadata.cut_topology_id = "unit-threaded-assembly";
+        metadata.revision_key = rule.provenance.cut_topology_revision;
+        metadata.cut_topology_revision = rule.provenance.cut_topology_revision;
+        metadata.quadrature_policy_key = rule.provenance.predicate_policy_key;
+        metadata.source_value_revision = rule.provenance.source_value_revision;
+        context.addGeneratedVolumeRule(marker, std::move(metadata), std::move(rule));
+    }
+    return context;
+}
+
+} // namespace
+
+TEST(ThreadedAssembly, WholeCellBatchesMatchTheRuleByRuleLoopBitwise)
+{
+    // Whole cells of the side go through the batched cell kernels, in runs of
+    // the assembler's batch size between partial rules, and every rule is
+    // inserted in rule order: the system equals that of an assembler that
+    // integrates rule by rule (no batching) bit for bit, for any batch size
+    // and thread count, on the fused path and on the single-kernel path.  The
+    // kernels read the per-rule constants, and the u-p kernel asks for a
+    // higher cell rule order than the first term, so its whole cells take a
+    // cell rule and geometry of their own.
+    FusedSetup s;
+    const auto mixed = withWholeCells(s.cut_context, FusedSetup::marker, wholeCellOfMixedContext);
+    RuleProbeKernel uu(Real{1.0}), up(Real{0.7}), pu(Real{-0.4}), pp(Real{1.3});
+    up.setMinimumCellQuadratureOrder(3);
+    const std::array<RuleProbeKernel*, 4> kernels{&uu, &up, &pu, &pp};
+    const auto batch_calls = [&]() {
+        return uu.cellBatchCalls() + up.cellBatchCalls() + pu.cellBatchCalls() + pp.cellBatchCalls();
+    };
+
+    DenseSystemView reference(s.n_total);
+    EXPECT_EQ(assembleFusedWith(s, mixed, batchOptions(1, 1), kernels, reference), s.mesh.numCells());
+    EXPECT_EQ(batch_calls(), 0);
+    for (const int threads : {1, 2, 4}) {
+        for (const int batch : {2, 3, 32}) {
+            const std::string label = "fused threads=" + std::to_string(threads) +
+                                      " batch=" + std::to_string(batch);
+            const int before = batch_calls();
+            DenseSystemView system(s.n_total);
+            EXPECT_EQ(assembleFusedWith(s, mixed, batchOptions(threads, batch), kernels, system),
+                      s.mesh.numCells())
+                << label;
+            EXPECT_GT(batch_calls(), before) << label;
+            expectBitwiseEqual(system, reference, label);
+        }
+    }
+
+    const auto assemble_single = [&](const AssemblyOptions& options, DenseSystemView& system) {
+        StandardAssembler assembler(options);
+        assembler.setDofMap(s.p_map);
+        assembler.setCurrentSolution(s.solution);
+        const auto result = assembler.assembleCutVolumes(
+            s.mesh, mixed, FusedSetup::marker, geometry::CutIntegrationSide::Negative,
+            s.pressure, s.pressure, pp, &system, &system, true, true);
+        EXPECT_TRUE(result.success);
+        EXPECT_EQ(result.elements_assembled, s.mesh.numCells());
+    };
+    const auto n_p = s.p_map.getNumDofs();
+    DenseSystemView single_reference(n_p);
+    const int single_before = pp.cellBatchCalls();
+    assemble_single(batchOptions(1, 1), single_reference);
+    EXPECT_EQ(pp.cellBatchCalls(), single_before);
+    for (const int threads : {1, 4}) {
+        DenseSystemView system(n_p);
+        assemble_single(batchOptions(threads, 32), system);
+        expectBitwiseEqual(system, single_reference, "single threads=" + std::to_string(threads));
+    }
+    EXPECT_GT(pp.cellBatchCalls(), single_before);
+}
+
+TEST(ThreadedAssembly, DeferredWorkInAWholeCellBatchContinuesSeriallyWithSameBits)
+{
+    // Lazy work met inside a batch on a thread (a JIT compile, say): the run
+    // is redone serially and the threads resume, with the bits of the
+    // rule-by-rule loop.
+    FusedSetup s;
+    const auto mixed = withWholeCells(s.cut_context, FusedSetup::marker, wholeCellOfMixedContext);
+    RuleProbeKernel uu(Real{1.0}), up(Real{0.7}), pu(Real{-0.4}), pp(Real{1.3});
+    // Cell 400 is a whole cell (400 % 7 == 1, 400 % 11 == 4).
+    const GlobalIndex defer_cell = 400;
+    ASSERT_TRUE(wholeCellOfMixedContext(defer_cell));
+    RuleProbeKernel pu_deferring(Real{-0.4}, defer_cell);
+    DenseSystemView reference(s.n_total);
+    (void)assembleFusedWith(s, mixed, batchOptions(1, 1), {&uu, &up, &pu, &pp}, reference);
+    DenseSystemView system(s.n_total);
+    (void)assembleFusedWith(s, mixed, batchOptions(4, 8), {&uu, &up, &pu_deferring, &pp}, system);
+    EXPECT_GT(pu_deferring.deferralChecks(), 0);
+    EXPECT_GT(pu_deferring.cellBatchCalls(), 0);
+    expectBitwiseEqual(system, reference, "deferred in a batch");
+}
+
+TEST(ThreadedAssembly, NonAffineWholeCellBatchesMatchTheRuleByRuleLoopBitwise)
+{
+    // Quad4 cells with perturbed vertices: every mapping is non-affine, so each
+    // batch slot's basis Hessians need that slot's own mapping nodes, which the
+    // batch restores before each term (restorePreparedCellGeometry).
+    StructuredQuadMesh mesh(9);
+    auto scalar = std::make_shared<spaces::H1Space>(ElementType::Quad4, 1);
+    spaces::ProductSpace vector_space(scalar, 2);
+    spaces::H1Space scalar_space(ElementType::Quad4, 1);
+    const auto u_map = mesh.vertexDofMap(2);
+    const auto p_map = mesh.vertexDofMap(1);
+    const GlobalIndex n_u = u_map.getNumDofs();
+    const GlobalIndex n_total = n_u + p_map.getNumDofs();
+    const auto solution = makeSolution(n_total);
+    constexpr int marker = 419;
+    const auto context = withWholeCells(makeQuadCutContext(mesh, marker), marker, wholeCellOfMixedContext);
+    RuleProbeKernel uu(Real{1.0}), up(Real{0.7}), pu(Real{-0.4}), pp(Real{1.3});
+    const auto assemble = [&](const AssemblyOptions& options, DenseSystemView& system) {
+        const auto term = [&](const spaces::FunctionSpace& test, const spaces::FunctionSpace& trial,
+                              RuleProbeKernel& kernel, const dofs::DofMap& row_map, GlobalIndex row_offset,
+                              const dofs::DofMap& col_map, GlobalIndex col_offset) {
+            FusedCellTerm t;
+            t.test_space = &test;
+            t.trial_space = &trial;
+            t.kernel = &kernel;
+            t.row_dof_map = &row_map;
+            t.col_dof_map = &col_map;
+            t.row_dof_offset = row_offset;
+            t.col_dof_offset = col_offset;
+            t.matrix_view = &system;
+            t.vector_view = &system;
+            t.assemble_matrix = true;
+            t.assemble_vector = true;
+            return t;
+        };
+        const std::array<FusedCellTerm, 4> terms{{
+            term(vector_space, vector_space, uu, u_map, 0, u_map, 0),
+            term(vector_space, scalar_space, up, u_map, 0, p_map, n_u),
+            term(scalar_space, vector_space, pu, p_map, n_u, u_map, 0),
+            term(scalar_space, scalar_space, pp, p_map, n_u, p_map, n_u),
+        }};
+        StandardAssembler assembler(options);
+        assembler.setDofMap(u_map);
+        assembler.setCurrentSolution(solution);
+        const auto result = assembler.assembleCutVolumesFused(
+            mesh, context, marker, geometry::CutIntegrationSide::Negative, terms);
+        EXPECT_TRUE(result.success);
+        EXPECT_EQ(result.elements_assembled, mesh.numCells());
+    };
+    DenseSystemView reference(n_total);
+    assemble(batchOptions(1, 1), reference);
+    EXPECT_EQ(uu.cellBatchCalls(), 0);
+    for (const int threads : {1, 3}) {
+        for (const int batch : {4, 32}) {
+            DenseSystemView system(n_total);
+            assemble(batchOptions(threads, batch), system);
+            expectBitwiseEqual(system, reference,
+                               "threads=" + std::to_string(threads) + " batch=" + std::to_string(batch));
+        }
+    }
+    EXPECT_GT(uu.cellBatchCalls(), 0);
+}
+
+#if defined(SVMP_FE_ENABLE_LLVM_JIT) && SVMP_FE_ENABLE_LLVM_JIT
+TEST(ThreadedAssembly, CompiledWholeCellBatchesMatchTheRuleByRuleLoopBitwise)
+{
+    // A compiled kernel with a cell term and a cut-volume term that reads the
+    // rule's volume fraction and normal (per-rule constants of each batch
+    // slot): its batched whole cells give the rule-by-rule system bit for bit.
+    FusedSetup s;
+    const auto mixed = withWholeCells(s.cut_context, FusedSetup::marker, wholeCellOfMixedContext);
+    const auto make_kernel = [&]() {
+        forms::SymbolicOptions sym_opts;
+        sym_opts.jit.enable = true;
+        forms::FormCompiler compiler(sym_opts);
+        const auto u = forms::FormExpr::trialFunction(s.pressure, "u");
+        const auto v = forms::FormExpr::testFunction(s.pressure, "v");
+        const auto form =
+            (u * v + forms::inner(forms::grad(u), forms::grad(v))).dx() +
+            ((Real{1.0} + Real{1.0e8} * (forms::cutVolumeFraction() - Real{1.0})) * u * v +
+             forms::inner(forms::cutRuleNormal(), forms::grad(u)) * v)
+                .dCutVolume(FusedSetup::marker, forms::CutVolumeSide::Negative);
+        auto fallback = std::make_shared<forms::FormKernel>(compiler.compileBilinear(form));
+        forms::JITOptions jit_opts;
+        jit_opts.enable = true;
+        return std::make_unique<forms::jit::JITKernelWrapper>(fallback, jit_opts);
+    };
+    const auto assemble = [&](const AssemblyOptions& options, forms::jit::JITKernelWrapper& kernel,
+                              DenseSystemView& system) {
+        StandardAssembler assembler(options);
+        assembler.setDofMap(s.p_map);
+        const auto result = assembler.assembleCutVolumes(
+            s.mesh, mixed, FusedSetup::marker, geometry::CutIntegrationSide::Negative,
+            s.pressure, s.pressure, kernel, &system, nullptr, true, false);
+        ASSERT_TRUE(result.success);
+        EXPECT_EQ(result.elements_assembled, s.mesh.numCells());
+    };
+    const auto n = s.p_map.getNumDofs();
+    auto reference_kernel = make_kernel();
+    DenseSystemView reference(n);
+    assemble(batchOptions(1, 1), *reference_kernel, reference);
+    ASSERT_TRUE(reference_kernel->isJITReady());
+    for (const int threads : {1, 4}) {
+        for (const int batch : {5, 32}) {
+            auto kernel = make_kernel();
+            DenseSystemView system(n);
+            assemble(batchOptions(threads, batch), *kernel, system);
+            const auto rm = reference.matrixData();
+            const auto m = system.matrixData();
+            ASSERT_EQ(m.size(), rm.size());
+            std::size_t differences = 0;
+            bool any_nonzero = false;
+            for (std::size_t i = 0; i < m.size(); ++i) {
+                differences += std::memcmp(&m[i], &rm[i], sizeof(Real)) != 0 ? 1u : 0u;
+                any_nonzero = any_nonzero || m[i] != Real{0.0};
+            }
+            EXPECT_EQ(differences, 0u) << "threads=" << threads << " batch=" << batch;
+            EXPECT_TRUE(any_nonzero);
+        }
     }
 }
 #endif

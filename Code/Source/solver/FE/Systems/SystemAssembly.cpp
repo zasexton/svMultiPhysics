@@ -491,6 +491,44 @@ public:
         }
     }
 
+    [[nodiscard]] bool supportsCellBatch() const noexcept override { return true; }
+
+    // Each term's kernel computes the whole batch, and each output is the sum
+    // of the term outputs in term order, as computeCell sums one cell's.
+    void computeCellBatch(std::span<const assembly::AssemblyContext* const> contexts,
+                          std::span<assembly::KernelOutput> outputs) override
+    {
+        const std::size_t n = std::min(contexts.size(), outputs.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            if (contexts[i] == nullptr) {
+                continue;
+            }
+            outputs[i].reserve(contexts[i]->numTestDofs(), contexts[i]->numTrialDofs(),
+                               want_matrix_, want_vector_);
+            outputs[i].clear();
+        }
+
+        thread_local std::vector<assembly::KernelOutput> scratch;
+        scratch.resize(std::max(scratch.size(), n));
+        for (const auto& term : terms_) {
+            for (std::size_t i = 0; i < n; ++i) {
+                if (contexts[i] == nullptr) {
+                    continue;
+                }
+                scratch[i].reserve(contexts[i]->numTestDofs(), contexts[i]->numTrialDofs(),
+                                   term.want_matrix, term.want_vector);
+                scratch[i].clear();
+            }
+            term.kernel->computeCellBatch(contexts.first(n),
+                                          std::span<assembly::KernelOutput>(scratch.data(), n));
+            for (std::size_t i = 0; i < n; ++i) {
+                if (contexts[i] != nullptr) {
+                    accumulateOutput(*contexts[i], outputs[i], term, scratch[i]);
+                }
+            }
+        }
+    }
+
     [[nodiscard]] std::string name() const override
     {
         return "CompositeCutVolumeCellKernel";
