@@ -343,15 +343,17 @@ Current settings (`Forms/JIT/JITEngine.cpp`, `LLVMGen.cpp`, `HardwareProfile.cpp
 - optimization level 3 from `PhysicsJITPolicy` (O3 IR pipeline, aggressive
   code generator);
 - target: the host CPU with all host features (`skylake-avx512` or `znver3`);
-- strict floating point (`JITFastMathMode::Strict`), but LLVMGen emits
-  `llvm.fmuladd` for scalar `a*b + c` at level 2 and above, and LLVM fuses it
-  into FMA on both node types;
+- contract-only floating point (`JITFastMathMode::ContractOnly`; see the
+  measurements below): any multiply that feeds an add may fuse into FMA on
+  both node types, and reassociation stays forbidden.  Before, strict
+  floating point (`JITFastMathMode::Strict`) fused only the `llvm.fmuladd`
+  that LLVMGen emits for scalar `a*b + c` at level 2 and above;
 - the hardware profile of a generic build reports 128-bit SIMD and 16
   registers, so the IR pipeline has no target machine (loop and SLP
   vectorization are effectively off) and the SIMD batch path is two lanes wide.
 
 Measured with environment overrides (`Forms/JIT/README.md`), against the same
-binary with default settings:
+binary with the default settings of the time (strict floating point):
 
 | Setting | Cold / warm speed-up | JIT compilation | Bitwise |
 |---------|----------------------|-----------------|---------|
@@ -362,10 +364,16 @@ binary with default settings:
 | `SVMP_JIT_FP_CONTRACT=on` | 1.007 / 1.007 (3D tanks 1.03-1.05) | unchanged | no |
 | `SVMP_JIT_FP_CONTRACT=off` | 0.996 / 0.998 | unchanged | no |
 
-No JIT setting is worth changing by default.  Contraction everywhere
-(`SVMP_JIT_FP_CONTRACT=on`) speeds up cut-volume assembly of the 3D tanks by
-about 12% but changes round-off; the largest field difference is the same 4e-9
-of `drop_L8_kagc`, and the counts are unchanged.
+On these mostly small 2D cases no JIT setting was worth changing by default.
+Contraction everywhere (`SVMP_JIT_FP_CONTRACT=on`) speeds up cut-volume
+assembly of the 3D tanks by about 12% but changes round-off; the largest field
+difference is the same 4e-9 of `drop_L8_kagc`, and the counts are unchanged.
+Where the kernels take a larger share of the time loop (19-21%), contraction
+cut the kernel time of a plain-flow VMS run (iliac artery, 75,819 Tet4) by 13%
+and of a 3D sessile drop by 9%, and the runs by 3.5% and 1.6% (EPYC 7543), with
+the same iteration counts and outcomes and fields within 3e-11 and 8e-7 of
+their scale.  Contraction is therefore the default; `SVMP_JIT_FP_CONTRACT=off`
+compiles the kernels without any fused multiply-add.
 
 JIT compilation costs 10-15 seconds per run with an empty object cache, 14% of
 the cold wall time of the reference cases and up to half of a short run.  A

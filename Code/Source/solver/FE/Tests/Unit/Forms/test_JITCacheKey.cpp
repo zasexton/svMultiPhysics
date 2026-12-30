@@ -199,6 +199,8 @@ TEST(JITCacheKey, GenericCodegenOptionsChangeKey)
     expectKeyChanges("SIMD batch", [](auto& in) { in.jit_options.simd_batch = false; });
     expectKeyChanges("fast math mode",
                      [](auto& in) { in.jit_options.fast_math_mode = JITFastMathMode::Relaxed; });
+    expectKeyChanges("strict fast math mode",
+                     [](auto& in) { in.jit_options.fast_math_mode = JITFastMathMode::Strict; });
     expectKeyChanges("debug info", [](auto& in) { in.jit_options.debug_info = true; });
 
     expectKeyChanges("tensor mode", [](auto& in) { in.jit_options.tensor.mode = TensorLoweringMode::Auto; });

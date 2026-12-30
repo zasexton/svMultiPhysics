@@ -616,6 +616,31 @@ TEST(JITCompilerCache, RegistryDistinguishesCodeGenerationPolicies)
     EXPECT_NE(compiler_base.get(), compiler_helper_budget.get());
 }
 
+TEST(JITFastMath, DefaultKernelsContractAndStrictKernelsKeepTheirOwnKeys)
+{
+    requireLLVMJITOrSkip();
+    ScopedJITCacheEnvVar unset("SVMP_JIT_FP_CONTRACT", nullptr);
+    EXPECT_EQ(JITOptions{}.fast_math_mode, JITFastMathMode::ContractOnly);
+
+    ScopedTempDir dumps("jit_fast_math_default");
+    const auto contracted = compileFunctionalWithIR(makeUnitTestJITOptions(), dumps.path() / "default");
+    auto strict_options = makeUnitTestJITOptions();
+    strict_options.fast_math_mode = JITFastMathMode::Strict;
+    const auto strict = compileFunctionalWithIR(strict_options, dumps.path() / "strict");
+
+    ASSERT_GT(multipliesAndAdds(contracted.ir), 0u);
+    ASSERT_GT(multipliesAndAdds(strict.ir), 0u);
+    EXPECT_GT(contractingInstructions(contracted.ir), 0u);
+    EXPECT_EQ(contractingInstructions(strict.ir), 0u);
+    EXPECT_NE(contracted.cache_key, strict.cache_key);
+
+    // SVMP_JIT_FP_CONTRACT=on promotes a strict request to exactly the default kernel.
+    ScopedJITCacheEnvVar on("SVMP_JIT_FP_CONTRACT", "on");
+    const auto promoted = compileFunctionalWithIR(strict_options, dumps.path() / "strict-on");
+    EXPECT_GT(contractingInstructions(promoted.ir), 0u);
+    EXPECT_EQ(promoted.cache_key, contracted.cache_key);
+}
+
 TEST(JITFastMath, ContractionOffCompilesStrictInstructions)
 {
     requireLLVMJITOrSkip();

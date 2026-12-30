@@ -45,9 +45,10 @@ Known limitations:
 - Runtime coefficients on boundary paths currently fall back in the wrapper.
 - Coupled helper splitting infrastructure exists but remains disabled pending
   requalification.
-- Numerical behavior is controlled by `JITOptions::fast_math_mode`; strict mode
-  is the default, with contract-only and relaxed modes available when callers
-  choose the performance/semantics tradeoff explicitly.
+- Numerical behavior is controlled by `JITOptions::fast_math_mode`;
+  contract-only mode is the default (multiply-adds may fuse; no reassociation),
+  with strict and relaxed modes available when callers choose the
+  performance/semantics tradeoff explicitly.
 
 ## Object Cache
 
@@ -102,9 +103,14 @@ it and however its compiles overlap.
 By default the JIT compiles for the host CPU with every host feature
 (`JITTargetMachineBuilder::detectHost()`), at the optimization level requested
 by the physics (`PhysicsJITPolicy::optimization_level`, 3).  Floating-point
-semantics are strict (`JITFastMathMode::Strict`), except that LLVMGen emits
-`llvm.fmuladd` for scalar `a*b + c` patterns at optimization level 2 and
-above, and LLVM fuses those into FMA instructions on CPUs that have them.
+semantics are contract-only (`JITFastMathMode::ContractOnly`): every
+floating-point instruction carries LLVM's contraction flag, so the code
+generator may fuse any multiply that feeds an add into one FMA instruction on
+CPUs that have them; reassociation and signed-zero behavior stay strict.  In
+strict mode (`JITFastMathMode::Strict`) only the `llvm.fmuladd` that LLVMGen
+emits for scalar `a*b + c` patterns at optimization level 2 and above may
+fuse.  Strict kernels keep their cache keys, and strict and contracted
+objects never share one.
 
 The hardware profile's SIMD width, register count and target-aware pipeline
 flag come from the instruction set the solver itself was compiled for, not
@@ -120,7 +126,7 @@ nothing; every override is a cache-key input):
 |----------|--------|--------|
 | `SVMP_JIT_OPT_LEVEL` | `0`..`3` | Replaces the requested optimization level (IR pipeline and code generator). Levels below 2 also stop the explicit `fmuladd` emission. |
 | `SVMP_JIT_CPU` | `host`, `x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4` | Compiles for a generic x86-64 level instead of the host CPU.  A level the host cannot execute is refused with a warning. |
-| `SVMP_JIT_FP_CONTRACT` | `off`, `on` | `off`: no fused multiply-add in JIT code (a contract-only mode becomes `JITFastMathMode::Strict` and `fmuladd` is split; a caller's relaxed mode keeps its flags).  `on`: a strict mode becomes `JITFastMathMode::ContractOnly`, so every multiply-add may fuse. |
+| `SVMP_JIT_FP_CONTRACT` | `off`, `on` | `off`: no fused multiply-add in JIT code (a contract-only mode becomes `JITFastMathMode::Strict` and `fmuladd` is split; a caller's relaxed mode keeps its flags).  `on`: a strict mode becomes `JITFastMathMode::ContractOnly`, the default, so every multiply-add may fuse. |
 | `SVMP_JIT_TARGET_AWARE` | `0`, `1` | Builds the IR pipeline with the target machine (cost-model driven loop and SLP vectorization). |
 | `SVMP_CACHE_PROFILE` | `L1d:<bytes>,L1i:<bytes>,L2:<bytes>,L3:<bytes>` | Replaces the cache sizes read from sysfs in the hardware profile. |
 

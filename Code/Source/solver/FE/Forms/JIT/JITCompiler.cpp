@@ -72,7 +72,8 @@ inline void hashMix(std::uint64_t& h, std::uint64_t v) noexcept
 /// JIT performance studies.  Unset variables change nothing.
 ///   SVMP_JIT_OPT_LEVEL=0..3     JITOptions::optimization_level
 ///   SVMP_JIT_FP_CONTRACT=on     fast_math_mode Strict -> ContractOnly (every
-///                               floating-point multiply-add may fuse)
+///                               floating-point multiply-add may fuse, as in
+///                               the default mode)
 ///   SVMP_JIT_FP_CONTRACT=off    fast_math_mode ContractOnly -> Strict (no
 ///                               instruction carries the contraction flag)
 /// SVMP_JIT_FP_CONTRACT=off also splits llvm.fmuladd in the code generator, and
@@ -1128,7 +1129,8 @@ JITCompileResult JITCompiler::Impl::compileMonolithicFormIR(
     hashMix(cache_key, hashString(cpu_name));
     hashMix(cache_key, hashString(cpu_features));
     hashMix(cache_key, hashString(llvm_version));
-    // Mixed only when non-default so that existing keys stay valid.
+    // Mixed only when not Strict: strict objects keep the keys they had while
+    // Strict was the default, and never share a key with contracted ones.
     if (options.fast_math_mode != JITFastMathMode::Strict) {
         hashMix(cache_key, static_cast<std::uint64_t>(options.fast_math_mode));
     }

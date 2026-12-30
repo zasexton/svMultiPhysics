@@ -327,10 +327,12 @@ struct JITSpecializationOptions {
 };
 
 enum class JITFastMathMode : std::uint8_t {
-    // Preserve strict IEEE-style builder flags; useful for interpreter parity
+    // Preserve strict IEEE-style builder flags: only the multiply-adds the
+    // generator emits as llvm.fmuladd may fuse. Useful for interpreter parity
     // and validation runs.
     Strict = 0,
-    // Permit only contraction, leaving reassociation and signed-zero behavior
+    // Permit only contraction (the default): any multiply feeding an add may
+    // fuse into one rounding, leaving reassociation and signed-zero behavior
     // strict.
     ContractOnly = 1,
     // Enable the previous relaxed builder policy for throughput-oriented runs.
@@ -369,7 +371,7 @@ struct JITOptions {
     bool dump_llvm_ir_optimized{false};
     bool debug_info{false};
     std::string dump_directory{"svmp_fe_jit_dumps"};
-    JITFastMathMode fast_math_mode{JITFastMathMode::Strict};
+    JITFastMathMode fast_math_mode{JITFastMathMode::ContractOnly};
     JITSpecializationOptions specialization{};
     JITBasisBakeOptions basis_baking{};
     TensorJITOptions tensor{};
