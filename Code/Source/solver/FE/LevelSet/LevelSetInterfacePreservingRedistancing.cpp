@@ -508,7 +508,8 @@ LevelSetZeroPolygonChange measureLevelSetZeroPolygonChange(
     if (local_failure.empty()) {
         local_failure = validate(isovalue, second, n);
     }
-    std::vector<Real> shift{Real{0.0}};
+    // The largest crossing shift and the coordinate scale, both maxima.
+    std::vector<Real> shift{Real{0.0}, Real{0.0}};
     std::vector<Real> first_segments;
     std::vector<Real> second_segments;
     if (local_failure.empty()) {
@@ -521,6 +522,11 @@ LevelSetZeroPolygonChange measureLevelSetZeroPolygonChange(
                 const int mb = cutEdges(cell, isovalue, second, pb);
                 if (ma != mb) {
                     ++change.cells_with_changed_cut;
+                }
+                if ((ma | mb) != 0) {
+                    for (const auto& x : cell.x) {
+                        shift[1] = std::max({shift[1], std::abs(x[0]), std::abs(x[1])});
+                    }
                 }
                 for (std::size_t e = 0; e < 3u; ++e) {
                     if ((ma & mb & (1 << e)) != 0) {
@@ -546,6 +552,7 @@ LevelSetZeroPolygonChange measureLevelSetZeroPolygonChange(
     change.cells_with_changed_cut =
         systems::collectiveSumSize(change.cells_with_changed_cut, context);
     change.max_crossing_shift = shift[0];
+    change.coordinate_scale = shift[1];
     const auto ends_a = openEnds(allGather(context, first_segments));
     const auto ends_b = openEnds(allGather(context, second_segments));
     change.open_ends_first = ends_a.size();
@@ -563,6 +570,13 @@ LevelSetZeroPolygonChange measureLevelSetZeroPolygonChange(
     change.success = true;
     change.diagnostic = "measured";
     return change;
+}
+
+bool levelSetZeroSetChangeNoFarther(const LevelSetZeroPolygonChange& candidate,
+                                    const LevelSetZeroPolygonChange& reference) noexcept
+{
+    return candidate.max_crossing_shift <= reference.max_crossing_shift &&
+           candidate.max_open_end_shift <= reference.max_open_end_shift;
 }
 
 } // namespace svmp::FE::level_set

@@ -774,7 +774,8 @@ LevelSetZeroPolygonChange measureLevelSetZeroSurfaceChange(
     if (local_failure.empty()) {
         local_failure = validate(isovalue, second, n);
     }
-    std::vector<Real> shift{Real{0.0}};
+    // The largest crossing shift and the coordinate scale, both maxima.
+    std::vector<Real> shift{Real{0.0}, Real{0.0}};
     std::vector<Real> first_triangles;
     std::vector<Real> second_triangles;
     if (local_failure.empty()) {
@@ -787,6 +788,11 @@ LevelSetZeroPolygonChange measureLevelSetZeroSurfaceChange(
                 const int mb = cutEdges(cell, isovalue, second, pb);
                 if (ma != mb) {
                     ++change.cells_with_changed_cut;
+                }
+                if ((ma | mb) != 0) {
+                    for (const auto& x : cell.x) {
+                        shift[1] = std::max({shift[1], std::abs(x[0]), std::abs(x[1]), std::abs(x[2])});
+                    }
                 }
                 for (std::size_t e = 0; e < 6u; ++e) {
                     if ((ma & mb & (1 << e)) != 0) {
@@ -811,6 +817,7 @@ LevelSetZeroPolygonChange measureLevelSetZeroSurfaceChange(
     change.cells_with_changed_cut =
         systems::collectiveSumSize(change.cells_with_changed_cut, context);
     change.max_crossing_shift = shift[0];
+    change.coordinate_scale = shift[1];
     const auto open_a = openEdges(allGather(context, first_triangles));
     const auto open_b = openEdges(allGather(context, second_triangles));
     change.open_ends_first = open_a.size();

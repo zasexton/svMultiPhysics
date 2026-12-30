@@ -830,16 +830,16 @@ void redistanceMaintainedLevelSet(
     }
     // A change of representation is judged by its own tolerances: the
     // restored volume equals the input volume within the restoration's
-    // tolerance, and no crossing or contact point ends farther from the input
-    // interface than the raw redistancing put it.  The physical flux of the
-    // accepted step is not a test of it: any moved crossing changes that flux.
+    // tolerance, and no crossing or open end ends farther from the input
+    // interface than the raw redistancing put it
+    // (levelSetZeroSetChangeNoFarther).  The physical flux of the accepted
+    // step is not a test of it: any moved crossing changes that flux.
     const bool representation_changed = redistance.applied && restored != input;
     const bool keeps_volume =
         std::abs(volume_after.negative_volume - volume_before.negative_volume) <=
         restoration.volume_tolerance;
     const bool keeps_interface =
-        change.max_crossing_shift <= change_raw.max_crossing_shift &&
-        change.max_open_end_shift <= change_raw.max_open_end_shift;
+        svmp::FE::level_set::levelSetZeroSetChangeNoFarther(change, change_raw);
     bool applied = representation_changed && keeps_volume && keeps_interface;
     std::optional<std::string> geometry_rejection;
     if (applied) {

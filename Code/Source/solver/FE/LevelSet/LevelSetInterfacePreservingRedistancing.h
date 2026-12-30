@@ -121,6 +121,10 @@ struct LevelSetZeroPolygonChange {
     // Largest distance from an open end (boundary crossing) of the first
     // field to the nearest open end of the second.
     Real max_open_end_shift{0.0};
+    // Largest coordinate magnitude of the vertices of the cells cut in either
+    // field: the scale of the rounding of every crossing, and so of both
+    // shifts above.
+    Real coordinate_scale{0.0};
     // Owned cells whose set of cut edges differs.
     std::size_t cells_with_changed_cut{0u};
     std::size_t open_ends_first{0u};
@@ -134,5 +138,17 @@ struct LevelSetZeroPolygonChange {
     Real isovalue,
     std::span<const Real> first,
     std::span<const Real> second);
+
+/**
+ * @brief True when @p candidate moves no shared crossing and no open end of
+ *        the zero set farther than @p reference does.
+ *
+ * Both changes are successful measures (measureLevelSetZeroPolygonChange or
+ * measureLevelSetZeroSurfaceChange) from the same first field.  The result
+ * depends only on the two communicator-global measures, so it is the same on
+ * every rank.
+ */
+[[nodiscard]] bool levelSetZeroSetChangeNoFarther(const LevelSetZeroPolygonChange& candidate,
+                                                  const LevelSetZeroPolygonChange& reference) noexcept;
 
 } // namespace svmp::FE::level_set
