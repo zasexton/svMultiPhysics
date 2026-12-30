@@ -26,14 +26,20 @@
 #include "Spaces/HCurlSpace.h"
 #include "Spaces/HDivSpace.h"
 #include "Spaces/H1Space.h"
+#include "Spaces/ProductSpace.h"
 #include "Spaces/SpaceFactory.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "Tests/Unit/Forms/JITTestHelpers.h"
 
 #include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace svmp {
@@ -960,6 +966,123 @@ TEST(JITExtendedParityTest, HistoryConvolutionMatchesInterpreter)
     options.prev_solution2 = std::vector<Real>{0.09, 0.03, -0.04, 0.01};
 
     expectJitMatchesInterpreterCell(mesh, dof_map, space, residual, U, /*vec_tol=*/1e-12, /*mat_tol=*/1e-12, options);
+}
+
+// A vector-valued argument on a scalar basis (one scalar basis per component) is assembled by component
+// block: the compiled kernel runs its dof loops once per component and emits no arithmetic on the
+// components a basis function does not carry. Every basis load of such an argument (value, gradient,
+// divergence, curl, component Hessian, symmetric-gradient divergence) and the operations on its zero
+// components must keep the interpreter's results, in the residual (test dofs by block) and the tangent
+// (test and trial dofs by block), on affine and non-affine cells, in 2D and 3D, at polynomial orders 1 and 2.
+TEST(JITExtendedParityTest, VectorArgumentsOnAScalarBasisMatchInterpreterByComponentBlock)
+{
+    struct Case {
+        const char* name;
+        ElementType cell;
+        int order;
+    };
+    const std::array<Case, 6> cases{{
+        {"Triangle3-P1", ElementType::Triangle3, 1},
+        {"Quad4-Q1", ElementType::Quad4, 1},
+        {"Triangle3-P2", ElementType::Triangle3, 2},
+        {"Tetra4-P1", ElementType::Tetra4, 1},
+        {"Hex8-Q1", ElementType::Hex8, 1},
+        {"Tetra4-P2", ElementType::Tetra4, 2},
+    }};
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        CurvedSingleCellMeshAccess mesh(c.cell, c.name);
+        const int dim = mesh.dimension();
+        auto base = std::make_shared<spaces::H1Space>(c.cell, c.order);
+        spaces::ProductSpace space(base, dim);
+        const auto dof_map = createSingleTetraDofMap(static_cast<LocalIndex>(space.dofs_per_element()));
+        const auto U = deterministicCoefficients(static_cast<std::size_t>(space.dofs_per_element()));
+
+        const auto u = TrialFunction(space, "u");
+        const auto v = TestFunction(space, "v");
+        std::vector<FormExpr> a_entries;
+        for (int d = 0; d < dim; ++d) {
+            a_entries.push_back(FormExpr::constant(Real(0.3) + Real(0.2) * static_cast<Real>(d)));
+        }
+        const auto a = FormExpr::asVector(std::move(a_entries));
+        const auto one = FormExpr::constant(Real(1.0));
+
+        std::vector<std::pair<const char*, FormExpr>> residuals{
+            {"gradients", inner(grad(u), grad(v)) + FormExpr::constant(Real(0.5)) * inner(sym(grad(u)), sym(grad(v)))},
+            {"divergence", div(u) * div(v) + FormExpr::constant(Real(0.25)) * div(u) * v.component(dim - 1)},
+            {"values", inner(u, v) * (one + inner(u, u)) + u.component(0) * v.component(dim - 1)},
+            {"advection", inner(grad(u) * u, v) + inner(transpose(grad(u)) * a, v) + inner(grad(v) * a, grad(u) * a)},
+            {"symmetric-gradient divergence",
+             inner(div(FormExpr::constant(Real(0.5)) * sym(grad(u))), v) + inner(grad(u), grad(v))},
+            {"component Hessians",
+             inner(hessian(u.component(0)), hessian(v.component(dim - 1))) + inner(grad(u), grad(v))},
+        };
+        if (dim == 3) {
+            residuals.emplace_back("curl", inner(curl(u), curl(v)) + inner(curl(u), v));
+        }
+        for (const auto& [label, integrand] : residuals) {
+            SCOPED_TRACE(label);
+            expectJitMatchesInterpreterCell(mesh, dof_map, space, integrand.dx(), U,
+                                            /*vec_tol=*/1e-12, /*mat_tol=*/1e-12);
+        }
+    }
+}
+
+// The component blocks take no arithmetic on structural zeros: with a coefficient that is NaN at run time,
+// every entry that couples two different components (all of whose products have a zero factor) stays
+// exactly +0.0, while the entries within one component are NaN. Before the blocks, a product 0 * NaN made
+// every entry NaN. Scalar and two-lane batches, with and without specialized loop sizes (the latter
+// hoists the gradient term out of the point loop on these affine cells).
+TEST(JITExtendedParityTest, StructuralZerosOfVectorArgumentsTakeNoArithmetic)
+{
+    CurvedSingleCellMeshAccess mesh(ElementType::Tetra4, "Tetra4");
+    auto base = std::make_shared<spaces::H1Space>(ElementType::Tetra4, /*order=*/1);
+    spaces::ProductSpace space(base, /*components=*/3);
+    const auto n = static_cast<GlobalIndex>(space.dofs_per_element());
+    const auto dof_map = createSingleTetraDofMap(static_cast<LocalIndex>(n));
+    const GlobalIndex per_component = n / 3;
+
+    const auto u = TrialFunction(space, "u");
+    const auto v = TestFunction(space, "v");
+    const auto c = FormExpr::parameterRef(0);
+    const auto a = FormExpr::asVector({FormExpr::constant(Real(0.3)), FormExpr::constant(Real(-0.2)),
+                                       FormExpr::constant(Real(0.7))});
+    const auto form = (c * inner(grad(u), grad(v)) + c * inner(u, v) + c * inner(grad(u) * a, v)).dx();
+    const std::array<Real, 1> parameters{std::numeric_limits<Real>::quiet_NaN()};
+
+    FormCompiler compiler;
+    for (const bool simd : {false, true}) {
+        for (const bool specialize : {false, true}) {
+            SCOPED_TRACE(std::string(simd ? "two-lane batch" : "scalar batch") +
+                         (specialize ? ", specialized sizes" : ", run-time sizes"));
+            auto options = defaultJitOptions();
+            options.simd_batch = simd;
+            options.specialization.enable = specialize;
+            options.cache_kernels = false;
+            auto source = std::make_shared<FormKernel>(compiler.compileBilinear(form));
+            forms::jit::JITKernelWrapper compiled(source, options);
+
+            assembly::StandardAssembler assembler;
+            assembler.setDofMap(dof_map);
+            assembler.setJITConstants(parameters);
+            assembly::DenseMatrixView A(n);
+            A.zero();
+            (void)assembler.assembleMatrix(mesh, space, space, compiled, A);
+            expectCompiledExecution(compiled, *source);
+
+            for (GlobalIndex i = 0; i < n; ++i) {
+                for (GlobalIndex j = 0; j < n; ++j) {
+                    const Real value = A.getMatrixEntry(i, j);
+                    if (i / per_component == j / per_component) {
+                        EXPECT_TRUE(std::isnan(value)) << "(" << i << "," << j << ") = " << value;
+                    } else {
+                        EXPECT_EQ(std::bit_cast<std::uint64_t>(value), std::uint64_t{0})
+                            << "(" << i << "," << j << ") = " << value;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #endif // SVMP_FE_ENABLE_LLVM_JIT

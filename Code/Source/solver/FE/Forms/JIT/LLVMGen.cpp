@@ -3777,6 +3777,29 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	                auto f_fmuladd = [&](llvm::Value* a, llvm::Value* b, llvm::Value* c) -> llvm::Value* {
 	                    return builder.CreateIntrinsic(llvm::Intrinsic::fmuladd, {a->getType()}, {a, b, c});
 	                };
+
+        // Component blocks of a dof loop. The dofs of a vector-valued argument on a scalar basis
+        // (one scalar basis per component) form one contiguous block per component: component c
+        // holds [c n/vd, (c+1) n/vd). emitArgumentDofLoop runs such a loop block by block and
+        // records each block's dof index here; the basis loads of that argument then know the
+        // component when the code is generated, take the scalar-basis form without the run-time
+        // test, and give literal zeros for the components the dof does not carry.
+        struct DofComponentBlock {
+            bool test_side{true};
+            std::size_t component{0};
+            std::size_t value_dimension{0};
+        };
+        std::unordered_map<const llvm::Value*, DofComponentBlock> dof_component_blocks;
+        auto dofComponent = [&](const llvm::Value* dof_index,
+                                bool test_side,
+                                std::size_t value_dimension) -> std::optional<std::size_t> {
+            const auto it = dof_component_blocks.find(dof_index);
+            if (it == dof_component_blocks.end() || it->second.test_side != test_side ||
+                it->second.value_dimension != value_dimension) {
+                return std::nullopt;
+            }
+            return it->second.component;
+        };
         auto f_min = [&](llvm::Value* a, llvm::Value* b) -> llvm::Value* {
             // Match std::min semantics: (b < a) ? b : a
             auto* pick_b = builder.CreateFCmpOLT(b, a);
@@ -5360,6 +5383,11 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             if (component >= value_dim || value_dim == 0u) {
                 return makeZero(matrixShape(dim, dim));
             }
+            if (const auto block = dofComponent(dof_index, test_side, value_dim)) {
+                return (*block == component)
+                           ? loadScalarPhysicalHessianMaybeBaked(side, test_side, dof_index, q_index, dim)
+                           : makeZero(matrixShape(dim, dim));
+            }
 
             auto* dofs_per_comp =
                 builder.CreateUDiv(n_dofs, builder.getInt32(static_cast<std::uint32_t>(value_dim)));
@@ -5537,6 +5565,15 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                            const std::string& name) -> CodeValue {
             const auto vd = static_cast<std::size_t>(shape.dims[0]);
             const auto dim = static_cast<std::size_t>(shape.dims[1]);
+            if (const auto block = dofComponent(dof_index, test_side, vd)) {
+                // The scalar-basis form below for a known component: its one nonzero row.
+                CodeValue out = makeZero(shape);
+                const auto g = loadScalarPhysicalGradientMaybeBaked(side, test_side, dof_index, product_grad_q_index);
+                for (std::size_t d = 0; d < dim; ++d) {
+                    out.elems[*block * dim + d] = g[d];
+                }
+                return out;
+            }
             auto* uses_vec_basis = builder.CreateICmpNE(test_side ? side.test_uses_vector_basis
                                                                   : side.trial_uses_vector_basis,
                                                         builder.getInt32(0));
@@ -5867,6 +5904,11 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             }
 
             const auto vd = static_cast<std::size_t>(shape.dims[0]);
+            if (const auto block = dofComponent(dof_index, /*test_side=*/false, vd)) {
+                CodeValue out = makeZero(shape);
+                out.elems[*block] = loadBasisScalarMaybeBaked(side, false, dof_index, q);
+                return out;
+            }
             auto* uses_vec_basis =
                 builder.CreateICmpNE(side.trial_uses_vector_basis, builder.getInt32(0));
             auto* vb = llvm::BasicBlock::Create(*ctx, std::string(name) + ".vec_basis", fn);
@@ -6511,6 +6553,19 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 
         auto scalarBasisCurl = [&](const SideView& side, bool test_side, llvm::Value* dof,
                                    llvm::Value* q, std::size_t value_dim) {
+            if (const auto block = dofComponent(dof, test_side, value_dim)) {
+                // curl(phi e_c) = grad(phi) x e_c, for the block's component c.
+                const auto g = loadScalarPhysicalGradientMaybeBaked(side, test_side, dof, q);
+                std::array<llvm::Value*, 3> curl{rc(0.0), rc(0.0), rc(0.0)};
+                if (*block == 0u) {
+                    curl = {rc(0.0), g[2], builder.CreateFNeg(g[1])};
+                } else if (*block == 1u) {
+                    curl = {builder.CreateFNeg(g[2]), rc(0.0), g[0]};
+                } else if (*block == 2u) {
+                    curl = {g[1], builder.CreateFNeg(g[0]), rc(0.0)};
+                }
+                return curl;
+            }
             auto* n = test_side ? side.n_test_dofs : side.n_trial_dofs;
             auto* per_component = builder.CreateUDiv(n, builder.getInt32(static_cast<unsigned>(value_dim)));
             auto* component = builder.CreateUDiv(dof, per_component);
@@ -7221,6 +7276,12 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         }
 
                         const auto vd = static_cast<std::size_t>(shape.dims[0]);
+                        if (const auto block = dofComponent(i_index, /*test_side=*/true, vd)) {
+                            CodeValue out = makeZero(shape);
+                            out.elems[*block] = loadBasisScalarMaybeBaked(side, true, i_index, q_index);
+                            values[op_idx] = out;
+                            break;
+                        }
                         auto* uses_vec_basis = builder.CreateICmpNE(side.test_uses_vector_basis, builder.getInt32(0));
                         auto* vb = llvm::BasicBlock::Create(*ctx, "test.vec_basis", fn);
                         auto* sb = llvm::BasicBlock::Create(*ctx, "test.scalar_basis", fn);
@@ -7280,6 +7341,12 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         }
 
                         const auto vd = static_cast<std::size_t>(shape.dims[0]);
+                        if (const auto block = dofComponent(j_index, /*test_side=*/false, vd)) {
+                            CodeValue out = makeZero(shape);
+                            out.elems[*block] = loadBasisScalarMaybeBaked(side, false, j_index, q_index);
+                            values[op_idx] = out;
+                            break;
+                        }
                         auto* uses_vec_basis = builder.CreateICmpNE(side.trial_uses_vector_basis, builder.getInt32(0));
                         auto* vb = llvm::BasicBlock::Create(*ctx, "trial.vec_basis", fn);
                         auto* sb = llvm::BasicBlock::Create(*ctx, "trial.scalar_basis", fn);
@@ -8073,6 +8140,16 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 
 	                            auto divSymGradTrialBasis = [&](std::size_t rows, std::size_t dim) -> CodeValue {
 	                                CodeValue out = makeZero(vectorShape(static_cast<std::uint32_t>(rows)));
+	                                if (const auto block = dofComponent(j_index, /*test_side=*/false, rows)) {
+	                                    // Row r: (lap(phi) [r == block] + d_r d_block phi) / 2.
+	                                    const auto H = loadMat3FromTable(side.trial_phys_hessians, side.n_trial_dofs, j_index, q_index);
+	                                    for (std::size_t r = 0; r < rows && r < dim; ++r) {
+	                                        auto* lap = (r == *block) ? traceHessBasis(H, dim) : rc(0.0);
+	                                        auto* h_rc = (*block < dim) ? H.elems[r * 3u + *block] : rc(0.0);
+	                                        out.elems[r] = mulReal(rc(0.5), addReal(lap, h_rc));
+	                                    }
+	                                    return out;
+	                                }
 	                                auto* dofs_per_comp =
 	                                    builder.CreateUDiv(side.n_trial_dofs, builder.getInt32(static_cast<std::uint32_t>(rows)));
 	                                auto* comp = builder.CreateUDiv(j_index, dofs_per_comp);
@@ -8355,6 +8432,12 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	                        auto divScalarBasis = [&](bool test_side,
 	                                                  llvm::Value* n_dofs,
 	                                                  llvm::Value* dof_index) -> llvm::Value* {
+	                            if (const auto block = dofComponent(dof_index, test_side, vd)) {
+	                                if (*block >= 3u) {
+	                                    return rc(0.0);
+	                                }
+	                                return loadScalarPhysicalGradientMaybeBaked(side, test_side, dof_index, q_index)[*block];
+	                            }
 	                            auto* dofs_per_comp = builder.CreateUDiv(n_dofs, builder.getInt32(static_cast<std::uint32_t>(vd)));
 	                            auto* comp = builder.CreateUDiv(dof_index, dofs_per_comp);
 	                            const auto g = loadScalarPhysicalGradientMaybeBaked(side, test_side, dof_index, q_index);
@@ -8372,6 +8455,9 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         };
 
                         auto divTest = [&]() -> llvm::Value* {
+                            if (dofComponent(i_index, /*test_side=*/true, vd)) {
+                                return divScalarBasis(/*test_side=*/true, side.n_test_dofs, i_index);
+                            }
                             auto* uses_vec_basis = builder.CreateICmpNE(side.test_uses_vector_basis, builder.getInt32(0));
                             auto* vb = llvm::BasicBlock::Create(*ctx, "div.test.vec_basis", fn);
                             auto* sb = llvm::BasicBlock::Create(*ctx, "div.test.scalar_basis", fn);
@@ -8399,6 +8485,9 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         };
 
                         auto divTrial = [&]() -> llvm::Value* {
+                            if (dofComponent(j_index, /*test_side=*/false, vd)) {
+                                return divScalarBasis(/*test_side=*/false, side.n_trial_dofs, j_index);
+                            }
                             auto* uses_vec_basis = builder.CreateICmpNE(side.trial_uses_vector_basis, builder.getInt32(0));
                             auto* vb = llvm::BasicBlock::Create(*ctx, "div.trial.vec_basis", fn);
                             auto* sb = llvm::BasicBlock::Create(*ctx, "div.trial.scalar_basis", fn);
@@ -8652,6 +8741,10 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         const auto vd = static_cast<std::size_t>(term.shapes[child_idx].dims[0]);
 
                         auto curlTest = [&]() -> CodeValue {
+                            if (dofComponent(i_index, /*test_side=*/true, vd)) {
+                                const auto c = scalarBasisCurl(side, true, i_index, q_index, vd);
+                                return makeVector(3u, c[0], c[1], c[2]);
+                            }
                             auto* uses_vec_basis = builder.CreateICmpNE(side.test_uses_vector_basis, builder.getInt32(0));
                             auto* vb = llvm::BasicBlock::Create(*ctx, "curl.test.vec_basis", fn);
                             auto* sb = llvm::BasicBlock::Create(*ctx, "curl.test.scalar_basis", fn);
@@ -8683,6 +8776,10 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         };
 
                         auto curlTrial = [&]() -> CodeValue {
+                            if (dofComponent(j_index, /*test_side=*/false, vd)) {
+                                const auto c = scalarBasisCurl(side, false, j_index, q_index, vd);
+                                return makeVector(3u, c[0], c[1], c[2]);
+                            }
                             auto* uses_vec_basis = builder.CreateICmpNE(side.trial_uses_vector_basis, builder.getInt32(0));
                             auto* vb = llvm::BasicBlock::Create(*ctx, "curl.trial.vec_basis", fn);
                             auto* sb = llvm::BasicBlock::Create(*ctx, "curl.trial.scalar_basis", fn);
@@ -14941,6 +15038,111 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                 }
             }
 
+            // Dof loops of a vector-valued argument on a scalar basis, by component block. The
+            // number of components of a term's test or trial argument when it is vector-valued;
+            // 0 for a scalar argument, or when the term's uses of the argument disagree.
+            auto argumentValueDimension = [&](const LoweredTerm& term, bool test_side) -> std::size_t {
+                std::size_t vd = 0u;
+                for (std::size_t k = 0; k < term.ir.ops.size(); ++k) {
+                    const auto type = term.ir.ops[k].type;
+                    const bool argument =
+                        test_side ? (type == FormExprType::TestFunction)
+                                  : ((type == FormExprType::TrialFunction && !is_residual) ||
+                                     type == FormExprType::GeometryTrialVectorVariation);
+                    if (!argument) {
+                        continue;
+                    }
+                    const auto& shape = term.shapes[k];
+                    const std::size_t d =
+                        (shape.kind == Shape::Kind::Vector) ? static_cast<std::size_t>(shape.dims[0]) : 1u;
+                    if (vd != 0u && vd != d) {
+                        return 0u;
+                    }
+                    vd = d;
+                }
+                return (vd >= 2u) ? vd : 0u;
+            };
+
+            // The component counts of the arguments whose dof loops run by component block; set
+            // while emitArgumentDofLoopNest emits the component-block version of a loop nest.
+            struct ArgumentBlocks {
+                std::size_t test{0u};
+                std::size_t trial{0u};
+            };
+            ArgumentBlocks active_argument_blocks{};
+
+            // A dof loop over the test or trial argument of side_single. In the component-block
+            // version of a nest it runs over the blocks [c m, (c+1) m), m = n / vd, one loop per
+            // component c, and records each block's dof index for the basis loads (the dof order
+            // within the nest changes, not the order in which any entry accumulates).
+            auto emitArgumentDofLoop = [&](bool test_side, const std::string& name, const auto& body_fn) {
+                auto* n_dofs = test_side ? side_single.n_test_dofs : side_single.n_trial_dofs;
+                const auto vd = test_side ? active_argument_blocks.test : active_argument_blocks.trial;
+                if (vd < 2u) {
+                    emitForLoop(n_dofs, name, body_fn, /*is_dof_loop=*/true);
+                    return;
+                }
+                auto* per_block = builder.CreateUDiv(n_dofs, builder.getInt32(static_cast<std::uint32_t>(vd)));
+                for (std::size_t c = 0; c < vd; ++c) {
+                    auto* first = builder.CreateMul(per_block, builder.getInt32(static_cast<std::uint32_t>(c)));
+                    emitForLoop(per_block, name + "_c" + std::to_string(c), [&](llvm::Value* k) {
+                        auto* dof = builder.CreateAdd(first, k, name + "_c" + std::to_string(c) + ".dof");
+                        dof_component_blocks[dof] = DofComponentBlock{test_side, c, vd};
+                        body_fn(dof);
+                        dof_component_blocks.erase(dof);
+                    }, /*is_dof_loop=*/true);
+                }
+            };
+
+            // A term's dof-loop nest, emitted twice behind one run-time test: by component block
+            // when every vector-valued argument uses a scalar basis and has a whole number of dofs
+            // per component, and with one loop per argument otherwise (a vector-valued basis).
+            // A space either uses a vector-valued basis or not, so the test is taken once per
+            // point instead of once per basis load.
+            auto emitArgumentDofLoopNest = [&](const LoweredTerm& term,
+                                               bool with_trial_loop,
+                                               const std::string& name,
+                                               const auto& nest_fn) {
+                ArgumentBlocks blocks{};
+                blocks.test = argumentValueDimension(term, /*test_side=*/true);
+                blocks.trial = with_trial_loop ? argumentValueDimension(term, /*test_side=*/false) : 0u;
+                if (blocks.test < 2u && blocks.trial < 2u) {
+                    nest_fn();
+                    return;
+                }
+                llvm::Value* use_blocks = nullptr;
+                const auto require = [&](llvm::Value* uses_vector_basis, llvm::Value* n_dofs, std::size_t vd) {
+                    auto* vd32 = builder.getInt32(static_cast<std::uint32_t>(vd));
+                    auto* scalar_basis = builder.CreateICmpEQ(uses_vector_basis, builder.getInt32(0));
+                    auto* whole = builder.CreateICmpEQ(builder.CreateMul(builder.CreateUDiv(n_dofs, vd32), vd32), n_dofs);
+                    auto* ok = builder.CreateAnd(scalar_basis, whole);
+                    use_blocks = (use_blocks == nullptr) ? ok : builder.CreateAnd(use_blocks, ok);
+                };
+                if (blocks.test >= 2u) {
+                    require(side_single.test_uses_vector_basis, side_single.n_test_dofs, blocks.test);
+                }
+                if (blocks.trial >= 2u) {
+                    require(side_single.trial_uses_vector_basis, side_single.n_trial_dofs, blocks.trial);
+                }
+                auto* blocked_bb = llvm::BasicBlock::Create(*ctx, name + ".component_blocks", fn);
+                auto* plain_bb = llvm::BasicBlock::Create(*ctx, name + ".argument_loops", fn);
+                auto* done_bb = llvm::BasicBlock::Create(*ctx, name + ".dof_loops_done", fn);
+                builder.CreateCondBr(use_blocks, blocked_bb, plain_bb);
+
+                builder.SetInsertPoint(blocked_bb);
+                const auto enclosing = active_argument_blocks;
+                active_argument_blocks = blocks;
+                nest_fn();
+                active_argument_blocks = enclosing;
+                builder.CreateBr(done_bb);
+
+                builder.SetInsertPoint(plain_bb);
+                nest_fn();
+                builder.CreateBr(done_bb);
+
+                builder.SetInsertPoint(done_bb);
+            };
+
             // Determine whether a term's integrand is QP-constant on affine elements.
             // A term is QP-hoistable when is_affine AND:
             //   1. No QP-varying dep0 ops (DiscreteField, StateField, Coordinate,
@@ -15527,26 +15729,28 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     const bool emit_matrix =
                         (terms[t].target == LoweredTerm::Target::Matrix) ||
                         (terms[t].target == LoweredTerm::Target::Auto && want_matrix);
+                    emitArgumentDofLoopNest(terms[t], emit_matrix, "h" + std::to_string(t), [&]() {
                     if (emit_matrix) {
-                        emitForLoop(side_single.n_test_dofs, "hi" + std::to_string(t), [&](llvm::Value* i) {
-                            emitForLoop(side_single.n_trial_dofs, "hj" + std::to_string(t), [&](llvm::Value* j) {
+                        emitArgumentDofLoop(/*test_side=*/true, "hi" + std::to_string(t), [&](llvm::Value* i) {
+                            emitArgumentDofLoop(/*test_side=*/false, "hj" + std::to_string(t), [&](llvm::Value* j) {
                                 auto* val = evalKernelIRSingle(terms[t], q_zero, i, j, side_single, cached_ptr);
                                 auto* contrib = mulReal(scaled_vol, val);
                                 emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
-                            }, /*is_dof_loop=*/true);
-                        }, /*is_dof_loop=*/true);
+                            });
+                        });
                     } else if (is_functional) {
                         auto* val = evalKernelIRSingle(terms[t], q_zero, builder.getInt32(0),
                                                         builder.getInt32(0), side_single, cached_ptr);
                         auto* contrib = mulReal(scaled_vol, val);
                         emitVectorAccum(element_vector_single, builder.getInt32(0), contrib);
                     } else {
-                        emitForLoop(side_single.n_test_dofs, "hi" + std::to_string(t), [&](llvm::Value* i) {
+                        emitArgumentDofLoop(/*test_side=*/true, "hi" + std::to_string(t), [&](llvm::Value* i) {
                             auto* val = evalKernelIRSingle(terms[t], q_zero, i, builder.getInt32(0), side_single, cached_ptr);
                             auto* contrib = mulReal(scaled_vol, val);
                             emitVectorAccum(element_vector_single, i, contrib);
-                        }, /*is_dof_loop=*/true);
+                        });
                     }
+                    });
                     builder.CreateBr(term_end);
                     builder.SetInsertPoint(term_end);
                     continue;  // Skip the standard QP-loop path below
@@ -15571,6 +15775,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     const bool emit_matrix =
                         (terms[t].target == LoweredTerm::Target::Matrix) ||
                         (terms[t].target == LoweredTerm::Target::Auto && want_matrix);
+                    emitArgumentDofLoopNest(terms[t], emit_matrix, "d" + std::to_string(t), [&]() {
                     if (emit_matrix) {
                         // Cost-weighted profitability test for trial-only caching.
                         // Compute the total subtree cost of trial-only ops and
@@ -15601,7 +15806,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         if (trial_cache_profitable) {
                             // Trial-outer, test-inner: compute trial-only ops once
                             // per trial DOF, then reuse across all test DOFs.
-                            emitForLoop(side_single.n_trial_dofs, "j" + std::to_string(t), [&](llvm::Value* j) {
+                            emitArgumentDofLoop(/*test_side=*/false, "j" + std::to_string(t), [&](llvm::Value* j) {
                                 std::vector<CodeValue> trial_vals;
                                 evalKernelIRSingleValue(terms[t], q, builder.getInt32(0), j, side_single,
                                                         /*indexed_env=*/nullptr, cached_ptr,
@@ -15610,13 +15815,13 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                                         /*skip_dep_mask=*/0x1u,
                                                         /*out_values=*/&trial_vals);
                                 const std::vector<CodeValue>* tc_ptr = &trial_vals;
-                                emitForLoop(side_single.n_test_dofs, "i" + std::to_string(t), [&](llvm::Value* i) {
+                                emitArgumentDofLoop(/*test_side=*/true, "i" + std::to_string(t), [&](llvm::Value* i) {
                                     auto* val = evalKernelIRSingle(terms[t], q, i, j, side_single, cached_ptr,
                                                                     tc_ptr, /*partial_cached_mask=*/0x2u);
                                     auto* contrib = mulReal(scaled_w, val);
                                     emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
-                                }, /*is_dof_loop=*/true);
-                            }, /*is_dof_loop=*/true);
+                                });
+                            });
                         } else {
                             // Test-only hoisting: compute dep_mask==0x1 ops once
                             // per test DOF, cache, reuse across trial DOFs.
@@ -15645,7 +15850,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 
                             if (test_cache_profitable) {
                                 // Test-outer, trial-inner with test-only caching.
-                                emitForLoop(side_single.n_test_dofs, "i" + std::to_string(t), [&](llvm::Value* i) {
+                                emitArgumentDofLoop(/*test_side=*/true, "i" + std::to_string(t), [&](llvm::Value* i) {
                                     std::vector<CodeValue> test_vals;
                                     evalKernelIRSingleValue(terms[t], q, i, builder.getInt32(0), side_single,
                                                             /*indexed_env=*/nullptr, cached_ptr,
@@ -15654,21 +15859,21 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                                             /*skip_dep_mask=*/0x2u,
                                                             /*out_values=*/&test_vals);
                                     const std::vector<CodeValue>* tc_ptr = &test_vals;
-                                    emitForLoop(side_single.n_trial_dofs, "j" + std::to_string(t), [&](llvm::Value* j) {
+                                    emitArgumentDofLoop(/*test_side=*/false, "j" + std::to_string(t), [&](llvm::Value* j) {
                                         auto* val = evalKernelIRSingle(terms[t], q, i, j, side_single, cached_ptr,
                                                                         tc_ptr, /*partial_cached_mask=*/0x1u);
                                         auto* contrib = mulReal(scaled_w, val);
                                         emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
-                                    }, /*is_dof_loop=*/true);
-                                }, /*is_dof_loop=*/true);
+                                    });
+                                });
                             } else {
-                                emitForLoop(side_single.n_test_dofs, "i" + std::to_string(t), [&](llvm::Value* i) {
-                                    emitForLoop(side_single.n_trial_dofs, "j" + std::to_string(t), [&](llvm::Value* j) {
+                                emitArgumentDofLoop(/*test_side=*/true, "i" + std::to_string(t), [&](llvm::Value* i) {
+                                    emitArgumentDofLoop(/*test_side=*/false, "j" + std::to_string(t), [&](llvm::Value* j) {
                                         auto* val = evalKernelIRSingle(terms[t], q, i, j, side_single, cached_ptr);
                                         auto* contrib = mulReal(scaled_w, val);
                                         emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
-                                    }, /*is_dof_loop=*/true);
-                                }, /*is_dof_loop=*/true);
+                                    });
+                                });
                             }
                         }
                     } else if (is_functional) {
@@ -15677,12 +15882,13 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                         auto* contrib = mulReal(scaled_w, val);
                         emitVectorAccum(element_vector_single, builder.getInt32(0), contrib);
                     } else {
-                        emitForLoop(side_single.n_test_dofs, "i" + std::to_string(t), [&](llvm::Value* i) {
+                        emitArgumentDofLoop(/*test_side=*/true, "i" + std::to_string(t), [&](llvm::Value* i) {
                             auto* val = evalKernelIRSingle(terms[t], q, i, builder.getInt32(0), side_single, cached_ptr);
                             auto* contrib = mulReal(scaled_w, val);
                             emitVectorAccum(element_vector_single, i, contrib);
-                        }, /*is_dof_loop=*/true);
+                        });
                     }
+                    });
                 }, /*is_dof_loop=*/false, /*is_qp_loop=*/true);
                 builder.CreateBr(term_end);
                 builder.SetInsertPoint(term_end);
@@ -17024,21 +17230,23 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                             const bool emit_matrix =
                                 (term.target == LoweredTerm::Target::Matrix) ||
                                 (term.target == LoweredTerm::Target::Auto && blk_data.want_matrix);
+                            emitArgumentDofLoopNest(term, emit_matrix, "ch" + ts, [&]() {
                             if (emit_matrix) {
-                                emitForLoop(side_single.n_test_dofs, "chi" + ts, [&](llvm::Value* i) {
-                                    emitForLoop(side_single.n_trial_dofs, "chj" + ts, [&](llvm::Value* j) {
+                                emitArgumentDofLoop(/*test_side=*/true, "chi" + ts, [&](llvm::Value* i) {
+                                    emitArgumentDofLoop(/*test_side=*/false, "chj" + ts, [&](llvm::Value* j) {
                                         auto* val = evalKernelIRSingle(term, q_zero, i, j, side_single, cached_ptr);
                                         auto* contrib = mulReal(scaled_vol, val);
                                         emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
-                                    }, /*is_dof_loop=*/true);
-                                }, /*is_dof_loop=*/true);
+                                    });
+                                });
                             } else {
-                                emitForLoop(side_single.n_test_dofs, "chi" + ts, [&](llvm::Value* i) {
+                                emitArgumentDofLoop(/*test_side=*/true, "chi" + ts, [&](llvm::Value* i) {
                                     auto* val = evalKernelIRSingle(term, q_zero, i, builder.getInt32(0), side_single, cached_ptr);
                                     auto* contrib = mulReal(scaled_vol, val);
                                     emitVectorAccum(element_vector_single, i, contrib);
-                                }, /*is_dof_loop=*/true);
+                                });
                             }
+                            });
                             builder.CreateBr(tx);
                             builder.SetInsertPoint(tx);
                             continue;
@@ -17059,6 +17267,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                             const bool emit_matrix =
                                 (term.target == LoweredTerm::Target::Matrix) ||
                                 (term.target == LoweredTerm::Target::Auto && blk_data.want_matrix);
+                            emitArgumentDofLoopNest(term, emit_matrix, "cd" + ts, [&]() {
                             if (emit_matrix) {
                                 std::uint32_t trial_only_cost_c = 0;
                                 std::size_t n_trial_only_c = 0;
@@ -17080,7 +17289,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                     (trial_only_cost_c * reuse_c >= hw.trialOnlyMinSavings());
 
                                 if (trial_cache_profitable_c) {
-                                    emitForLoop(side_single.n_trial_dofs, "cj" + ts, [&](llvm::Value* j) {
+                                    emitArgumentDofLoop(/*test_side=*/false, "cj" + ts, [&](llvm::Value* j) {
                                         std::vector<CodeValue> trial_vals;
                                         evalKernelIRSingleValue(term, q, builder.getInt32(0), j, side_single,
                                                                 /*indexed_env=*/nullptr, cached_ptr,
@@ -17089,13 +17298,13 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                                                 /*skip_dep_mask=*/0x1u,
                                                                 /*out_values=*/&trial_vals);
                                         const std::vector<CodeValue>* tc_ptr = &trial_vals;
-                                        emitForLoop(side_single.n_test_dofs, "ci" + ts, [&](llvm::Value* i) {
+                                        emitArgumentDofLoop(/*test_side=*/true, "ci" + ts, [&](llvm::Value* i) {
                                             auto* val = evalKernelIRSingle(term, q, i, j, side_single, cached_ptr,
                                                                             tc_ptr, /*partial_cached_mask=*/0x2u);
                                             auto* contrib = mulReal(scaled_w, val);
                                             emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
-                                        }, /*is_dof_loop=*/true);
-                                    }, /*is_dof_loop=*/true);
+                                        });
+                                    });
                                 } else {
                                     // Test-only hoisting for coupled blocks.
                                     std::uint32_t test_only_cost_c = 0;
@@ -17118,7 +17327,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                         (test_only_cost_c * test_reuse_c >= hw.trialOnlyMinSavings());
 
                                     if (test_cache_profitable_c) {
-                                        emitForLoop(side_single.n_test_dofs, "ci" + ts, [&](llvm::Value* i) {
+                                        emitArgumentDofLoop(/*test_side=*/true, "ci" + ts, [&](llvm::Value* i) {
                                             std::vector<CodeValue> test_vals;
                                             evalKernelIRSingleValue(term, q, i, builder.getInt32(0), side_single,
                                                                     /*indexed_env=*/nullptr, cached_ptr,
@@ -17127,30 +17336,31 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                                                     /*skip_dep_mask=*/0x2u,
                                                                     /*out_values=*/&test_vals);
                                             const std::vector<CodeValue>* tc_ptr = &test_vals;
-                                            emitForLoop(side_single.n_trial_dofs, "cj" + ts, [&](llvm::Value* j) {
+                                            emitArgumentDofLoop(/*test_side=*/false, "cj" + ts, [&](llvm::Value* j) {
                                                 auto* val = evalKernelIRSingle(term, q, i, j, side_single, cached_ptr,
                                                                                 tc_ptr, /*partial_cached_mask=*/0x1u);
                                                 auto* contrib = mulReal(scaled_w, val);
                                                 emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
-                                            }, /*is_dof_loop=*/true);
-                                        }, /*is_dof_loop=*/true);
+                                            });
+                                        });
                                     } else {
-                                        emitForLoop(side_single.n_test_dofs, "ci" + ts, [&](llvm::Value* i) {
-                                            emitForLoop(side_single.n_trial_dofs, "cj" + ts, [&](llvm::Value* j) {
+                                        emitArgumentDofLoop(/*test_side=*/true, "ci" + ts, [&](llvm::Value* i) {
+                                            emitArgumentDofLoop(/*test_side=*/false, "cj" + ts, [&](llvm::Value* j) {
                                                 auto* val = evalKernelIRSingle(term, q, i, j, side_single, cached_ptr);
                                                 auto* contrib = mulReal(scaled_w, val);
                                                 emitMatrixAccum(element_matrix_single, side_single.n_trial_dofs, i, j, contrib);
-                                            }, /*is_dof_loop=*/true);
-                                        }, /*is_dof_loop=*/true);
+                                            });
+                                        });
                                     }
                                 }
                             } else {
-                                emitForLoop(side_single.n_test_dofs, "ci" + ts, [&](llvm::Value* i) {
+                                emitArgumentDofLoop(/*test_side=*/true, "ci" + ts, [&](llvm::Value* i) {
                                     auto* val = evalKernelIRSingle(term, q, i, builder.getInt32(0), side_single, cached_ptr);
                                     auto* contrib = mulReal(scaled_w, val);
                                     emitVectorAccum(element_vector_single, i, contrib);
-                                }, /*is_dof_loop=*/true);
+                                });
                             }
+                            });
                         }, /*is_dof_loop=*/false, /*is_qp_loop=*/true);
                         builder.CreateBr(tx);
                         builder.SetInsertPoint(tx);

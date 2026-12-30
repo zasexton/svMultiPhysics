@@ -480,6 +480,42 @@ TEST(JITSIMDBatchParity, VectorTestScalarTrialCrossBlock_Triangle3)
     expectBilinearBatches(mesh, row_map, col_map, vel_space, pressure_space, (p * div(v)).dx());
 }
 
+// The other cross block: a scalar test argument against a vector-valued trial argument, whose dof loop
+// runs by component block.
+TEST(JITSIMDBatchParity, ScalarTestVectorTrialCrossBlock_Triangle3)
+{
+    FourTriangleMeshAccess mesh;
+    auto base = std::make_shared<spaces::H1Space>(ElementType::Triangle3, /*order=*/1);
+    spaces::ProductSpace vel_space(base, /*components=*/2);
+    spaces::H1Space pressure_space(ElementType::Triangle3, /*order=*/1);
+
+    auto row_map = createFourTriangleDofMap();
+    auto col_map = createFourTriangleVectorDofMap();
+
+    const auto u = TrialFunction(vel_space, "u");
+    const auto q = TestFunction(pressure_space, "q");
+    expectBilinearBatches(mesh, row_map, col_map, pressure_space, vel_space,
+                          (q * div(u) + inner(grad(q), u)).dx());
+}
+
+// Vector-valued test and trial arguments on a scalar basis: both dof loops run by component block, in the
+// scalar and the two-lane batch.
+TEST(JITSIMDBatchParity, VectorTestVectorTrialBlocks_Triangle3)
+{
+    FourTriangleMeshAccess mesh;
+    auto base = std::make_shared<spaces::H1Space>(ElementType::Triangle3, /*order=*/1);
+    spaces::ProductSpace space(base, /*components=*/2);
+    auto dof_map = createFourTriangleVectorDofMap();
+
+    const auto u = TrialFunction(space, "u");
+    const auto v = TestFunction(space, "v");
+    const auto a = FormExpr::asVector({FormExpr::constant(Real(0.4)), FormExpr::constant(Real(-0.3))});
+    expectBilinearBatches(mesh, dof_map, dof_map, space, space,
+                          (inner(grad(u), grad(v)) + div(u) * div(v) + inner(u, v) + inner(grad(u) * a, v) +
+                           u.component(0) * v.component(1))
+                              .dx());
+}
+
 // ============================================================================
 // Test 3: Stokes VMS velocity-velocity block on Triangle3 (2D)
 //
