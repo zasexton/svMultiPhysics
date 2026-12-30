@@ -146,18 +146,14 @@ struct FieldSlot {
 using systems::SelectorChoice;
 
 /**
- * @brief One boundary of a declared group: its marker, its tag word, its
+ * @brief One boundary of a declared group: its marker, its tag word and its
  *        coefficient values (in the catalogue's boundary_coefficient_specs
- *        order; absent: std::nullopt) and the stateless per-point law of a
- *        boundary evaluated at a stage.
- *
- * The law is excluded from the declaration's words and from its equality.
+ *        order; absent: std::nullopt).
  */
 struct GroupBoundaryDeclaration {
     int marker{-1};
     std::uint32_t tags{0};
     std::vector<std::optional<params::Value>> coefficients{};
-    interfaces::SnapshotPointLaw point_law{nullptr};
 };
 
 /**
@@ -189,8 +185,7 @@ struct FunctionalGroupDeclaration {
 /// each field slot, the switch word, each coefficient (a presence word, then
 /// its value), each boundary (marker, tag word, its coefficients), the
 /// selectors, the prefix and the owner.  Every real equal to zero is written
-/// as +0; the point laws, the catalogues and the stage evaluation are not
-/// words.
+/// as +0; the catalogues and the stage evaluation are not words.
 [[nodiscard]] CanonicalWords functionalGroupDeclarationWords(const FunctionalGroupDeclaration& declaration);
 
 /// Two declarations with the same words.
@@ -851,8 +846,8 @@ struct InterfaceStageBoundaryFunctional {
  * @p point_counts as an unsigned integer, each moment's measure and integral
  * (moments) and the census measure and counts, a missing value or one of
  * another type being a defect of the stage data (std::logic_error).  It checks
- * @p boundary_flags and @p boundary_checks per boundary, derives
- * @p boundary_derives, enters each moment's mean, sum * (1 / measure) per
+ * @p boundary_flags and @p boundary_checks per boundary, enters each moment's
+ * mean, sum * (1 / measure) per
  * component where the measure is positive (absent otherwise, zero for a mean
  * the stage catalogue declares Always), and the census label
  * interfaces::signCensusOf(census measure, above, below) when @p census_measure
@@ -872,7 +867,6 @@ struct InterfaceStageData {
     std::string coefficients_admissible{};
     std::vector<systems::ChannelDeclaration> boundary_flags{};
     std::vector<systems::ChannelIdentity> boundary_checks{};
-    std::vector<systems::ChannelDeclaration> boundary_derives{};
     std::vector<systems::ChannelDeclaration> totals{};
     std::vector<systems::ChannelDeclaration> total_flags{};
     std::vector<InterfaceStageBoundaryFunctional> boundary_functionals{};
@@ -1082,8 +1076,8 @@ struct InterfaceStageLawSampling;
  * first; then per boundary in row order the boundary flags and the boundary
  * checks (systems::firstChannelCheckFailure, texts.invalid_values for a
  * failing flag or a row without its own text), each failure thrown as
- * std::invalid_argument; then the boundary derives, the means and census
- * labels, the totals, and the total flags (texts.nonfinite_totals).  The
+ * std::invalid_argument; then the means and census labels, the totals, and
+ * the total flags (texts.nonfinite_totals).  The
  * block's table row and boundary rows are then the table's.
  */
 void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroupDeclaration& declaration);

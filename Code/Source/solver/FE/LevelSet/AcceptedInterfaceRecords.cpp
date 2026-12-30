@@ -1611,8 +1611,7 @@ void takeStageRows(AcceptedInterfaceStage& stage, const RecordValues& table, con
     }
 }
 
-/// Finalises the rows @p names of @p table, a block of @p declaration: reads, checks, derives, means and labels,
-/// totals.
+/// Finalises the rows @p names of @p table, a block of @p declaration: reads, checks, means and labels, totals.
 void finalizeStageTable(RecordValues& table, const std::vector<std::string>& names,
                         const FunctionalGroupDeclaration& declaration)
 {
@@ -1625,7 +1624,6 @@ void finalizeStageTable(RecordValues& table, const std::vector<std::string>& nam
                                                                    data.texts.invalid_values, instances)) {
             throw std::invalid_argument(std::string(*failure));
         }
-        systems::deriveChannels(data.boundary_derives, table, instances);
     }
     for (std::size_t i = 0; i < names.size(); ++i) {
         enterStageMeans(table, names[i], reads[i], data, stage_catalogue);

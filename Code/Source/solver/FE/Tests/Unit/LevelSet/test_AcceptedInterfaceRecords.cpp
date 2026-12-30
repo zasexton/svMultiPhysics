@@ -1100,14 +1100,12 @@ TEST(AcceptedInterfaceRecords, TheRecordTableNamesEveryValueTheChecksRead)
     EXPECT_EQ(functionalGroupRecordValues(record, without_catalogue, *d.catalogue).find("stage_total"), nullptr);
 }
 
-TEST(AcceptedInterfaceRecords, ContentKeysFollowTheWordsWithoutTheLawOrTheSignOfZero)
+TEST(AcceptedInterfaceRecords, ContentKeysFollowTheWordsWithoutTheSignOfZero)
 {
     GroupSystem s;
     const auto base = declaration(s);
     auto same = base;
     same.coefficients[1] = params::Value{0.5};
-    same.boundaries[0].point_law = [](const interfaces::SnapshotPointFrame&, const interfaces::SnapshotLawInputs&,
-                                      std::span<Real>) {};
     EXPECT_EQ(functionalGroupContentKey(base), functionalGroupContentKey(same));
     EXPECT_TRUE(sameFunctionalGroupDeclaration(base, same));
     auto zero = base;
