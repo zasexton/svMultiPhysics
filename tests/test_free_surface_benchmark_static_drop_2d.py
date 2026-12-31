@@ -154,6 +154,35 @@ def test_retired_kag_forms_are_rejected(tmp_path, capsys):
                 == (tmp_path / "explicit" / name).read_bytes())
 
 
+def test_centre_offset_moves_the_circle_and_its_default_is_the_protocol_centre(tmp_path):
+    """--centre-offset X Y (units of R) replaces the transcendental protocol offset; at its
+    default every written file is the protocol's, and a zero offset puts exactly the four axis
+    points of the circle on grid vertices at every level (the exact-node case)."""
+    argv = ["--level", "8", "--laplace-number", "12", "--max-steps", "2"]
+    assert gen.main(argv + ["--output-dir", str(tmp_path / "protocol")]) == 0
+    offset = [gen.CENTRE_OFFSET[0] / gen.RADIUS, gen.CENTRE_OFFSET[1] / gen.RADIUS]
+    assert gen.main(argv + ["--centre-offset", *map(repr, offset),
+                            "--output-dir", str(tmp_path / "stated")]) == 0
+    for name in ("solver.xml", "case.json", "mesh/mesh-complete.mesh.vtu"):
+        assert ((tmp_path / "protocol" / name).read_bytes()
+                == (tmp_path / "stated" / name).read_bytes())
+    for level in gen.LEVELS:
+        case = gen.generate(level, "surface_stress", 12.0, tmp_path / f"zero{level}",
+                            max_steps=2, centre_offset=(0.0, 0.0))
+        assert case["centre"] == [1.5, 1.5] and case["centre_offset"] == [0.0, 0.0]
+        assert case["min_abs_phi_over_h"] == 0.0 and case["wall_gap_over_h"] == 0.5 * level
+        points, _, _, _ = gen.structured_triangle_mesh(level)
+        phi = np.hypot(points[:, 0] - 1.5, points[:, 1] - 1.5) - 1.0
+        on_circle = points[phi == 0.0, :2]
+        assert sorted(map(tuple, on_circle)) == [(0.5, 1.5), (1.5, 0.5), (1.5, 2.5), (2.5, 1.5)]
+    shifted = gen.generate(8, "surface_stress", 12.0, tmp_path / "shifted", max_steps=2,
+                           centre_offset=(0.25, -0.125))
+    assert shifted["centre"] == [1.75, 1.375] and shifted["wall_gap_over_h"] == 2.0
+    with pytest.raises(ValueError, match="inside the box"):
+        gen.generate(8, "surface_stress", 12.0, tmp_path / "outside", centre_offset=(0.5, 0.0))
+    assert not (tmp_path / "outside").exists()
+
+
 def write_synthetic_run(run, level, speed_scale, growth=False, pressure_error=None, drop_last=False,
                         dt_divisor=1):
     """Emulate solver output: static phi, decaying velocity, near-Laplace pressure."""

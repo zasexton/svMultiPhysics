@@ -44,7 +44,9 @@ RADIUS = 1.0                                # R (length unit)
 BOX_SIDE = 3.0 * RADIUS                     # square box [0, 3R]^2
 # Fixed, non-grid-aligned centre: (pi, e)/100 * R from the box centre.  The
 # offsets are transcendental, so the circle cannot pass exactly through a
-# vertex of any of the nested dyadic grids h = R/level.
+# vertex of any of the nested dyadic grids h = R/level.  --centre-offset
+# replaces it (a zero offset puts four vertices exactly on the circle: the
+# exact-node case of EXACT_NODE_EVENTS_DESIGN.md).
 CENTRE_OFFSET = (math.pi / 100.0 * RADIUS, math.e / 100.0 * RADIUS)
 EXTERNAL_PRESSURE = 0.0
 DEFAULT_VISCOUS_TIMES = 5.0                 # run length in units rho*R^2/mu
@@ -508,7 +510,8 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
              dt_multiple_override: float | None = None,
              fixed_dt: float | None = None,
              semi_implicit: str = DEFAULT_SEMI_IMPLICIT,
-             dt_divisor: int = 1) -> dict:
+             dt_divisor: int = 1,
+             centre_offset: tuple[float, float] = CENTRE_OFFSET) -> dict:
     if level_set_velocity not in LEVEL_SET_VELOCITY:
         raise ValueError(f"--level-set-velocity must be one of {LEVEL_SET_VELOCITY}")
     if level not in LEVELS:
@@ -518,6 +521,10 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
         raise ValueError("--laplace-number must be positive and finite")
     if not (viscous_times > 0.0 and snapshots >= 4):
         raise ValueError("need viscous_times > 0 and at least 4 snapshots")
+    if not (len(centre_offset) == 2 and all(math.isfinite(c) for c in centre_offset)
+            and max(abs(c) for c in centre_offset) < 0.5 * BOX_SIDE - RADIUS):
+        raise ValueError("--centre-offset must keep the circle inside the box "
+                         f"(|offset| < {(0.5 * BOX_SIDE - RADIUS) / RADIUS:g} R per axis)")
     if output_dir.exists() and any(output_dir.iterdir()) and not force:
         raise FileExistsError(f"{output_dir} is not empty (use --force)")
 
@@ -534,12 +541,12 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
             steps, cadence, truncated = max_steps, 1, True
 
     points, cells, faces, n_cells_side = structured_triangle_mesh(level)
-    centre = np.array([0.5 * BOX_SIDE + CENTRE_OFFSET[0], 0.5 * BOX_SIDE + CENTRE_OFFSET[1]])
+    centre = np.array([0.5 * BOX_SIDE + centre_offset[0], 0.5 * BOX_SIDE + centre_offset[1]])
     phi = np.hypot(points[:, 0] - centre[0], points[:, 1] - centre[1]) - RADIUS
     h = schedule["h"]
     min_phi_over_h = float(np.min(np.abs(phi)) / h)
-    wall_gap_over_h = float((0.5 * BOX_SIDE - RADIUS - max(abs(CENTRE_OFFSET[0]),
-                                                           abs(CENTRE_OFFSET[1]))) / h)
+    wall_gap_over_h = float((0.5 * BOX_SIDE - RADIUS - max(abs(centre_offset[0]),
+                                                           abs(centre_offset[1]))) / h)
     laplace_pressure = SURFACE_TENSION / RADIUS
 
     mesh_dir = output_dir / "mesh"
@@ -575,7 +582,7 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
         "viscosity": schedule["viscosity"],
         "radius": RADIUS,
         "centre": centre.tolist(),
-        "centre_offset": list(CENTRE_OFFSET),
+        "centre_offset": list(centre_offset),
         "box": [0.0, BOX_SIDE, 0.0, BOX_SIDE],
         "cells_per_side": n_cells_side,
         "h": h,
@@ -654,6 +661,10 @@ def main(argv=None) -> int:
                         default=DEFAULT_SEMI_IMPLICIT,
                         help="Surface_tension_semi_implicit of the free surface (protocol value "
                              f"{DEFAULT_SEMI_IMPLICIT}, D13; None reproduces the earlier decks)")
+    parser.add_argument("--centre-offset", type=float, nargs=2, metavar=("X", "Y"), default=None,
+                        help="offset of the circle's centre from the box centre, in units of R "
+                             "(protocol value (pi, e)/100, which no grid vertex lies on; 0 0 puts "
+                             "four vertices exactly on the circle)")
     parser.add_argument("--force", action="store_true", help="allow a non-empty output dir")
     args = parser.parse_args(argv)
     try:
@@ -668,7 +679,9 @@ def main(argv=None) -> int:
                     max_steps=args.max_steps, force=args.force,
                     dt_multiple_override=args.dt_multiple, fixed_dt=args.dt,
                     semi_implicit=args.surface_tension_semi_implicit,
-                    dt_divisor=args.dt_divisor)
+                    dt_divisor=args.dt_divisor,
+                    centre_offset=(CENTRE_OFFSET if args.centre_offset is None else
+                                   (args.centre_offset[0] * RADIUS, args.centre_offset[1] * RADIUS)))
     print(f"wrote {args.output_dir}")
     for key in ("level_R_over_h", "capillary_form", "laplace_number", "viscosity",
                 "viscous_time", "end_time", "dt_rule", "dt", "dt_divisor", "dt_capillary_limit",
