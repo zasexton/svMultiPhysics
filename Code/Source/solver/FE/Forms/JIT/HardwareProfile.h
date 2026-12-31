@@ -13,9 +13,12 @@
  *
  * Falls back to conservative defaults when sysfs is not available (non-Linux
  * platforms, containers with restricted /sys access, etc.).
+ *
+ * Every budget is a function of the profile and the JIT options only, and the
+ * profile enters every kernel cache key (stableHash64()), so a kernel's code
+ * depends on its cache key alone, never on the kernels compiled before it.
  */
 
-#include <atomic>
 #include <cstdint>
 
 namespace svmp {
@@ -39,6 +42,9 @@ struct HardwareProfile {
     bool target_aware_pipeline{false};   // Pass TargetMachine to LLVM PassBuilder for
                                          // target-specific vectorization/cost decisions.
                                          // Safe on server CPUs; disabled on mobile (throttling).
+    std::uint32_t code_bytes_per_op{kCodeBytesPerOpX86_64}; // Bytes of machine code per KernelIR op
+                                         // that the code-size budgets assume: the fixed value
+                                         // of the target's instruction set (see below).
 
     /// Number of doubles that fit in one SIMD register.
     /// 2 for SSE2 (16 bytes), 4 for AVX2 (32 bytes), 8 for AVX-512 (64 bytes).
@@ -188,7 +194,18 @@ struct HardwareProfile {
         mix(simd_width_bytes);
         mix(fp_register_count);
         mix(target_aware_pipeline ? 1u : 0u);
+        mix(code_bytes_per_op);
         return h;
+    }
+
+    /// Bytes of machine code per KernelIR op for the code-size budgets (the
+    /// unroll policy, helper splitting and colocation grouping): @p requested
+    /// when it is positive (JITSpecializationOptions::bytes_per_op_estimate),
+    /// otherwise this target's code_bytes_per_op.  Both are cache-key inputs,
+    /// so the same key always yields the same object.
+    [[nodiscard]] std::uint64_t bytesPerOp(std::uint32_t requested) const noexcept
+    {
+        return (requested > 0u) ? requested : code_bytes_per_op;
     }
 
     // ----- Codegen calibration constants -----
@@ -197,22 +214,27 @@ struct HardwareProfile {
     // the KernelIR op mix, and the unrolling strategy. Centralized here so
     // that all FE/JIT consumers share the same defaults.
 
-    /// Estimated bytes of x86-64 machine code per KernelIR op after LLVM
-    /// codegen in the final emitted object. This is the static fallback;
-    /// use BytesPerOpCalibration for telemetry-driven per-process estimates
-    /// from actual compilations.
-    ///
-    /// Set to 300 based on empirical measurement: calibrated bpo from actual
-    /// LLVM compilations averages 280-350 for NS-VMS-class formulations on
-    /// Tet4/Tri3.  The previous value (58) was too low — budget decisions
-    /// made before telemetry kicked in (first 2 compilations) wildly
-    /// underestimated kernel sizes, causing priming kernels to be fully
-    /// unrolled to 128-234 KB (vs 32 KB L1i).
-    static constexpr std::uint64_t kBytesPerOp = 300;
+    /// The fixed code_bytes_per_op of each instruction set, chosen by the
+    /// instruction set the solver is built for (as the SIMD width and register
+    /// count are).  Each is the mean object size per KernelIR op (whole
+    /// objects, unrolled loops included, over the kernels' op counts before
+    /// unrolling) of every kernel that a set of reference decks compiles on
+    /// that instruction set: x86-64 156 (16,338,256 object bytes over 104,864
+    /// ops of 1,024 kernels, LLVM 17, Xeon Gold 5118); AArch64 118, the x86-64
+    /// value times the ratio 111/147 of the two instruction sets' means on one
+    /// reference deck compiled by one code generator.  Re-measure them when
+    /// the code generator changes the size of its code a lot (the
+    /// SVMP_JIT_TELEMETRY budget lines and the object cache's file sizes give
+    /// both counts).  A fixed value replaces a running average over the
+    /// kernels the process had compiled, with which a kernel's unroll and
+    /// split decisions, and so its object, depended on the compile order, on
+    /// the objects a warm cache supplied and on concurrent compiles.
+    static constexpr std::uint32_t kCodeBytesPerOpX86_64 = 156;
+    static constexpr std::uint32_t kCodeBytesPerOpAArch64 = 118;
 
     /// Raw bytes per KernelIR op for the un-unrolled instruction stream.
-    /// Unlike kBytesPerOp (calibrated from fully-unrolled kernels where the
-    /// bpo already embeds the DOF/QP repetition factor), this estimates only
+    /// Unlike code_bytes_per_op (object bytes of kernels whose unrolled loops
+    /// already repeat the DOF/QP body), this estimates only
     /// the per-iteration instruction encoding.  Used by the text budget
     /// estimator where the formula already multiplies by nq*nt*nj explicitly,
     /// avoiding the double-counting that previously disabled the budget path.
@@ -232,38 +254,6 @@ struct HardwareProfile {
 
 /// Return a cached singleton hardware profile (thread-safe, discovered once).
 [[nodiscard]] const HardwareProfile& hardwareProfile();
-
-/// Process-level telemetry-driven bytes-per-op calibration.
-/// Thread-safe: all members are atomic (relaxed ordering — eventual
-/// consistency is sufficient for a heuristic calibration value).
-///
-/// After each LLVM compilation, call recordSample(object_bytes, ir_op_count)
-/// to update the running estimate.  calibratedBytesPerOp() returns the
-/// measured value once enough samples exist, or the caller-provided fallback.
-struct BytesPerOpCalibration {
-    /// Record one compilation's object size and total KernelIR op count.
-    void recordSample(std::uint64_t object_bytes, std::uint64_t ir_ops) noexcept;
-
-    /// Return the best current estimate of bytes per KernelIR op.
-    /// Uses measured telemetry if >= kMinSamples compilations have been
-    /// observed; otherwise returns @p fallback.
-    [[nodiscard]] std::uint64_t calibratedBytesPerOp(
-        std::uint64_t fallback = HardwareProfile::kBytesPerOp) const noexcept;
-
-    static constexpr unsigned kMinSamples = 2;  // need at least 2 to average
-
-private:
-    std::atomic<std::uint64_t> total_bytes_{0};
-    std::atomic<std::uint64_t> total_ops_{0};
-    std::atomic<unsigned> n_samples_{0};
-};
-
-/// Return a process-global BytesPerOpCalibration instance (thread-safe).
-[[nodiscard]] BytesPerOpCalibration& bytesPerOpCalibration();
-
-/// Return a process-global calibration for raw loop-body bytes/op used by
-/// text-budget estimates before nq/nt/nj replication is applied.
-[[nodiscard]] BytesPerOpCalibration& rawBytesPerOpCalibration();
 
 } // namespace jit
 } // namespace forms

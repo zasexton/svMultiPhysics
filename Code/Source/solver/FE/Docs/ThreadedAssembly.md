@@ -148,8 +148,7 @@ safe for concurrent calls once the kernel is compiled: scratch is
 `thread_local` or local, compiled dispatch tables are immutable, and mutable
 bookkeeping is under the wrapper's mutex.  What is not safe, and not
 deterministic, is lazy one-time work: generic and specialized JIT compiles
-(the generated code depends on a global calibration fed by earlier compiles,
-and a second thread asking for a specialization while it is compiled would
+(a second thread asking for a specialization while it is compiled would
 silently use the generic kernel), the interpreter's first-use lowering of
 indexed access in the form IR, and the switch to the interpreter after a JIT
 runtime failure.

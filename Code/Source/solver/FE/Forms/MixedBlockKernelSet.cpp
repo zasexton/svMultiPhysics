@@ -252,9 +252,9 @@ std::size_t MixedBlockKernelSet::primeColocatedTextLayout()
     // available (FormIR terms → lowerToKernelIR → optimize → opCount).
     // Falls back to a conservative heuristic if lowering fails or no
     // FormIR is available.
-    // Use telemetry-calibrated bytes/op when available, else default.
-    const auto kBytesPerOp = jit::bytesPerOpCalibration().calibratedBytesPerOp(
-        options_.specialization.bytes_per_op_estimate);
+    // The target's fixed bytes/op (or the options' estimate), so the groups
+    // depend only on the kernels, the options and the target.
+    const auto kBytesPerOp = hw.bytesPerOp(options_.specialization.bytes_per_op_estimate);
     const auto kRawBytesPerOp = static_cast<std::uint64_t>(options_.specialization.raw_bytes_per_op_estimate);
     constexpr auto kFallbackOpsPerTerm = jit::HardwareProfile::kFallbackOpsPerTerm;
     auto estimateSpecSize = [&](const jit::JITCompiler::ColocatedKernelSpec& spec) -> std::uint64_t {

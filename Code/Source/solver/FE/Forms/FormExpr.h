@@ -314,10 +314,10 @@ struct JITSpecializationOptions {
     std::uint32_t helper_text_budget_bytes{0};
 
     // Estimated bytes of machine code per KernelIR op in the final emitted
-    // object. Used as the uncalibrated fallback for emitted-size telemetry
-    // when process-level calibration has insufficient samples.
-    // Canonical value: HardwareProfile::kBytesPerOp (300).
-    std::uint32_t bytes_per_op_estimate{300};
+    // object, used by the code-size budgets (unroll policy, helper splitting,
+    // colocation grouping). 0 => the current target's fixed value from the
+    // hardware profile (HardwareProfile::code_bytes_per_op).
+    std::uint32_t bytes_per_op_estimate{0};
 
     // Estimated bytes of machine code per KernelIR op in the unrolled loop
     // body before explicit nq/nt/nj replication factors are applied. Used by

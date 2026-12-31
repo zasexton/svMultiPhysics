@@ -82,10 +82,20 @@ and can be deleted while no job is using the cache.
 
 Kernel cache keys include the target triple, the data layout, the code
 generation CPU and its full feature list, the LLVM version, the hardware
-profile (cache sizes, SIMD width, register count) and the code-generation
-options below.  An object compiled on one node type is therefore never loaded
-on another node type: with the default host target, AVX-512 and AVX2 nodes use
-different keys, even when they share one cache directory.
+profile (cache sizes, SIMD width, register count, bytes of code per op) and
+the code-generation options below.  An object compiled on one node type is
+therefore never loaded on another node type: with the default host target,
+AVX-512 and AVX2 nodes use different keys, even when they share one cache
+directory.
+
+A kernel's code-size decisions (whether its quadrature and dof loops are
+unrolled, how its terms are split into helper functions, which kernels share a
+module) estimate its machine code as KernelIR op counts times a fixed bytes per
+op of the target (`HardwareProfile::code_bytes_per_op`, or
+`JITSpecializationOptions::bytes_per_op_estimate` when it is positive).  Both
+are key inputs and nothing measured from earlier compiles enters them, so one
+key always maps to one object, whatever the process compiled or loaded before
+it and however its compiles overlap.
 
 ## Code Generation Target And Floating-Point Contraction
 

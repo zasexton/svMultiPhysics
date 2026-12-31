@@ -93,6 +93,17 @@ namespace {
 #endif
 }
 
+/// The fixed bytes of machine code per KernelIR op of the instruction set the
+/// solver is built for (HardwareProfile::code_bytes_per_op).
+[[nodiscard]] constexpr std::uint32_t detectCodeBytesPerOp() noexcept
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return HardwareProfile::kCodeBytesPerOpAArch64;
+#else
+    return HardwareProfile::kCodeBytesPerOpX86_64;
+#endif
+}
+
 /// Detect whether target-aware LLVM PassBuilder is safe on this CPU.
 /// Mobile Intel CPUs (i7-8xxxU, i7-10xxxU, etc.) throttle frequency
 /// when executing AVX2/AVX-512 instructions, causing net regressions.
@@ -161,6 +172,7 @@ namespace {
     hp.simd_width_bytes = detectSimdWidth();
     hp.fp_register_count = detectFPRegisterCount();
     hp.target_aware_pipeline = detectTargetAwarePipeline();
+    hp.code_bytes_per_op = detectCodeBytesPerOp();
     return hp;
 }
 
@@ -217,36 +229,6 @@ HardwareProfile discoverHardwareProfile()
 const HardwareProfile& hardwareProfile()
 {
     static const HardwareProfile instance = discoverHardwareProfile();
-    return instance;
-}
-
-void BytesPerOpCalibration::recordSample(std::uint64_t object_bytes, std::uint64_t ir_ops) noexcept
-{
-    if (ir_ops == 0 || object_bytes == 0) return;
-    total_bytes_.fetch_add(object_bytes, std::memory_order_relaxed);
-    total_ops_.fetch_add(ir_ops, std::memory_order_relaxed);
-    n_samples_.fetch_add(1u, std::memory_order_relaxed);
-}
-
-std::uint64_t BytesPerOpCalibration::calibratedBytesPerOp(std::uint64_t fallback) const noexcept
-{
-    const auto n = n_samples_.load(std::memory_order_relaxed);
-    const auto ops = total_ops_.load(std::memory_order_relaxed);
-    if (n >= kMinSamples && ops > 0) {
-        return total_bytes_.load(std::memory_order_relaxed) / ops;
-    }
-    return fallback;
-}
-
-BytesPerOpCalibration& bytesPerOpCalibration()
-{
-    static BytesPerOpCalibration instance;
-    return instance;
-}
-
-BytesPerOpCalibration& rawBytesPerOpCalibration()
-{
-    static BytesPerOpCalibration instance;
     return instance;
 }
 

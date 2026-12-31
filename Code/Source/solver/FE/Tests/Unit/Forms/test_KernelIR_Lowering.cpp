@@ -764,35 +764,26 @@ TEST(HardwareProfile, CumulativeCacheBudgetIsPositive)
     EXPECT_LE(hp.qpCacheBudgetBytes(), hp.l1d.size_bytes);
 }
 
-TEST(HardwareProfile, BytesPerOpCalibrationDefaultsToStatic)
+// The code-size budgets read a fixed bytes-per-op value of the target (or the
+// options' positive estimate), never a value measured from earlier compiles,
+// and the value is a cache-key input through the profile hash.
+TEST(HardwareProfile, BudgetBytesPerOpIsTheTargetsFixedValueOrTheOptionsEstimate)
 {
-    // Before any samples, should return the static default.
-    jit::BytesPerOpCalibration cal;
-    EXPECT_EQ(cal.calibratedBytesPerOp(), jit::HardwareProfile::kBytesPerOp);
-    // Custom fallback is honored when uncalibrated.
-    EXPECT_EQ(cal.calibratedBytesPerOp(42u), 42u);
-    // After one sample, still not enough (need kMinSamples=2)
-    cal.recordSample(5800, 100);  // 58 bytes/op
-    EXPECT_EQ(cal.calibratedBytesPerOp(), jit::HardwareProfile::kBytesPerOp);
-    // After two samples, should return the measured average
-    cal.recordSample(4200, 100);  // 42 bytes/op → average (5800+4200)/(100+100) = 50
-    EXPECT_EQ(cal.calibratedBytesPerOp(), 50u);
-    // Custom fallback is ignored once calibrated.
-    EXPECT_EQ(cal.calibratedBytesPerOp(999u), 50u);
-}
+    const auto& hp = jit::hardwareProfile();
+#if defined(__aarch64__) || defined(_M_ARM64)
+    EXPECT_EQ(hp.code_bytes_per_op, jit::HardwareProfile::kCodeBytesPerOpAArch64);
+#else
+    EXPECT_EQ(hp.code_bytes_per_op, jit::HardwareProfile::kCodeBytesPerOpX86_64);
+#endif
+    EXPECT_GT(hp.code_bytes_per_op, 0u);
 
-TEST(HardwareProfile, RawBytesPerOpCalibrationUsesCallerFallback)
-{
-    jit::BytesPerOpCalibration cal;
-    EXPECT_EQ(cal.calibratedBytesPerOp(jit::HardwareProfile::kRawBytesPerOp),
-              jit::HardwareProfile::kRawBytesPerOp);
+    EXPECT_EQ(JITSpecializationOptions{}.bytes_per_op_estimate, 0u);
+    EXPECT_EQ(hp.bytesPerOp(0u), hp.code_bytes_per_op);
+    EXPECT_EQ(hp.bytesPerOp(92u), 92u);
 
-    cal.recordSample(900, 100);   // 9 bytes/op, still uncalibrated
-    EXPECT_EQ(cal.calibratedBytesPerOp(jit::HardwareProfile::kRawBytesPerOp),
-              jit::HardwareProfile::kRawBytesPerOp);
-
-    cal.recordSample(1100, 100);  // average 10 bytes/op
-    EXPECT_EQ(cal.calibratedBytesPerOp(jit::HardwareProfile::kRawBytesPerOp), 10u);
+    auto other = hp;
+    other.code_bytes_per_op += 1u;
+    EXPECT_NE(other.stableHash64(), hp.stableHash64());
 }
 
 TEST(HardwareProfile, ContinuousProfitabilityFormulas)
@@ -1648,13 +1639,6 @@ TEST(KernelIRStrengthReduction, FactorExtraction_SingleUseOnly)
     // Root should still be Multiply (factoring should NOT have happened
     // because ca is multi-use)
     EXPECT_EQ(r.ir.ops[r.ir.root].type, FormExprType::Multiply);
-}
-
-// --- kBytesPerOp updated default ---
-
-TEST(HardwareProfile, DefaultBytesPerOpIs300)
-{
-    EXPECT_EQ(jit::HardwareProfile::kBytesPerOp, 300u);
 }
 
 // The code generator reuses a hoisted value across terms only when the two

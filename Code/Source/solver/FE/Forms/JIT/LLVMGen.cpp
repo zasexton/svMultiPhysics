@@ -1824,7 +1824,9 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     std::cerr << "[JIT telemetry] " << symbol << " term " << tidx
                               << ": KernelIR " << ops_before << " -> " << lowered.ir.opCount()
                               << " ops (-" << eliminated << ", ~"
-                              << (lowered.ir.opCount() * bytesPerOpCalibration().calibratedBytesPerOp()) << " bytes .text est)\n";
+                              << (lowered.ir.opCount() *
+                                  hardwareProfile().bytesPerOp(options_.specialization.bytes_per_op_estimate))
+                              << " bytes .text est)\n";
                     std::cerr.flush();
                 }
             }
@@ -2985,10 +2987,12 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 
         // --- Budget-aware loop unrolling decision ---
         // Automatically constrains kernel .text to fit within L1i-derived
-        // budget.  bpo is calibrated as bytes per QP-body IR op (i.e. the
-        // cost of one op inside one QP iteration, NOT pre-multiplied by
-        // the QP count).  This matches the convention in planTermGroups()
-        // which multiplies opCount * qp_factor * bpo.  Therefore:
+        // budget.  bpo is the bytes of code per KernelIR op of the QP body
+        // (NOT pre-multiplied by the QP count): a fixed value of the target,
+        // or the options' estimate (HardwareProfile::bytesPerOp), so the
+        // decision is a function of the kernel, the options and the target
+        // only.  This matches the convention in planTermGroups() which
+        // multiplies opCount * qp_factor * bpo.  Therefore:
         //   text_full     ≈ n_t × n_j × n_q × raw_ops × bpo  (all unrolled)
         //   text_roll_dof ≈ n_q × raw_ops × bpo               (DOFs rolled, QP unrolled)
         //   text_roll_all ≈ raw_ops × bpo                      (all rolled)
@@ -3003,9 +3007,10 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                 : hw.helperTextBudgetBytes();
         const std::uint32_t effective_helper_noinline_threshold =
             effective_helper_text_budget / 4u;
+        const std::uint64_t effective_bytes_per_op =
+            hw.bytesPerOp(options_.specialization.bytes_per_op_estimate);
         {
-            const auto bpo = bytesPerOpCalibration().calibratedBytesPerOp(
-                options_.specialization.bytes_per_op_estimate);
+            const auto bpo = effective_bytes_per_op;
             const auto budget = static_cast<std::uint64_t>(effective_text_budget);
 
             // Accumulate raw IR op counts across all terms.
@@ -14989,8 +14994,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             // within L1i budget.  The main kernel calls helpers sequentially.
             // ============================================================
             const auto nc_helper_budget = effective_helper_text_budget;
-            const auto nc_bpo = bytesPerOpCalibration().calibratedBytesPerOp(
-                options_.specialization.bytes_per_op_estimate);
+            const auto nc_bpo = effective_bytes_per_op;
             const std::size_t nc_qp_factor = (!suppress_qp_unroll && fixed_n_qpts_minus.has_value())
                 ? static_cast<std::size_t>(*fixed_n_qpts_minus) : 1u;
 
@@ -17407,7 +17411,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                 // Plan term-group splits for oversized blocks
                 // ============================================================
                 const auto helper_budget = effective_helper_text_budget;
-                const auto bpo = bytesPerOpCalibration().calibratedBytesPerOp();
+                const auto bpo = effective_bytes_per_op;
 
                 // QP unrolling multiplier: when QP loops are unrolled, LLVM
                 // duplicates the loop body n_q times, so effective text per
@@ -21198,38 +21202,12 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     std::cerr.flush();
                 }
 
-                // Snapshot object cache bytes before compilation for telemetry.
-                // The delta (bytes_after - bytes_before) is correct only if no
-                // concurrent compilation runs on this engine instance.  Currently
-                // compilePlan is called sequentially during form installation.
-                const auto bytes_before = engine.objectCacheStats().bytes_written;
-
                 engine.addModule(std::move(tsm));
                 out_address = engine.lookup(symbol);
 
-                // Record bytes-per-op telemetry for future budget calibration.
-                {
-                    const auto bytes_after = engine.objectCacheStats().bytes_written;
-                    const auto object_bytes = bytes_after - bytes_before;
-                    std::uint64_t total_ir_ops = 0;
-                    for (const auto& t : terms) {
-                        total_ir_ops += t.ir.opCount();
-                    }
-                    if (coupled) {
-                        for (const auto& blk : coupled->blocks) {
-                            for (const auto& t : blk.terms) {
-                                total_ir_ops += t.ir.opCount();
-                            }
-                        }
-                    }
-                    if (object_bytes > 0 && total_ir_ops > 0) {
-                        bytesPerOpCalibration().recordSample(object_bytes, total_ir_ops);
-                    }
-                }
-
                 if (jit_telemetry) {
                     std::cerr << "[JIT compile-done] " << symbol
-                              << " calibrated_bpo=" << bytesPerOpCalibration().calibratedBytesPerOp()
+                              << " bpo=" << effective_bytes_per_op
                               << " dep0_xblock_entries=" << dep0_xblock_cache.size()
                               << " dep0_xblock_active=" << dep0_xblock_active
                               << " suppress_qp_unroll=" << suppress_qp_unroll << "\n";
@@ -21341,7 +21319,9 @@ LLVMGenResult LLVMGen::compileAndAddCoupledKernel(JITEngine& engine,
                         std::cerr << "[JIT telemetry] coupled block " << bi << " term " << tidx
                                   << ": KernelIR " << ops_before << " -> " << lowered.ir.opCount()
                                   << " ops (-" << eliminated << ", ~"
-                                  << (lowered.ir.opCount() * bytesPerOpCalibration().calibratedBytesPerOp()) << " bytes .text est)\n";
+                                  << (lowered.ir.opCount() *
+                                      hardwareProfile().bytesPerOp(options_.specialization.bytes_per_op_estimate))
+                                  << " bytes .text est)\n";
                     }
                 }
 
