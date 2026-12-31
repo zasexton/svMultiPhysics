@@ -115,6 +115,49 @@ Real JITFunctionalKernelWrapper::evaluateBoundaryFace(const assembly::AssemblyCo
     return fallback_->evaluateBoundaryFace(ctx, q, boundary_marker);
 }
 
+void JITFunctionalKernelWrapper::runCellKernel(const assembly::AssemblyContext& ctx, Real* total, Real* points)
+{
+    const auto n_trial = static_cast<std::uint32_t>(ctx.numTrialDofs());
+    auto side = packFunctionalSide(ctx);
+    auto output = makeFunctionalOutputView(total, n_trial);
+    output.point_values = points;
+
+    if (options_.vectorize) {
+        const auto padded_n = static_cast<std::uint32_t>(effectiveSimdBatchWidth(options_));
+        const auto n_q = static_cast<std::size_t>(ctx.numQuadraturePoints());
+
+        thread_local std::vector<assembly::jit::KernelSideArgsV6> sides;
+        thread_local std::vector<assembly::jit::KernelOutputViewV6> outputs;
+        thread_local std::vector<Real> pad_values;
+        thread_local std::vector<Real> pad_points;
+        sides.resize(padded_n);
+        outputs.resize(padded_n);
+        pad_values.assign(padded_n > 0u ? padded_n - 1u : 0u, Real(0.0));
+        pad_points.assign(points != nullptr && padded_n > 0u ? (padded_n - 1u) * n_q : 0u, Real(0.0));
+
+        sides[0] = side;
+        outputs[0] = output;
+        for (std::uint32_t i = 1; i < padded_n; ++i) {
+            sides[i] = side;
+            outputs[i] = makeFunctionalOutputView(&pad_values[static_cast<std::size_t>(i - 1u)], n_trial);
+            if (points != nullptr) {
+                outputs[i].point_values = pad_points.data() + static_cast<std::size_t>(i - 1u) * n_q;
+            }
+        }
+
+        assembly::jit::CellKernelBatchArgsV1 batch_args;
+        batch_args.batch_size = padded_n;
+        batch_args.sides = sides.data();
+        batch_args.outputs = outputs.data();
+        callJIT(addr_, &batch_args);
+    } else {
+        assembly::jit::CellKernelArgsV6 args;
+        args.side = side;
+        args.output = output;
+        callJIT(addr_, &args);
+    }
+}
+
 Real JITFunctionalKernelWrapper::evaluateCellTotal(const assembly::AssemblyContext& ctx)
 {
     if (domain_ != Domain::Cell) {
@@ -128,39 +171,7 @@ Real JITFunctionalKernelWrapper::evaluateCellTotal(const assembly::AssemblyConte
 
     try {
         Real value = 0.0;
-        auto side = packFunctionalSide(ctx);
-        auto output = makeFunctionalOutputView(&value,
-                                               static_cast<std::uint32_t>(ctx.numTrialDofs()));
-
-        if (options_.vectorize) {
-            const auto padded_n = static_cast<std::uint32_t>(effectiveSimdBatchWidth(options_));
-
-            thread_local std::vector<assembly::jit::KernelSideArgsV6> sides;
-            thread_local std::vector<assembly::jit::KernelOutputViewV6> outputs;
-            thread_local std::vector<Real> pad_values;
-            sides.resize(padded_n);
-            outputs.resize(padded_n);
-            pad_values.assign(padded_n > 0u ? padded_n - 1u : 0u, Real(0.0));
-
-            sides[0] = side;
-            outputs[0] = output;
-            for (std::uint32_t i = 1; i < padded_n; ++i) {
-                sides[i] = side;
-                outputs[i] = makeFunctionalOutputView(&pad_values[static_cast<std::size_t>(i - 1u)],
-                                                       static_cast<std::uint32_t>(ctx.numTrialDofs()));
-            }
-
-            assembly::jit::CellKernelBatchArgsV1 batch_args;
-            batch_args.batch_size = padded_n;
-            batch_args.sides = sides.data();
-            batch_args.outputs = outputs.data();
-            callJIT(addr_, &batch_args);
-        } else {
-            assembly::jit::CellKernelArgsV6 args;
-            args.side = side;
-            args.output = output;
-            callJIT(addr_, &args);
-        }
+        runCellKernel(ctx, &value, /*points=*/nullptr);
         return value;
     } catch (const std::exception& e) {
         markRuntimeFailureOnce("evaluateCellTotal", e.what());
@@ -168,6 +179,34 @@ Real JITFunctionalKernelWrapper::evaluateCellTotal(const assembly::AssemblyConte
     } catch (...) {
         markRuntimeFailureOnce("evaluateCellTotal", "unknown exception");
         return fallback_->evaluateCellTotal(ctx);
+    }
+}
+
+void JITFunctionalKernelWrapper::evaluateCellPoints(const assembly::AssemblyContext& ctx, std::span<Real> values)
+{
+    FE_THROW_IF(values.size() != static_cast<std::size_t>(ctx.numQuadraturePoints()), InvalidArgumentException,
+                "JITFunctionalKernelWrapper::evaluateCellPoints: one value per quadrature point");
+    if (domain_ != Domain::Cell) {
+        fallback_->evaluateCellPoints(ctx, values);
+        return;
+    }
+
+    maybeCompile(ctx);
+    if (!canUseJIT()) {
+        fallback_->evaluateCellPoints(ctx, values);
+        return;
+    }
+
+    try {
+        std::fill(values.begin(), values.end(), Real(0.0));
+        Real unused = 0.0;
+        runCellKernel(ctx, &unused, values.data());
+    } catch (const std::exception& e) {
+        markRuntimeFailureOnce("evaluateCellPoints", e.what());
+        fallback_->evaluateCellPoints(ctx, values);
+    } catch (...) {
+        markRuntimeFailureOnce("evaluateCellPoints", "unknown exception");
+        fallback_->evaluateCellPoints(ctx, values);
     }
 }
 
@@ -280,6 +319,26 @@ void JITFunctionalKernelWrapper::evaluateCellTotalBatch(
     }
 }
 
+Real JITFunctionalKernelWrapper::runBoundaryFaceKernel(const assembly::AssemblyContext& ctx,
+                                                       int boundary_marker,
+                                                       Real* points)
+{
+    thread_local assembly::KernelOutput out;
+    out.reserve(/*n_test=*/1, /*n_trial=*/ctx.numTrialDofs(), /*need_matrix=*/false, /*need_vector=*/true);
+    out.clear();
+
+    const auto checks = assembly::jit::PackingChecks{.validate_alignment = true};
+    auto args = assembly::jit::packBoundaryFaceKernelArgsV6(ctx, boundary_marker, out, checks);
+
+    args.side.n_test_dofs = 1u;
+    args.output.n_test_dofs = 1u;
+    args.output.point_values = points;
+    overrideFunctionalWeights(args.side);
+
+    callJIT(addr_, &args);
+    return out.local_vector.empty() ? Real(0.0) : out.local_vector[0];
+}
+
 Real JITFunctionalKernelWrapper::evaluateBoundaryFaceTotal(const assembly::AssemblyContext& ctx,
                                                            int boundary_marker)
 {
@@ -293,25 +352,42 @@ Real JITFunctionalKernelWrapper::evaluateBoundaryFaceTotal(const assembly::Assem
     }
 
     try {
-        thread_local assembly::KernelOutput out;
-        out.reserve(/*n_test=*/1, /*n_trial=*/ctx.numTrialDofs(), /*need_matrix=*/false, /*need_vector=*/true);
-        out.clear();
-
-        const auto checks = assembly::jit::PackingChecks{.validate_alignment = true};
-        auto args = assembly::jit::packBoundaryFaceKernelArgsV6(ctx, boundary_marker, out, checks);
-
-        args.side.n_test_dofs = 1u;
-        args.output.n_test_dofs = 1u;
-        overrideFunctionalWeights(args.side);
-
-        callJIT(addr_, &args);
-        return out.local_vector.empty() ? Real(0.0) : out.local_vector[0];
+        return runBoundaryFaceKernel(ctx, boundary_marker, /*points=*/nullptr);
     } catch (const std::exception& e) {
         markRuntimeFailureOnce("evaluateBoundaryFaceTotal", e.what());
         return fallback_->evaluateBoundaryFaceTotal(ctx, boundary_marker);
     } catch (...) {
         markRuntimeFailureOnce("evaluateBoundaryFaceTotal", "unknown exception");
         return fallback_->evaluateBoundaryFaceTotal(ctx, boundary_marker);
+    }
+}
+
+void JITFunctionalKernelWrapper::evaluateBoundaryFacePoints(const assembly::AssemblyContext& ctx,
+                                                            int boundary_marker,
+                                                            std::span<Real> values)
+{
+    FE_THROW_IF(values.size() != static_cast<std::size_t>(ctx.numQuadraturePoints()), InvalidArgumentException,
+                "JITFunctionalKernelWrapper::evaluateBoundaryFacePoints: one value per quadrature point");
+    if (domain_ != Domain::BoundaryFace) {
+        fallback_->evaluateBoundaryFacePoints(ctx, boundary_marker, values);
+        return;
+    }
+
+    maybeCompile(ctx);
+    if (!canUseJIT()) {
+        fallback_->evaluateBoundaryFacePoints(ctx, boundary_marker, values);
+        return;
+    }
+
+    try {
+        std::fill(values.begin(), values.end(), Real(0.0));
+        (void)runBoundaryFaceKernel(ctx, boundary_marker, values.data());
+    } catch (const std::exception& e) {
+        markRuntimeFailureOnce("evaluateBoundaryFacePoints", e.what());
+        fallback_->evaluateBoundaryFacePoints(ctx, boundary_marker, values);
+    } catch (...) {
+        markRuntimeFailureOnce("evaluateBoundaryFacePoints", "unknown exception");
+        fallback_->evaluateBoundaryFacePoints(ctx, boundary_marker, values);
     }
 }
 

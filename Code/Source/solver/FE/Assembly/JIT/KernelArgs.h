@@ -43,7 +43,8 @@ inline constexpr std::uint32_t kKernelArgsABIVersionV6 = 6u;
 inline constexpr std::uint32_t kCellKernelBatchArgsABIV1 = 0xCB01'0001u;
 // Bump whenever any V6 argument/view struct layout changes. This is mixed into
 // JIT cache keys so disk-cached object code cannot outlive ABI layout edits.
-inline constexpr std::uint32_t kKernelArgsABILayoutRevisionV6 = 10u;
+// 11: KernelOutputViewV6::point_values.
+inline constexpr std::uint32_t kKernelArgsABILayoutRevisionV6 = 11u;
 
 /// Maximum number of previous solution coefficient vectors passed to kernels.
 /// Indexing convention: k=1 corresponds to u^{n-1}.
@@ -831,6 +832,10 @@ struct KernelOutputViewV6 {
     Real* element_vector{nullptr};  // [n_test], or nullptr
     std::uint32_t n_test_dofs{0};
     std::uint32_t n_trial_dofs{0};
+    // [n_qpts], or nullptr.  A kernel without a test space (a functional)
+    // writes its integrand's value at quadrature point q to point_values[q]
+    // here, unweighted, in place of adding the weighted sum to element_vector.
+    Real* point_values{nullptr};
 };
 
 struct KernelSideArgsV6 {

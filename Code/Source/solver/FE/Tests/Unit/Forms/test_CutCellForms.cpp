@@ -31,6 +31,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -251,6 +252,36 @@ bool containsCutSurfaceComponent(const FormExprNode &node, CutSurfaceComponent c
         fallback, integrand, svmp::FE::forms::jit::JITFunctionalKernelWrapper::Domain::BoundaryFace,
         svmp::FE::forms::test::makeUnitTestJITOptions());
     return kernel.evaluateBoundaryFaceTotal(ctx, marker);
+}
+
+/// The compiled values of @p integrand at every point of @p ctx (a cell, or
+/// with @p marker a boundary face; the fallback throws) are the
+/// interpreter's, to the integrand's round-off.
+void expectCompiledPointValuesAreTheInterpreters(const FormExpr& integrand,
+                                                 const AssemblyContext& ctx,
+                                                 std::optional<int> marker)
+{
+    using Wrapper = svmp::FE::forms::jit::JITFunctionalKernelWrapper;
+    const bool face = marker.has_value();
+    auto interp = svmp::FE::forms::test::makeFunctionalFormKernel(
+        integrand, face ? FunctionalFormKernel::Domain::BoundaryFace : FunctionalFormKernel::Domain::Cell);
+    auto fallback = svmp::FE::forms::test::makeThrowingTotalKernelFor(integrand, /*has_cell=*/!face,
+                                                                      /*has_boundary=*/face);
+    Wrapper kernel(fallback, integrand, face ? Wrapper::Domain::BoundaryFace : Wrapper::Domain::Cell,
+                   svmp::FE::forms::test::makeUnitTestJITOptions());
+    std::vector<Real> compiled(static_cast<std::size_t>(ctx.numQuadraturePoints()));
+    if (face) {
+        kernel.evaluateBoundaryFacePoints(ctx, *marker, compiled);
+    } else {
+        kernel.evaluateCellPoints(ctx, compiled);
+    }
+    ASSERT_GT(compiled.size(), 1u);
+    for (svmp::FE::LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
+        const Real expected = face ? interp->evaluateBoundaryFace(ctx, q, *marker) : interp->evaluateCell(ctx, q);
+        EXPECT_NEAR(compiled[static_cast<std::size_t>(q)], expected,
+                    Real(8.0) * std::numeric_limits<Real>::epsilon() * std::max(Real(1.0), std::abs(expected)))
+            << "point " << q;
+    }
 }
 
 void expectCutMetadataResidualTangentConsistent(const FormExpr& residual,
@@ -1601,6 +1632,7 @@ TEST(CutCellForms, HighOrderGeneratedCutRulesJITMatchInterpreter)
     const Real volume_interp = assembleInterpreterCellTotal(volume_integrand, volume_ctx);
     const Real volume_jit = assembleJITCellTotal(volume_integrand, volume_ctx);
     EXPECT_NEAR(volume_jit, volume_interp, Real(1.0e-13));
+    expectCompiledPointValuesAreTheInterpreters(volume_integrand, volume_ctx, std::nullopt);
 
     auto interface_rule = makeManyPointReferenceTetraInterfaceRule(/*marker=*/88);
     const auto interface_constants = makeCutConstants(
@@ -1616,6 +1648,7 @@ TEST(CutCellForms, HighOrderGeneratedCutRulesJITMatchInterpreter)
     const Real interface_jit =
         assembleJITInterfaceTotal(interface_integrand, interface_ctx, /*marker=*/88);
     EXPECT_NEAR(interface_jit, interface_interp, Real(1.0e-13));
+    expectCompiledPointValuesAreTheInterpreters(interface_integrand, interface_ctx, /*marker=*/88);
 }
 
 TEST(CutCellForms, CutVolumeIntegralJITCompilerEmitsMarkerSideKernels)

@@ -10,6 +10,11 @@
  *   a JIT-compiled kernel generated from a scalar FormExpr integrand.
  * - Falls back to the wrapped interpreter kernel on any compile/runtime
  *   unavailability.
+ * - Compiled: element totals (evaluateCellTotal, evaluateCellTotalBatch,
+ *   evaluateBoundaryFaceTotal) and the values at every quadrature point of
+ *   one element (evaluateCellPoints, evaluateBoundaryFacePoints: the kernel
+ *   writes KernelOutputViewV6::point_values).  The single-point calls and
+ *   two-sided interface faces use the wrapped kernel.
  *
  * This header contains no LLVM dependencies.
  */
@@ -20,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 
 namespace svmp {
@@ -56,6 +62,8 @@ public:
 
     [[nodiscard]] Real evaluateCellTotal(const assembly::AssemblyContext& ctx) override;
 
+    void evaluateCellPoints(const assembly::AssemblyContext& ctx, std::span<Real> values) override;
+
     [[nodiscard]] bool supportsCellTotalBatch() const noexcept override;
 
     void evaluateCellTotalBatch(std::span<const assembly::AssemblyContext* const> contexts,
@@ -78,6 +86,10 @@ public:
     [[nodiscard]] Real evaluateBoundaryFaceTotal(const assembly::AssemblyContext& ctx,
                                                  int boundary_marker) override;
 
+    void evaluateBoundaryFacePoints(const assembly::AssemblyContext& ctx,
+                                    int boundary_marker,
+                                    std::span<Real> values) override;
+
     [[nodiscard]] Real postProcess(Real raw_value) const noexcept override
     {
         return fallback_->postProcess(raw_value);
@@ -97,6 +109,12 @@ public:
 
 private:
     void maybeCompile(const assembly::AssemblyContext& ctx);
+    /// Runs the compiled cell kernel on @p ctx: its weighted total into
+    /// @p total, or with @p points its value at each quadrature point.
+    void runCellKernel(const assembly::AssemblyContext& ctx, Real* total, Real* points);
+    /// Runs the compiled boundary-face kernel on @p ctx: returns its weighted
+    /// total, or with @p points writes its value at each quadrature point.
+    [[nodiscard]] Real runBoundaryFaceKernel(const assembly::AssemblyContext& ctx, int boundary_marker, Real* points);
     [[nodiscard]] bool canUseJIT() const noexcept;
     void markRuntimeFailureOnce(std::string_view where, std::string_view msg) noexcept;
 

@@ -228,6 +228,24 @@ public:
     }
 
     /**
+     * @brief The integrand's values at every quadrature point of a cell
+     *
+     * Writes the unweighted value at point q to @p values[q] for every point
+     * of @p ctx; @p values holds ctx.numQuadraturePoints() entries.  The
+     * default calls evaluateCell point by point.  A kernel whose integrand is
+     * compiled writes them in one call; its values may differ from an
+     * interpreter's evaluateCell by the integrand's own round-off.
+     */
+    virtual void evaluateCellPoints(const AssemblyContext& ctx, std::span<Real> values)
+    {
+        FE_THROW_IF(values.size() != static_cast<std::size_t>(ctx.numQuadraturePoints()), InvalidArgumentException,
+                    "FunctionalKernel::evaluateCellPoints: one value per quadrature point");
+        for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
+            values[static_cast<std::size_t>(q)] = evaluateCell(ctx, q);
+        }
+    }
+
+    /**
      * @brief Check if kernel supports cell integration
      */
     [[nodiscard]] virtual bool hasCell() const noexcept { return true; }
@@ -268,6 +286,17 @@ public:
             sum += evaluateBoundaryFace(ctx, q, boundary_marker) * ctx.integrationWeight(q);
         }
         return sum;
+    }
+
+    /// evaluateCellPoints on a boundary face: the unweighted values of
+    /// evaluateBoundaryFace at every quadrature point of @p ctx.
+    virtual void evaluateBoundaryFacePoints(const AssemblyContext& ctx, int boundary_marker, std::span<Real> values)
+    {
+        FE_THROW_IF(values.size() != static_cast<std::size_t>(ctx.numQuadraturePoints()), InvalidArgumentException,
+                    "FunctionalKernel::evaluateBoundaryFacePoints: one value per quadrature point");
+        for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
+            values[static_cast<std::size_t>(q)] = evaluateBoundaryFace(ctx, q, boundary_marker);
+        }
     }
 
     /**

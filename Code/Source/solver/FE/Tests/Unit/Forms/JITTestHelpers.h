@@ -88,6 +88,18 @@ public:
         throw std::runtime_error("ThrowingTotalKernel: interpreter fallback was called for evaluateBoundaryFaceTotal()");
     }
 
+    void evaluateCellPoints(const assembly::AssemblyContext& /*ctx*/, std::span<Real> /*values*/) override
+    {
+        throw std::runtime_error("ThrowingTotalKernel: interpreter fallback was called for evaluateCellPoints()");
+    }
+
+    void evaluateBoundaryFacePoints(const assembly::AssemblyContext& /*ctx*/,
+                                    int /*boundary_marker*/,
+                                    std::span<Real> /*values*/) override
+    {
+        throw std::runtime_error("ThrowingTotalKernel: interpreter fallback was called for evaluateBoundaryFacePoints()");
+    }
+
     [[nodiscard]] std::string name() const override { return "ThrowingTotalKernel"; }
 
 private:

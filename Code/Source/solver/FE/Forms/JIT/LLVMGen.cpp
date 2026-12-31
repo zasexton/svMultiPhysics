@@ -457,6 +457,7 @@ struct ABIV3 {
     static constexpr std::size_t out_element_vector_off = offsetof(assembly::jit::KernelOutputViewV6, element_vector);
     static constexpr std::size_t out_n_test_dofs_off = offsetof(assembly::jit::KernelOutputViewV6, n_test_dofs);
     static constexpr std::size_t out_n_trial_dofs_off = offsetof(assembly::jit::KernelOutputViewV6, n_trial_dofs);
+    static constexpr std::size_t out_point_values_off = offsetof(assembly::jit::KernelOutputViewV6, point_values);
 
     static constexpr std::size_t field_entry_field_id_off = offsetof(assembly::jit::FieldSolutionEntryV1, field_id);
     static constexpr std::size_t field_entry_field_type_off = offsetof(assembly::jit::FieldSolutionEntryV1, field_type);
@@ -2357,6 +2358,8 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
         // Per-lane output pointers (element_matrix/vector for each SIMD lane)
         std::array<llvm::Value*, 8> simd_element_matrix_ptrs{};
         std::array<llvm::Value*, 8> simd_element_vector_ptrs{};
+        // Per-lane point-value outputs of a functional kernel (KernelOutputViewV6::point_values)
+        std::array<llvm::Value*, 8> simd_point_value_ptrs{};
 
         // Always-scalar f64 constant (never splatted, even when simd_active).
         // Use for struct defaults, SideView initialization, and any context
@@ -3236,6 +3239,8 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	        
 	                llvm::Value* element_matrix_single = nullptr;
 	                llvm::Value* element_vector_single = nullptr;
+	                // A functional kernel's point-value output (null in IR when the caller sums).
+	                llvm::Value* point_values_single = nullptr;
 	                llvm::Value* coupled_blocks_ptr = nullptr; // Set in coupled mode
 
 	                if (!is_face_domain) {
@@ -3366,6 +3371,9 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 
 	                    element_matrix_single = loadPtr(out_single_ptr, ABIV3::out_element_matrix_off);
 	                    element_vector_single = loadPtr(out_single_ptr, ABIV3::out_element_vector_off);
+	                    if (is_functional) {
+	                        point_values_single = loadPtr(out_single_ptr, ABIV3::out_point_values_off);
+	                    }
 
 	                    // --- SIMD batch: populate pointer map and override scalar fields ---
 	                    if (use_simd_batch) {
@@ -3505,6 +3513,10 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	                        simd_element_matrix_ptrs[1] = loadPtr(out_ptr_1, ABIV3::out_element_matrix_off);
 	                        simd_element_vector_ptrs[0] = element_vector_single;
 	                        simd_element_vector_ptrs[1] = loadPtr(out_ptr_1, ABIV3::out_element_vector_off);
+	                        if (is_functional) {
+	                            simd_point_value_ptrs[0] = point_values_single;
+	                            simd_point_value_ptrs[1] = loadPtr(out_ptr_1, ABIV3::out_point_values_off);
+	                        }
 	                    }
 	                  }
 	                } else {            auto* minus_ptr = gepBytes(args_ptr, ABIV3::face_minus_side_off);
@@ -3750,6 +3762,59 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
             auto* st = builder.CreateStore(builder.CreateFAdd(old, contrib), ptr);
             st->setMetadata(llvm::LLVMContext::MD_alias_scope, output_scope_list);
             st->setMetadata(llvm::LLVMContext::MD_noalias,     input_scope_list);
+        };
+
+        // A functional kernel's value at quadrature point q_idx, unweighted, into
+        // its point-value output (each SIMD lane into its own element's).
+        auto emitPointValueStore = [&](llvm::Value* q_idx, llvm::Value* value) -> void {
+            auto* off64 = builder.CreateZExt(q_idx, i64);
+            const auto store = [&](llvm::Value* base, llvm::Value* v) {
+                auto* st = builder.CreateStore(v, builder.CreateGEP(f64, base, off64));
+                st->setMetadata(llvm::LLVMContext::MD_alias_scope, output_scope_list);
+                st->setMetadata(llvm::LLVMContext::MD_noalias,     input_scope_list);
+            };
+            if (simd_active) {
+                for (std::uint32_t lane = 0; lane < simd_w; ++lane) {
+                    store(simd_point_value_ptrs[lane],
+                          value->getType()->isVectorTy()
+                              ? builder.CreateExtractElement(value, static_cast<uint64_t>(lane))
+                              : value);
+                }
+                return;
+            }
+            store(point_values_single, value);
+        };
+
+        // A functional kernel's output of one integrand value: with a
+        // point-value output, the value at q_idx (at every point when q_idx is
+        // null: an integrand constant over the points); otherwise the weighted
+        // sum that @p accumulate adds to the element vector.
+        auto emitFunctionalOutput = [&](llvm::Value* q_idx, llvm::Value* value,
+                                        const auto& accumulate) -> void {
+            if (point_values_single == nullptr) {
+                accumulate();
+                return;
+            }
+            auto* has_points = builder.CreateICmpNE(
+                point_values_single,
+                llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(point_values_single->getType())));
+            auto* points_bb = llvm::BasicBlock::Create(*ctx, "functional.points", fn);
+            auto* sum_bb = llvm::BasicBlock::Create(*ctx, "functional.sum", fn);
+            auto* join_bb = llvm::BasicBlock::Create(*ctx, "functional.join", fn);
+            builder.CreateCondBr(has_points, points_bb, sum_bb);
+            builder.SetInsertPoint(points_bb);
+            if (q_idx != nullptr) {
+                emitPointValueStore(q_idx, value);
+            } else {
+                emitForLoop(side_single.n_qpts, "functional.point_q", [&](llvm::Value* q) {
+                    emitPointValueStore(q, value);
+                }, /*is_dof_loop=*/false, /*is_qp_loop=*/false);
+            }
+            builder.CreateBr(join_bb);
+            builder.SetInsertPoint(sum_bb);
+            accumulate();
+            builder.CreateBr(join_bb);
+            builder.SetInsertPoint(join_bb);
         };
 
         auto termWeight = [&](const SideView& side, int time_derivative_order) -> llvm::Value* {
@@ -15044,12 +15109,13 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                            return usesMovingDomainSideData(op.type);
                                        });
                 });
-            if (nc_plan.needs_split && nc_uses_moving_domain_side_data) {
+            if (nc_plan.needs_split && (nc_uses_moving_domain_side_data || is_functional)) {
                 // The inline JIT path lowers all moving-domain terminals. The
                 // split helper pack intentionally remains compact and does not
                 // yet mirror every frame-explicit side pointer, so keep these
                 // forms inline instead of emitting helpers with incomplete side
-                // data.
+                // data.  A functional (one term) stays inline too: the pack
+                // carries no point-value output.
                 nc_plan.needs_split = false;
                 nc_plan.groups.clear();
                 nc_plan.groups.push_back(TermGroupPlan{
@@ -15781,8 +15847,10 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     } else if (is_functional) {
                         auto* val = evalKernelIRSingle(terms[t], q_zero, builder.getInt32(0),
                                                         builder.getInt32(0), side_single, cached_ptr);
-                        auto* contrib = mulReal(scaled_vol, val);
-                        emitVectorAccum(element_vector_single, builder.getInt32(0), contrib);
+                        emitFunctionalOutput(/*q_idx=*/nullptr, val, [&]() {
+                            auto* contrib = mulReal(scaled_vol, val);
+                            emitVectorAccum(element_vector_single, builder.getInt32(0), contrib);
+                        });
                     } else {
                         emitArgumentDofLoop(/*test_side=*/true, "hi" + std::to_string(t), [&](llvm::Value* i) {
                             auto* val = evalKernelIRSingle(terms[t], q_zero, i, builder.getInt32(0), side_single, cached_ptr);
@@ -15919,8 +15987,10 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     } else if (is_functional) {
                         auto* val = evalKernelIRSingle(terms[t], q, builder.getInt32(0),
                                                         builder.getInt32(0), side_single, cached_ptr);
-                        auto* contrib = mulReal(scaled_w, val);
-                        emitVectorAccum(element_vector_single, builder.getInt32(0), contrib);
+                        emitFunctionalOutput(q, val, [&]() {
+                            auto* contrib = mulReal(scaled_w, val);
+                            emitVectorAccum(element_vector_single, builder.getInt32(0), contrib);
+                        });
                     } else {
                         emitArgumentDofLoop(/*test_side=*/true, "i" + std::to_string(t), [&](llvm::Value* i) {
                             auto* val = evalKernelIRSingle(terms[t], q, i, builder.getInt32(0), side_single, cached_ptr);
@@ -16309,6 +16379,8 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     auto saved_side = side_single;
                     auto* saved_mat = element_matrix_single;
                     auto* saved_vec = element_vector_single;
+                    auto* saved_points = point_values_single;
+                    point_values_single = nullptr;
                     auto saved_field_entries = field_entries;
                     const bool saved_simd_active = simd_active;
                     auto saved_simd_ptr_map = simd_ptr_map;
@@ -16781,6 +16853,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                     side_single = saved_side;
                     element_matrix_single = saved_mat;
                     element_vector_single = saved_vec;
+                    point_values_single = saved_points;
                     field_entries = saved_field_entries;
                     simd_active = saved_simd_active;
                     simd_ptr_map = saved_simd_ptr_map;
