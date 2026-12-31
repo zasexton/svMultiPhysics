@@ -14,7 +14,7 @@ Files:
 
 | File | Role |
 |---|---|
-| `generate_case.py` | writes `solver.xml`, the mesh with the initial fields, the wall faces and `case.json` for one level |
+| `generate_case.py` | writes `solver.xml`, the mesh with the initial fields, the wall faces and `case.json` for one level, for the free-surface model or (`--model two_fluid`) both phases |
 | `verify.py` | reads the solver output of one or more levels, computes the metrics, applies `tolerances.json` |
 | `tolerances.json` | acceptance criteria and their sources, fixed on 2026-09-29 before the first run; time step revised on 2026-09-30 and on 2026-10-05 (D13, see "Time step") |
 | `tests/test_free_surface_benchmark_static_drop_2d.py` | checks of the two scripts on synthetic data |
@@ -159,6 +159,40 @@ Observed order is the least-squares slope of `log(error)` against
 data: no `case.json`, no output, missing arrays, non-triangle cells,
 non-finite values, or a run that stopped before `T`. It also exits with
 status 2 on a `--max-steps` smoke run, unless `--allow-truncated` is given.
+
+## Two-fluid model (`--model two_fluid`)
+
+The same drop with both phases (tracker M7, "Static drop with both phases,
+reusing the M2 protocol"; item FV9). The exterior is a second incompressible
+fluid instead of void. Everything else of the M2 protocol is kept: the box,
+the mesh, the circle and its centre offset, `rho`, `gamma`, `La`, the run
+length, the 100 outputs, generalized-alpha with `rho_inf = 0.5` (the
+`backward_euler` deck edit of `benchmark_sets.json` gives backward Euler),
+`tolerances.json` and `verify.py`.
+
+| Input | Two-fluid value | Source |
+|---|---|---|
+| Phases | drop `phi < 0` (negative phase): `rho`, `mu` from `La`; exterior (positive phase): `rho_out = r_rho rho`, `mu_out = r_mu mu`, with `--density-ratio r_rho` and `--viscosity-ratio r_mu`, default 1 (equal fluids; the Hysing cases of registry v1 are `r_rho = 10, r_mu = 10` and `1000, 100`) | `La` keeps the drop's properties |
+| Equations | the level-set and fluid equations of the frozen WP-10 deck renderer, `render_solver` of `tests/cases/fluid/run_free_surface_wp10_constant_state_qualification.py` with its frozen matrix: `Free_surface_physical_model=IncompressibleTwoFluid`, conservative phase transport with geometry reconciliation, interface kinematics, Nitsche parameter 24, the block Schur solver, fields `level_set`, `u_negative`, `p_negative`, `u_positive`, `p_positive` | WP-10 qualification (`Documentation/free_surface_wp10_two_fluid_method.md`) |
+| What the generator changes in that deck | the general block (the free-surface deck's), the mesh path, ghost layers kept, the four wall faces with no-slip of both phases (the WP-10 pressure-jump runner's wall), `Two_fluid_surface_tension = gamma`. Kernels are compiled by both modules' default JIT policy (enabled, specialized); the two-fluid module refuses `Module_options` (`unsupported_two_fluid_module_options`), so the deck states none, as the WP-10 decks do | this case |
+| Capillary route | the discrete area variation of the interface form (`capillary_form = interface_area_variation` in `case.json`); no curvature and no lagged term | the method note |
+| Time step | no D13 term, so the earlier capillary-limit rule with the two-sided density sum: `dt <= sqrt((rho + rho_out) h^3 / (4 pi gamma))`, rounded down to the 100 output intervals (`dt_rule = two_fluid_capillary_limit`); `--dt`, `--dt-multiple` and `--dt-divisor` work as above | Brackbill, Kothe & Zemach 1992 |
+| Initial state | `phi` as above; `u = 0` in both phases; the drop pressure 0 and the exterior pressure `-gamma/R` on the whole background support, which is the sampled analytic state in the solver's gauge (the first free drop pressure DOF is 0, as in the WP-10 decks) | WP-10 pressure-jump runner |
+
+The free-surface options `--level-set-velocity`, `--kinematic-reconciliation`
+and `--surface-tension-semi-implicit` apply to the free-surface model only and
+are refused with `--model two_fluid`; the ratios are refused without it.
+
+**Metrics.** `verify.py` reads `case.json`'s `model` and groups two-fluid runs
+apart, one group per density and viscosity ratio. The exterior pressure
+`p_ext` is measured: the area-weighted mean of the exterior pressure
+`p_positive` over the triangles lying entirely outside the disc of radius
+`(1 + 1/2) R_eff` about the drop's centroid, the same distance `R_eff/2` from
+the interface as the drop's region (`exterior_pressure` and its triangle
+count are reported). `p_in` is the mean of `p_negative` over the drop's
+region. `max_speed` is the largest speed of each vertex's own phase
+(`u_negative` where `phi_h < 0`, `u_positive` elsewhere), and `Ca_sp` uses the
+drop's viscosity. The criteria of `tolerances.json` apply unchanged.
 
 ## Tolerances and their sources
 

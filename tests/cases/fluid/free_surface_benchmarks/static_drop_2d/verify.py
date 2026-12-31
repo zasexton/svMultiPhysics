@@ -13,6 +13,13 @@ applied to each group across its resolution levels.  The time-step criterion
 form, Laplace number) at their finest common level; with only one divisor it
 is reported as not evaluated.  Metric definitions are in README.md.
 
+Runs of the two-fluid model (generate_case.py --model two_fluid) form their
+own groups, one per density and viscosity ratio.  Their exterior pressure is
+measured, not prescribed: the area-weighted mean of the exterior phase's
+pressure over the triangles lying entirely outside the disc of radius
+(1 + 1/2) R_eff, the same distance R_eff/2 from the interface as the drop's
+region.  Their speeds are those of each vertex's own phase.
+
 Exit status: 0 if every criterion passes, 1 if any criterion fails, 2 if
 input data are missing or invalid.
 """
@@ -111,11 +118,43 @@ def interior_mean_pressure(points, tris, pressure, centre, radius):
     return float((area * mean_p).sum() / area.sum()), int(inside.sum())
 
 
+def exterior_mean_pressure(points, tris, pressure, centre, radius):
+    """Area-weighted mean of the P1 pressure over triangles outside the disc."""
+    outside = np.all(np.linalg.norm(points[tris] - centre, axis=2) >= radius, axis=1)
+    if not np.any(outside):
+        raise DataError("exterior pressure region contains no triangle")
+    p = points[tris[outside]]
+    e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+    area = 0.5 * np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
+    mean_p = pressure[tris[outside]].mean(axis=1)
+    return float((area * mean_p).sum() / area.sum()), int(outside.sum())
+
+
 def max_liquid_speed(phi: np.ndarray, velocity: np.ndarray) -> float:
     liquid = phi < 0.0
     if not np.any(liquid):
         raise DataError("no liquid vertex")
     return float(np.max(np.linalg.norm(velocity[liquid, :2], axis=1)))
+
+
+def max_phase_speed(phi: np.ndarray, velocity: np.ndarray, velocity_positive: np.ndarray) -> float:
+    """Two-fluid model: the largest speed of each vertex's own phase (the drop's
+    velocity where phi < 0, the exterior's elsewhere)."""
+    speed = np.where(phi < 0.0, np.linalg.norm(velocity[:, :2], axis=1),
+                     np.linalg.norm(velocity_positive[:, :2], axis=1))
+    return float(np.max(speed))
+
+
+def is_two_fluid(case: dict) -> bool:
+    return case.get("model", "free_surface") == "two_fluid"
+
+
+def model_label(case: dict) -> str:
+    """The model part of a study's group key."""
+    if not is_two_fluid(case):
+        return "free_surface"
+    return (f"two_fluid rho_out/rho_in={case['density_ratio']:g} "
+            f"mu_out/mu_in={case['viscosity_ratio']:g}")
 
 
 def observed_order(levels, errors) -> float:
@@ -148,7 +187,10 @@ def read_snapshot(path: Path, case: dict) -> dict:
         _, first = np.unique(np.asarray(grid.cell_data["GlobalElementID"]), return_index=True)
         tris = tris[np.sort(first)]
     fields = {}
-    for key in ("level_set_field", "velocity_field", "pressure_field"):
+    keys = ["level_set_field", "velocity_field", "pressure_field"]
+    if is_two_fluid(case):
+        keys += ["velocity_field_positive", "pressure_field_positive"]
+    for key in keys:
         name = case[key]
         if name not in grid.point_data:
             raise DataError(f"{path}: point array '{name}' is missing")
@@ -159,6 +201,9 @@ def read_snapshot(path: Path, case: dict) -> dict:
     data = {"points": np.asarray(grid.points, dtype=float)[:, :2], "tris": tris,
             "phi": fields["level_set_field"], "velocity": velocity,
             "pressure": fields["pressure_field"]}
+    if is_two_fluid(case):
+        data["velocity_positive"] = fields["velocity_field_positive"].reshape(grid.n_points, -1)
+        data["pressure_positive"] = fields["pressure_field_positive"]
     for key, value in data.items():
         if key != "tris" and not np.all(np.isfinite(value)):
             raise DataError(f"{path}: non-finite values in {key}")
@@ -191,6 +236,14 @@ def analyse_run(run: Path) -> dict:
         raise DataError(f"{run}: case.json is missing (was the case written by generate_case.py?)")
     case = json.loads(case_file.read_text())
     gamma, mu = case["surface_tension"], case["viscosity"]
+    two_fluid = is_two_fluid(case)
+
+    def speed(snapshot: dict) -> float:
+        if two_fluid:
+            return max_phase_speed(snapshot["phi"], snapshot["velocity"],
+                                   snapshot["velocity_positive"])
+        return max_liquid_speed(snapshot["phi"], snapshot["velocity"])
+
     series = output_series(run, case)
     end_time = case["end_time"]
     if abs(series[-1][0] - end_time) > 0.5 * case["dt"]:
@@ -207,7 +260,7 @@ def analyse_run(run: Path) -> dict:
         snap = read_snapshot(path, case)
         area, _ = liquid_area_centroid(snap["points"], snap["tris"], snap["phi"])
         times.append(t)
-        speeds.append(max_liquid_speed(snap["phi"], snap["velocity"]))
+        speeds.append(speed(snap))
         areas.append(area)
     times, speeds, areas = map(np.asarray, (times, speeds, areas))
 
@@ -216,7 +269,15 @@ def analyse_run(run: Path) -> dict:
     r_eff = math.sqrt(area_f / math.pi)
     p_in, n_region = interior_mean_pressure(final["points"], final["tris"], final["pressure"],
                                             centre_f, INTERIOR_RADIUS_FRACTION * r_eff)
-    jump = p_in - case["external_pressure"]
+    exterior = {}
+    if two_fluid:
+        p_out, n_out = exterior_mean_pressure(
+            final["points"], final["tris"], final["pressure_positive"], centre_f,
+            (1.0 + INTERIOR_RADIUS_FRACTION) * r_eff)
+        exterior = {"exterior_pressure": p_out, "exterior_pressure_region_triangles": n_out}
+    else:
+        p_out = case["external_pressure"]
+    jump = p_in - p_out
     ref_eff, ref_nom = gamma / r_eff, gamma / case["radius"]
     iface = interface_points(final["points"], final["tris"], final["phi"])
     radial = np.linalg.norm(iface - centre_f, axis=1) - r_eff
@@ -229,6 +290,7 @@ def analyse_run(run: Path) -> dict:
     capillary = mu * speeds / gamma
     return {
         "run": str(run),
+        "model": model_label(case),
         "level": case["level_R_over_h"],
         "capillary_form": case["capillary_form"],
         "laplace_number": case["laplace_number"],
@@ -244,6 +306,7 @@ def analyse_run(run: Path) -> dict:
         "pressure_jump_relative_error": abs(jump - ref_eff) / ref_eff,
         "pressure_jump_relative_error_nominal_radius": abs(jump - ref_nom) / ref_nom,
         "pressure_region_triangles": n_region,
+        **exterior,
         "effective_radius": r_eff,
         "effective_radius_relative_to_nominal": r_eff / case["radius"] - 1.0,
         "initial_liquid_area": area0,
@@ -362,15 +425,16 @@ def evaluate_time_step(groups: dict, tolerances: dict) -> list[dict]:
     if crit is None:
         return []
     out = []
-    for form, laplace in sorted({(f, la) for f, la, _ in groups}):
-        coarse, fine = groups.get((form, laplace, 1)), groups.get((form, laplace, 2))
-        entry = {"id": crit["id"], "capillary_form": form, "laplace_number": laplace,
+    for model, form, laplace in sorted({(m, f, la) for m, f, la, _ in groups}):
+        coarse, fine = groups.get((model, form, laplace, 1)), groups.get((model, form, laplace, 2))
+        entry = {"id": crit["id"], "model": model, "capillary_form": form,
+                 "laplace_number": laplace,
                  "quantity": crit["quantity"], "limit": crit["limit"], "evaluated": False,
                  "passed": True, "level": None, "details": []}
         common = (sorted({r["level"] for r in coarse} & {r["level"] for r in fine})
                   if coarse and fine else [])
         if not common:
-            present = sorted({d for f, la, d in groups if (f, la) == (form, laplace)})
+            present = sorted({d for m, f, la, d in groups if (m, f, la) == (model, form, laplace)})
             entry["details"].append("not evaluated: needs runs at dt divisors 1 and 2 at a "
                                     f"common level (divisors present: {present})")
             out.append(entry)
@@ -426,15 +490,16 @@ def main(argv=None) -> int:
 
     groups: dict[tuple, list] = {}
     for a in analysed:
-        groups.setdefault((a["capillary_form"], a["laplace_number"], a["dt_divisor"]),
+        groups.setdefault((a["model"], a["capillary_form"], a["laplace_number"], a["dt_divisor"]),
                           []).append(a)
     levels = set(tolerances["levels"]["R_over_h"])
     report, all_pass = [], True
-    for (form, laplace, divisor), runs in sorted(groups.items()):
+    for (model, form, laplace, divisor), runs in sorted(groups.items()):
         seen = [r["level"] for r in runs]
+        prefix = "" if model == "free_surface" else f"{model}, "
         if len(seen) != len(set(seen)) or not set(seen) <= levels:
-            print(f"ERROR: group {form}, La={laplace:g}, dt divisor {divisor}: duplicate or "
-                  f"unknown levels {seen}", file=sys.stderr)
+            print(f"ERROR: group {prefix}{form}, La={laplace:g}, dt divisor {divisor}: "
+                  f"duplicate or unknown levels {seen}", file=sys.stderr)
             return 2
         runs.sort(key=lambda r: r["level"])
         verdicts = evaluate_group(runs, tolerances, required_levels_at(divisor, tolerances))
@@ -442,7 +507,7 @@ def main(argv=None) -> int:
         steps = sorted({r["dt"] for r in runs})
         dt_text = (f"dt = {steps[0]:.6g}" if steps[-1] <= steps[0] * (1.0 + 1e-12)
                    else "dt per level " + "/".join(f"{r['dt']:.4g}" for r in runs))
-        print(f"\n== {form}, La = {laplace:g}, dt divisor {divisor}, {dt_text}, "
+        print(f"\n== {prefix}{form}, La = {laplace:g}, dt divisor {divisor}, {dt_text}, "
               f"semi-implicit {'/'.join(sorted({r['surface_tension_semi_implicit'] for r in runs}))}"
               + ("  [TRUNCATED SMOKE RUNS]" if any(r["truncated"] for r in runs) else ""))
         print(f"{'R/h':>4} {'t/t_mu':>7} {'dp/(g/R)-1':>11} {'R_eff/R-1':>10} {'Ca_final':>10}"
@@ -456,7 +521,7 @@ def main(argv=None) -> int:
                   f"{r['shape_max_radial_deviation']:>9.2e}")
         for v in verdicts:
             print(f"  [{'PASS' if v['passed'] else 'FAIL'}] {v['id']}: " + "; ".join(v["details"]))
-        report.append({"capillary_form": form, "laplace_number": laplace,
+        report.append({"model": model, "capillary_form": form, "laplace_number": laplace,
                        "dt_divisor": divisor, "runs": runs, "criteria": verdicts,
                        "passed": all(v["passed"] for v in verdicts)})
 
@@ -464,7 +529,9 @@ def main(argv=None) -> int:
     for t in time_step:
         all_pass &= t["passed"]
         tag = ("PASS" if t["passed"] else "FAIL") if t["evaluated"] else "NOT EVALUATED"
-        print(f"\n-- time-step criterion {t['capillary_form']}, La = {t['laplace_number']:g} (D13)")
+        prefix = "" if t["model"] == "free_surface" else f"{t['model']}, "
+        print(f"\n-- time-step criterion {prefix}{t['capillary_form']}, "
+              f"La = {t['laplace_number']:g} (D13)")
         print(f"  [{tag}] {t['id']}: " + "; ".join(t["details"]))
     if args.json:
         args.json.write_text(json.dumps({"benchmark": tolerances["benchmark"],

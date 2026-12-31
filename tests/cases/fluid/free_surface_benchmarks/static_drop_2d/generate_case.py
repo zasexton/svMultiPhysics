@@ -17,17 +17,39 @@ at La = 12, m = 1 at La = 120).
 The case is written for the new OOP solver: solver.xml, an affine Triangle3
 background mesh with the initial fields, the four wall face files, and
 case.json with every parameter that verify.py needs.  See README.md.
+
+--model two_fluid writes the same drop with both phases: the exterior is a
+second incompressible fluid (density and viscosity ratios to the drop,
+default 1) instead of void, and the equations are those of the frozen WP-10
+two-fluid deck renderer.  It has no lagged capillary term, so its protocol
+step is the capillary limit of the two-sided density sum.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import sys
 from pathlib import Path
 
 import numpy as np
+
+
+def _load_shared(name: str):
+    """A shared deck module of tests/cases/fluid, loaded once."""
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).resolve().parents[2] / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+# The two-fluid decks from the frozen WP-10 renderer (shared with capillary_wave_2d).
+two_fluid_decks = _load_shared("free_surface_two_fluid_decks")
 
 # ---------------------------------------------------------------------------
 # Protocol constants.  They are fixed for every level and every capillary form
@@ -97,6 +119,20 @@ LEVEL_SET_FIELD = "phi"
 INTERFACE_DOMAIN_ID = "static_drop_surface"
 WALLS = ("wall_left", "wall_right", "wall_bottom", "wall_top")
 
+# Two-fluid model (--model two_fluid).  The drop (phi < 0) and the exterior are
+# two incompressible fluids, each with its own velocity and pressure, coupled
+# across the generated interface by the weighted symmetric interface form and
+# the discrete area variation of the surface tension
+# (Documentation/free_surface_wp10_two_fluid_method.md).  Its equations are
+# those of the frozen WP-10 deck renderer (tests/cases/fluid/
+# free_surface_two_fluid_decks.py); this case states its general block (the
+# free-surface deck's), mesh, no-slip walls, properties and surface tension.
+MODELS = ("free_surface", "two_fluid")
+# No lagged capillary term, so no D13 step: the protocol step is the capillary
+# limit dt_B of the two-sided density sum (rho_drop + rho_exterior), with no
+# multiple, since none has been measured for this model.
+TWO_FLUID_DT_MULTIPLE = 1.0
+
 
 TIME_STEP_RULES = {
     "protocol_fixed": "fixed physical step for every level, PROTOCOL_DT[La] (D13, 2026-10-05)",
@@ -105,6 +141,9 @@ TIME_STEP_RULES = {
     "fixed": "fixed step given by --dt",
     "multiple_override": "multiple of the capillary limit dt_B given by --dt-multiple, rounded "
                          "down to the output intervals (earlier protocol)",
+    "two_fluid_capillary_limit": "two-fluid model (no lagged capillary term): the capillary limit "
+                                 "dt_B of the two-sided density sum, rounded down to the output "
+                                 "intervals",
 }
 
 
@@ -113,9 +152,11 @@ def viscosity_from_laplace(laplace: float) -> float:
     return math.sqrt(DENSITY * SURFACE_TENSION * 2.0 * RADIUS / laplace)
 
 
-def capillary_dt_limit(h: float) -> float:
-    """Tracker form sqrt(rho h^3 / (2 pi gamma)), before the safety factor."""
-    return math.sqrt(DENSITY * h ** 3 / (2.0 * math.pi * SURFACE_TENSION))
+def capillary_dt_limit(h: float, density_sum: float = DENSITY) -> float:
+    """Tracker form sqrt(rho h^3 / (2 pi gamma)), before the safety factor; rho is
+    the density sum across the interface (rho for a free surface, whose void
+    side has none)."""
+    return math.sqrt(density_sum * h ** 3 / (2.0 * math.pi * SURFACE_TENSION))
 
 
 def dt_multiple(laplace: float) -> float:
@@ -123,18 +164,21 @@ def dt_multiple(laplace: float) -> float:
 
 
 def dt_rule(laplace: float, multiple: float | None = None,
-            fixed_dt: float | None = None) -> str:
+            fixed_dt: float | None = None, model: str = "free_surface") -> str:
     """Name of the rule that sets the base step (recorded in case.json)."""
     if fixed_dt is not None:
         return "fixed"
     if multiple is not None:
         return "multiple_override"
+    if model == "two_fluid":
+        return "two_fluid_capillary_limit"
     return "protocol_fixed" if float(laplace) in PROTOCOL_DT else "protocol_capillary_limit"
 
 
 def time_schedule(level: int, laplace: float, viscous_times: float,
                   snapshots: int, *, multiple: float | None = None,
-                  fixed_dt: float | None = None, dt_divisor: int = 1) -> dict:
+                  fixed_dt: float | None = None, dt_divisor: int = 1,
+                  model: str = "free_surface", density_ratio: float = 1.0) -> dict:
     """Protocol schedule, or a time-step study.
 
     Protocol (D13): the fixed step PROTOCOL_DT[La] at every level; Laplace
@@ -146,14 +190,23 @@ def time_schedule(level: int, laplace: float, viscous_times: float,
     so runs with different fixed steps share their output times when the steps
     nest.  dt_divisor then refines the base step exactly to dt/d (d times the
     steps and the cadence), so the output times are unchanged.
+
+    The two-fluid model has no lagged capillary term: its protocol step is
+    TWO_FLUID_DT_MULTIPLE times dt_B of the density sum rho (1 + density_ratio).
     """
     if multiple is not None and fixed_dt is not None:
         raise ValueError("give at most one of --dt-multiple and --dt")
     if dt_divisor not in DT_DIVISORS:
         raise ValueError(f"--dt-divisor must be one of {DT_DIVISORS}")
-    if multiple is None and fixed_dt is None:
+    density_sum = DENSITY
+    if model == "two_fluid":
+        density_sum = DENSITY * (1.0 + density_ratio)
+        if multiple is None and fixed_dt is None:
+            multiple = TWO_FLUID_DT_MULTIPLE
+    elif multiple is None and fixed_dt is None:
         fixed_dt = PROTOCOL_DT.get(float(laplace))
-    schedule = _base_schedule(level, laplace, viscous_times, snapshots, multiple, fixed_dt)
+    schedule = _base_schedule(level, laplace, viscous_times, snapshots, multiple, fixed_dt,
+                              density_sum)
     schedule["dt_base"] = schedule["dt"]
     schedule["dt_divisor"] = dt_divisor
     if dt_divisor != 1:
@@ -165,7 +218,8 @@ def time_schedule(level: int, laplace: float, viscous_times: float,
 
 
 def _base_schedule(level: int, laplace: float, viscous_times: float, snapshots: int,
-                   multiple: float | None, fixed_dt: float | None) -> dict:
+                   multiple: float | None, fixed_dt: float | None,
+                   density_sum: float = DENSITY) -> dict:
     h = RADIUS / level
     mu = viscosity_from_laplace(laplace)
     viscous_time = DENSITY * RADIUS ** 2 / mu
@@ -184,14 +238,15 @@ def _base_schedule(level: int, laplace: float, viscous_times: float, snapshots: 
             "viscous_time": viscous_time,
             "capillary_time": math.sqrt(DENSITY * RADIUS ** 3 / SURFACE_TENSION),
             "end_time": steps * fixed_dt,
-            "dt_capillary_limit": capillary_dt_limit(h),
+            "dt_capillary_limit": capillary_dt_limit(h, density_sum),
             "dt_max": fixed_dt,
-            "dt_multiple_of_capillary_limit": fixed_dt / (DT_SAFETY * capillary_dt_limit(h)),
+            "dt_multiple_of_capillary_limit":
+                fixed_dt / (DT_SAFETY * capillary_dt_limit(h, density_sum)),
             "dt": fixed_dt,
             "steps": steps,
             "output_cadence": cadence,
         }
-    dt_max = m * DT_SAFETY * capillary_dt_limit(h)
+    dt_max = m * DT_SAFETY * capillary_dt_limit(h, density_sum)
     cadence = max(1, math.ceil(end_time / (snapshots * dt_max)))
     steps = snapshots * cadence
     return {
@@ -200,7 +255,7 @@ def _base_schedule(level: int, laplace: float, viscous_times: float, snapshots: 
         "viscous_time": viscous_time,
         "capillary_time": math.sqrt(DENSITY * RADIUS ** 3 / SURFACE_TENSION),
         "end_time": end_time,
-        "dt_capillary_limit": capillary_dt_limit(h),
+        "dt_capillary_limit": capillary_dt_limit(h, density_sum),
         "dt_max": dt_max,
         "dt_multiple_of_capillary_limit": m,
         "dt": end_time / steps,
@@ -398,6 +453,31 @@ def check_capillary_form(form: str) -> None:
         raise ValueError(f"--capillary-form must be one of {CAPILLARY_FORMS}")
 
 
+def general_parameters_block(schedule: dict, steps: int, cadence: int) -> str:
+    """The deck's GeneralSimulationParameters (generalized-alpha, rho_inf 0.5;
+    the "backward_euler" deck edit of benchmark_sets.json replaces the
+    spectral-radius line), shared by both models."""
+    return f"""  <GeneralSimulationParameters>
+    <Use_new_OOP_solver>true</Use_new_OOP_solver>
+    <Continue_previous_simulation>false</Continue_previous_simulation>
+    <Number_of_spatial_dimensions>2</Number_of_spatial_dimensions>
+    <Number_of_time_steps>{steps}</Number_of_time_steps>
+    <Time_step_size>{schedule['dt']:.17g}</Time_step_size>
+    <Spectral_radius_of_infinite_time_step>0.50</Spectral_radius_of_infinite_time_step>
+    <Searched_file_name_to_trigger_stop>STOP_SIM</Searched_file_name_to_trigger_stop>
+    <Save_results_to_VTK_format>true</Save_results_to_VTK_format>
+    <Combine_time_series>true</Combine_time_series>
+    <Name_prefix_of_saved_VTK_files>result</Name_prefix_of_saved_VTK_files>
+    <Increment_in_saving_VTK_files>{cadence}</Increment_in_saving_VTK_files>
+    <Start_saving_after_time_step>{cadence}</Start_saving_after_time_step>
+    <Increment_in_saving_restart_files>{steps}</Increment_in_saving_restart_files>
+    <Convert_BIN_to_VTK_format>0</Convert_BIN_to_VTK_format>
+    <Verbose>1</Verbose>
+    <Warning>0</Warning>
+    <Debug>0</Debug>
+  </GeneralSimulationParameters>"""
+
+
 def solver_xml(form: str, schedule: dict, steps: int, cadence: int,
                level_set_velocity: str = DEFAULT_LEVEL_SET_VELOCITY,
                kinematic_reconciliation: bool = KINEMATIC_RECONCILIATION,
@@ -420,25 +500,7 @@ def solver_xml(form: str, schedule: dict, steps: int, cadence: int,
     return f"""<?xml version="1.0" encoding="UTF-8" ?>
 <!-- static_drop_2d benchmark, capillary form {form}; generated by generate_case.py -->
 <svMultiPhysicsFile version="0.1">
-  <GeneralSimulationParameters>
-    <Use_new_OOP_solver>true</Use_new_OOP_solver>
-    <Continue_previous_simulation>false</Continue_previous_simulation>
-    <Number_of_spatial_dimensions>2</Number_of_spatial_dimensions>
-    <Number_of_time_steps>{steps}</Number_of_time_steps>
-    <Time_step_size>{schedule['dt']:.17g}</Time_step_size>
-    <Spectral_radius_of_infinite_time_step>0.50</Spectral_radius_of_infinite_time_step>
-    <Searched_file_name_to_trigger_stop>STOP_SIM</Searched_file_name_to_trigger_stop>
-    <Save_results_to_VTK_format>true</Save_results_to_VTK_format>
-    <Combine_time_series>true</Combine_time_series>
-    <Name_prefix_of_saved_VTK_files>result</Name_prefix_of_saved_VTK_files>
-    <Increment_in_saving_VTK_files>{cadence}</Increment_in_saving_VTK_files>
-    <Start_saving_after_time_step>{cadence}</Start_saving_after_time_step>
-    <Increment_in_saving_restart_files>{steps}</Increment_in_saving_restart_files>
-    <Convert_BIN_to_VTK_format>0</Convert_BIN_to_VTK_format>
-    <Verbose>1</Verbose>
-    <Warning>0</Warning>
-    <Debug>0</Debug>
-  </GeneralSimulationParameters>
+{general_parameters_block(schedule, steps, cadence)}
 
   <Add_mesh name="box">
     <Mesh_file_path>mesh/mesh-complete.mesh.vtu</Mesh_file_path>
@@ -500,6 +562,26 @@ def solver_xml(form: str, schedule: dict, steps: int, cadence: int,
 """
 
 
+def two_fluid_properties(viscosity: float, density_ratio: float,
+                         viscosity_ratio: float) -> dict:
+    """The drop is the negative phase (rho, mu from La); the exterior has the
+    given ratios."""
+    return two_fluid_decks.phase_properties(DENSITY, viscosity, DENSITY * density_ratio,
+                                            viscosity * viscosity_ratio)
+
+
+def two_fluid_solver_xml(schedule: dict, steps: int, cadence: int,
+                         density_ratio: float = 1.0, viscosity_ratio: float = 1.0) -> str:
+    """The two-fluid deck: the WP-10 renderer's equations for this drop's
+    properties, with this case's general block, mesh, no-slip walls and gamma."""
+    return two_fluid_decks.solver_xml(
+        general_parameters_block(schedule, steps, cadence),
+        two_fluid_properties(schedule["viscosity"], density_ratio, viscosity_ratio),
+        [(wall, None) for wall in WALLS], SURFACE_TENSION,
+        "static_drop_2d benchmark, two-fluid model; generated by generate_case.py from the "
+        "WP-10 deck renderer")
+
+
 # ---------------------------------------------------------------------------
 def generate(level: int, form: str, laplace: float, output_dir: Path, *,
              viscous_times: float = DEFAULT_VISCOUS_TIMES,
@@ -511,7 +593,12 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
              fixed_dt: float | None = None,
              semi_implicit: str = DEFAULT_SEMI_IMPLICIT,
              dt_divisor: int = 1,
-             centre_offset: tuple[float, float] = CENTRE_OFFSET) -> dict:
+             centre_offset: tuple[float, float] = CENTRE_OFFSET,
+             model: str = "free_surface",
+             density_ratio: float = 1.0,
+             viscosity_ratio: float = 1.0) -> dict:
+    if model not in MODELS:
+        raise ValueError(f"--model must be one of {MODELS}")
     if level_set_velocity not in LEVEL_SET_VELOCITY:
         raise ValueError(f"--level-set-velocity must be one of {LEVEL_SET_VELOCITY}")
     if level not in LEVELS:
@@ -525,6 +612,21 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
             and max(abs(c) for c in centre_offset) < 0.5 * BOX_SIDE - RADIUS):
         raise ValueError("--centre-offset must keep the circle inside the box "
                          f"(|offset| < {(0.5 * BOX_SIDE - RADIUS) / RADIUS:g} R per axis)")
+    two_fluid = model == "two_fluid"
+    if two_fluid:
+        if not all(math.isfinite(r) and r > 0.0 for r in (density_ratio, viscosity_ratio)):
+            raise ValueError("--density-ratio and --viscosity-ratio must be positive and finite")
+        stated = [name for name, value, default in (
+            ("--level-set-velocity", level_set_velocity, DEFAULT_LEVEL_SET_VELOCITY),
+            ("--kinematic-reconciliation", kinematic_reconciliation, KINEMATIC_RECONCILIATION),
+            ("--surface-tension-semi-implicit", semi_implicit, DEFAULT_SEMI_IMPLICIT))
+            if value != default]
+        if stated:
+            raise ValueError(f"{', '.join(stated)} applies to the free-surface model only: the "
+                             "two-fluid model takes its transport and interface forms from the "
+                             "WP-10 deck renderer")
+    elif density_ratio != 1.0 or viscosity_ratio != 1.0:
+        raise ValueError("--density-ratio and --viscosity-ratio apply to the two-fluid model only")
     if output_dir.exists() and any(output_dir.iterdir()) and not force:
         raise FileExistsError(f"{output_dir} is not empty (use --force)")
 
@@ -532,7 +634,7 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
         raise ValueError(f"--surface-tension-semi-implicit must be one of {SEMI_IMPLICIT_OPTIONS}")
     schedule = time_schedule(level, laplace, viscous_times, snapshots,
                              multiple=dt_multiple_override, fixed_dt=fixed_dt,
-                             dt_divisor=dt_divisor)
+                             dt_divisor=dt_divisor, model=model, density_ratio=density_ratio)
     steps, cadence, truncated = schedule["steps"], schedule["output_cadence"], False
     if max_steps is not None:
         if max_steps < 1:
@@ -552,30 +654,41 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
     mesh_dir = output_dir / "mesh"
     (mesh_dir / "mesh-surfaces").mkdir(parents=True, exist_ok=True)
     n_points = points.shape[0]
-    write_vtu(mesh_dir / "mesh-complete.mesh.vtu", points, cells,
-              {"GlobalNodeID": ("Int64", np.arange(n_points)),
-               LEVEL_SET_FIELD: ("Float64", phi),
-               "Velocity": ("Float64", np.zeros((n_points, 3))),
-               # Sampled analytic state: the constant Laplace pressure on the
-               # whole background support (inactive DOFs are pinned by the
-               # solver).  A phi-sign mask would add an O(dp/h) gradient in
-               # every retained cut cell.
-               "Pressure": ("Float64", np.full(n_points, EXTERNAL_PRESSURE + laplace_pressure))},
+    if two_fluid:
+        # The sampled analytic state in the solver's pressure gauge (the first
+        # free drop pressure DOF is 0, as in the WP-10 decks): each phase's
+        # constant pressure on the whole background support, the exterior
+        # gamma/R below the drop.
+        point_data = two_fluid_decks.mesh_point_data(phi, np.zeros(n_points),
+                                                     np.full(n_points, -laplace_pressure))
+    else:
+        point_data = {"GlobalNodeID": ("Int64", np.arange(n_points)),
+                      LEVEL_SET_FIELD: ("Float64", phi),
+                      "Velocity": ("Float64", np.zeros((n_points, 3))),
+                      # Sampled analytic state: the constant Laplace pressure on the
+                      # whole background support (inactive DOFs are pinned by the
+                      # solver).  A phi-sign mask would add an O(dp/h) gradient in
+                      # every retained cut cell.
+                      "Pressure": ("Float64",
+                                   np.full(n_points, EXTERNAL_PRESSURE + laplace_pressure))}
+    write_vtu(mesh_dir / "mesh-complete.mesh.vtu", points, cells, point_data,
               {"GlobalElementID": ("Int64", np.arange(cells.shape[0]))})
     for wall in WALLS:
         node_ids, parents = faces[wall]
         write_face_vtp(mesh_dir / "mesh-surfaces" / f"{wall}.vtp", points, node_ids, parents)
-    (output_dir / "solver.xml").write_text(solver_xml(form, schedule, steps, cadence,
-                                                      level_set_velocity,
-                                                      kinematic_reconciliation,
-                                                      semi_implicit),
-                                           encoding="utf-8")
+    if two_fluid:
+        deck = two_fluid_solver_xml(schedule, steps, cadence, density_ratio, viscosity_ratio)
+    else:
+        deck = solver_xml(form, schedule, steps, cadence, level_set_velocity,
+                          kinematic_reconciliation, semi_implicit)
+    (output_dir / "solver.xml").write_text(deck, encoding="utf-8")
 
+    rule = dt_rule(laplace, dt_multiple_override, fixed_dt, model)
     case = {
         "benchmark": "static_drop_2d",
         "generator": "tests/cases/fluid/free_surface_benchmarks/static_drop_2d/generate_case.py",
         "level_R_over_h": level,
-        "capillary_form": form,
+        "capillary_form": two_fluid_decks.CAPILLARY_FORM if two_fluid else form,
         "laplace_number": laplace,
         "density": DENSITY,
         "surface_tension": SURFACE_TENSION,
@@ -588,11 +701,11 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
         "h": h,
         "n_vertices": int(n_points),
         "n_triangles": int(cells.shape[0]),
-        "external_pressure": EXTERNAL_PRESSURE,
+        "external_pressure": None if two_fluid else EXTERNAL_PRESSURE,
         "laplace_pressure_nominal": laplace_pressure,
-        "level_set_field": LEVEL_SET_FIELD,
-        "velocity_field": "Velocity",
-        "pressure_field": "Pressure",
+        "level_set_field": two_fluid_decks.LEVEL_SET_FIELD if two_fluid else LEVEL_SET_FIELD,
+        "velocity_field": two_fluid_decks.FIELDS["velocity_field"] if two_fluid else "Velocity",
+        "pressure_field": two_fluid_decks.FIELDS["pressure_field"] if two_fluid else "Pressure",
         "liquid_side": "phi<0",
         "viscous_time": schedule["viscous_time"],
         "capillary_time": schedule["capillary_time"],
@@ -601,11 +714,12 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
         "dt_capillary_limit": schedule["dt_capillary_limit"],
         "dt_safety_factor": DT_SAFETY,
         "dt_multiple_of_capillary_limit": schedule["dt_multiple_of_capillary_limit"],
-        "level_set_velocity": level_set_velocity,
-        "kinematic_reconciliation": bool(kinematic_reconciliation),
-        "surface_tension_semi_implicit": semi_implicit,
-        "dt_rule": dt_rule(laplace, dt_multiple_override, fixed_dt),
-        "time_step_rule": TIME_STEP_RULES[dt_rule(laplace, dt_multiple_override, fixed_dt)],
+        "level_set_velocity": (two_fluid_decks.LEVEL_SET_VELOCITY if two_fluid
+                               else level_set_velocity),
+        "kinematic_reconciliation": False if two_fluid else bool(kinematic_reconciliation),
+        "surface_tension_semi_implicit": "None" if two_fluid else semi_implicit,
+        "dt_rule": rule,
+        "time_step_rule": TIME_STEP_RULES[rule],
         "dt_base": schedule["dt_base"],
         "dt_divisor": dt_divisor,
         "dt": schedule["dt"],
@@ -618,6 +732,20 @@ def generate(level: int, form: str, laplace: float, output_dir: Path, *,
         "wall_gap_over_h": wall_gap_over_h,
         "result_prefix": "result",
     }
+    if two_fluid:
+        properties = two_fluid_properties(schedule["viscosity"], density_ratio, viscosity_ratio)
+        case.update({
+            "model": model,
+            "density_ratio": density_ratio,
+            "viscosity_ratio": viscosity_ratio,
+            "exterior_density": properties["positive_density"],
+            "exterior_viscosity": properties["positive_viscosity"],
+            "velocity_field_positive": two_fluid_decks.FIELDS["velocity_field_positive"],
+            "pressure_field_positive": two_fluid_decks.FIELDS["pressure_field_positive"],
+            "exterior_side": "phi>0",
+            "pressure_gauge": "first free drop pressure DOF = 0 (WP-10 two-fluid gauge)",
+            "deck_renderer": "tests/cases/fluid/" + two_fluid_decks.WP10_DECK_RENDERER.name,
+        })
     (output_dir / "case.json").write_text(json.dumps(case, indent=2) + "\n", encoding="utf-8")
     return case
 
@@ -665,6 +793,13 @@ def main(argv=None) -> int:
                         help="offset of the circle's centre from the box centre, in units of R "
                              "(protocol value (pi, e)/100, which no grid vertex lies on; 0 0 puts "
                              "four vertices exactly on the circle)")
+    parser.add_argument("--model", choices=MODELS, default="free_surface",
+                        help="free_surface: a drop in void (the protocol); two_fluid: the exterior "
+                             "is a second fluid, with the equations of the WP-10 deck renderer")
+    parser.add_argument("--density-ratio", type=float, default=1.0,
+                        help="two-fluid model: exterior density over drop density (default 1)")
+    parser.add_argument("--viscosity-ratio", type=float, default=1.0,
+                        help="two-fluid model: exterior viscosity over drop viscosity (default 1)")
     parser.add_argument("--force", action="store_true", help="allow a non-empty output dir")
     args = parser.parse_args(argv)
     try:
@@ -681,7 +816,10 @@ def main(argv=None) -> int:
                     semi_implicit=args.surface_tension_semi_implicit,
                     dt_divisor=args.dt_divisor,
                     centre_offset=(CENTRE_OFFSET if args.centre_offset is None else
-                                   (args.centre_offset[0] * RADIUS, args.centre_offset[1] * RADIUS)))
+                                   (args.centre_offset[0] * RADIUS,
+                                    args.centre_offset[1] * RADIUS)),
+                    model=args.model, density_ratio=args.density_ratio,
+                    viscosity_ratio=args.viscosity_ratio)
     print(f"wrote {args.output_dir}")
     for key in ("level_R_over_h", "capillary_form", "laplace_number", "viscosity",
                 "viscous_time", "end_time", "dt_rule", "dt", "dt_divisor", "dt_capillary_limit",
@@ -690,6 +828,10 @@ def main(argv=None) -> int:
                 "output_cadence", "n_vertices", "n_triangles", "min_abs_phi_over_h",
                 "wall_gap_over_h", "truncated"):
         print(f"  {key} = {case[key]}")
+    if case.get("model") == "two_fluid":
+        for key in ("model", "density_ratio", "viscosity_ratio", "exterior_density",
+                    "exterior_viscosity"):
+            print(f"  {key} = {case[key]}")
     if case["min_abs_phi_over_h"] < MIN_PHI_OVER_H_WARNING:
         print(f"WARNING: min |phi|/h = {case['min_abs_phi_over_h']:.3e} < "
               f"{MIN_PHI_OVER_H_WARNING:g}: the sampled circle nearly touches a vertex",

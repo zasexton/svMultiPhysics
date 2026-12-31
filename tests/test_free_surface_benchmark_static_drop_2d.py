@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import math
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -184,9 +185,13 @@ def test_centre_offset_moves_the_circle_and_its_default_is_the_protocol_centre(t
 
 
 def write_synthetic_run(run, level, speed_scale, growth=False, pressure_error=None, drop_last=False,
-                        dt_divisor=1):
-    """Emulate solver output: static phi, decaying velocity, near-Laplace pressure."""
-    case = gen.generate(level, "surface_stress", 12.0, run, snapshots=8, dt_divisor=dt_divisor)
+                        dt_divisor=1, model="free_surface"):
+    """Emulate solver output: static phi, decaying velocity, near-Laplace pressure.  The
+    two-fluid model writes its four phase fields: the drop's pressure is 0 (the solver's
+    gauge), the exterior's -gamma/R_eff (times 1 + error), and the exterior moves twice
+    as fast as the drop."""
+    case = gen.generate(level, "surface_stress", 12.0, run, snapshots=8, dt_divisor=dt_divisor,
+                        model=model)
     grid_points, tris, _, _ = gen.structured_triangle_mesh(level)
     centre = np.array(case["centre"])
     phi = np.hypot(*(grid_points[:, :2] - centre).T) - 1.0
@@ -205,9 +210,16 @@ def write_synthetic_run(run, level, speed_scale, growth=False, pressure_error=No
         amp = speed_scale * (math.exp(t / case["viscous_time"]) if growth
                              else math.exp(-t / case["viscous_time"]))
         name = f"result_{k * case['output_cadence']:03d}.vtu"
-        gen.write_vtu(run / name, grid_points, tris,
-                      {"phi": ("Float64", phi), "Velocity": ("Float64", amp * tangential),
-                       "Pressure": ("Float64", pressure)},
+        if model == "two_fluid":
+            fields = {"level_set": ("Float64", phi),
+                      "u_negative": ("Float64", amp * tangential[:, :2]),
+                      "p_negative": ("Float64", np.zeros(len(phi))),
+                      "u_positive": ("Float64", 2.0 * amp * tangential[:, :2]),
+                      "p_positive": ("Float64", -pressure)}
+        else:
+            fields = {"phi": ("Float64", phi), "Velocity": ("Float64", amp * tangential),
+                      "Pressure": ("Float64", pressure)}
+        gen.write_vtu(run / name, grid_points, tris, fields,
                       {"GlobalElementID": ("Int64", np.arange(len(tris)))})
         entries.append(f'<DataSet timestep="{t:.16f}" group="" part="0" file="{name}"/>')
     (run / "result.pvd").write_text('<?xml version="1.0"?>\n<VTKFile type="Collection">'
@@ -219,14 +231,14 @@ def write_synthetic_run(run, level, speed_scale, growth=False, pressure_error=No
 def study(tmp_path):
     pytest.importorskip("pyvista")
 
-    def make(overrides=None, dt_divisor=1, levels=(8, 16, 32), tag=""):
+    def make(overrides=None, dt_divisor=1, levels=(8, 16, 32), tag="", model="free_surface"):
         overrides = overrides or {}
         runs = []
         for level in levels:
             opts = {"speed_scale": 2e-5 * 8 / level}
             opts.update(overrides.get(level, {}))
             run = tmp_path / f"L{level}_dt{dt_divisor}{tag}"
-            write_synthetic_run(run, level, dt_divisor=dt_divisor, **opts)
+            write_synthetic_run(run, level, dt_divisor=dt_divisor, model=model, **opts)
             runs.append(str(run))
         return runs
     return make
@@ -417,3 +429,118 @@ def test_every_gate_applies_at_dt_over_2(study, capsys):
     text = capsys.readouterr().out
     assert "missing run at R/h=32" in text
     assert "[PASS] time_step: R/h=16 (finest common level)" in text
+
+
+def test_two_fluid_case_takes_its_equations_from_the_wp10_deck_renderer(tmp_path):
+    """--model two_fluid: the level-set and fluid equations are the WP-10 renderer's for the
+    drop's properties (plus gamma and the four no-slip walls), the general block is the
+    free-surface deck's, and the mesh holds both phases' fields in the solver's gauge."""
+    case = gen.generate(8, "surface_stress", 12.0, tmp_path / "tf", model="two_fluid",
+                        centre_offset=(0.0, 0.0))
+    text = (tmp_path / "tf/solver.xml").read_text()
+    root = ET.fromstring(text)
+    wp10 = gen.two_fluid_decks.load_wp10_deck_renderer()
+    mu = math.sqrt(2.0 / 12.0)
+    reference = ET.fromstring(wp10.render_solver(wp10.load_matrix(), {
+        "negative_density": 1.0, "negative_viscosity": mu,
+        "positive_density": 1.0, "positive_viscosity": mu}))
+
+    def children(element, skip=()):
+        return [(child.tag, child.attrib, (child.text or "").strip(),
+                 children(child)) for child in element if child.tag not in skip]
+
+    level_set = root.find("Add_equation[@type='level_set']")
+    assert children(level_set) == children(reference.find("Add_equation[@type='level_set']"))
+    fluid = root.find("Add_equation[@type='fluid']")
+    expected = children(reference.find("Add_equation[@type='fluid']"))
+    expected = [("Two_fluid_surface_tension", {}, "1", []) if tag == "Two_fluid_surface_tension"
+                else (tag, attrib, value, sub) for tag, attrib, value, sub in expected]
+    assert children(fluid, ("Add_BC",)) == expected
+    # The two-fluid module refuses Module_options; its default JIT policy compiles.
+    assert "Module_options" not in text
+    assert [bc.get("name") for bc in fluid.findall("Add_BC")] == list(gen.WALLS)
+    assert {(bc.findtext("Type"), bc.findtext("Value")) for bc in fluid.findall("Add_BC")} == {
+        ("Dir", "0")}
+    assert fluid.findtext("Negative_phase_dynamic_viscosity") == format(mu, ".17g")
+    assert root.find("Add_mesh").findtext("Ghost_layers") == reference.find(
+        "Add_mesh").findtext("Ghost_layers")
+    assert [face.findtext("Face_file_path") for face in root.findall("Add_mesh/Add_face")] == [
+        f"mesh/mesh-surfaces/{wall}.vtp" for wall in gen.WALLS]
+    schedule = gen.time_schedule(8, 12.0, 5.0, 100, model="two_fluid")
+    general = ET.fromstring(gen.general_parameters_block(schedule, case["steps"],
+                                                        case["output_cadence"]))
+    assert children(root.find("GeneralSimulationParameters")) == children(general)
+    # Generalized-alpha by default; the set file's backward_euler edit applies once.
+    assert root.find("GeneralSimulationParameters/Transient_time_integration_scheme") is None
+    sets = json.loads((BENCHMARK.parent / "benchmark_sets.json").read_text())
+    for pattern, replacement in sets["edits"]["backward_euler"]:
+        edited, count = re.subn(pattern, replacement, text)
+        assert count == 1
+    assert ET.fromstring(edited).findtext(
+        "GeneralSimulationParameters/Transient_time_integration_scheme") == "BackwardEuler"
+
+    # No lagged capillary term: the capillary limit of the two-sided density sum.
+    h = 1.0 / 8.0
+    assert case["dt_rule"] == "two_fluid_capillary_limit" and case["model"] == "two_fluid"
+    assert case["dt"] <= math.sqrt(2.0 * h ** 3 / (4.0 * math.pi)) * (1 + 1e-12)
+    assert case["steps"] == 700 and case["steps"] % 100 == 0
+    assert case["capillary_form"] == "interface_area_variation"
+    assert case["surface_tension_semi_implicit"] == "None" and not case["kinematic_reconciliation"]
+    assert case["external_pressure"] is None and case["min_abs_phi_over_h"] == 0.0
+    heavy = gen.time_schedule(8, 12.0, 5.0, 100, model="two_fluid", density_ratio=10.0)
+    assert heavy["dt_capillary_limit"] == pytest.approx(math.sqrt(11.0) * gen.capillary_dt_limit(h))
+
+    mesh = ET.parse(tmp_path / "tf/mesh/mesh-complete.mesh.vtu").getroot()
+    arrays = {a.get("Name"): a for a in mesh.find(".//PointData")}
+    assert list(arrays) == ["GlobalNodeID", "level_set", "u_negative", "p_negative",
+                            "u_positive", "p_positive"]
+    values = {name: np.array(a.text.split(), dtype=float) for name, a in arrays.items()}
+    assert arrays["u_negative"].get("NumberOfComponents") == "2"
+    assert np.all(values["p_negative"] == 0.0) and np.all(values["p_positive"] == -1.0)
+    assert np.count_nonzero(values["level_set"] == 0.0) == 4
+
+
+def test_two_fluid_options_are_checked(tmp_path):
+    ratios = gen.generate(8, "surface_stress", 12.0, tmp_path / "ratios", model="two_fluid",
+                          density_ratio=10.0, viscosity_ratio=10.0, max_steps=2)
+    fluid = ET.parse(tmp_path / "ratios/solver.xml").getroot().find("Add_equation[@type='fluid']")
+    assert float(fluid.findtext("Positive_phase_density")) == 10.0
+    assert float(fluid.findtext("Positive_phase_dynamic_viscosity")) == pytest.approx(
+        10.0 * ratios["viscosity"])
+    assert ratios["exterior_density"] == 10.0 and ratios["density_ratio"] == 10.0
+    for options in ({"semi_implicit": "None"}, {"kinematic_reconciliation": False},
+                    {"level_set_velocity": "coupled_field"}):
+        with pytest.raises(ValueError, match="free-surface model only"):
+            gen.generate(8, "surface_stress", 12.0, tmp_path / "bad", model="two_fluid", **options)
+    with pytest.raises(ValueError, match="two-fluid model only"):
+        gen.generate(8, "surface_stress", 12.0, tmp_path / "bad", density_ratio=2.0)
+    with pytest.raises(ValueError, match="positive"):
+        gen.generate(8, "surface_stress", 12.0, tmp_path / "bad", model="two_fluid",
+                     viscosity_ratio=0.0)
+    with pytest.raises(ValueError, match="--model"):
+        gen.generate(8, "surface_stress", 12.0, tmp_path / "bad", model="void")
+    assert not (tmp_path / "bad").exists()
+    assert gen.main(["--level", "8", "--laplace-number", "12", "--model", "two_fluid",
+                     "--max-steps", "2", "--output-dir", str(tmp_path / "cli")]) == 0
+    assert json.loads((tmp_path / "cli/case.json").read_text())["model"] == "two_fluid"
+
+
+def test_two_fluid_study_measures_the_jump_between_the_phases(study, tmp_path, capsys):
+    out = tmp_path / "report.json"
+    runs = study(model="two_fluid", tag="_tf") + study(tag="_fs")
+    assert ver.main([*runs, "--json", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "== two_fluid rho_out/rho_in=1 mu_out/mu_in=1, interface_area_variation, La = 12" in text
+    assert "== surface_stress, La = 12" in text
+    report = json.loads(out.read_text())
+    groups = {group["model"]: group for group in report["groups"]}
+    assert set(groups) == {"free_surface", "two_fluid rho_out/rho_in=1 mu_out/mu_in=1"}
+    run8 = groups["two_fluid rho_out/rho_in=1 mu_out/mu_in=1"]["runs"][0]
+    # The exterior's pressure is -(1 + err)/R_eff and the drop's 0: the same jump error.
+    assert run8["pressure_jump_relative_error"] == pytest.approx(0.004, rel=1e-9)
+    assert run8["exterior_pressure"] == pytest.approx(-run8["pressure_jump"], rel=1e-12)
+    assert run8["exterior_pressure_region_triangles"] > 0
+    # The speeds are each vertex's own phase's: the faster exterior sets the maximum.
+    fs8 = groups["free_surface"]["runs"][0]
+    assert run8["max_speed_final"] > 1.5 * fs8["max_speed_final"]
+    assert {t["model"] for t in report["time_step_criterion"]} == set(groups)
