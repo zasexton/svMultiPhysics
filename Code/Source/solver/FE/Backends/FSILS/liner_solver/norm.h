@@ -69,4 +69,11 @@ double convergence_reference_norm(const FSILS_subLsType& ls, const double fallba
 // The stopping target max(absTol, relTol * reference_norm).
 double convergence_target(const FSILS_subLsType& ls, const double reference_norm);
 
+// The target an estimate of the residual must meet before a Krylov cycle ends
+// on it: max(absTol / 10, relTol * reference_norm), the absolute part a decade
+// inside convergence_target's.  Only a computed residual checked against
+// convergence_target ends the solve, so a cycle that ends on its estimate
+// leaves that margin under the absolute part of the target.
+double convergence_estimate_target(const FSILS_subLsType& ls, const double reference_norm);
+
 };

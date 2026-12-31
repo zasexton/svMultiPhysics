@@ -222,11 +222,6 @@ std::vector<ReplayConfig> allConfigs()
     configs.push_back({"fsils-gmres-rcs", "fsils", [](const FsilsSystemSnapshot& s) {
                            return baseFsilsOptions(s);
                        }});
-    configs.push_back({"fsils-gmres-rcs-est", "fsils", [](const FsilsSystemSnapshot& s) {
-                           auto o = baseFsilsOptions(s);
-                           o.fsils_gmres_unscaled_residual_estimate = true;
-                           return o;
-                       }});
     configs.push_back({"fsils-gmres-diag", "fsils", [](const FsilsSystemSnapshot& s) {
                            auto o = baseFsilsOptions(s);
                            o.preconditioner = PreconditionerType::Diagonal;

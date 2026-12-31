@@ -2653,6 +2653,7 @@ void gmres_v_impl(const fe_fsi_linear_solver::distributed_solver_bundles::Vector
   ls.iNorm = norm::convergence_reference_norm(ls, original_initial_norm);
   ls.fNorm = original_initial_norm;
   double eps = norm::convergence_target(ls, ls.iNorm);
+  const double estimate_eps = norm::convergence_estimate_target(ls, ls.iNorm);
   const double scaled_eps = std::max(
       std::numeric_limits<double>::epsilon() * std::max(scaled_initial_norm, 1.0),
       ls.relTol * std::max(scaled_initial_norm, 0.0));
@@ -3126,10 +3127,11 @@ void gmres_v_impl(const fe_fsi_linear_solver::distributed_solver_bundles::Vector
 
   // Ratio of the unscaled (true) to the scaled residual norm at the start of
   // the current cycle.  The Arnoldi residual is the scaled one; multiplying by
-  // this ratio estimates the unscaled residual, so a cycle can end once the
-  // true criterion is expected to hold instead of only at the cycle end.  The
-  // true residual is still verified at the start of the next cycle.
-  const bool estimate_unscaled = ls.estimate_unscaled_residual;
+  // this ratio estimates the unscaled residual, so a cycle ends once that
+  // estimate meets estimate_eps, a decade inside the absolute part of eps,
+  // instead of iterating on to the scaled relative target.  Only the true
+  // residual, computed at the start of the next cycle (or after the last one),
+  // is checked against eps.
   double unscaled_to_scaled = 0.0;
 
   for (int l = 0; l < ls.mItr; l++) {
@@ -3221,9 +3223,7 @@ void gmres_v_impl(const fe_fsi_linear_solver::distributed_solver_bundles::Vector
     if (std::abs(err[0]) <= std::numeric_limits<double>::epsilon()) {
       break;
     }
-    if (estimate_unscaled) {
-      unscaled_to_scaled = ls.fNorm / std::abs(err[0]);
-    }
+    unscaled_to_scaled = ls.fNorm / std::abs(err[0]);
 
     update_recycle_scores_from_gamma(err[0]);
 
@@ -3506,7 +3506,7 @@ void gmres_v_impl(const fe_fsi_linear_solver::distributed_solver_bundles::Vector
       ++tp_givens_calls;
 
       if (std::abs(err(i+1)) < scaled_eps ||
-          (estimate_unscaled && unscaled_to_scaled * std::abs(err(i+1)) <= eps)) {
+          unscaled_to_scaled * std::abs(err(i+1)) <= estimate_eps) {
         scaled_residual_met_target = true;
         break;
       }

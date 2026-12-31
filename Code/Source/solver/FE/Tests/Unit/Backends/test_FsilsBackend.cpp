@@ -1277,6 +1277,160 @@ TEST(FsilsBackendLegacyKernels, KrylovKernelsRecordEachCallsOwnCountAndTime)
     }
 }
 
+// A two-component system on one rank whose matrix is diagonal: component 0 of
+// every node has the value 1, component 1 of node i the value 2 + i / (n - 1).
+// The right side is 1 on component 0 and `second` on component 1, so GMRES
+// removes component 0 in its first iteration and then reduces component 1 by
+// about a factor 9 per iteration.
+struct DiagonalTwoComponentSystem {
+    static constexpr int dof = 2;
+    DenseFsilsCsrFixture csr;
+    Array<Real> values{};
+    Array<Real> rhs{};
+
+    [[nodiscard]] Real diagonal(int component, int node) const
+    {
+        const int n = static_cast<int>(csr.lhs.nNo);
+        return component == 0 ? 1.0 : 2.0 + Real(node) / Real(n - 1);
+    }
+};
+
+DiagonalTwoComponentSystem makeDiagonalTwoComponentSystem(int n, Real second)
+{
+    DiagonalTwoComponentSystem s{.csr = makeDenseScalarLhs(n)};
+    constexpr int dof = DiagonalTwoComponentSystem::dof;
+    const int nnz = n * n;
+    s.values = Array<Real>(dof * dof, nnz);
+    s.values = 0.0;
+    for (int e = 0; e < nnz; ++e) {
+        const int row = static_cast<int>(s.csr.entry_row[static_cast<std::size_t>(e)]);
+        if (row != static_cast<int>(s.csr.col_ptr(e))) {
+            continue;
+        }
+        for (int c = 0; c < dof; ++c) {
+            s.values(c * dof + c, e) = s.diagonal(c, row);
+        }
+    }
+    s.rhs = Array<Real>(dof, n);
+    for (int i = 0; i < n; ++i) {
+        s.rhs(0, i) = 1.0;
+        s.rhs(1, i) = second;
+    }
+    return s;
+}
+
+TEST(FsilsBackendLegacyKernels, GmresCycleEndsOnItsResidualEstimateADecadeInsideTheTarget)
+{
+    // The estimate's target: the absolute part a decade inside the solve's target, the relative part unchanged.
+    {
+        auto ls = makeSubLs(1, 1e-6);
+        ls.absTol = 1e-8;
+        EXPECT_EQ(norm::convergence_target(ls, 1.0), 1e-6);
+        EXPECT_EQ(norm::convergence_estimate_target(ls, 1.0), 1e-6);
+        EXPECT_EQ(norm::convergence_target(ls, 1e-4), 1e-8);
+        EXPECT_EQ(norm::convergence_estimate_target(ls, 1e-4), 1e-8 / 10.0);
+    }
+
+    // Without a row scaling the estimate is GMRES's own residual.  A one-cycle
+    // solve of k iterations with no absolute target leaves the residual r_k of
+    // k iterations (computed once the cycle ends without success).
+    constexpr int n = 12;
+    constexpr int dof = DiagonalTwoComponentSystem::dof;
+    auto s = makeDiagonalTwoComponentSystem(n, 1e-4);
+    auto residual_after = [&](int k) {
+        auto ls = makeSubLs(1, 1e-14);
+        ls.sD = k;
+        Array<Real> x = s.rhs;
+        gmres::gmres_v(s.csr.lhs, ls, dof, s.values, x);
+        EXPECT_FALSE(ls.suc) << "k=" << k;
+        EXPECT_EQ(ls.itr, k + 1) << "k=" << k;
+        return ls.fNorm;
+    };
+    const Real r2 = residual_after(2);
+    const Real r3 = residual_after(3);
+    ASSERT_GT(r2, 2.0 * r3);
+    ASSERT_LT(r2, 50.0 * r3);
+
+    // An absolute target that r2 already meets, but whose decade margin only r3
+    // meets: the first cycle ends at iteration 3, not 2, and the next cycle's
+    // start finds the computed residual within the target.
+    const Real abs_tol = 10.0 * std::sqrt(r2 * r3);
+    ASSERT_LE(r2, abs_tol);
+    ASSERT_GT(r2, abs_tol / 10.0);
+    auto ls = makeSubLs(4, 1e-14);
+    ls.sD = 10;
+    ls.absTol = abs_tol;
+    Array<Real> x = s.rhs;
+    gmres::gmres_v(s.csr.lhs, ls, dof, s.values, x);
+    EXPECT_TRUE(ls.suc);
+    EXPECT_EQ(ls.itr, 1 + 3 + 1);
+    EXPECT_EQ(ls.stats.restart_cycles_total, 2);
+    EXPECT_LE(ls.fNorm, abs_tol / 10.0);
+    EXPECT_NEAR(ls.fNorm, r3, 1e-12 * r3);
+}
+
+TEST(FsilsBackendLegacyKernels, GmresChecksTheComputedResidualBeforeAnEstimateEndsTheSolve)
+{
+    // Component 1 has the row scale 1e-3, so its residual counts 1e3 times more
+    // in the original (unscaled) norm than in the scaled one GMRES iterates on.
+    // At the start the scaled residual is almost all component 0, and the
+    // unscaled-to-scaled ratio is about 1; once the first iteration has removed
+    // component 0, the residual left is component 1's, and the estimate (that
+    // ratio times the scaled residual) is about 1e3 times too small.
+    constexpr int n = 12;
+    constexpr int dof = DiagonalTwoComponentSystem::dof;
+    auto s = makeDiagonalTwoComponentSystem(n, 1e-4);
+    Array<Real> scaling(dof, n);
+    for (int i = 0; i < n; ++i) {
+        scaling(0, i) = 1.0;
+        scaling(1, i) = 1e-3;
+    }
+    const auto system =
+        fe_fsi_linear_solver::distributed_solver_bundles::make_vector_linear_system(s.csr.lhs, dof, s.values);
+    auto unscaled_residual = [&](const Array<Real>& x) {
+        Real sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            for (int c = 0; c < dof; ++c) {
+                const Real r = (s.rhs(c, i) - s.diagonal(c, i) * x(c, i)) / scaling(c, i);
+                sum += r * r;
+            }
+        }
+        return std::sqrt(sum);
+    };
+    constexpr Real abs_tol = 0.05;
+
+    // One cycle: it ends on its estimate after one iteration (about 5e-4, inside
+    // abs_tol / 10), but the computed residual (about 0.5) misses the target, so
+    // the solve reports no success and the computed residual.
+    {
+        auto ls = makeSubLs(1, 1e-14);
+        ls.sD = 20;
+        ls.absTol = abs_tol;
+        Array<Real> x = s.rhs;
+        gmres::gmres_v(system, ls, x, &scaling);
+        EXPECT_EQ(ls.itr, 2);
+        EXPECT_FALSE(ls.suc);
+        EXPECT_GT(ls.fNorm, abs_tol);
+        EXPECT_NEAR(ls.fNorm, unscaled_residual(x), 1e-12 * ls.fNorm);
+    }
+
+    // More cycles: the next cycle starts from the computed residual, its ratio
+    // (about 1e3) makes the estimate follow the unscaled residual, and the
+    // solve ends within the target.
+    {
+        auto ls = makeSubLs(5, 1e-14);
+        ls.sD = 20;
+        ls.absTol = abs_tol;
+        Array<Real> x = s.rhs;
+        gmres::gmres_v(system, ls, x, &scaling);
+        EXPECT_TRUE(ls.suc);
+        EXPECT_GT(ls.itr, 3);
+        EXPECT_GE(ls.stats.restart_cycles_total, 3);
+        EXPECT_LE(ls.fNorm, abs_tol);
+        EXPECT_NEAR(ls.fNorm, unscaled_residual(x), 1e-12 * abs_tol);
+    }
+}
+
 TEST(FsilsBackendLegacyKernels, FusedGmresDotAndUpdateMatchUnfusedReferences)
 {
     constexpr int n_nodes = 6;

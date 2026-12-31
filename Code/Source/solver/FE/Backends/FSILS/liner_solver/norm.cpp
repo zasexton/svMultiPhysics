@@ -214,4 +214,10 @@ double convergence_target(const FSILS_subLsType& ls, const double reference_norm
   return std::max(ls.absTol, ls.relTol * std::max(reference_norm, 0.0));
 }
 
+double convergence_estimate_target(const FSILS_subLsType& ls, const double reference_norm)
+{
+  constexpr double absolute_margin = 10.0;
+  return std::max(ls.absTol / absolute_margin, ls.relTol * std::max(reference_norm, 0.0));
+}
+
 };
