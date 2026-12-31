@@ -246,6 +246,8 @@ SolverOptions gmresOptions(RightPreconditionerType pc)
 struct SolveResult {
     int iterations{0};
     bool converged{false};
+    Real initial_residual{0.0};         // the report's original right-hand-side norm
+    Real final_residual{0.0};           // the report's checked residual of the original system
     std::vector<Real> x{};              // physical order, kDof per point, on every rank
     std::vector<Real> exact{};          // same layout
     std::vector<long long> roots{};     // root key of each point's aggregate (Amg only)
@@ -260,6 +262,8 @@ SolveResult solveGrid(bool row_major, const SolverOptions& options, int rank, in
     SolveResult out;
     out.iterations = rep.iterations;
     out.converged = rep.converged;
+    out.initial_residual = rep.initial_residual_norm;
+    out.final_residual = rep.final_residual_norm;
     std::vector<Real> local(static_cast<std::size_t>(kNodes * kDof), 0.0);
     sys.x->updateGhosts();
     auto read = sys.x->createGhostedReadView();
@@ -410,6 +414,49 @@ TEST(FsilsAmgMPI, LowerSmootherDegreeAndStrengthThresholdStayPartitionIndependen
                   << " cols=" << cols.iterations << " (degree 3, every block: " << every_block.iterations
                   << ") points with another aggregate=" << changed_by_threshold
                   << " rel_diff_splits=" << maxRelDiff(rows.x, cols.x) << std::endl;
+    }
+}
+
+// Where the absolute tolerance governs the target, GMRES ends a restart cycle
+// on its residual estimate a decade inside it.  The estimate is made of global
+// norms only, so with the multigrid and with the scaling alone the two
+// numberings and every split stop after the same iterations, at the same
+// solution up to round-off and within the target, and sooner than a solve to
+// the relative tolerance below it.
+TEST(FsilsAmgMPI, EstimateStopAtAnAbsoluteTargetIsPartitionIndependent)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    for (const auto pc : {RightPreconditionerType::Amg, RightPreconditionerType::None}) {
+        SCOPED_TRACE(pc == RightPreconditionerType::Amg ? "amg" : "scaling only");
+        const auto relative = solveGrid(true, pc, rank, size);
+        ASSERT_TRUE(relative.converged);
+        ASSERT_GT(relative.initial_residual, 0.0);
+
+        auto opts = gmresOptions(pc);
+        opts.rel_tol = 1e-14;
+        opts.abs_tol = 1e-6 * relative.initial_residual;
+        const auto rows = solveGrid(true, opts, rank, size);
+        const auto cols = solveGrid(false, opts, rank, size);
+
+        EXPECT_TRUE(rows.converged);
+        EXPECT_TRUE(cols.converged);
+        EXPECT_EQ(rows.iterations, cols.iterations);
+        EXPECT_LT(maxRelDiff(rows.x, cols.x), 1e-11);
+        EXPECT_LE(rows.final_residual, opts.abs_tol);
+        EXPECT_LE(cols.final_residual, opts.abs_tol);
+        EXPECT_LT(rows.iterations, relative.iterations);
+        if (rank == 0) {
+            std::cout << "[FsilsAmgMPI] ranks=" << size << " absolute target "
+                      << (pc == RightPreconditionerType::Amg ? "amg" : "scaling only")
+                      << " iterations rows=" << rows.iterations << " cols=" << cols.iterations
+                      << " (relative 1e-10: " << relative.iterations << ") final_residual/target="
+                      << rows.final_residual / opts.abs_tol << " rel_diff_splits=" << maxRelDiff(rows.x, cols.x)
+                      << std::endl;
+        }
     }
 }
 
