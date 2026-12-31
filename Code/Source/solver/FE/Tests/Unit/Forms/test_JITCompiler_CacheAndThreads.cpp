@@ -16,6 +16,7 @@
 #include "Forms/JIT/JITKernelWrapper.h"
 #include "Forms/JIT/JITObjectCacheFile.h"
 #include "Spaces/H1Space.h"
+#include "Spaces/ProductSpace.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "Tests/Unit/Forms/JITTestHelpers.h"
 
@@ -31,7 +32,9 @@
 #include <fstream>
 #include <iomanip>
 #include <iterator>
+#include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -242,6 +245,149 @@ void writeBinaryFile(const std::filesystem::path& path, const std::string& bytes
     const auto p = path.lexically_normal().string();
     const auto r = root.lexically_normal().string();
     return p.size() > r.size() && p.compare(0u, r.size(), r) == 0;
+}
+
+// The probe of the code-size budget test: a vector-valued bilinear form with
+// three terms on Tet4 cells, specialized to four quadrature points and 12 test
+// and trial functions. Its 12 x 12 dof loops sit inside the quadrature loop, so
+// its text budget decides whether that loop is unrolled and how its terms are
+// split into helpers.
+struct CodeBudgetProbe {
+    std::shared_ptr<spaces::H1Space> scalar_space{std::make_shared<spaces::H1Space>(ElementType::Tetra4, 1)};
+    spaces::ProductSpace vector_space{scalar_space, 3};
+    FormIR form{};
+    jit::JITCompileSpecialization cells{};
+
+    CodeBudgetProbe()
+    {
+        FormCompiler compiler;
+        const auto u = FormExpr::trialFunction(vector_space, "u");
+        const auto v = FormExpr::testFunction(vector_space, "v");
+        form = compiler.compileBilinear(inner(grad(u), grad(v)).dx() + (div(u) * div(v)).dx() + inner(u, v).dx());
+        cells.domain = IntegralDomain::Cell;
+        cells.n_qpts_minus = 4u;
+        cells.n_test_dofs_minus = 12u;
+        cells.n_trial_dofs_minus = 12u;
+    }
+};
+
+// Options of a compiler of its own (its own engine and object cache) at
+// optimization level 2, where the unroll metadata the budget gates takes effect,
+// publishing its objects to @p cache_dir.
+[[nodiscard]] JITOptions codeBudgetOptions(const std::filesystem::path& cache_dir,
+                                           std::string_view dump_tag,
+                                           std::uint32_t text_budget_bytes)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(cache_dir, ec);
+    auto options = makeUnitTestJITOptions();
+    options.optimization_level = 2;
+    options.cache_directory = cache_dir.string();
+    options.dump_directory = (cache_dir / ("dump_" + std::string(dump_tag))).string();
+    options.specialization.text_budget_bytes = text_budget_bytes;
+    return options;
+}
+
+// The probe compiled from scratch at @p text_budget_bytes into @p cache_dir, which
+// holds no object of it yet: the object bytes the cache published.
+[[nodiscard]] std::string compileProbeObject(const CodeBudgetProbe& probe,
+                                             const std::filesystem::path& cache_dir,
+                                             std::uint32_t text_budget_bytes)
+{
+    const auto compiler = jit::JITCompiler::getOrCreate(
+        codeBudgetOptions(cache_dir, "probe_" + std::to_string(text_budget_bytes), text_budget_bytes));
+    if (compiler == nullptr) {
+        ADD_FAILURE() << "no JIT compiler";
+        return {};
+    }
+    compiler->resetCacheStats();
+    jit::ValidationOptions v;
+    v.strictness = jit::Strictness::Strict;
+    const auto r = compiler->compileSpecialized(probe.form, probe.cells, v);
+    if (!r.ok || r.kernels.size() != 1u) {
+        ADD_FAILURE() << "probe did not compile at budget " << text_budget_bytes << ": " << r.message;
+        return {};
+    }
+    const auto stats = compiler->cacheStats();
+    EXPECT_EQ(stats.object.disk_hits, 0u) << "budget " << text_budget_bytes;
+    EXPECT_GE(stats.object.notify_compiled, 1u) << "budget " << text_budget_bytes;
+    const auto& symbol = r.kernels.front().symbol;
+    const auto path = objectCacheFileForSymbol(cache_dir, symbol);
+    if (path.empty()) {
+        ADD_FAILURE() << "no object published for " << symbol;
+        return {};
+    }
+    const std::string bytes = readBinaryFile(path);
+    const auto decoded = jit::objcache::decodeFile(symbol, bytes);
+    if (decoded.status != jit::objcache::FileStatus::Valid) {
+        ADD_FAILURE() << "object of " << symbol << ": " << jit::objcache::toString(decoded.status);
+        return {};
+    }
+    return std::string(decoded.object);
+}
+
+// Two objects with the same bytes; on a difference, their sizes and the first
+// differing offset rather than the bytes themselves.
+[[nodiscard]] ::testing::AssertionResult sameObject(const std::string& object, const std::string& expected)
+{
+    if (object == expected) {
+        return ::testing::AssertionSuccess();
+    }
+    const auto end = std::min(object.size(), expected.size());
+    std::size_t first = 0;
+    while (first < end && object[first] == expected[first]) {
+        ++first;
+    }
+    return ::testing::AssertionFailure() << "objects differ: " << object.size() << " bytes against "
+                                         << expected.size() << ", first difference at byte " << first;
+}
+
+// Kernels compiled before the probe, of opposite sizes per op: one hundred
+// functionals of one parameter each, whose objects are mostly fixed overhead (many
+// bytes per op), or three functionals of 150 products of parameters each, whose
+// rolled quadrature loop takes few bytes per op. Each has its own key.
+enum class Predecessors { ManyBytesPerOp, FewBytesPerOp };
+
+struct PredecessorCompiles {
+    std::uint64_t kernels{0};
+    std::uint64_t compiled{0};
+    std::uint64_t disk_hits{0};
+};
+
+// The predecessors of @p kind through one compiler with @p cache_dir.
+[[nodiscard]] PredecessorCompiles compilePredecessors(Predecessors kind,
+                                                      const std::filesystem::path& cache_dir,
+                                                      std::string_view dump_tag)
+{
+    const auto compiler = jit::JITCompiler::getOrCreate(codeBudgetOptions(cache_dir, dump_tag, 0u));
+    if (compiler == nullptr) {
+        ADD_FAILURE() << "no JIT compiler";
+        return {};
+    }
+    compiler->resetCacheStats();
+    jit::ValidationOptions v;
+    v.strictness = jit::Strictness::Strict;
+    std::vector<FormExpr> integrands;
+    if (kind == Predecessors::ManyBytesPerOp) {
+        for (std::uint32_t k = 0; k < 100u; ++k) {
+            integrands.push_back(FormExpr::parameterRef(1000u + k));
+        }
+    } else {
+        for (std::uint32_t g = 0; g < 3u; ++g) {
+            auto sum = FormExpr::parameterRef(200u * g) * FormExpr::parameterRef(200u * g + 1u);
+            for (std::uint32_t k = 1; k < 150u; ++k) {
+                sum = sum + FormExpr::parameterRef(200u * g + k) * FormExpr::parameterRef(200u * g + k + 1u);
+            }
+            integrands.push_back(sum);
+        }
+    }
+    for (const auto& integrand : integrands) {
+        const auto r = compiler->compileFunctional(integrand, IntegralDomain::Cell, v);
+        EXPECT_TRUE(r.ok && r.kernels.size() == 1u) << r.message;
+    }
+    const auto stats = compiler->cacheStats();
+    return PredecessorCompiles{
+        .kernels = integrands.size(), .compiled = stats.object.notify_compiled, .disk_hits = stats.object.disk_hits};
 }
 
 enum class DiskObjectCorruption {
@@ -489,6 +635,74 @@ TEST(JITCompilerThreadSafety, ConcurrentCompileSameFormCompilesOnce)
     EXPECT_EQ(stats.kernel.misses, 1u);
     EXPECT_EQ(stats.kernel.stores, 1u);
     EXPECT_EQ(stats.kernel.hits, static_cast<std::uint64_t>(n_threads - 1u));
+}
+
+// A kernel's code-size decisions (its unroll policy and helper splits) read the
+// kernel, the options and the target only, so one cache key always gives one
+// object: compiled first, after kernels of many or few bytes per op, after such
+// kernels came from a warm cache, or while they compile on other threads.
+TEST(JITCodeSizeBudget, OneCacheKeyGivesOneObjectWhateverWasCompiledBefore)
+{
+    requireLLVMJITOrSkip();
+
+    const CodeBudgetProbe probe;
+    constexpr std::array<std::uint32_t, 8> budgets{4096u, 8192u, 16384u, 32768u, 65536u, 131072u, 262144u, 524288u};
+    const auto expectReference = [&](const std::vector<std::string>& objects,
+                                     const std::vector<std::string>& reference,
+                                     std::string_view scenario) {
+        for (std::size_t i = 0; i < budgets.size(); ++i) {
+            EXPECT_TRUE(sameObject(objects[i], reference[i])) << scenario << ", budget " << budgets[i];
+        }
+    };
+    const auto probeObjects = [&](const std::filesystem::path& cache_dir) {
+        std::vector<std::string> objects;
+        for (const auto budget : budgets) {
+            objects.push_back(compileProbeObject(probe, cache_dir, budget));
+        }
+        return objects;
+    };
+
+    ScopedTempDir first("jit_code_budget_first");
+    const auto reference = probeObjects(first.path());
+    ASSERT_FALSE(::testing::Test::HasFailure());
+    // The budget does decide the probe's code: the sweep holds more than one object.
+    EXPECT_GT(std::set<std::string>(reference.begin(), reference.end()).size(), 1u);
+
+    ScopedTempDir after("jit_code_budget_after");
+    const auto many = compilePredecessors(Predecessors::ManyBytesPerOp, after.path() / "many", "cold");
+    EXPECT_EQ(many.compiled, many.kernels);
+    expectReference(probeObjects(after.path() / "probe_after_many"), reference,
+                    "after kernels of many bytes per op");
+    const auto few = compilePredecessors(Predecessors::FewBytesPerOp, after.path() / "few", "cold");
+    EXPECT_EQ(few.compiled, few.kernels);
+    expectReference(probeObjects(after.path() / "probe_after_few"), reference, "after kernels of few bytes per op");
+
+    ScopedTempDir warm("jit_code_budget_warm");
+    for (const auto kind : {Predecessors::ManyBytesPerOp, Predecessors::FewBytesPerOp}) {
+        const auto loaded = compilePredecessors(
+            kind, after.path() / (kind == Predecessors::ManyBytesPerOp ? "many" : "few"), "warm");
+        EXPECT_EQ(loaded.compiled, 0u);
+        EXPECT_GE(loaded.disk_hits, loaded.kernels);
+    }
+    expectReference(probeObjects(warm.path()), reference, "after loading the predecessors from a warm cache");
+
+    ScopedTempDir concurrent("jit_code_budget_concurrent");
+    std::vector<std::string> concurrent_objects;
+    {
+        std::vector<std::thread> threads;
+        threads.emplace_back([&] { concurrent_objects = probeObjects(concurrent.path() / "probe"); });
+        for (const auto kind : {Predecessors::ManyBytesPerOp, Predecessors::FewBytesPerOp}) {
+            threads.emplace_back([&, kind] {
+                const auto compiles = compilePredecessors(
+                    kind, concurrent.path() / (kind == Predecessors::ManyBytesPerOp ? "many" : "few"), "cold");
+                EXPECT_EQ(compiles.compiled, compiles.kernels);
+            });
+        }
+        for (auto& thread : threads) {
+            thread.join();
+        }
+    }
+    expectReference(concurrent_objects, reference, "while the predecessors compile on other threads");
 }
 
 TEST(JITCompilerCache, StableSymbolMatchesCacheKeyAndOptionsAffectKey)
