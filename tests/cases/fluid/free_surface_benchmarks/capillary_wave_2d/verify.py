@@ -19,6 +19,12 @@ at their finest common level; with only one divisor it is reported as not
 evaluated.  Every level run at two or more divisors is listed in the
 time-step study.  Metric definitions are in README.md.
 
+Runs of the two-fluid model (generate_case.py --model two_fluid) form their
+own groups, one per density ratio.  Their reference is the registered
+two-fluid initial-value solution of equal kinematic viscosity (Denner 2016,
+Equations 12-13; registry v2), evaluated by its executable reference
+tests/cases/fluid/run_free_surface_wp10_capillary_wave_reference.py (scipy).
+
 Exit status: 0 if every criterion passes, 1 if any criterion fails, 2 if
 input data are missing or invalid.
 """
@@ -48,6 +54,33 @@ MIN_FIT_SAMPLES = 8
 
 class DataError(RuntimeError):
     """Missing or inconsistent input; verification cannot proceed."""
+
+
+TWO_FLUID_REFERENCE = HERE.parents[1] / "run_free_surface_wp10_capillary_wave_reference.py"
+
+
+def two_fluid_reference(case: dict, times: np.ndarray) -> tuple[np.ndarray, float]:
+    """a(t) of the two-fluid case from the registered executable reference
+    (Denner 2016, equal kinematic viscosity) and its inviscid frequency."""
+    import importlib.util
+
+    name = "capillary_wave_2d_two_fluid_reference"
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, TWO_FLUID_REFERENCE)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    reference_case = {
+        "upper_fluid": {"density": case["upper_density"],
+                        "dynamic_viscosity": case["upper_viscosity"]},
+        "lower_fluid": {"density": case["density"], "dynamic_viscosity": case["viscosity"]},
+        "surface_tension": case["surface_tension"], "wavelength": case["wavelength"],
+        "initial_amplitude": case["initial_amplitude"]}
+    omega0 = math.sqrt(case["surface_tension"] * case["wavenumber"] ** 3
+                       / (case["density"] + case["upper_density"]))
+    result = module.evaluate_dimensionless_times(reference_case, [omega0 * t for t in times])
+    return np.asarray(result["amplitude"], dtype=float), float(result["inviscid_angular_frequency"])
 
 def _log_records():
     """The shared reader of the solver's log lines in their old and record
@@ -388,19 +421,32 @@ def analyse_run(run: Path) -> dict:
     logged_drift = (max(abs(v - area[0]) for v in logged.values()) / area[0]) if logged else 0.0
     output_drift = float(np.max(np.abs(area - area[0])) / area[0])
 
-    params = dict(wavenumber=case["wavenumber"], kinematic_viscosity=case["kinematic_viscosity"],
-                  surface_tension=case["surface_tension"], density=case["density"])
     a0 = case["initial_amplitude"]
-    amp_ref = reference.prosperetti_amplitude(times, initial_amplitude=a0, **params)
-    mode = reference.normal_mode(**params)
-    omega0 = mode["omega0"]
+    two_fluid = case.get("model", "free_surface") == "two_fluid"
+    if two_fluid:
+        amp_ref, omega0 = two_fluid_reference(case, times)
+        mode = {"omega0": omega0, "weak_damping_rate": case["weak_damping_rate"],
+                "omega": None, "beta": None}
+        reference_name = "Denner 2016 two-fluid, equal kinematic viscosity"
+        model = f"two_fluid rho_upper/rho_lower={case['density_ratio']:g}"
+    else:
+        params = dict(wavenumber=case["wavenumber"], kinematic_viscosity=case["kinematic_viscosity"],
+                      surface_tension=case["surface_tension"], density=case["density"])
+        amp_ref = reference.prosperetti_amplitude(times, initial_amplitude=a0, **params)
+        mode = reference.normal_mode(**params)
+        omega0 = mode["omega0"]
+        reference_name, model = "Prosperetti", "free_surface"
     periods = float(times[-1] * omega0 / (2.0 * math.pi))
 
     normalized_error = amp / amp[0] - amp_ref / a0
     result = {
         "run": str(run),
+        "model": model,
+        "reference": reference_name,
         "level": case["level_lambda_over_h"],
-        "capillary_form": case["capillary_form"],
+        # Two-fluid runs form their own groups: the model leads the group's form.
+        "capillary_form": (case["capillary_form"] if not two_fluid
+                           else f"{model}, {case['capillary_form']}"),
         "transport": case.get("transport", "coupled"),
         "laplace_number": case["laplace_number"],
         "dt": case["dt"],
@@ -666,10 +712,10 @@ def main(argv=None) -> int:
                   f"{r['initial_amplitude_discrete_relative']:>11.2e}")
         ref = runs[0]
         ref_fit = ref["reference_fit"] or {}
-        print(f"  reference (Prosperetti, fitted on the same samples): omega = "
+        print(f"  reference ({ref['reference']}, fitted on the same samples): omega = "
               f"{_fmt(ref_fit.get('omega'), '.6g')}, beta = {_fmt(ref_fit.get('beta'), '.6g')}; "
-              f"normal mode omega = {ref['reference_normal_mode_omega']:.6g}, beta = "
-              f"{ref['reference_normal_mode_damping_rate']:.6g}; inviscid omega0 = "
+              f"normal mode omega = {_fmt(ref['reference_normal_mode_omega'], '.6g')}, beta = "
+              f"{_fmt(ref['reference_normal_mode_damping_rate'], '.6g')}; inviscid omega0 = "
               f"{ref['reference_omega0']:.6g}, 2 nu k^2 = {ref['reference_weak_damping_rate']:.6g}")
         for v in verdicts:
             print(f"  [{'PASS' if v['passed'] else 'FAIL'}] {v['id']}: " + "; ".join(v["details"]))

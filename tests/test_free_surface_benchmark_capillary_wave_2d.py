@@ -290,19 +290,25 @@ def test_mesh_is_mirror_symmetric_about_the_node_line():
 # verify.py on synthetic solver output
 # ---------------------------------------------------------------------------
 def write_synthetic_run(run, level, *, omega_error=0.0, beta_error=0.0, level_drift=0.0,
-                        drop_last=False, max_steps=None, snapshots=16, dt_divisor=1):
+                        drop_last=False, max_steps=None, snapshots=16, dt_divisor=1,
+                        model="free_surface"):
     """Emulate solver output: phi = y - y0(t) - a(t) cos(kx).
 
     a(t) is a damped cosine whose frequency and decay rate differ from those
-    of the fitted Prosperetti history by the given relative errors.
+    of the fitted reference history (Prosperetti's; for the two-fluid model the
+    registered Denner 2016 solution) by the given relative errors.
     """
     case = gen.generate(level, "surface_stress", run, snapshots=snapshots, max_steps=max_steps,
-                        dt_divisor=dt_divisor)
-    points, tris, _, _ = gen.structured_triangle_mesh(level)
+                        dt_divisor=dt_divisor, model=model)
+    points, tris, _, _ = gen.structured_triangle_mesh(level, case["box"][3])
+    field = case["level_set_field"]
     n_out = case["steps"] // case["output_cadence"]
     times = np.arange(0, n_out + 1) * case["output_cadence"] * case["dt"]
-    p = params(case["kinematic_viscosity"], case["initial_amplitude"])
-    a_ref = ref.prosperetti_amplitude(times, **p)
+    if model == "two_fluid":
+        a_ref, _ = ver.two_fluid_reference(case, times)
+    else:
+        a_ref = ref.prosperetti_amplitude(times, **params(case["kinematic_viscosity"],
+                                                          case["initial_amplitude"]))
     if max_steps is None:
         fit = ver.fit_damped_cosine(times, a_ref, case["omega0"])
         omega, beta = fit["omega"] * (1 + omega_error), fit["beta"] * (1 + beta_error)
@@ -311,7 +317,7 @@ def write_synthetic_run(run, level, *, omega_error=0.0, beta_error=0.0, level_dr
         amp = a_ref
     # The t = 0 sample is read from the mesh file: make it the start of the synthetic history.
     gen.write_vtu(run / "mesh/mesh-complete.mesh.vtu", points, tris,
-                  {"phi": ("Float64", points[:, 1] - case["mean_level"] - amp[0] * np.cos(K * points[:, 0]))},
+                  {field: ("Float64", points[:, 1] - case["mean_level"] - amp[0] * np.cos(K * points[:, 0]))},
                   {"GlobalElementID": ("Int64", np.arange(len(tris)))})
     entries = []
     for k in range(1, n_out + 1):
@@ -321,7 +327,7 @@ def write_synthetic_run(run, level, *, omega_error=0.0, beta_error=0.0, level_dr
                - amp[k] * np.cos(K * points[:, 0]))
         step = k * case["output_cadence"]
         name = f"result_{step:03d}.vtu"
-        gen.write_vtu(run / name, points, tris, {"phi": ("Float64", phi)},
+        gen.write_vtu(run / name, points, tris, {field: ("Float64", phi)},
                       {"GlobalElementID": ("Int64", np.arange(len(tris)))})
         entries.append(f'<DataSet timestep="{times[k]:.16f}" group="" part="0" file="{name}"/>')
     (run / "result.pvd").write_text('<?xml version="1.0"?>\n<VTKFile type="Collection">'
@@ -333,14 +339,14 @@ def write_synthetic_run(run, level, *, omega_error=0.0, beta_error=0.0, level_dr
 def study(tmp_path):
     pytest.importorskip("pyvista")
 
-    def make(overrides=None):
+    def make(overrides=None, model="free_surface", tag=""):
         overrides = overrides or {}
         runs = []
         for level in gen.LEVELS:
             opts = {"omega_error": 0.012 * (16 / level) ** 1.5, "beta_error": 0.04 * (16 / level) ** 1.5}
             opts.update(overrides.get(level, {}))
-            write_synthetic_run(tmp_path / f"L{level}", level, **opts)
-            runs.append(str(tmp_path / f"L{level}"))
+            write_synthetic_run(tmp_path / f"L{level}{tag}", level, model=model, **opts)
+            runs.append(str(tmp_path / f"L{level}{tag}"))
         return runs
     return make
 
@@ -596,3 +602,100 @@ def test_missing_incomplete_and_truncated_data(study, tmp_path, capsys):
     run = json.loads(out_json.read_text())["groups"][0]["runs"][0]
     assert run["outputs"] == 5 and run["fit"] is None
     assert run["amplitude_max_error"] < 1e-12            # the synthetic history is the reference
+
+
+def test_two_fluid_wave_takes_its_equations_from_the_wp10_deck_renderer(tmp_path):
+    """--model two_fluid: the WP-10 renderer's equations for the two layers (equal kinematic
+    viscosity), the free-surface deck's general block, a box two wavelengths high with four
+    free-slip walls for both phases, released pressures that jump by the capillary pressure
+    with equal normal accelerations, and the capillary-limit step of the density sum."""
+    case = gen.generate(16, "surface_stress", tmp_path / "tf", model="two_fluid", density_ratio=2.0)
+    text = (tmp_path / "tf/solver.xml").read_text()
+    root = ET.fromstring(text)
+    wp10 = gen.two_fluid_decks.load_wp10_deck_renderer()
+    mu = math.sqrt(1.0 / 3000.0)
+    reference = ET.fromstring(wp10.render_solver(wp10.load_matrix(), {
+        "negative_density": 1.0, "negative_viscosity": mu,
+        "positive_density": 2.0, "positive_viscosity": 2.0 * mu}))
+
+    def children(element, skip=()):
+        return [(child.tag, child.attrib, (child.text or "").strip(), children(child))
+                for child in element if child.tag not in skip]
+
+    assert children(root.find("Add_equation[@type='level_set']")) == children(
+        reference.find("Add_equation[@type='level_set']"))
+    expected = [("Two_fluid_surface_tension", {}, "1", []) if tag == "Two_fluid_surface_tension"
+                else (tag, attrib, value, sub) for tag, attrib, value, sub in
+                children(reference.find("Add_equation[@type='fluid']"))]
+    fluid = root.find("Add_equation[@type='fluid']")
+    assert children(fluid, ("Add_BC",)) == expected
+    assert {bc.get("name"): bc.findtext("Effective_direction") for bc in fluid.findall("Add_BC")} == {
+        "wall_left": "1 0", "wall_right": "1 0", "wall_bottom": "0 1", "wall_top": "0 1"}
+    assert "Module_options" not in text
+    general = ET.fromstring(gen.general_parameters_block(
+        gen.time_schedule(16, 3000.0, 4.0, 100, dt_rule="capillary-limit", model="two_fluid",
+                          density_ratio=2.0), case["steps"], case["output_cadence"]))
+    assert children(root.find("GeneralSimulationParameters")) == children(general)
+
+    assert case["box"] == [0.0, 0.5, 0.0, 2.0] and case["cells"] == [8, 32]
+    assert case["model"] == "two_fluid" and case["dt_rule"] == "capillary-limit"
+    assert case["upper_density"] == 2.0 and case["upper_viscosity"] == pytest.approx(2.0 * mu)
+    k = 2.0 * math.pi
+    assert case["omega0"] == pytest.approx(math.sqrt(k ** 3 / 3.0), rel=1e-14)
+    h_min = 1.0 / 64.0
+    assert case["dt"] <= math.sqrt(3.0 * h_min ** 3 / (4.0 * math.pi)) * (1 + 1e-12)
+    assert case["capillary_form"] == "interface_area_variation"
+    assert not case["kinematic_reconciliation"] and case["surface_tension_semi_implicit"] == "None"
+    assert all(v == "u.n = 0 (free slip)" for v in case["wall_conditions"].values())
+
+    points, _, _, _ = gen.structured_triangle_mesh(16, 2.0)
+    lower, upper = gen.two_fluid_initial_pressures(points, 2.0)
+    mesh = ET.parse(tmp_path / "tf/mesh/mesh-complete.mesh.vtu").getroot()
+    arrays = {a.get("Name"): np.array(a.text.split(), dtype=float)
+              for a in mesh.find(".//PointData")}
+    assert list(arrays) == ["GlobalNodeID", "level_set", "u_negative", "p_negative",
+                            "u_positive", "p_positive"]
+    assert np.array_equal(arrays["p_negative"], lower) and np.array_equal(arrays["p_positive"], upper)
+    x = np.linspace(0.0, 0.5, 7)
+    y0 = gen.MEAN_LEVEL
+    at = np.column_stack([x, np.full(7, y0)])
+    p_lower, p_upper = gen.two_fluid_initial_pressures(at, 2.0)
+    assert np.max(np.abs(p_lower - p_upper - 0.01 * k ** 2 * np.cos(k * x))) < 1e-13
+    eps = 1e-6
+    below = gen.two_fluid_initial_pressures(np.column_stack([x, np.full(7, y0 - eps)]), 2.0)[0]
+    above = gen.two_fluid_initial_pressures(np.column_stack([x, np.full(7, y0 + eps)]), 2.0)[1]
+    # Equal normal accelerations (1/rho) dp/dy: the upper slope is twice the lower one.
+    assert np.max(np.abs((p_lower - below) / eps - (above - p_upper) / eps / 2.0)) < 1e-4
+
+    for options in ({"transport": "coupled"}, {"kinematic_reconciliation": False},
+                    {"semi_implicit": "None"}):
+        with pytest.raises(ValueError, match="free-surface model only"):
+            gen.generate(16, "surface_stress", tmp_path / "bad", model="two_fluid", **options)
+    with pytest.raises(ValueError, match="two-fluid model only"):
+        gen.generate(16, "surface_stress", tmp_path / "bad", density_ratio=2.0)
+    assert not (tmp_path / "bad").exists()
+    assert gen.main(["--level", "16", "--model", "two_fluid", "--max-steps", "2",
+                     "--output-dir", str(tmp_path / "cli")]) == 0
+    assert json.loads((tmp_path / "cli/case.json").read_text())["density_ratio"] == 1.0
+
+
+def test_two_fluid_wave_study_is_judged_against_the_registered_reference(study, tmp_path, capsys):
+    """The two-fluid groups take the registered Denner 2016 solution (equal kinematic
+    viscosity) as their reference and stay apart from the free-surface groups."""
+    pytest.importorskip("scipy")
+    out = tmp_path / "report.json"
+    runs = study(model="two_fluid", tag="_tf") + study(tag="_fs")
+    assert ver.main([*runs, "--json", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "== two_fluid rho_upper/rho_lower=1, interface_area_variation, transport " in text
+    assert "reference (Denner 2016 two-fluid, equal kinematic viscosity, fitted" in text
+    report = json.loads(out.read_text())
+    groups = {group["runs"][0]["model"]: group for group in report["groups"]}
+    assert set(groups) == {"free_surface", "two_fluid rho_upper/rho_lower=1"}
+    run32 = groups["two_fluid rho_upper/rho_lower=1"]["runs"][1]
+    assert run32["frequency_relative_error"] == pytest.approx(0.012 / 2 ** 1.5, rel=1e-6)
+    assert run32["damping_rate_relative_error"] == pytest.approx(0.04 / 2 ** 1.5, rel=1e-6)
+    assert run32["reference_omega0"] == pytest.approx(math.sqrt((2 * math.pi) ** 3 / 2.0))
+    # The two-fluid reference wave is slower than the free-surface one by sqrt(2).
+    fs32 = groups["free_surface"]["runs"][1]
+    assert run32["reference_fit"]["omega"] < fs32["reference_fit"]["omega"] / 1.3

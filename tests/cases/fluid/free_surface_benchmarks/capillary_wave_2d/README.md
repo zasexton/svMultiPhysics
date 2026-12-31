@@ -20,7 +20,7 @@ Files:
 
 | File | Role |
 |---|---|
-| `generate_case.py` | writes `solver.xml`, the mesh with the initial fields, the wall faces and `case.json` for one level |
+| `generate_case.py` | writes `solver.xml`, the mesh with the initial fields, the wall faces and `case.json` for one level, for the free-surface model or (`--model two_fluid`) two fluids |
 | `prosperetti_reference.py` | the reference solution, its normal-mode and Laplace-transform checks (numpy only) |
 | `verify.py` | reads the solver output of one or more levels, computes the metrics, applies `tolerances.json` |
 | `tolerances.json` | acceptance criteria and their sources, fixed on 2026-09-30 before the first protocol run |
@@ -200,6 +200,39 @@ are printed as well. `verify.py` exits with status 2 on missing or
 inconsistent data (no `case.json`, no output, missing `phi`, non-triangle
 cells, non-finite values, a run that stopped before its end time) and on a
 `--max-steps` smoke run unless `--allow-truncated` is given.
+
+## Two-fluid model (`--model two_fluid`)
+
+The same wave between two fluids (item FV9, OD-V1-6 (a)). The void above the
+liquid is a second incompressible fluid. Everything else of the M3 protocol
+is kept: the half-wavelength width, the mesh spacing and diagonals, the mean
+level and its offset, `a0`, `La`, the 4 periods and 100 outputs,
+generalized-alpha with `rho_inf = 0.5` (the `backward_euler` deck edit of
+`benchmark_sets.json` gives backward Euler), `tolerances.json` and
+`verify.py`.
+
+| Input | Two-fluid value | Source |
+|---|---|---|
+| Phases | lower liquid `phi < 0` (negative phase): `rho`, `mu` from `La`; upper fluid (positive phase): `rho_upper = r rho` (`--density-ratio r`, default 1) and the lower liquid's kinematic viscosity, `mu_upper = r mu` | the condition of the registered reference: Denner 2016, Equations 12-13, two fluids of equal kinematic viscosity (`tests/cases/fluid/free_surface_wp10_literature_registry_v2.json`) |
+| Box | `[0, lambda/2] x [0, 2 lambda]`: the upper layer is as deep as the lower one, `k H = 2 pi (1 - 0.014)` | deep layers on both sides, as the reference assumes |
+| Walls | all four free slip for both phases (`Effective_direction`: `1 0` on the sides, `0 1` at the bottom and the top) | the mirror planes of the mode and impermeable horizontal walls |
+| Equations | the level-set and fluid equations of the frozen WP-10 deck renderer, built by `tests/cases/fluid/free_surface_two_fluid_decks.py` (as `static_drop_2d --model two_fluid`): `IncompressibleTwoFluid`, conservative phase transport with its own geometry reconciliation, interface kinematics, Nitsche parameter 24, the block Schur solver, fields `level_set`, `u_negative`, `p_negative`, `u_positive`, `p_positive`. The free-surface kinematic reconciliation is not used (the two-fluid level-set equation reports `kinematic_reconciliation=disabled`). Kernels are compiled by the modules' default JIT policy; the two-fluid module refuses `Module_options` | WP-10 qualification |
+| Capillary route | the discrete area variation of the interface form (`capillary_form = interface_area_variation`) | the two-fluid method note |
+| Time step | no D13 term, so the earlier rule D10, the capillary limit of the finest level shared by all levels, with the two-sided density sum: `dt <= sqrt((rho + rho_upper) h_min^3 / (4 pi gamma))`, rounded down to the 100 output intervals (2,900 steps at `r = 1`); `--dt-rule`, `--dt-divisor` work as above | D10 |
+| Initial state | `phi` as above; `u = 0` in both phases; each layer's pressure harmonic with zero normal derivative at its own wall, jumping by `gamma a0 k^2 cos(kx)` at the mean level with equal normal accelerations `(1/rho) dp/dy` (`two_fluid_initial_pressures`), continued through the other layer | linear initial-value problem |
+
+The free-surface options `--transport`, `--kinematic-reconciliation` and
+`--surface-tension-semi-implicit` apply to the free-surface model only and are
+refused with `--model two_fluid`; `--density-ratio` is refused without it.
+
+**Reference and metrics.** `verify.py` reads `case.json`'s `model`. Two-fluid
+runs form their own groups (one per density ratio) and are fitted against the
+registered two-fluid solution of equal kinematic viscosity, evaluated by its
+executable reference `tests/cases/fluid/run_free_surface_wp10_capillary_wave_reference.py`
+(scipy) on the same output times; its free-surface limit equals
+`prosperetti_reference.py` to round-off. `omega0^2 = gamma k^3 / (rho + rho_upper)`.
+The mode amplitude, the area of `{phi_h < 0}` and the criteria of
+`tolerances.json` are unchanged.
 
 ## Tolerances and their sources
 
