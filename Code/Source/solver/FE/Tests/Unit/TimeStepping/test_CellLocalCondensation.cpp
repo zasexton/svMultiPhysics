@@ -1687,14 +1687,20 @@ TEST(CellLocalCondensation, CompiledJacobianIsTheDerivativeOfTheResidual)
             const auto n = m->n;
             double scale = 0.0;
             double difference = 0.0;
-            std::size_t nonzeros = 0;
-            std::size_t reference_nonzeros = 0;
             for (std::size_t k = 0; k < n * n; ++k) {
                 scale = std::max(scale, std::abs(want.matrix[k]));
                 difference = std::max(difference, std::abs(got.matrix[k] - want.matrix[k]));
-                nonzeros += got.matrix[k] != 0.0 ? 1u : 0u;
-                reference_nonzeros += want.matrix[k] != 0.0 ? 1u : 0u;
             }
+            // The entries beyond round-off: compiled kernels may fuse a multiply
+            // into the add it feeds, so an entry whose terms cancel exactly in
+            // the interpreter can keep a rounding error of one product.
+            std::size_t nonzeros = 0;
+            std::size_t reference_nonzeros = 0;
+            for (std::size_t k = 0; k < n * n; ++k) {
+                nonzeros += std::abs(got.matrix[k]) > 1e-12 * scale ? 1u : 0u;
+                reference_nonzeros += std::abs(want.matrix[k]) > 1e-12 * scale ? 1u : 0u;
+            }
+            EXPECT_GT(reference_nonzeros, 0u);
             EXPECT_EQ(nonzeros, reference_nonzeros);
             EXPECT_LE(difference, 1e-12 * scale) << "compiled vs interpreted Jacobian";
             double residual_scale = 0.0;

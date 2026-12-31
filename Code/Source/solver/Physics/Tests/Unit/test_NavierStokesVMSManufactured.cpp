@@ -1954,6 +1954,10 @@ double energyIdentityDefect(FE::ElementType type, int order, ts::SchemeKind sche
 // (P2 with convection is left out: there the installed operator integrates
 // the non-polynomial damping with the convection's cell rule, a stand-alone
 // piece with its own, a 1e-4 difference of the damping work, not a defect.)
+// The installed operator and the pieces are separate compiled kernels, which
+// may fuse a multiply into the add it feeds in different places, and the
+// stage rate is a difference of states over the step: their rates agree to
+// about the unit round-off over k, so the bound is 1e-13 plus eps / k.
 TEST(NavierStokesVMSManufactured, DynamicSubgridScalesObeyTheEnergyIdentity)
 {
     struct Cell {
@@ -1976,7 +1980,7 @@ TEST(NavierStokesVMSManufactured, DynamicSubgridScalesObeyTheEnergyIdentity)
                                               " order=" + std::to_string(cell.order);
                     std::cout << std::setprecision(3) << "energy " << label << " defect=" << defect
                               << " |(Du,z)|=" << du_z << '\n';
-                    EXPECT_LE(defect, 1e-13) << label;
+                    EXPECT_LE(defect, 1e-13 + std::numeric_limits<double>::epsilon() / k) << label;
                     if (cell.order == 2 || cell.type == FE::ElementType::Quad4) {
                         EXPECT_GT(du_z, 0.0) << label << ": the stress-divergence cross term is not exercised";
                     }

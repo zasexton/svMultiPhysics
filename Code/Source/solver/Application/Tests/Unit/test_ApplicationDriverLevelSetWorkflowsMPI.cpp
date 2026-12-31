@@ -6543,7 +6543,9 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
 // after them at the 17 digits the candidate gate's records leave; rank 1
 // prints neither.  The record's values are the serial run's
 // (OpenVesselExamples.TwoFluidRunPrintsItsReconciliationAndInterfaceRecords,
-// kInterfaceRecord): only the revision keys differ.
+// kInterfaceRecord): only the revision keys differ, and the residual norms of
+// the state at rest agree within the tolerance of the run comparison
+// (kRoundOffValues).
 TEST(ApplicationDriverLevelSetWorkflowsMPI,
      TwoFluidRunPrintsItsRecordsOnTheRootOnly)
 {
@@ -6629,15 +6631,17 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         "dt=1.00000000000000002e-02",
     };
   }
-  EXPECT_EQ(records, expected) << "rank " << rank;
+  const bool golden = svmp::FE::test::expectSameLines(records, expected, "rank " + std::to_string(rank) + " records",
+                                                      deck::kRoundOffValues);
   // The two ranks evaluate the values of one rank: the accepted interface
   // record is the one-rank run's (kInterfaceRecord) but for its revision keys.
   const bool same_values =
-      rank != 0 || (records.size() == 3u && deck::withoutRevisionKeys(records[1]) ==
-                                                 deck::withoutRevisionKeys(deck::kInterfaceRecord));
+      rank != 0 || (records.size() == 3u &&
+                    svmp::FE::test::sameLine(deck::withoutRevisionKeys(records[1]),
+                                             deck::withoutRevisionKeys(deck::kInterfaceRecord), deck::kRoundOffValues));
   EXPECT_TRUE(same_values) << "the two-rank record's values differ from the one-rank run's";
   EXPECT_FALSE(svmp::FE::systems::collectiveAnyTrue(
-      records != expected || !same_values,
+      !golden || !same_values,
       feCollectiveCommunicator(svmp::MeshComm(MPI_COMM_WORLD))))
       << "a rank printed records other than its golden";
 #endif

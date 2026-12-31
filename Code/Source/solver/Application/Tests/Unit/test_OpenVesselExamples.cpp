@@ -3641,8 +3641,9 @@ TEST(OpenVesselExamples,
 // console line after it, which shows the 17 digits the candidate gate's
 // records leave on the console stream (the conservative-phase ledger
 // records set them before the reconciliation record sets them again).  The
-// run stays at rest, so every printed moment is exact
-// (TwoFluidConstantStateDeck.h).  The two-rank run is
+// run stays at rest, so every printed moment is exact; the residual norms of
+// the state at rest agree within the tolerance of the run comparison
+// (kRoundOffValues, TwoFluidConstantStateDeck.h).  The two-rank run is
 // ApplicationDriverLevelSetWorkflowsMPI.TwoFluidRunPrintsItsRecordsOnTheRootOnly.
 TEST(OpenVesselExamples, TwoFluidRunPrintsItsReconciliationAndInterfaceRecords)
 {
@@ -3654,7 +3655,7 @@ TEST(OpenVesselExamples, TwoFluidRunPrintsItsReconciliationAndInterfaceRecords)
   ensure_mpi_initialized_for_open_vessel_builder();
   namespace deck = application_test::two_fluid_constant_state;
   const auto records = deck::recordLines(deck::runDeck());
-  EXPECT_EQ(records, (std::vector<std::string>{
+  svmp::FE::test::expectSameLines(records, std::vector<std::string>{
       "[INFO] TwoFluidAcceptedStage: momentum reconciliation "
       "diagnostic=two_fluid_momentum_reconciliation marker=71 raw_snapshot=15947026554533694356 "
       "corrected_snapshot=15947026554533694356 raw_algebraic_revision=16193283668203482397 "
@@ -3665,7 +3666,7 @@ TEST(OpenVesselExamples, TwoFluidRunPrintsItsReconciliationAndInterfaceRecords)
       deck::kInterfaceRecord,
       "[svMultiPhysics::Application] TimeLoop: step_accepted step=1 time=1.00000000000000002e-02 "
       "dt=1.00000000000000002e-02",
-  }));
+  }, "two-fluid records", deck::kRoundOffValues);
 #endif
 }
 

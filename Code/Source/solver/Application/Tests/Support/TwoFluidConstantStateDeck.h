@@ -21,10 +21,11 @@
  * backward-Euler step with conservative-phase transport and geometry and
  * momentum reconciliation.  Every field starts at zero and nothing drives
  * the flow, so the step stays at rest: the solve converges on entry and
- * every moment the records print is exact.  The run prints the momentum
- * reconciliation (map entry R1.180) at the candidate gate and the accepted
- * interface record (R1.9) when the step is accepted, on one rank and on
- * two.
+ * every moment the records print is exact; only the nonlinear residual norms
+ * of the state at rest are round-off of zero (kRoundOffValues).  The run
+ * prints the momentum reconciliation (map entry R1.180) at the candidate gate
+ * and the accepted interface record (R1.9) when the step is accepted, on one
+ * rank and on two.
  *
  * The run writes its effective configuration into the working directory, so
  * the deck lives in a directory of its own (DeckDirectory).  Collective:
@@ -311,12 +312,26 @@ inline std::vector<std::string> runDeck()
 }
 
 /**
+ * @brief The values of the deck's records that are round-off of an exact
+ *        zero, which the goldens hold within the tolerance of the run
+ *        comparison: the nonlinear residual norms of the state at rest.
+ *
+ * Compiled kernels may fuse a multiply into the add it feeds, which rounds
+ * once instead of twice, so terms that cancel exactly in separately rounded
+ * arithmetic (a * b - a * b) can leave the rounding error of one product.
+ * Every other word of a record is compared in bytes.
+ */
+inline const svmp::FE::test::ToleratedLineValues kRoundOffValues{
+    {"nonlinear_initial_residual_norm", "nonlinear_final_residual_norm"}};
+
+/**
  * @brief The accepted interface record (map entry R1.9) of the deck's
  *        backward-Euler run on one rank, as the driver prints it.
  *
- * The run is at rest, so every value is exact, and the two-rank run prints
- * the same values: only the snapshot's revision keys and the algebraic
- * revisions, which follow the rank count, differ (withoutRevisionKeys).
+ * The run is at rest, so every value is exact but those of kRoundOffValues,
+ * and the two-rank run prints the same values: only the snapshot's revision
+ * keys and the algebraic revisions, which follow the rank count, differ
+ * (withoutRevisionKeys).
  */
 inline constexpr const char* kInterfaceRecord =
     "[INFO] TwoFluidStageRecords: accepted two-fluid interface diagnostics "
