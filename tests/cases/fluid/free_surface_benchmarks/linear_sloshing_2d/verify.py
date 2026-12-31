@@ -17,6 +17,14 @@ the frequency criterion (strict decrease, minimum order) are not gated when
 every level is below its convergence_error_floor (decision D36); the verdict
 states the branch taken.  Metric definitions are in README.md.
 
+A run whose deck carries the material interface (Carry_material_interface,
+the "carried_interface" edit of benchmark_sets.json) is read from the
+material part the solver writes beside each output (part 1 of result.pvd,
+result_NNN_material.vtu or .pvtu): the modal amplitude, the probe and the
+area come from the carried material itself, by exact integrals over its
+triangles, instead of from the zero contour of phi_h (owner decision
+OD-FV2D-2 (a)).  Carried runs form their own study under the same criteria.
+
 Exit status: 0 if every criterion passes, 1 if any criterion fails, 2 if
 input data are missing or invalid.
 """
@@ -39,6 +47,12 @@ CELL_TYPES = {"Triangle3": (5, 3), "Quad4": (9, 4)}
 DEFAULT_ELEMENT = "Triangle3"     # case.json files written before the Quad4 mode
 MODAL_FIT_MODES = 4               # interface fit y = sum_{n<4} a_n cos(n k x)
 GAUSS_POINTS = 20                 # Gauss-Legendre points per smooth piece of the Q1 area
+# Parts of result.pvd: the background mesh, and the carried material that a
+# run with Carry_material_interface writes beside it under the same prefix.
+BACKGROUND_PART, MATERIAL_PART = "0", "1"
+PART_SUFFIX = {BACKGROUND_PART: "", MATERIAL_PART: "_material"}
+# How a run's interface is read: the zero contour of phi_h, or the carried material.
+LEVEL_SET_READING, CARRIED_READING = "level_set_contour", "carried_material"
 
 
 class DataError(RuntimeError):
@@ -176,6 +190,81 @@ def modal_coefficients(iface: np.ndarray, k: float, modes: int = MODAL_FIT_MODES
 
 
 # ---------------------------------------------------------------------------
+# Geometry of a carried material (owner decision OD-FV2D-2 (a)): the
+# triangles of the material part, read exactly
+# ---------------------------------------------------------------------------
+def _capillary_wave_verifier():
+    """The capillary-wave verifier, whose exact P1 measures this reading reuses."""
+    import importlib.util
+
+    name = "capillary_wave_2d_verify"
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, HERE.parent / "capillary_wave_2d" / "verify.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+def exact_liquid_measures(points: np.ndarray, tris: np.ndarray, phi: np.ndarray,
+                          k: float) -> tuple[float, float]:
+    """Exact area of {phi_h < 0} on triangles and the exact integral of cos(k x) over it.
+
+    These are the capillary-wave verifier's liquid_measures: by Green's
+    theorem the integral of cos(k x) over each polygon is the sum over its
+    edges of the exact segment integral of sin(k x)/k dy.
+    """
+    cwv = _capillary_wave_verifier()
+    try:
+        return cwv.liquid_measures(points, tris, phi, k)
+    except cwv.DataError as exc:
+        raise DataError(str(exc)) from exc
+
+
+def material_measures(points: np.ndarray, tris: np.ndarray, k: float) -> tuple[float, float]:
+    """Exact area of a carried material given as triangles, and the exact
+    integral of cos(k x) over it: every triangle of the material part is
+    material, so it is the negative set of a field negative at every vertex."""
+    return exact_liquid_measures(points, tris, np.full(points.shape[0], -1.0), k)
+
+
+def modal_amplitude_of_region(cos_moment: float, length: float, k: float) -> float:
+    """Coefficient of cos(k x) of the surface elevation of a liquid region
+    over the tank [0, L], from the integral of cos(k x) over the region.
+
+    Each column x holds liquid from the bottom to the elevation, and the walls
+    and the bottom add nothing, so the integral is that of eta(x) cos(k x)
+    over [0, L].  The coefficient is that of the least-squares fit of
+    modal_coefficients' basis to the whole interface over [0, L], where
+    modal_coefficients fits sampled interface points.
+    """
+    return _capillary_wave_verifier().mode_amplitude(cos_moment, length, k)
+
+
+def material_probe_elevation(points: np.ndarray, tris: np.ndarray, x_probe: float, h: float) -> float:
+    """Height of the lowest upward crossing of the carried interface on the vertical line x = x_probe.
+
+    The probe line is a mesh line and each triangle of the material lies in
+    one background cell, so the line meets the material only along triangle
+    edges.  The crossing is the top of the lowest connected piece of those
+    edges, as probe_elevation takes the lowest upward zero crossing of phi_h.
+    """
+    tol = 1e-9 * max(h, 1.0)
+    on_line = np.abs(points[:, 0] - x_probe) < tol
+    edges = np.concatenate([tris[:, [i, (i + 1) % 3]] for i in range(3)])
+    edges = edges[on_line[edges[:, 0]] & on_line[edges[:, 1]]]
+    if len(edges) == 0:
+        raise DataError(f"no carried material on the probe line x={x_probe}")
+    y = points[edges, 1]
+    lo, hi = y.min(axis=1), y.max(axis=1)
+    order = np.argsort(lo, kind="stable")
+    lo, top = lo[order], np.maximum.accumulate(hi[order])
+    gaps = np.nonzero(lo[1:] > top[:-1] + tol)[0]
+    return float(top[gaps[0]] if len(gaps) else top[-1])
+
+
+# ---------------------------------------------------------------------------
 # Damped-oscillation fit
 # ---------------------------------------------------------------------------
 def _model(t, p):
@@ -281,10 +370,10 @@ def _pyvista():
     return pv
 
 
-def read_snapshot(path: Path, case: dict) -> dict:
+def _read_cells(path: Path, element: str):
+    """The grid of a VTU/PVTU file and its cells, all of one element, without duplicated MPI cells."""
     if not path.is_file():
         raise DataError(f"missing output file {path}")
-    element = case.get("element", DEFAULT_ELEMENT)
     if element not in CELL_TYPES:
         raise DataError(f"{path}: unknown background element {element!r}")
     vtk_type, corners = CELL_TYPES[element]
@@ -296,6 +385,11 @@ def read_snapshot(path: Path, case: dict) -> dict:
     if "GlobalElementID" in grid.cell_data:          # drop duplicated MPI cells
         _, first = np.unique(np.asarray(grid.cell_data["GlobalElementID"]), return_index=True)
         cells = cells[np.sort(first)]
+    return grid, cells
+
+
+def read_snapshot(path: Path, case: dict) -> dict:
+    grid, cells = _read_cells(path, case.get("element", DEFAULT_ELEMENT))
     fields = {}
     for key in ("level_set_field", "velocity_field"):
         name = case[key]
@@ -307,27 +401,58 @@ def read_snapshot(path: Path, case: dict) -> dict:
         raise DataError(f"{path}: velocity must have at least two components")
     data = {"points": np.asarray(grid.points, dtype=float)[:, :2], "cells": cells,
             "phi": fields["level_set_field"], "velocity": velocity[:, :2]}
-    for key, value in data.items():
-        if key != "cells" and not np.all(np.isfinite(value)):
+    for key in ("points", "phi"):
+        if not np.all(np.isfinite(data[key])):
             raise DataError(f"{path}: non-finite values in {key}")
+    # Velocity enters only the maximum liquid speed, over the liquid vertices.
+    # A carried run has no value at a vertex outside its material and writes
+    # NaN there (OD-FV2D-2 (a)), so only the liquid vertices must be finite.
+    if not np.all(np.isfinite(data["velocity"][data["phi"] < 0.0])):
+        raise DataError(f"{path}: non-finite values in velocity at liquid vertices")
     return data
 
 
-def output_series(run: Path, case: dict) -> list[tuple[float, Path]]:
+def read_material(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Points and triangles of a carried material part (Triangle3 cells of the material only)."""
+    grid, cells = _read_cells(path, "Triangle3")
+    points = np.asarray(grid.points, dtype=float)[:, :2]
+    if not np.all(np.isfinite(points)):
+        raise DataError(f"{path}: non-finite values in points")
+    return points, cells
+
+
+def carries_material_interface(run: Path) -> bool:
+    """Whether the run's deck carries the material interface (Carry_material_interface true or 1)."""
+    deck = run / "solver.xml"
+    if not deck.is_file():
+        return False
+    try:
+        root = ET.parse(deck).getroot()
+    except ET.ParseError as exc:
+        raise DataError(f"{deck}: {exc}") from exc
+    return any((e.text or "").replace(" ", "").strip() in ("true", "1")
+               for e in root.iter("Carry_material_interface"))
+
+
+def output_series(run: Path, case: dict, part: str = BACKGROUND_PART) -> list[tuple[float, Path]]:
+    """The outputs of one part of the run (the background mesh by default),
+    from result.pvd or else from the file names."""
     prefix = case.get("result_prefix", "result")
     pvd = run / f"{prefix}.pvd"
     if pvd.is_file():
         root = ET.parse(pvd).getroot()
-        series = [(float(d.get("timestep")), run / d.get("file")) for d in root.iter("DataSet")]
+        series = [(float(d.get("timestep")), run / d.get("file")) for d in root.iter("DataSet")
+                  if d.get("part", BACKGROUND_PART) == part]
     else:
         files = sorted(list(run.glob(f"{prefix}_*.vtu")) + list(run.glob(f"{prefix}_*.pvtu")))
+        pattern = re.compile(r"_(\d+)" + re.escape(PART_SUFFIX[part]) + r"\.p?vtu$")
         series = []
         for f in files:
-            m = re.search(r"_(\d+)\.p?vtu$", f.name)
+            m = pattern.search(f.name)
             if m:
                 series.append((int(m.group(1)) * case["dt"], f))
     if not series:
-        raise DataError(f"{run}: no solver output ({prefix}.pvd or {prefix}_*.vtu)")
+        raise DataError(f"{run}: no solver output ({prefix}.pvd or {prefix}_*{PART_SUFFIX[part]}.vtu)")
     series.sort(key=lambda item: item[0])
     return series
 
@@ -375,16 +500,37 @@ def analyse_run(run: Path, *, allow_short: bool = False) -> dict:
         raise DataError(f"{run}: incomplete run, last output t={series[-1][0]:.6g} "
                         f"but the case ends at t={case['end_time']:.6g}")
     k, h, depth = case["wavenumber"], case["h"], case["mean_depth"]
+    carried = carries_material_interface(run)
+    if carried:
+        if case.get("element", DEFAULT_ELEMENT) != "Triangle3":
+            raise DataError(f"{run}: a carried material interface is read on Triangle3 cells only")
+        material = output_series(run, case, MATERIAL_PART)
+        if [t for t, _ in material] != [t for t, _ in series]:
+            raise DataError(f"{run}: the carried material part is not written at every output")
 
     snaps = [(0.0, run / "mesh" / "mesh-complete.mesh.vtu")] + series
     times, probe, modal, areas, speeds = [], [], [], [], []
-    for t, path in snaps:
+    for index, (t, path) in enumerate(snaps):
         snap = read_snapshot(path, case)
         times.append(t)
-        probe.append(probe_elevation(snap["points"], snap["phi"], case["probe_x"], h) - depth)
-        iface = interface_points(snap["points"], snap["cells"], snap["phi"])
-        modal.append(modal_coefficients(iface, k)[1])
-        areas.append(liquid_area(snap["points"], snap["cells"], snap["phi"]))
+        if not carried:
+            probe.append(probe_elevation(snap["points"], snap["phi"], case["probe_x"], h) - depth)
+            iface = interface_points(snap["points"], snap["cells"], snap["phi"])
+            modal.append(modal_coefficients(iface, k)[1])
+            areas.append(liquid_area(snap["points"], snap["cells"], snap["phi"]))
+        else:
+            if index == 0:
+                # The carried material starts from the zero contour of the
+                # sampled initial level set, read with the same exact integrals.
+                area, moment = exact_liquid_measures(snap["points"], snap["cells"], snap["phi"], k)
+                elevation = probe_elevation(snap["points"], snap["phi"], case["probe_x"], h)
+            else:
+                points, tris = read_material(material[index - 1][1])
+                area, moment = material_measures(points, tris, k)
+                elevation = material_probe_elevation(points, tris, case["probe_x"], h)
+            probe.append(elevation - depth)
+            modal.append(modal_amplitude_of_region(moment, case["tank_length"], k))
+            areas.append(area)
         liquid = snap["phi"] < 0.0
         speeds.append(float(np.max(np.linalg.norm(snap["velocity"][liquid], axis=1))))
     times, probe, modal, areas = map(np.asarray, (times, probe, modal, areas))
@@ -404,6 +550,7 @@ def analyse_run(run: Path, *, allow_short: bool = False) -> dict:
         "run": str(run),
         "level": case["level_cells_per_length"],
         "element": case.get("element", DEFAULT_ELEMENT),
+        "interface_reading": CARRIED_READING if carried else LEVEL_SET_READING,
         "truncated": bool(case.get("truncated", False)),
         "end_time": float(times[-1]),
         "periods_simulated": float(periods),
@@ -601,7 +748,8 @@ def main(argv=None) -> int:
     protocol = tolerances["protocol"]
     groups: dict[tuple, list] = {}
     for r in runs:
-        groups.setdefault((r["level_set_velocity"], r["mean_depth"], r["element"]), []).append(r)
+        groups.setdefault((r["level_set_velocity"], r["mean_depth"], r["element"], r["interface_reading"]),
+                          []).append(r)
     for key, group in groups.items():
         seen = [(r["level"], r["steps_per_period"]) for r in group]
         if len(seen) != len(set(seen)) or not {lv for lv, _ in seen} <= set(
@@ -609,7 +757,8 @@ def main(argv=None) -> int:
             print(f"ERROR: duplicate or unknown (level, steps/T) runs {seen} for {key}",
                   file=sys.stderr)
             return 2
-    # Every element the protocol names is one gated study (OD-V1-9 (d)); other
+    # Every element the protocol names is one gated study (OD-V1-9 (d)), and
+    # carried runs are a gated study of their own (OD-FV2D-2 (a)); other
     # transports and mean depths are comparisons.
     protocol_elements = protocol.get("elements", [DEFAULT_ELEMENT])
     protocol_key = (protocol["level_set_velocity"], protocol["mean_depth"])
@@ -617,7 +766,8 @@ def main(argv=None) -> int:
     def protocol_group(key: tuple) -> bool:
         return key[:2] == protocol_key and key[2] in protocol_elements
 
-    order = sorted(groups, key=lambda k: (not protocol_group(k), k[2] != DEFAULT_ELEMENT, k))
+    order = sorted(groups, key=lambda k: (not protocol_group(k), k[2] != DEFAULT_ELEMENT,
+                                          k[3] != LEVEL_SET_READING, k))
     report, protocol_verdicts = [], []
     for key in order:
         group = sorted(groups[key], key=lambda r: (r["level"], r["steps_per_period"]))
@@ -627,6 +777,7 @@ def main(argv=None) -> int:
         if is_protocol:
             protocol_verdicts.extend(verdicts)
         print(f"\n== {key[2]}, level-set velocity {key[0]}, H0 = {key[1]:.7g}"
+              + (", carried material interface" if key[3] == CARRIED_READING else "")
               + ("  [PROTOCOL]" if is_protocol else "  [comparison, not gated]"))
         print("modal-amplitude fit (gated, D35); probe columns are the left-wall probe fit")
         print(f"{'L/h':>4} {'steps/T':>7} {'omega':>12} {'freq err':>10} {'spatial':>10} "
@@ -664,6 +815,7 @@ def main(argv=None) -> int:
             tag = ("PASS" if v["passed"] else "FAIL") if is_protocol else "INFO"
             print(f"  [{tag}] {v['id']}: " + "; ".join(v["details"]))
         report.append({"level_set_velocity": key[0], "mean_depth": key[1], "element": key[2],
+                       "interface_reading": key[3],
                        "protocol": is_protocol, "time_study": time_summary,
                        "runs": group, "criteria": verdicts})
     everything = [r for g in report for r in g["runs"]]

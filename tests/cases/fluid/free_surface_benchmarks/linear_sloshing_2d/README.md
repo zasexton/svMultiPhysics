@@ -32,7 +32,7 @@ Files:
 | File | Role |
 |---|---|
 | `generate_case.py` | writes `solver.xml`, the mesh with the initial fields, the wall faces and `case.json` (including the reference frequency and damping rate) for one level |
-| `verify.py` | reads the solver output of the levels, fits frequency and damping, applies `tolerances.json` |
+| `verify.py` | reads the solver output of the levels (of a carried run, its material part), fits frequency and damping, applies `tolerances.json` |
 | `tolerances.json` | acceptance criteria and their sources, fixed on 2026-09-29, revised for D9 to D12 on 2026-09-30 (each time before the first run), for D35 on 2026-10-10 and for D36 on 2026-10-11 |
 | `tests/test_free_surface_benchmark_linear_sloshing_2d.py` | checks of the two scripts on synthetic data |
 
@@ -230,9 +230,39 @@ All quantities come from the solver's VTU/PVTU point data (`phi`,
 Observed orders are least-squares slopes of `log(error)` against `log(L/h)`;
 pairwise orders are printed too. `verify.py` exits with status 2 on missing
 or inconsistent data (no `case.json`, no output, missing arrays, a mesh that
-is not purely of the case's element, non-finite values, a run that stopped before its end
-time, no crossing on the probe line) and on `--max-steps` smoke runs unless
-`--allow-truncated` is given.
+is not purely of the case's element, non-finite values where they are read:
+points and `phi` everywhere, `Velocity` at the liquid vertices `phi < 0`, a
+run that stopped before its end time, no crossing on the probe line) and on
+`--max-steps` smoke runs unless `--allow-truncated` is given.
+
+### Carried material interface (owner decision OD-FV2D-2 (a), 2026-12-31)
+
+A run whose deck carries the material interface
+(`<Carry_material_interface>true</Carry_material_interface>` in the free-surface
+condition, the `carried_interface` edit of `benchmark_sets.json`, study
+`F_sloshing_carried`) is read from the material itself. Beside each output the
+solver writes the carried material as part 1 of `result.pvd`,
+`result_NNN_material.vtu` (`.pvtu` under MPI): Triangle3 cells covering the
+material only, each with its own three points. Its `phi` is the signed
+distance to the carried interface, and it writes no velocity (NaN) at the
+vertices outside the material; that is why only the liquid vertices' velocity
+must be finite. For such a run:
+
+| Metric | Carried reading |
+|---|---|
+| modal amplitude `a1(t)` | `(2/L) int_0^L eta(x) cos(k x) dx = (2/L) int_material cos(k x) dA` (each column holds liquid from the bottom to `eta`; the walls and the bottom add nothing), summed exactly over the material's triangles: by Green's theorem each triangle's integral is the sum over its edges of the exact segment integral of `sin(k x)/k dy` (the capillary-wave verifier's `liquid_measures`). It is the `cos(k x)` coefficient of the least-squares fit in the same four modes to the whole interface instead of to sampled points |
+| `A(t)` | the sum of the material's triangle areas |
+| probe elevation | the top of the lowest connected piece of the material's edges on the left wall `x = 0` (the probe line is a mesh line, so the material meets it only along triangle edges), minus `H0` |
+| `t = 0` | the mesh file's sampled initial `phi_h`, whose zero contour the carried material starts from, with the same exact integrals over `{phi_h < 0}` |
+| maximum liquid speed | as above, from `Velocity` at the vertices with `phi < 0` |
+
+Carried runs are a gated study of their own under the same criteria and limits
+(`tolerances.json` is unchanged), beside the level-set study of each element;
+`verify.py` prints them as `..., carried material interface  [PROTOCOL]` and
+writes `interface_reading` (`carried_material` or `level_set_contour`) on each
+group and run of the JSON report. A carried deck without its material part at
+every output exits with status 2. The carried material exists on Triangle3
+cells only.
 
 ## Tolerances and their sources
 

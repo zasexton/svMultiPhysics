@@ -142,39 +142,114 @@ def test_generated_case_has_free_slip_walls_and_the_d10_schedule(tmp_path):
     assert np.max(np.abs(p)) < 2 * math.pi * gen.AMPLITUDE ** 2
 
 
+def slab_material(x, y, *, clockwise_every=3):
+    """The region between y = 0 and the polyline (x_i, y_i) as separate triangles.
+
+    Each segment's slab is split into three triangles at a point halfway up its
+    left side, so that side is two edges where the neighbour's right side is
+    one (T junctions, as in the carried material's slab triangulation); every
+    triangle has its own three points, as the solver writes them, and every
+    `clockwise_every`-th triangle is listed clockwise.
+    """
+    points, tris = [], []
+    for i in range(len(x) - 1):
+        a, b = (x[i], 0.0), (x[i + 1], 0.0)
+        c, d, m = (x[i + 1], y[i + 1]), (x[i], y[i]), (x[i], 0.5 * y[i])
+        for tri in ((a, b, m), (m, b, c), (m, c, d)):
+            if clockwise_every and len(tris) % clockwise_every == clockwise_every - 1:
+                tri = tri[::-1]
+            tris.append([len(points), len(points) + 1, len(points) + 2])
+            points.extend(tri)
+    return np.asarray(points, dtype=float), np.asarray(tris, dtype=np.int64)
+
+
+def polyline_cos_integral(x, y, k):
+    """Exact integral of y cos(k x) dx along the polyline (x_i, y_i), segment by segment."""
+    total = 0.0
+    for x0, y0, x1, y1 in zip(x, y, x[1:], y[1:]):
+        s = (y1 - y0) / (x1 - x0)
+        c0 = y0 - s * x0
+
+        def primitive(t):
+            return c0 * math.sin(k * t) / k + s * (t * math.sin(k * t) / k + math.cos(k * t) / k ** 2)
+
+        total += primitive(x1) - primitive(x0)
+    return total
+
+
+def carried_deck(run):
+    """Apply the benchmark set's carried_interface edit to the run's solver.xml."""
+    import re
+    edits = json.loads((BENCHMARK.parent / "benchmark_sets.json").read_text())["edits"]["carried_interface"]
+    text = (run / "solver.xml").read_text()
+    for pattern, replacement in edits:
+        text, count = re.subn(pattern, replacement, text)
+        assert count == 1, pattern
+    (run / "solver.xml").write_text(text)
+
+
 def write_synthetic_run(run, level, omega_error, *, steps_per_period=128,
                         level_set_velocity=None, damping_scale=1.0,
                         samples_per_period=8, area_leak=0.0, drop_last=False,
-                        second_mode=0.0, element="Triangle3"):
+                        second_mode=0.0, element="Triangle3", carried=False):
     """Emulate solver output: a damped standing wave with a prescribed frequency error.
 
     `second_mode` adds a symmetric cos(2 k x) mode of that fraction of the
     amplitude, undamped and at the inviscid frequency of mode 2, which enters
     the wall probe but not the modal amplitude of cos(k x).
+
+    `carried` emulates a run with Carry_material_interface: the deck carries
+    the benchmark set's edit, the background has no velocity at vertices
+    outside the liquid (NaN, as the solver writes), and each output has its
+    material part (part 1 of result.pvd): the region below the polyline of
+    eta through the mesh's vertical lines and their midpoints, which at t = 0
+    is the zero contour of the initial phi_h.  The background phi then carries
+    1.5 times the wave, so a reading of phi_h instead of the material would
+    show it.
     """
     case = gen.generate(level, run, steps_per_period=steps_per_period,
                         level_set_velocity=level_set_velocity or gen.PROTOCOL_LEVEL_SET_VELOCITY,
                         element=element, kinematic_reconciliation=element == "Triangle3")
+    if carried:
+        carried_deck(run)
     points, tris, _, _ = gen.background_mesh(level, element)
     k = case["wavenumber"]
     omega = case["omega_reference"] * (1.0 + omega_error)
     gamma = case["damping_rate_reference"] * damping_scale
     n = round(case["periods"] * samples_per_period)
+    lines = np.linspace(0.0, case["tank_length"], 2 * level + 1)
     entries = []
     for i in range(1, n + 1):
         if drop_last and i == n:
             break
         t = case["end_time"] * i / n
-        eta = case["amplitude"] * math.exp(-gamma * t) * math.cos(omega * t) * np.cos(k * points[:, 0])
-        if second_mode:
-            omega2 = math.sqrt(2.0 * k * gen.GRAVITY * math.tanh(2.0 * k * case["mean_depth"]))
-            eta = eta + second_mode * case["amplitude"] * math.cos(omega2 * t) * np.cos(2.0 * k * points[:, 0])
+
+        def elevation(x):
+            eta = case["amplitude"] * math.exp(-gamma * t) * math.cos(omega * t) * np.cos(k * x)
+            if second_mode:
+                omega2 = math.sqrt(2.0 * k * gen.GRAVITY * math.tanh(2.0 * k * case["mean_depth"]))
+                eta = eta + second_mode * case["amplitude"] * math.cos(omega2 * t) * np.cos(2.0 * k * x)
+            return eta
+
+        eta = elevation(points[:, 0]) * (1.5 if carried else 1.0)
         phi = points[:, 1] - case["mean_depth"] - eta - area_leak * t
+        velocity = np.zeros((len(phi), 3))
+        if carried:
+            velocity[phi > 0.0] = np.nan
         name = f"result_{i:03d}.vtu"
         gen.write_vtu(run / name, points, tris,
-                      {"phi": ("Float64", phi), "Velocity": ("Float64", np.zeros((len(phi), 3)))},
+                      {"phi": ("Float64", phi), "Velocity": ("Float64", velocity)},
                       {"GlobalElementID": ("Int64", np.arange(len(tris)))})
         entries.append(f'<DataSet timestep="{t:.16f}" group="" part="0" file="{name}"/>')
+        if carried:
+            # Linear between the mesh's vertical lines, as the initial zero contour.
+            nodes = case["mean_depth"] + elevation(lines[::2]) + area_leak * t
+            mp, mt = slab_material(lines, np.interp(lines, lines[::2], nodes))
+            material = f"result_{i:03d}_material.vtu"
+            gen.write_vtu(run / material, np.column_stack([mp, np.zeros(len(mp))]), mt,
+                          {"Velocity": ("Float64", np.zeros((len(mp), 3)))},
+                          {"GlobalCellID": ("Int64", np.arange(len(mt)))})
+            entries.append(f'<DataSet timestep="{t:.16f}" group="" part="1" file="{material}"/>')
     (run / "result.pvd").write_text('<?xml version="1.0"?>\n<VTKFile type="Collection">'
                                     "<Collection>" + "".join(entries) + "</Collection></VTKFile>\n")
     return case
@@ -536,3 +611,183 @@ def test_a_run_read_as_the_wrong_element_is_refused(tmp_path, capsys):
     (run / "case.json").write_text(json.dumps(case))
     assert ver.main([str(run)]) == 2
     assert "expected a pure Triangle3 mesh" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Carried material interface (owner decision OD-FV2D-2 (a)): the material part
+# ---------------------------------------------------------------------------
+def test_material_measures_are_the_exact_segment_integrals_of_the_interface():
+    # A kinked polyline over the tank, triangulated with T junctions and mixed
+    # orientation: the area is the trapezoid sum, and the modal amplitude is
+    # (2/L) times the exact integral of y cos(k x) dx along the polyline.
+    k, length = math.pi, 1.0
+    x = np.concatenate([[0.0], np.sort(np.random.default_rng(7).uniform(0.0, 1.0, 37)), [1.0]])
+    y = gen.MEAN_DEPTH + 0.004 * np.cos(k * x) + 1e-5 * np.where(np.arange(len(x)) % 2, 1.0, -1.0)
+    points, tris = slab_material(x, y)
+    area, moment = ver.material_measures(points, tris, k)
+    assert area == pytest.approx(float(np.sum(np.diff(x) * (y[1:] + y[:-1]) / 2)), rel=1e-14)
+    a1 = ver.modal_amplitude_of_region(moment, length, k)
+    assert a1 == pytest.approx(2.0 / length * polyline_cos_integral(x, y, k), rel=1e-12)
+    # The same region listed counterclockwise throughout gives the same numbers.
+    same = ver.material_measures(*slab_material(x, y, clockwise_every=0), k)
+    assert same == pytest.approx((area, moment), rel=1e-14)
+    # The probe is the polyline's end on the wall, across the T junction there.
+    assert ver.material_probe_elevation(points, tris, 0.0, 1 / 16) == y[0]
+    assert ver.material_probe_elevation(points, tris, 1.0, 1 / 16) == y[-1]
+    # The lowest piece of material on the line counts, not a drop above it.
+    drop = np.array([[0.0, y[0] + 0.05], [0.01, y[0] + 0.055], [0.0, y[0] + 0.06]])
+    with_drop = np.vstack([points, drop]), np.vstack([tris, len(points) + np.arange(3)[None, :]])
+    assert ver.material_probe_elevation(*with_drop, 0.0, 1 / 16) == y[0]
+    # A gap below the T junction would split the wall column; none is merged away.
+    split = points.copy()
+    split[tris[0], 1] = np.where(split[tris[0], 1] > 0.0, 0.25 * y[0], 0.0)
+    assert ver.material_probe_elevation(split, tris, 0.0, 1 / 16) == pytest.approx(0.25 * y[0])
+    with pytest.raises(ver.DataError, match="no carried material on the probe line"):
+        ver.material_probe_elevation(points, tris, 0.5 * (x[3] + x[4]), 1 / 16)
+
+
+def test_carried_initial_contour_reads_like_the_material():
+    # At t = 0 a carried run is read from the zero contour of the sampled
+    # initial level set with the same exact integrals: on the structured mesh
+    # that contour is the polyline through the vertical mesh lines.
+    points, tris, _, _ = gen.structured_triangle_mesh(16)
+    points = points[:, :2]
+    phi = gen.initial_fields(points, math.pi)["phi"]
+    area, moment = ver.exact_liquid_measures(points, tris, phi, math.pi)
+    x = np.linspace(0.0, 1.0, 17)
+    y = gen.MEAN_DEPTH + gen.AMPLITUDE * np.cos(math.pi * x)
+    assert area == pytest.approx(ver.liquid_area(points, tris, phi), rel=1e-14)
+    assert ver.modal_amplitude_of_region(moment, 1.0, math.pi) == pytest.approx(
+        2.0 * polyline_cos_integral(x, y, math.pi), rel=1e-12)
+
+
+def test_velocity_must_be_finite_at_liquid_vertices_only(tmp_path):
+    pytest.importorskip("pyvista")
+    case = gen.generate(16, tmp_path / "c")
+    points, tris, _, _ = gen.background_mesh(16)
+    phi = points[:, 1] - case["mean_depth"]
+    velocity = np.zeros((len(phi), 3))
+    velocity[phi > 0.0] = np.nan               # no value outside the material, as a carried run writes
+
+    def written(name, values, level_set):
+        gen.write_vtu(tmp_path / name, points, tris,
+                      {"phi": ("Float64", level_set), "Velocity": ("Float64", values)}, {})
+        return tmp_path / name
+
+    snap = ver.read_snapshot(written("dry_nan.vtu", velocity, phi), case)
+    assert np.isnan(snap["velocity"][phi > 0.0]).all() and np.isfinite(snap["velocity"][phi < 0.0]).all()
+    wet = velocity.copy()
+    wet[np.argmin(phi)] = np.nan
+    with pytest.raises(ver.DataError, match="non-finite values in velocity at liquid vertices"):
+        ver.read_snapshot(written("wet_nan.vtu", wet, phi), case)
+    level_set = phi.copy()
+    level_set[np.argmax(phi)] = np.nan
+    with pytest.raises(ver.DataError, match="non-finite values in phi"):
+        ver.read_snapshot(written("phi_nan.vtu", np.zeros_like(velocity), level_set), case)
+
+
+def test_series_reads_one_part_of_the_collection(tmp_path):
+    case = {"dt": 0.5}
+    entries = "".join(f'<DataSet timestep="{t:.16f}" group="" part="{part}" '
+                      f'file="result_{i:03d}{suffix}.vtu"/>'
+                      for i, t in ((1, 0.5), (2, 1.0)) for part, suffix in (("0", ""), ("1", "_material")))
+    (tmp_path / "result.pvd").write_text('<?xml version="1.0"?>\n<VTKFile type="Collection"><Collection>'
+                                         + entries + "</Collection></VTKFile>\n")
+    assert [p.name for _, p in ver.output_series(tmp_path, case)] == ["result_001.vtu", "result_002.vtu"]
+    assert [p.name for _, p in ver.output_series(tmp_path, case, ver.MATERIAL_PART)] == [
+        "result_001_material.vtu", "result_002_material.vtu"]
+    # Without the collection the file names give the same two series.
+    (tmp_path / "result.pvd").unlink()
+    for name in ("result_001.vtu", "result_001_material.vtu", "result_002.pvtu", "result_002_material.pvtu"):
+        (tmp_path / name).write_text("")
+    assert [(t, p.name) for t, p in ver.output_series(tmp_path, case)] == [
+        (0.5, "result_001.vtu"), (1.0, "result_002.pvtu")]
+    assert [(t, p.name) for t, p in ver.output_series(tmp_path, case, ver.MATERIAL_PART)] == [
+        (0.5, "result_001_material.vtu"), (1.0, "result_002_material.pvtu")]
+
+
+def test_a_deck_carries_the_material_interface_by_its_key(tmp_path):
+    gen.generate(16, tmp_path / "p")
+    assert not ver.carries_material_interface(tmp_path / "p")
+    gen.generate(16, tmp_path / "c")
+    carried_deck(tmp_path / "c")
+    assert ver.carries_material_interface(tmp_path / "c")
+    text = (tmp_path / "c/solver.xml").read_text()
+    (tmp_path / "c/solver.xml").write_text(text.replace(
+        "<Carry_material_interface>true<", "<Carry_material_interface> 1 <"))
+    assert ver.carries_material_interface(tmp_path / "c")
+    (tmp_path / "c/solver.xml").write_text(text.replace(
+        "<Carry_material_interface>true<", "<Carry_material_interface>false<"))
+    assert not ver.carries_material_interface(tmp_path / "c")
+    assert not ver.carries_material_interface(tmp_path / "missing")
+
+
+def test_carried_study_is_read_from_the_material_and_gated(study, tmp_path, capsys):
+    out = tmp_path / "report.json"
+    runs = study({16: 4e-3, 32: 1e-3, 64: 2.5e-4}, carried=True)
+    assert ver.main([*runs, "--json", str(out)]) == 0
+    (group,) = json.loads(out.read_text())["groups"]
+    assert group["protocol"] and group["interface_reading"] == ver.CARRIED_READING
+    assert all(r["interface_reading"] == ver.CARRIED_READING for r in group["runs"])
+    assert group["time_study"]["observed_temporal_order"] == pytest.approx(2.0, abs=1e-3)
+    spatial = {r["level"]: r for r in group["runs"] if r["steps_per_period"] == 128}
+    assert spatial[16]["frequency_spatial_signed_error"] == pytest.approx(4e-3, rel=1e-4)
+    assert spatial[64]["frequency_spatial_signed_error"] == pytest.approx(2.5e-4, rel=1e-3)
+    assert spatial[64]["damping_rate_over_reference"] == pytest.approx(1.0, abs=1e-4)
+    # The material carries the wave and the initial contour its amplitude; the
+    # background phi carries 1.5 times the wave, which this reading ignores.
+    # The modal amplitude of the material is that of its polyline through the
+    # mesh lines, the exact projection of the linear interpolant of cos(k x).
+    for level, r in spatial.items():
+        x = np.linspace(0.0, 1.0, level + 1)
+        projection = 2.0 * polyline_cos_integral(x, np.cos(math.pi * x), math.pi)
+        assert r["fit_amplitude_over_initial"] == pytest.approx(projection, rel=1e-8)
+        assert r["probe_fit_amplitude_over_initial"] == pytest.approx(1.0, rel=1e-8)
+        assert r["liquid_area_relative_drift_max"] < 1e-13
+    text = capsys.readouterr().out
+    assert "H0 = 0.5078125, carried material interface  [PROTOCOL]" in text
+    assert "[PASS] frequency" in text and "[PASS] damping" in text and "[PASS] volume_drift" in text
+    # The same files read through phi_h alone see the wave 1.5 times larger.
+    run = tmp_path / "run"
+    write_synthetic_run(run, 16, 0.0, carried=True)
+    carried = ver.analyse_run(run)
+    (run / "solver.xml").write_text((run / "solver.xml").read_text().replace(
+        "<Carry_material_interface>true</Carry_material_interface>", ""))
+    level_set = ver.analyse_run(run)
+    assert level_set["interface_reading"] == ver.LEVEL_SET_READING
+    a_carried = np.asarray(carried["history"]["modal_amplitude"][1:])
+    a_level_set = np.asarray(level_set["history"]["modal_amplitude"][1:])
+    peak = np.argmax(np.abs(a_carried))
+    assert a_level_set[peak] / a_carried[peak] == pytest.approx(1.5, rel=1e-2)
+
+
+def test_carried_runs_are_their_own_gated_study(study, tmp_path, capsys):
+    out = tmp_path / "report.json"
+    level_set = study({16: 4e-3, 32: 1e-3, 64: 2.5e-4})
+    carried = study({16: 8e-2, 32: 4e-2, 64: 2e-2}, carried=True)
+    assert ver.main([*level_set, *carried, "--json", str(out)]) == 1
+    groups = {g["interface_reading"]: g for g in json.loads(out.read_text())["groups"]}
+    assert groups[ver.LEVEL_SET_READING]["protocol"] and groups[ver.CARRIED_READING]["protocol"]
+    assert all(v["passed"] for v in groups[ver.LEVEL_SET_READING]["criteria"])
+    frequency = next(v for v in groups[ver.CARRIED_READING]["criteria"] if v["id"] == "frequency")
+    assert not frequency["passed"] and "L/h=64: 0.02 > 0.01" in frequency["details"]
+    text = capsys.readouterr().out
+    assert text.index("H0 = 0.5078125  [PROTOCOL]") < text.index("carried material interface  [PROTOCOL]")
+    # The area criterion reads the material too.
+    assert ver.main(study({16: 4e-3, 32: 1e-3, 64: 2.5e-4}, carried=True, area_leak=1e-5)) == 1
+    assert "[FAIL] volume_drift" in capsys.readouterr().out
+
+
+def test_a_carried_run_needs_its_material_part(tmp_path, capsys):
+    pytest.importorskip("pyvista")
+    run = tmp_path / "c"
+    write_synthetic_run(run, 16, 0.0, carried=True)
+    pvd = (run / "result.pvd").read_text()
+    (run / "result.pvd").write_text(pvd.replace('part="1" file="result_007_material.vtu"/>',
+                                                'part="2" file="x"/>'))
+    assert ver.main([str(run)]) == 2
+    assert "carried material part is not written at every output" in capsys.readouterr().err
+    (run / "result.pvd").write_text(pvd)
+    (run / "result_007_material.vtu").unlink()
+    assert ver.main([str(run)]) == 2
+    assert "missing output file" in capsys.readouterr().err
