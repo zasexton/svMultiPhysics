@@ -102,6 +102,67 @@ The assembler, its cut-volume epoch cache and the sparsity pattern persist
 across passes and steps: `FESystem::setup()` runs only when the constraint
 structure dependencies change, not once per step.
 
+## Constraint state
+
+Each new cut context is followed by `FESystem::rebuildConstraintState()`.
+A full rebuild clears the system's `AffineConstraints`, applies every
+constraint in registration order, synchronizes, closes, refreshes the
+sparsity and rebuilds the summary.  Most rebuilds change nothing a
+constraint reads, so the rebuild keeps the closed set when it can:
+
+- **Keys.**  A constraint may state a rank-local key of every input its
+  lines, values and printed records read besides the lines registered before
+  it (`ISystemConstraint::inputKey()`, a `ConstraintInputKey`: the two words
+  of a `WordPairDigest`, `FE/Core/WordDigest.h`).  A setting its apply reads,
+  or the logger level of a record it prints again, is part of the key, or the
+  constraint states no key for that rebuild.  A key never reads the
+  constraint set, so it has one value anywhere in the rebuild.
+- **The decision.**  The rebuild first computes the key of every constraint,
+  in registration order and before it clears anything.  It keeps the closed
+  set when, on every rank, every key equals the key of the last full rebuild,
+  the FE space, DOF and block layout revisions and the mesh revision words are
+  those of that rebuild (with a time-dependent constraint also the constraint
+  clock), and the set's content epoch (`AffineConstraints::contentEpoch()`,
+  renewed by every mutation, copy and move) shows it unmodified since.  One
+  collective decides it.  When some class can never state a key
+  (`statesInputKey()` is a constant of the class), every rank skips the keys
+  and rebuilds in full.  By induction over the registration order, each apply
+  would then see the same earlier lines and write the same lines, so the kept
+  set is the one a full rebuild writes.
+- **A kept rebuild** applies nothing.  Each constraint refreshes what it holds
+  beside its lines and prints the records its apply prints
+  (`onLinesKept()`); the system's constraint layout revision and revision
+  snapshot advance as on a full rebuild, so stale reports are still detected.
+  The set's own layout revision does not advance.  The assembler still
+  rebuilds its constrained-cell flags at each assembly: its
+  `setConstraints()`, `setRowDofMap()` and `setColDofMap()` mark them invalid
+  on every call, whatever the revision, so a kept rebuild does not save that
+  work.  Keeping the flags across calls that change neither the set nor the
+  DOF maps is left open.
+- **The memo** of the last full rebuild (its keys, the content epoch and the
+  system words) is written whole after each successful full rebuild, and
+  `setup()` and every failed rebuild reset it.  It is never checkpointed: a
+  rollback assigns the set, which renews its epoch.
+
+Keys stated today: the affine boundary conditions and the coupled-field gauge
+(constant keys), the strong conditions (the sorted active faces of their
+subsets), the active-side vertex constraint (the sign of each level-set vertex
+value against the isovalue, its support cells and its two settings) and the
+small-cut aggregation (the topology and input parts of its reuse key, while it
+holds the record of its last apply).  Every other class states none and is
+applied in every rebuild.  `SVMP_DISABLE_SMALL_CUT_AGGREGATION_REUSE=1` makes
+the aggregation state no key, so a system holding one never keeps.
+
+In the 2D problem above (1,140 cells, about 70 cut), 97.3 % to 98.6 % of the
+rebuilds of a 300-step run keep, at one and two ranks.  In paired 1,600-step
+runs of that problem (the binaries before and after the keep, run at the same
+time on one AMD EPYC 7543 node, two rounds), the keep saves 1.1 % of the user
+CPU with a first-order integrator and 1.5 % to 1.7 % with a second-order one at
+one rank, and 2.6 % to 4.1 % and 3.4 % to 7.0 % at two ranks, where the node's
+shared load widens the spread.  The outputs are bitwise identical.
+`FESystem::constraintStateRebuildStatistics()` counts kept, full and
+self-checked rebuilds.
+
 ## Threads
 
 The per-cell work of a rebuild runs on `N` threads of one MPI rank:
@@ -135,6 +196,6 @@ assembly thread pool provide the threads.
 
 | Setting | Effect |
 |---|---|
-| `SVMP_DISABLE_INCREMENTAL_REBUILD=1` | build every snapshot record |
-| `SVMP_INCREMENTAL_REBUILD_SELF_CHECK=1` | also build every snapshot without the cache on one thread; fail unless identical (`compareLevelSetGeometrySnapshots`) |
+| `SVMP_DISABLE_INCREMENTAL_REBUILD=1` | build every snapshot record (the constraint state is still kept) |
+| `SVMP_INCREMENTAL_REBUILD_SELF_CHECK=1` | also build every snapshot without the cache on one thread; fail unless identical (`compareLevelSetGeometrySnapshots`).  Also rebuild in full every constraint state that would be kept; fail unless the two closed sets agree line for line (slave, value, flag, masters and weights by their bits) and in their semantic fingerprints.  With `FE_LOG_LEVEL=DEBUG`, one record per rebuild gives its decision and first miss (`diagnostic=constraint_state_self_check`) |
 | `SVMP_GEOMETRY_THREADS_SELF_CHECK=1` | recompute every threaded generated-domain cell serially; fail unless identical |
