@@ -11,13 +11,17 @@
 #include "Assembly/FunctionalAssembler.h"
 #include "Assembly/StandardAssembler.h"
 #include "Dofs/EntityDofMap.h"
+#include "Forms/BoundaryFunctional.h"
 #include "Forms/FormExpr.h"
 #include "Forms/IntegrationDomain.h"
+#include "Forms/JIT/JITCompiler.h"
+#include "Forms/JIT/JITFunctionalKernelWrapper.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Spaces/H1Space.h"
 #include "Systems/EnergyBalanceLedger.h"
 #include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
+#include "Systems/FormsInstaller.h"
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Systems/FunctionalForms.h"
 #include "Systems/OperatorStageMetadata.h"
@@ -416,9 +420,15 @@ TEST(FunctionalFormEvaluator, TheLargestIntegrandIsNaNAfterANaNPointPlusZeroForZ
     const Real threshold = Real{0.5} * (sums[sums.size() - 2].value + sums.back().value);
     const auto at_one_point =
         conditional(gt(x + y, threshold), FormExpr::constant(std::numeric_limits<Real>::quiet_NaN()), u);
-    // -0 left of x = 2 and +0 right of it; -0 everywhere.
-    const auto both_zeros = conditional(gt(x, Real{2.0}), FormExpr::constant(0.0), FormExpr::constant(-0.0));
-    const auto negative_zero = conditional(gt(x, Real{-1.0}), FormExpr::constant(-0.0), FormExpr::constant(0.0));
+    // -0 left of x = 2 and +0 right of it; -0 everywhere.  The zeros are x
+    // (positive at every point) times the kernel constants +0 and -0: the
+    // code generator folds the sign of a literal zero.
+    const std::array<Real, 2> zeros{Real{0.0}, -Real{0.0}};
+    cut.assembler.setJITConstants(zeros);
+    const auto plus_zero = x * FormExpr::parameterRef(0);
+    const auto minus_zero = x * FormExpr::parameterRef(1);
+    const auto both_zeros = conditional(gt(x, Real{2.0}), plus_zero, minus_zero);
+    const auto negative_zero = conditional(gt(x, Real{-1.0}), minus_zero, plus_zero);
 
     const auto nan_points = fixture::recordQuadraturePoints(cut.assembler, nullptr, Measure::Cell, -1, negative,
                                                             at_one_point);
@@ -1204,9 +1214,9 @@ TEST(FunctionalFormEvaluator, OnePassOfCutRulesGivesTheValueOfEachOneKernelEntry
     // (a square root for the norm) and compensated sums.
     assembly::L2NormKernel norm;
     assembly::VolumeKernel volume;
-    auto u_kernel = fixture::interpretedKernel(fixture::Measure::CutVolume, fixture::kInterfaceMarker, cut.u());
-    auto length = fixture::interpretedKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, one());
-    auto u_trace = fixture::interpretedKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, cut.u());
+    auto u_kernel = fixture::evaluatorKernel(fixture::Measure::CutVolume, fixture::kInterfaceMarker, cut.u());
+    auto length = fixture::evaluatorKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, one());
+    auto u_trace = fixture::evaluatorKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, cut.u());
     std::array<assembly::FunctionalKernel*, 3> volume_kernels{&norm, &volume, u_kernel.get()};
     std::array<assembly::FunctionalKernel*, 2> interface_kernels{length.get(), u_trace.get()};
     const auto bits = [](Real value) { return std::bit_cast<std::uint64_t>(value); };
@@ -1300,9 +1310,9 @@ TEST(FunctionalFormEvaluator, OnePassOfCutRulesRefusesWhatItCannotIntegrateToget
     namespace assembly = svmp::FE::assembly;
     PlanarCut cut;
     const auto u = cut.u();
-    auto one_trace = fixture::interpretedKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, u);
+    auto one_trace = fixture::evaluatorKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, u);
     auto two_traces =
-        fixture::interpretedKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, u.minus() + u.plus());
+        fixture::evaluatorKernel(fixture::Measure::Interface, fixture::kInterfaceMarker, u.minus() + u.plus());
     ASSERT_FALSE(one_trace->requiresTwoSidedInterfaceFace());
     ASSERT_TRUE(two_traces->requiresTwoSidedInterfaceFace());
     const auto refuses = [&](const std::function<void()>& call, const std::string& reason) {
@@ -1325,7 +1335,7 @@ TEST(FunctionalFormEvaluator, OnePassOfCutRulesRefusesWhatItCannotIntegrateToget
         (void)cut.assembler.assembleGeneratedInterfaceMultiple(mixed, *cut.cut_context, -1);
     }, "assembleGeneratedInterfaceMultiple: the marker must be nonnegative");
     // A kernel without the integrand of the rules: the pass fails, and no value is taken.
-    auto cells = fixture::interpretedKernel(fixture::Measure::CutVolume, fixture::kInterfaceMarker, u);
+    auto cells = fixture::evaluatorKernel(fixture::Measure::CutVolume, fixture::kInterfaceMarker, u);
     std::array<assembly::FunctionalKernel*, 2> faces_and_cells{one_trace.get(), cells.get()};
     const auto values = cut.assembler.assembleGeneratedInterfaceMultiple(faces_and_cells, *cut.cut_context,
                                                                          fixture::kInterfaceMarker);
@@ -1648,4 +1658,156 @@ TEST(FunctionalFormEvaluator, EachValueIsTheExactSumOfTheTermsOfItsFormEachInteg
         EXPECT_EQ(std::bit_cast<std::uint64_t>(values[f].absolute_mass),
                   std::bit_cast<std::uint64_t>(absolute_mass.value()));
     }
+}
+
+TEST(FunctionalFormEvaluator, CompiledIntegrandsGiveTheInterpretersPointValuesToTheirRoundOff)
+{
+    PlanarCut cut;
+    const auto u = cut.u();
+    const auto x = coordinateX();
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    const auto positive = svmp::FE::geometry::CutIntegrationSide::Positive;
+    using M = fixture::Measure;
+    struct Term {
+        M measure;
+        int marker;
+        svmp::FE::geometry::CutIntegrationSide side;
+        FormExpr integrand;
+    };
+    const int interface = fixture::kInterfaceMarker;
+    const std::vector<Term> terms{
+        {M::Cell, -1, negative, u * u + x},
+        {M::Boundary, fixture::kWallMarker, negative, u * coordinateY() + x},
+        {M::CutVolume, interface, negative, inner(grad(u), grad(u))},
+        {M::CutVolume, interface, positive, u * x},
+        {M::Interface, interface, negative, u - FormExpr::constant(0.5)},
+        {M::Interface, fixture::kContactMarker, negative, u * x},
+        {M::Interface, fixture::kWettedWallMarker, negative, x},
+    };
+    for (std::size_t t = 0; t < terms.size(); ++t) {
+        SCOPED_TRACE("term " + std::to_string(t));
+        const auto& term = terms[t];
+        const bool cell = term.measure == M::Cell || term.measure == M::CutVolume;
+        // With the JIT on (FE's default options), every integrand here is compiled.
+        const forms::SymbolicOptions jit_on;
+        const auto kernel = systems::functionalIntegrandKernel(term.integrand, cell, term.marker, nullptr, jit_on);
+        EXPECT_EQ(dynamic_cast<const forms::jit::JITFunctionalKernelWrapper*>(kernel.get()) != nullptr,
+                  jit_on.jit.enable);
+        forms::SymbolicOptions interpreter;
+        interpreter.jit.enable = false;
+        forms::BoundaryFunctional domain;
+        domain.integrand = term.integrand;
+        domain.is_domain_functional = true;
+        const auto interpreted = fixture::recordQuadraturePoints(
+            cut.assembler, cut.cut_context.get(), term.measure, term.marker, term.side, term.integrand,
+            cell ? forms::compileBoundaryFunctionalKernel(domain, interpreter)
+                 : forms::compileBoundaryFunctionalKernel(term.integrand, term.marker, interpreter));
+        const auto compiled = fixture::recordQuadraturePoints(cut.assembler, cut.cut_context.get(), term.measure,
+                                                              term.marker, term.side, term.integrand, kernel);
+        ASSERT_FALSE(interpreted.empty());
+        ASSERT_EQ(compiled.size(), interpreted.size());
+        for (std::size_t q = 0; q < compiled.size(); ++q) {
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(compiled[q].weight), std::bit_cast<std::uint64_t>(interpreted[q].weight));
+            EXPECT_NEAR(compiled[q].value, interpreted[q].value,
+                        Real{8.0} * std::numeric_limits<Real>::epsilon() *
+                            std::max(Real{1.0}, std::abs(interpreted[q].value)))
+                << "point " << q;
+        }
+    }
+}
+
+TEST(FunctionalFormEvaluator, ASystemMakesTheKernelOfEachIntegralOnceAcrossEvaluations)
+{
+    if (!forms::SymbolicOptions{}.jit.enable) {
+        GTEST_SKIP() << "FE was built without the JIT";
+    }
+    auto mesh = std::make_shared<fixture::QuadStripMeshAccess>(0, 1, kCellCount, kExtent);
+    auto space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Quad4, 1);
+    systems::FESystem sys(mesh);
+    const auto u_field = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
+    const auto u = FormExpr::discreteField(u_field, *space, "u");
+    // The forms installed with FE's default options: the JIT on.
+    sys.addOperator("op");
+    (void)systems::installFormulation(sys, "op", {u_field},
+                                      (FormExpr::stateField(u_field, *space, "u") * FormExpr::testFunction(*space, "v")).dx());
+    const auto defaults = systems::functionalIntegrandOptions(&sys);
+    ASSERT_TRUE(defaults.jit.enable);
+    std::vector<Real> u_values;
+    ASSERT_NO_FATAL_FAILURE(setUpOnOneRank(sys, *mesh, mesh->numVertices(), u_field, planeU, u_values));
+    sys.setCutIntegrationContext(fixture::quadStripCutContext(*mesh, [](Real x, Real) { return x - kInterfaceX; }));
+    const std::vector<FormExpr> forms{
+        (Real{0.5} * u * u).dx(),
+        u.dI(fixture::kInterfaceMarker),
+        (coordinateX() * u).dCutVolume(fixture::kInterfaceMarker, forms::CutVolumeSide::Negative) + one().dx(),
+    };
+
+    auto compiler = forms::jit::JITCompiler::getOrCreate(defaults.jit);
+    ASSERT_NE(compiler, nullptr);
+    const auto lookups = [&] {
+        const auto stats = compiler->cacheStats().kernel;
+        return stats.hits + stats.misses;
+    };
+    const auto before = lookups();
+    systems::SystemStateView state;
+    state.u = u_values;
+    const auto first = systems::evaluateFunctionalForms(sys, forms, state, systems::CollectiveCommunicator{});
+    const auto made = lookups();
+    // One kernel per integral: four.
+    EXPECT_EQ(made - before, 4u);
+    EXPECT_NEAR(first[0].value, Real{290.0} / Real{3.0}, Real{1.0e-11});
+
+    // Another state, and after the kept values are dropped: the same kernels.
+    std::vector<Real> doubled(u_values);
+    for (auto& value : doubled) {
+        value *= Real{2.0};
+    }
+    state.u = doubled;
+    const auto second = systems::evaluateFunctionalForms(sys, forms, state, systems::CollectiveCommunicator{});
+    sys.functionalFormValueMemo().clear();
+    const auto third = systems::evaluateFunctionalForms(sys, forms, state, systems::CollectiveCommunicator{});
+    EXPECT_EQ(lookups(), made);
+    EXPECT_NEAR(second[0].value, Real{4.0} * first[0].value, Real{1.0e-10});
+    EXPECT_NEAR(second[1].value, Real{2.0} * first[1].value, Real{1.0e-12});
+    for (std::size_t i = 0; i < forms.size(); ++i) {
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(third[i].value), std::bit_cast<std::uint64_t>(second[i].value));
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(third[i].absolute_mass),
+                  std::bit_cast<std::uint64_t>(second[i].absolute_mass));
+    }
+}
+
+TEST(FunctionalFormEvaluator, ASystemCompilesItsFunctionalsWithTheJITOptionsOfItsFirstFormulation)
+{
+    auto mesh = std::make_shared<fixture::QuadStripMeshAccess>(0, 1, kCellCount, kExtent);
+    auto space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Quad4, 1);
+    systems::FESystem sys(mesh);
+    const auto u_field = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
+    sys.addOperator("op");
+    // No formulation, no JIT policy: the interpreter (as on an assembler alone).
+    EXPECT_FALSE(systems::functionalIntegrandOptions(&sys).jit.enable);
+    EXPECT_FALSE(systems::functionalIntegrandOptions().jit.enable);
+
+    // The forms installed with the JIT off and optimization level 1.
+    systems::FormInstallOptions install;
+    install.compiler_options.jit.enable = false;
+    install.compiler_options.jit.optimization_level = 1;
+    const auto u = FormExpr::stateField(u_field, *space, "u");
+    const auto v = FormExpr::testFunction(*space, "v");
+    (void)systems::installFormulation(sys, "op", {u_field}, (u * v).dx(), install);
+    const auto options = systems::functionalIntegrandOptions(&sys);
+    EXPECT_FALSE(options.jit.enable);
+    EXPECT_EQ(options.jit.optimization_level, 1);
+    EXPECT_EQ(options.jit.vectorize, install.compiler_options.jit.vectorize);
+    // So the evaluator interprets its integrands, and the values are the integrals'.
+    EXPECT_EQ(dynamic_cast<const forms::jit::JITFunctionalKernelWrapper*>(
+                  systems::functionalIntegrandKernel(one(), /*cell_measure=*/true, -1, nullptr, options).get()),
+              nullptr);
+    std::vector<Real> u_values;
+    ASSERT_NO_FATAL_FAILURE(setUpOnOneRank(sys, *mesh, mesh->numVertices(), u_field, planeU, u_values));
+    systems::SystemStateView state;
+    state.u = u_values;
+    const auto w = FormExpr::discreteField(u_field, *space, "u");
+    const std::vector<FormExpr> forms{(Real{0.5} * w * w).dx()};
+    const auto values = systems::evaluateFunctionalForms(sys, forms, state, systems::CollectiveCommunicator{});
+    ASSERT_EQ(values.size(), 1u);
+    EXPECT_NEAR(values[0].value, Real{290.0} / Real{3.0}, Real{1.0e-11});
 }

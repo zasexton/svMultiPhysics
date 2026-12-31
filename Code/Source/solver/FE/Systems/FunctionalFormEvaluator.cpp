@@ -19,6 +19,8 @@
 #include "Core/WordDigest.h"
 #include "Forms/BoundaryFunctional.h"
 #include "Forms/JIT/ExternalCalls.h"
+#include "Forms/JIT/JITValidation.h"
+#include "Forms/ParameterBinding.h"
 #include "Forms/Vocabulary.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "PostProcessing/Reduction.h"
@@ -43,6 +45,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #ifdef _OPENMP
 #include <omp.h>
@@ -67,6 +70,8 @@ enum class Measure : std::uint8_t {
 /// One integral of a form, with the sign it has in the form.
 struct IntegralTerm {
     std::size_t form{0};
+    /// The integral in the caller's form.
+    forms::FormExpr integral{};
     bool negated{false};
     Measure measure{Measure::Cell};
     int marker{-1};
@@ -146,6 +151,7 @@ void appendIntegralTerms(const std::shared_ptr<forms::FormExprNode>& node,
 
     IntegralTerm term;
     term.form = form;
+    term.integral = forms::FormExpr(node);
     term.negated = negated;
     term.integrand = forms::FormExpr(children[0]);
     switch (node->type()) {
@@ -249,12 +255,23 @@ struct FormTotals {
     PointSignCounts sign_counts{};
 };
 
+/// A buffer for the integrand values of one element's quadrature points.
+[[nodiscard]] std::span<Real> pointValues(LocalIndex count)
+{
+    thread_local std::vector<Real> values;
+    values.resize(static_cast<std::size_t>(count));
+    return values;
+}
+
 /**
- * The integrand of one term, interpreted, adding each weighted quadrature
- * value w_q f_q (with the term's sign) and |w_q f_q| to exact accumulators,
- * counting the points, taking the largest signed value of f_q and counting
- * the points at which that value is above zero and below zero.  The totals
- * it returns to the assembler are zero.
+ * The integrand of one term, adding each weighted quadrature value w_q f_q
+ * (with the term's sign) and |w_q f_q| to exact accumulators, counting the
+ * points, taking the largest signed value of f_q and counting the points at
+ * which that value is above zero and below zero.  The values f_q of an
+ * element's points are taken in one call of the integrand's kernel
+ * (evaluateCellPoints, evaluateBoundaryFacePoints: compiled where the kernel
+ * is), on two-sided interface faces point by point.  The totals it returns
+ * to the assembler are zero.
  */
 class ExactTermKernel final : public assembly::FunctionalKernel {
 public:
@@ -322,8 +339,10 @@ public:
     [[nodiscard]] Real evaluateCellTotal(const assembly::AssemblyContext& ctx) override
     {
         auto& sums = workerSums();
+        const auto values = pointValues(ctx.numQuadraturePoints());
+        integrand_->evaluateCellPoints(ctx, values);
         for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
-            const Real f = integrand_->evaluateCell(ctx, q);
+            const Real f = values[static_cast<std::size_t>(q)];
             add(sums, f, f * ctx.integrationWeight(q));
         }
         return Real{0.0};
@@ -340,8 +359,10 @@ public:
                                                  int boundary_marker) override
     {
         auto& sums = workerSums();
+        const auto values = pointValues(ctx.numQuadraturePoints());
+        integrand_->evaluateBoundaryFacePoints(ctx, boundary_marker, values);
         for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
-            const Real f = integrand_->evaluateBoundaryFace(ctx, q, boundary_marker);
+            const Real f = values[static_cast<std::size_t>(q)];
             add(sums, f, f * ctx.integrationWeight(q));
         }
         return Real{0.0};
@@ -404,20 +425,51 @@ private:
 #endif
 };
 
-/// The interpreted kernel of a term's integrand (the JIT is off).
-[[nodiscard]] std::shared_ptr<assembly::FunctionalKernel> interpretedIntegrand(
-    const IntegralTerm& term)
-{
-    forms::SymbolicOptions options;
-    options.jit.enable = false;
-    if (term.measure == Measure::Cell || term.measure == Measure::CutVolume) {
-        forms::BoundaryFunctional functional;
-        functional.integrand = term.integrand;
-        functional.is_domain_functional = true;
-        return forms::compileBoundaryFunctionalKernel(functional, options);
+/// The integrand kernels a system keeps, by integral node (with the node, so
+/// no other node takes its address), and the most it keeps: a full table is
+/// emptied before the next kernel is kept.
+using KeptIntegrands =
+    std::unordered_map<const forms::FormExprNode*,
+                       std::pair<forms::FormExpr, std::shared_ptr<assembly::FunctionalKernel>>>;
+constexpr std::size_t kKeptIntegrands = 4096u;
+
+/// The integrand kernels @p system keeps (its FunctionalFormValueMemo's).
+[[nodiscard]] KeptIntegrands& keptIntegrands(const FESystem& system);
+
+/// Where the evaluation of terms takes the kernels of their integrands from.
+struct IntegrandSource {
+    /// Rewrites an integrand before its kernel is made, or none.
+    std::function<forms::FormExpr(const forms::FormExpr&)> rewrite{};
+    const ParameterRegistry* parameters{nullptr};
+    forms::SymbolicOptions options{functionalIntegrandOptions()};
+    /// The system's kept kernels, or null to make every kernel anew.
+    KeptIntegrands* kept{nullptr};
+
+    [[nodiscard]] std::shared_ptr<assembly::FunctionalKernel> make(const IntegralTerm& term) const
+    {
+        return functionalIntegrandKernel(rewrite ? rewrite(term.integrand) : term.integrand,
+                                         term.measure == Measure::Cell || term.measure == Measure::CutVolume,
+                                         term.marker,
+                                         parameters,
+                                         options);
     }
-    return forms::compileBoundaryFunctionalKernel(term.integrand, term.marker, options);
-}
+
+    [[nodiscard]] std::shared_ptr<assembly::FunctionalKernel> kernel(const IntegralTerm& term) const
+    {
+        if (kept == nullptr) {
+            return make(term);
+        }
+        if (const auto found = kept->find(term.integral.node()); found != kept->end()) {
+            return found->second.second;
+        }
+        auto made = make(term);
+        if (kept->size() >= kKeptIntegrands) {
+            kept->clear();
+        }
+        kept->emplace(term.integral.node(), std::make_pair(term.integral, made));
+        return made;
+    }
+};
 
 /// Whether a term's cut rules are integrated in a pass of cut rules: a cut
 /// measure whose rules are generated, that is its volume rules, or the
@@ -441,12 +493,13 @@ private:
 void evaluateTermsLocally(assembly::FunctionalAssembler& assembler,
                           std::span<const IntegralTerm> terms,
                           const assembly::CutIntegrationContext* cut_context,
+                          const IntegrandSource& source,
                           std::vector<std::unique_ptr<ExactTermKernel>>& kernels)
 {
     const int workers = assembler.getOptions().num_threads;
     const auto kernel = [&](std::size_t t) -> ExactTermKernel& {
         if (!kernels[t]) {
-            kernels[t] = std::make_unique<ExactTermKernel>(interpretedIntegrand(terms[t]), terms[t].negated, workers);
+            kernels[t] = std::make_unique<ExactTermKernel>(source.kernel(terms[t]), terms[t].negated, workers);
         }
         return *kernels[t];
     };
@@ -503,13 +556,20 @@ void evaluateTermsLocally(assembly::FunctionalAssembler& assembler,
     }
 }
 
+/// What the evaluation of a system's forms adds to that of an assembler's.
+struct SystemEvaluation {
+    const FESystem* system{nullptr};
+    IntegrandSource source{};
+};
+
 std::vector<FunctionalFormValue> evaluateMeasures(
-    [[maybe_unused]] const FESystem* system,
+    const SystemEvaluation& on,
     assembly::FunctionalAssembler& assembler,
     std::span<const forms::FormExpr> forms,
     const assembly::CutIntegrationContext* cut_context,
     const CollectiveCommunicator& comm)
 {
+    [[maybe_unused]] const FESystem* system = on.system;
     // The forms are the same on every rank, so these checks throw on every
     // rank alike, before any collective.
     auto terms = integralTerms(forms);
@@ -539,7 +599,7 @@ std::vector<FunctionalFormValue> evaluateMeasures(
     std::exception_ptr local_failure;
     try {
         std::vector<std::unique_ptr<ExactTermKernel>> kernels(terms.size());
-        evaluateTermsLocally(assembler, terms, cut_context, kernels);
+        evaluateTermsLocally(assembler, terms, cut_context, on.source, kernels);
         for (std::size_t t = 0; t < terms.size(); ++t) {
             kernels[t]->mergeInto(totals[terms[t].form]);
         }
@@ -782,22 +842,26 @@ std::vector<FunctionalFormValue> evaluateOnSystem(
         }
     }
 
+    SystemEvaluation on;
+    on.system = &system;
     // A prebound named expression may have originated in a different system.
     // This snapshot evaluator has an explicit name getter for the receiving one.
-    std::vector<forms::FormExpr> snapshot_forms;
-    snapshot_forms.reserve(forms.size());
-    for (const auto& form : forms) {
-        snapshot_forms.push_back(form.transformNodes([](const forms::FormExprNode& node)
-            -> std::optional<forms::FormExpr> {
+    on.source.rewrite = [](const forms::FormExpr& integrand) {
+        return integrand.transformNodes([](const forms::FormExprNode& node) -> std::optional<forms::FormExpr> {
             if (node.type() == forms::FormExprType::ParameterRef) {
                 if (const auto name = node.symbolName()) {
                     return forms::FormExpr::parameter(std::string(*name));
                 }
             }
             return std::nullopt;
-        }));
-    }
-    return evaluateMeasures(&system, assembler, snapshot_forms,
+        });
+    };
+    // The integrand kernels, compiled with the options of the system's forms
+    // and kept by the system until its next setup.
+    on.source.parameters = have_parameter_contracts ? &parameters : nullptr;
+    on.source.options = functionalIntegrandOptions(&system);
+    on.source.kept = &keptIntegrands(system);
+    return evaluateMeasures(on, assembler, forms,
                             cut_context != nullptr ? cut_context : system.cutIntegrationContext(), comm);
 }
 
@@ -826,7 +890,19 @@ struct FunctionalFormValueMemo::Content {
     };
     std::vector<KeptState> states{};
     std::uint64_t clock{0};
+    /// The kernels of the evaluated integrands (IntegrandSource); they depend
+    /// on the integrands and the setup alone, so clear() leaves them.
+    KeptIntegrands integrands{};
 };
+
+namespace {
+
+KeptIntegrands& keptIntegrands(const FESystem& system)
+{
+    return system.functionalFormValueMemo().content().integrands;
+}
+
+} // namespace
 
 FunctionalFormValueMemo::FunctionalFormValueMemo() : content_(std::make_unique<Content>()) {}
 FunctionalFormValueMemo::~FunctionalFormValueMemo() = default;
@@ -944,11 +1020,62 @@ std::vector<FunctionalFormValue> evaluateFunctionalFormsOnState(
     return out;
 }
 
+forms::SymbolicOptions functionalIntegrandOptions(const FESystem* system)
+{
+    forms::SymbolicOptions options;
+    if (system != nullptr && !system->formulationRecords().empty()) {
+        options.jit = system->formulationRecords().front().jit_options;
+    } else {
+        options.jit.enable = false;
+    }
+    return options;
+}
+
+std::shared_ptr<assembly::FunctionalKernel> functionalIntegrandKernel(
+    const forms::FormExpr& integrand,
+    bool cell_measure,
+    int marker,
+    const ParameterRegistry* parameters,
+    const forms::SymbolicOptions& compile_options)
+{
+    auto options = compile_options;
+    auto compiled = integrand;
+    if (options.jit.enable) {
+        std::optional<forms::FormExpr> bound;
+        try {
+            const std::function<std::optional<std::uint32_t>(std::string_view)> slot_of =
+                [&](std::string_view name) -> std::optional<std::uint32_t> {
+                    if (parameters == nullptr) return std::nullopt;
+                    return parameters->kernelSlotOf(name);
+                };
+            bound = integrand.transformNodes([&](const forms::FormExprNode& node) {
+                return forms::detail::bindNamedParameter(node, slot_of);
+            });
+        } catch (const InvalidArgumentException&) {
+            // A parameter without a kernel slot: read by name, interpreted.
+        }
+        forms::jit::ValidationOptions validation;
+        validation.strictness = forms::jit::Strictness::AllowExternalCalls;
+        if (bound.has_value() && forms::jit::canCompile(*bound, validation).ok) {
+            compiled = *bound;
+        } else {
+            options.jit.enable = false;
+        }
+    }
+    if (cell_measure) {
+        forms::BoundaryFunctional functional;
+        functional.integrand = compiled;
+        functional.is_domain_functional = true;
+        return forms::compileBoundaryFunctionalKernel(functional, options);
+    }
+    return forms::compileBoundaryFunctionalKernel(compiled, marker, options);
+}
+
 std::vector<FunctionalFormValue> evaluateFunctionalForms(
     assembly::FunctionalAssembler& assembler, std::span<const forms::FormExpr> forms,
     const assembly::CutIntegrationContext* cut_context, const CollectiveCommunicator& comm)
 {
-    return evaluateMeasures(nullptr, assembler, forms, cut_context, comm);
+    return evaluateMeasures(SystemEvaluation{}, assembler, forms, cut_context, comm);
 }
 
 std::vector<FunctionalFormValue> evaluateFunctionalForms(

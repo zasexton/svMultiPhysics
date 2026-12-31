@@ -20,7 +20,7 @@
  * cell; cell c is owned by rank c % size.  The functional assembler reads one
  * Q1 field with the given nodal values.  A recording kernel lists the
  * integrand value and the weight at every quadrature point of a measure, as
- * the evaluator's interpreted kernel sees them, in a pass of its own or in
+ * the evaluator's kernel sees them, in a pass of its own or in
  * one pass with other kernels over the same cut rules.
  */
 
@@ -28,7 +28,6 @@
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/FunctionalAssembler.h"
 #include "Dofs/DofMap.h"
-#include "Forms/BoundaryFunctional.h"
 #include "Forms/FormExpr.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Interfaces/GeneratedActiveBoundaryDomain.h"
@@ -36,6 +35,7 @@
 #include "Interfaces/LevelSetInterfaceBuilder.h"
 #include "Interfaces/LevelSetInterfaceDomain.h"
 #include "Spaces/H1Space.h"
+#include "Systems/FunctionalFormEvaluator.h"
 
 #include <array>
 #include <cstddef>
@@ -431,7 +431,9 @@ struct QuadraturePointValue {
 };
 
 /// Records f_q and w_q at every quadrature point of an integrand on cells
-/// and faces, on one trace or on two; the totals it returns are zero.
+/// and faces, on one trace or on two, taking an element's values as the
+/// evaluator does (evaluateCellPoints, evaluateBoundaryFacePoints; point by
+/// point on two traces); the totals it returns are zero.
 class RecordingKernel final : public assembly::FunctionalKernel {
 public:
     RecordingKernel(std::shared_ptr<assembly::FunctionalKernel> integrand, std::vector<QuadraturePointValue>& points)
@@ -457,8 +459,10 @@ public:
     }
     [[nodiscard]] Real evaluateCellTotal(const assembly::AssemblyContext& ctx) override
     {
+        std::vector<Real> values(static_cast<std::size_t>(ctx.numQuadraturePoints()));
+        integrand_->evaluateCellPoints(ctx, values);
         for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
-            points_.push_back({integrand_->evaluateCell(ctx, q), ctx.integrationWeight(q)});
+            points_.push_back({values[static_cast<std::size_t>(q)], ctx.integrationWeight(q)});
         }
         return Real{0.0};
     }
@@ -468,8 +472,10 @@ public:
     }
     [[nodiscard]] Real evaluateBoundaryFaceTotal(const assembly::AssemblyContext& ctx, int marker) override
     {
+        std::vector<Real> values(static_cast<std::size_t>(ctx.numQuadraturePoints()));
+        integrand_->evaluateBoundaryFacePoints(ctx, marker, values);
         for (LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
-            points_.push_back({integrand_->evaluateBoundaryFace(ctx, q, marker), ctx.integrationWeight(q)});
+            points_.push_back({values[static_cast<std::size_t>(q)], ctx.integrationWeight(q)});
         }
         return Real{0.0};
     }
@@ -528,29 +534,22 @@ enum class Measure : std::uint8_t { Cell, Boundary, CutVolume, Interface };
     return integrand.dI(marker);
 }
 
-/// The interpreted kernel of the evaluator (the JIT is off) for @p integrand
-/// over @p measure (with @p marker where it has one).
-[[nodiscard]] inline std::shared_ptr<assembly::FunctionalKernel> interpretedKernel(Measure measure,
-                                                                                   int marker,
-                                                                                   const forms::FormExpr& integrand)
+/// The evaluator's kernel on an assembler alone (functionalIntegrandKernel
+/// with functionalIntegrandOptions(): the interpreter) for @p integrand over
+/// @p measure (with @p marker where it has one).
+[[nodiscard]] inline std::shared_ptr<assembly::FunctionalKernel> evaluatorKernel(Measure measure,
+                                                                                 int marker,
+                                                                                 const forms::FormExpr& integrand)
 {
-    forms::SymbolicOptions options;
-    options.jit.enable = false;
-    if (measure == Measure::Cell || measure == Measure::CutVolume) {
-        forms::BoundaryFunctional functional;
-        functional.integrand = integrand;
-        functional.is_domain_functional = true;
-        return forms::compileBoundaryFunctionalKernel(functional, options);
-    }
-    return forms::compileBoundaryFunctionalKernel(integrand, marker, options);
+    return functionalIntegrandKernel(integrand, measure == Measure::Cell || measure == Measure::CutVolume, marker);
 }
 
 /**
  * The quadrature points of the integral of @p integrand over @p measure (with
  * @p marker and @p side where it has them) on @p assembler, through the
- * interpreted kernel of the evaluator (the JIT is off) and its unreduced
- * passes (LocalRaw): the points of this rank.  An interface integrand may
- * read one trace or two.
+ * evaluator's kernel (evaluatorKernel), or @p integrand_kernel when given,
+ * and its unreduced passes (LocalRaw): the points of this rank.  An
+ * interface integrand may read one trace or two.
  */
 [[nodiscard]] inline std::vector<QuadraturePointValue> recordQuadraturePoints(
     assembly::FunctionalAssembler& assembler,
@@ -558,10 +557,12 @@ enum class Measure : std::uint8_t { Cell, Boundary, CutVolume, Interface };
     Measure measure,
     int marker,
     geometry::CutIntegrationSide side,
-    const forms::FormExpr& integrand)
+    const forms::FormExpr& integrand,
+    std::shared_ptr<assembly::FunctionalKernel> integrand_kernel = nullptr)
 {
     std::vector<QuadraturePointValue> points;
-    RecordingKernel kernel(interpretedKernel(measure, marker, integrand), points);
+    RecordingKernel kernel(integrand_kernel ? std::move(integrand_kernel) : evaluatorKernel(measure, marker, integrand),
+                           points);
     constexpr auto local = assembly::FunctionalReduction::LocalRaw;
     switch (measure) {
     case Measure::Cell:
@@ -598,7 +599,7 @@ enum class Measure : std::uint8_t { Cell, Boundary, CutVolume, Interface };
     std::vector<std::unique_ptr<RecordingKernel>> kernels;
     std::vector<assembly::FunctionalKernel*> pass;
     for (std::size_t i = 0; i < integrands.size(); ++i) {
-        kernels.push_back(std::make_unique<RecordingKernel>(interpretedKernel(measure, marker, integrands[i]), points[i]));
+        kernels.push_back(std::make_unique<RecordingKernel>(evaluatorKernel(measure, marker, integrands[i]), points[i]));
         pass.push_back(kernels.back().get());
     }
     constexpr auto local = assembly::FunctionalReduction::LocalRaw;

@@ -14,8 +14,16 @@
  *
  * A functional is a measured 0-form (FunctionalForms.h): a sum (+, -, unary
  * -) of integrals of scalar integrands without a test or trial function.
- * The evaluator integrates each integral of such a form at one state with
- * the form interpreter (never the JIT, never an operator kernel):
+ * The evaluator integrates each integral of such a form at one state (never
+ * with an operator kernel).  Where its options enable the JIT
+ * (functionalIntegrandOptions: those of the system's forms) and the JIT
+ * accepts an integrand (forms::jit::canCompile, its named parameters bound to
+ * the system's kernel slots), its values at the quadrature points of an element
+ * come from one call of its compiled kernel
+ * (forms::jit::JITFunctionalKernelWrapper::evaluateCellPoints,
+ * evaluateBoundaryFacePoints); otherwise, and on two-sided interface faces,
+ * the form interpreter evaluates it point by point.  The two differ only by
+ * the integrand's own round-off.  The measures:
  *
  *   dx                           every locally owned cell, with its standard
  *                                quadrature;
@@ -75,6 +83,7 @@ namespace FE {
 namespace assembly {
 class CutIntegrationContext;
 class FunctionalAssembler;
+class FunctionalKernel;
 } // namespace assembly
 namespace geometry { enum class CutIntegrationSide : std::uint8_t; }
 
@@ -82,6 +91,7 @@ namespace systems {
 
 class CollectiveCommunicator;
 class FESystem;
+class ParameterRegistry;
 struct OperatorStageMeasurementMetadata;
 struct SystemStateView;
 
@@ -120,6 +130,36 @@ struct FunctionalFormValue {
     /// both.  Empty for a form of more than one integral.
     std::optional<PointSignCounts> sign_counts{};
 };
+
+/**
+ * @brief The compiler options of the evaluator's integrand kernels on @p system
+ *
+ * The JIT options of the system's first installed formulation
+ * (analysis::FormulationRecord::jit_options), so its functionals compile with
+ * the policy and the JIT engine of its forms.  No system (an assembler alone),
+ * or a system with no formulation, states no JIT policy: the interpreter.
+ */
+[[nodiscard]] forms::SymbolicOptions functionalIntegrandOptions(const FESystem* system = nullptr);
+
+/**
+ * @brief The kernel with which the evaluator integrates @p integrand
+ *
+ * @p cell_measure: the integrand of a dx or dCutVolume integral (a cell
+ * kernel); otherwise of a ds, dI or dL integral of @p marker (a face kernel).
+ * Where @p options enable the JIT and the JIT accepts the integrand
+ * (forms::jit::canCompile, its named parameters first bound to the kernel
+ * slots of @p parameters), the kernel is compiled
+ * (forms::jit::JITFunctionalKernelWrapper, with the interpreter as its
+ * fallback); otherwise it is the form interpreter's.  The evaluator takes
+ * the values of an element's points from evaluateCellPoints and
+ * evaluateBoundaryFacePoints.
+ */
+[[nodiscard]] std::shared_ptr<assembly::FunctionalKernel> functionalIntegrandKernel(
+    const forms::FormExpr& integrand,
+    bool cell_measure,
+    int marker,
+    const ParameterRegistry* parameters = nullptr,
+    const forms::SymbolicOptions& options = functionalIntegrandOptions());
 
 /**
  * @brief Evaluates @p forms with @p assembler.
@@ -189,7 +229,10 @@ struct FunctionalFormValue {
  *
  * The system holds one (FESystem::functionalFormValueMemo).  It is dropped
  * at a new setup and emptied whenever the system invalidates its
- * assemblers' geometry caches.  Its content is the evaluator's.
+ * assemblers' geometry caches.  Its content is the evaluator's.  It also
+ * holds the kernels of the integrands the system's evaluations used, by
+ * integral (compiled once where the JIT accepts them): they depend on the
+ * integrands and the setup alone, so clear() leaves them.
  */
 class FunctionalFormValueMemo {
 public:
@@ -200,7 +243,7 @@ public:
     FunctionalFormValueMemo(const FunctionalFormValueMemo&) = delete;
     FunctionalFormValueMemo& operator=(const FunctionalFormValueMemo&) = delete;
 
-    /// Forgets every kept value.
+    /// Forgets every kept value (the kept integrand kernels stay).
     void clear() noexcept;
     /// The number of states whose values are kept.
     [[nodiscard]] std::size_t keptStates() const noexcept;

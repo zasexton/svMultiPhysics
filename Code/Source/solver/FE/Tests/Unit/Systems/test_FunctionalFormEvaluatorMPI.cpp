@@ -631,12 +631,18 @@ TEST(FunctionalFormEvaluatorMPI, ANaNPointOnOneRankAndZerosOfBothSignsGiveTheSam
     const Real threshold = Real{0.5} * (sums[sums.size() - 2].value + sums.back().value);
     const auto nan = FormExpr::constant(std::numeric_limits<Real>::quiet_NaN());
     // -0 on the even cells and +0 on the odd ones, so at two ranks the local
-    // largest value is -0 on rank 0 and +0 on rank 1.
+    // largest value is -0 on rank 0 and +0 on rank 1.  The zeros are x
+    // (positive at every point) times the kernel constants +0 and -0: the
+    // code generator folds the sign of a literal zero.
     const Real width = kExtent / static_cast<Real>(kCellCount);
-    FormExpr parity = FormExpr::constant(-0.0);
+    const std::array<Real, 2> zeros{Real{0.0}, -Real{0.0}};
+    parallel.assembler.setJITConstants(zeros);
+    serial.assembler.setJITConstants(zeros);
+    const auto plus_zero = x * FormExpr::parameterRef(0);
+    const auto minus_zero = x * FormExpr::parameterRef(1);
+    FormExpr parity = minus_zero;
     for (GlobalIndex cell = 1; cell < kCellCount; ++cell) {
-        parity = conditional(gt(x, static_cast<Real>(cell) * width),
-                             FormExpr::constant(cell % 2 == 1 ? 0.0 : -0.0), parity);
+        parity = conditional(gt(x, static_cast<Real>(cell) * width), cell % 2 == 1 ? plus_zero : minus_zero, parity);
     }
     const auto local_zeros = fixture::recordQuadraturePoints(parallel.assembler, nullptr, Measure::Cell, -1, negative,
                                                              parity);
