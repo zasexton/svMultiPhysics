@@ -4970,6 +4970,7 @@ CoupledResidualKernels installFormulation(
         rec.residual_expr = residual.nodeShared();
         rec.is_mixed = (fields.size() > 1 || trial_fields.size() > 1);
         rec.constitutive_laws = options.constitutive_laws;
+        rec.jit_options = options.compiler_options.jit;
 
         // Scan the DAG for structural properties.
         auto scan = analysis::scanFormExpr(*residual.node());

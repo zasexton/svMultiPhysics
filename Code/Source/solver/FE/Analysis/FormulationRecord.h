@@ -27,6 +27,7 @@
 #include "Analysis/ConstitutiveLawMetadata.h"
 #include "Analysis/FormRuntimeMetadata.h"
 #include "Analysis/ProblemAnalysisTypes.h"
+#include "Forms/FormExpr.h"
 
 #include <memory>
 #include <string>
@@ -120,6 +121,10 @@ struct FormulationRecord {
 
     /// Constitutive laws intentionally used while authoring this residual.
     std::vector<ConstitutiveLawMetadata> constitutive_laws;
+
+    /// The JIT options the formulation's kernels compile with
+    /// (FormInstallOptions::compiler_options.jit).
+    forms::JITOptions jit_options{};
 
     /// Runtime parameters discovered in the residual DAG.
     std::vector<FormParameterUsage> parameter_usages;
