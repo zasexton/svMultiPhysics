@@ -414,6 +414,42 @@ TEST(LogRecord, CapturedLinesDropTheRecordsOfNamedDiagnostics)
               (std::vector<std::string>{"[INFO] a: b diagnostic=probe_kept"}));
 }
 
+// A golden can hold the values of named keys within a tolerance, the run
+// comparison's unless it states another, for values that are round-off of an
+// exact result; every other word of a line, and a value that does not read
+// as a finite number, stays compared in bytes.
+TEST(LogRecord, CapturedLinesHoldNamedValuesWithinATolerance)
+{
+    const ToleratedLineValues norms{{"norm"}};
+    EXPECT_TRUE(sameLine("[INFO] a: b norm=0 n=2", "[INFO] a: b norm=0 n=2"));
+    EXPECT_FALSE(sameLine("[INFO] a: b norm=2e-16 n=2", "[INFO] a: b norm=0 n=2"));
+    EXPECT_TRUE(sameLine("[INFO] a: b norm=2.1502126439189753e-16 n=2", "[INFO] a: b norm=0 n=2", norms));
+    EXPECT_TRUE(sameLine("a: norm=-1.00000000001 n=2", "a: norm=-1 n=2", norms));
+    EXPECT_FALSE(sameLine("a: norm=1.000000001 n=2", "a: norm=1 n=2", norms));
+    EXPECT_FALSE(sameLine("a: norm=1e-13 n=2", "a: norm=0 n=2", norms));
+
+    // Every other word in bytes: another key, a key that only begins like a
+    // named one, an extra word, the spacing.
+    EXPECT_FALSE(sameLine("a: norm=0 n=3", "a: norm=0 n=2", norms));
+    EXPECT_FALSE(sameLine("a: normal=1e-16", "a: normal=0", norms));
+    EXPECT_FALSE(sameLine("a: norm=0 n=2 x", "a: norm=0 n=2", norms));
+    EXPECT_FALSE(sameLine("a: norm=0  n=2", "a: norm=0 n=2", norms));
+
+    // A value that does not read as a finite number is compared in bytes.
+    EXPECT_TRUE(sameLine("a: norm=nan", "a: norm=nan", norms));
+    EXPECT_FALSE(sameLine("a: norm=nan", "a: norm=0", norms));
+    EXPECT_FALSE(sameLine("a: norm=0x", "a: norm=0", norms));
+    EXPECT_FALSE(sameLine("a: norm=", "a: norm=0", norms));
+
+    // A stated tolerance.
+    EXPECT_TRUE(sameLine("a: norm=1.001", "a: norm=1", ToleratedLineValues{{"norm"}, 1e-2, 0.0}));
+    EXPECT_FALSE(sameLine("a: norm=1e-16", "a: norm=0", ToleratedLineValues{{"norm"}, 1e-2, 0.0}));
+
+    // expectSameLines holds them so line for line and returns whether it did.
+    EXPECT_TRUE(expectSameLines({"a: norm=1e-16 n=1", "b"}, {"a: norm=0 n=1", "b"}, "probe", norms));
+    EXPECT_TRUE(expectSameLines({"a: n=1"}, {"a: n=1"}, "probe"));
+}
+
 // Started at the stream's default precision, the console line after the
 // captured code shows the precision that code leaves on the console stream:
 // 17 digits where it sets them, 6 where it leaves the stream alone.  The

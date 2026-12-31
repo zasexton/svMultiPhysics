@@ -31,7 +31,9 @@
  * lineFieldValue reads one key=value field of a captured line.
  * expectSameLines compares lines with their golden and, on a difference,
  * names the first differing line and prints the actual lines as the string
- * literals of a golden.
+ * literals of a golden.  Given a ToleratedLineValues, it holds the values of
+ * the keys it names within a tolerance and every other word in bytes
+ * (sameLine compares one line so).
  *
  * The goldens assume the CTest environment: FE_LOG_LEVEL at INFO or lower and
  * FE_LOG_CONSOLE not disabled, so that the INFO records reach standard
@@ -44,7 +46,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <initializer_list>
 #include <iomanip>
 #include <iostream>
@@ -214,23 +219,94 @@ std::string capturedOutput(Emit&& emit)
     return ::testing::internal::GetCapturedStdout();
 }
 
+/// The relative and absolute tolerance of the run comparison
+/// (Application/Tests/Support/compare_run_outputs.py, its defaults).
+inline constexpr double kRunComparisonRelativeTolerance = 1.0e-10;
+inline constexpr double kRunComparisonAbsoluteTolerance = 1.0e-14;
+
 /**
- * @brief Expects @p actual to equal @p expected line for line.
+ * @brief The keys of captured lines whose values a golden holds within a
+ *        tolerance rather than in bytes.
+ *
+ * Two values a and b of such a key agree when both read as finite numbers
+ * and |a - b| <= max(relative max(|a|, |b|), absolute), the rule of the run
+ * comparison.  For values that are round-off of an exact result.  Every other
+ * word of a line, and a value that does not read as a finite number, is
+ * compared in bytes.  With no keys a line is compared in bytes.
+ */
+struct ToleratedLineValues {
+    std::vector<std::string> keys{};
+    double relative{kRunComparisonRelativeTolerance};
+    double absolute{kRunComparisonAbsoluteTolerance};
+};
+
+/**
+ * @brief Whether the captured line @p actual is @p expected, word for word,
+ *        but for the values of @p tolerated's keys, which agree within its
+ *        tolerance.
+ *
+ * Words are separated by single spaces, and a field is the word
+ * "<key>=<value>" (lineFieldValue).
+ */
+inline bool sameLine(std::string_view actual, std::string_view expected, const ToleratedLineValues& tolerated = {})
+{
+    if (actual == expected) {
+        return true;
+    }
+    const auto agree = [&](std::string_view a, std::string_view b) {
+        const auto equals = a.find('=');
+        if (equals == std::string_view::npos || a.substr(0, equals + 1) != b.substr(0, equals + 1) ||
+            std::find(tolerated.keys.begin(), tolerated.keys.end(), a.substr(0, equals)) == tolerated.keys.end()) {
+            return false;
+        }
+        const std::string a_value(a.substr(equals + 1));
+        const std::string b_value(b.substr(equals + 1));
+        char* a_end = nullptr;
+        char* b_end = nullptr;
+        const double x = std::strtod(a_value.c_str(), &a_end);
+        const double y = std::strtod(b_value.c_str(), &b_end);
+        if (a_value.empty() || b_value.empty() || *a_end != '\0' || *b_end != '\0' || !std::isfinite(x) ||
+            !std::isfinite(y)) {
+            return false;
+        }
+        return std::abs(x - y) <=
+               std::max(tolerated.relative * std::max(std::abs(x), std::abs(y)), tolerated.absolute);
+    };
+    while (true) {
+        const auto a_end = actual.find(' ');
+        const auto b_end = expected.find(' ');
+        const auto a = actual.substr(0, a_end);
+        const auto b = expected.substr(0, b_end);
+        if (a != b && !agree(a, b)) {
+            return false;
+        }
+        if (a_end == std::string_view::npos || b_end == std::string_view::npos) {
+            return a_end == b_end;
+        }
+        actual.remove_prefix(a_end + 1);
+        expected.remove_prefix(b_end + 1);
+    }
+}
+
+/**
+ * @brief Expects @p actual to equal @p expected line for line, but for the
+ *        values of @p tolerated's keys, which agree within its tolerance
+ *        (sameLine); returns whether they do.
  *
  * On a difference it reports @p what, both line counts, the first differing
  * line of each, and every line of @p actual as a quoted string literal, one per
  * line, so that the whole actual text is shown (gtest prints at most 32
  * elements of a container) and can be read as a golden.
  */
-inline void expectSameLines(const std::vector<std::string>& actual, const std::vector<std::string>& expected,
-                            const std::string& what)
+inline bool expectSameLines(const std::vector<std::string>& actual, const std::vector<std::string>& expected,
+                            const std::string& what, const ToleratedLineValues& tolerated = {})
 {
-    if (actual == expected) {
-        return;
-    }
     std::size_t first = 0;
-    while (first < actual.size() && first < expected.size() && actual[first] == expected[first]) {
+    while (first < actual.size() && first < expected.size() && sameLine(actual[first], expected[first], tolerated)) {
         ++first;
+    }
+    if (first == actual.size() && first == expected.size()) {
+        return true;
     }
     std::string listing;
     for (const auto& line : actual) {
@@ -249,6 +325,7 @@ inline void expectSameLines(const std::vector<std::string>& actual, const std::v
                   << "\n  expected: " << (first < expected.size() ? expected[first] : std::string("<none>"))
                   << "\nactual lines:\n"
                   << listing;
+    return false;
 }
 
 } // namespace svmp::FE::test
