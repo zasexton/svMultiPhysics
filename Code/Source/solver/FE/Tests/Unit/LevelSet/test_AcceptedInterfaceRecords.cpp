@@ -2300,7 +2300,15 @@ TEST(AcceptedInterfaceRecords, AStageBoundaryWithoutAFunctionalOfAReadEntersTheI
 // kinds and which carries a pairing's tags, without a functional of the
 // pairing's name, is refused before any value is evaluated
 // (std::invalid_argument, on every rank alike: the snapshot lists the same
-// domains on every rank).
+// domains on every rank).  The declaration half's single-integral rule (a
+// count or census read of a form of several integrals is refused with the
+// same text) has no case that reaches it: a stage boundary's form sums one
+// integral per contact domain of the boundary, or per active-boundary
+// domain of the boundary on the active side, that the snapshot lists
+// (systems::declaredBoundaryFunctionalForms), and the snapshot builder
+// refuses a snapshot that lists a second of either for one boundary.  So
+// every form the reads resolve is one integral, on both sides, and the
+// builder's two refusals are what keep the rule unreached.
 TEST(AcceptedInterfaceRecords, TheStageEvaluationRefusesReadsItsFunctionalsDoNotCover)
 {
     FieldId w{};
@@ -2359,6 +2367,66 @@ TEST(AcceptedInterfaceRecords, TheStageEvaluationRefusesReadsItsFunctionalsDoNot
                                               {.quantity = "line_measure", .channel = "stage_measure"});
                                       })),
               text);
+
+    // The single-integral rule is not reached: every form of a read name on the stage boundary is one integral, on
+    // both sides ...
+    const std::vector<int> stage_boundary{s.boundary_marker};
+    const auto names = readNames();
+    for (const Side side : {Side::Negative, Side::Positive}) {
+        const auto declared =
+            systems::declaredBoundaryFunctionalForms(*s.system, "t.", *s.snapshot, stage_boundary, side, names);
+        ASSERT_EQ(declared.size(), names.size());
+        for (const auto& entry : declared) {
+            EXPECT_TRUE(systems::isSingleIntegral(entry.form)) << entry.quantity;
+        }
+    }
+    // ... because a snapshot of the fixture's cut that lists a second contact domain, or a second active-boundary
+    // domain on one side, for the boundary is refused by the builder (built as quad_cut::verticalCutSnapshot builds
+    // the one of each it lists; the second contact domain under a marker of its own).
+    const auto build = [&](std::size_t contact_domains, bool second_negative_domain) -> std::string {
+        auto interface_domain = quad_cut::verticalInterfaceWithVolumes(s.interface_marker);
+        std::vector<interfaces::GeneratedInterfaceBoundaryIntersectionDomain> contacts;
+        for (std::size_t i = 0; i < contact_domains; ++i) {
+            auto request = quad_cut::contactRequest(s.interface_marker, s.boundary_marker);
+            if (i > 0u) {
+                request.intersection_marker = 909 + static_cast<int>(i);
+            }
+            contacts.push_back(
+                interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(request, interface_domain, *s.mesh));
+        }
+        const std::array<Real, 4> values{{-1.0, 1.0, 1.0, -1.0}};
+        interfaces::GeneratedActiveBoundaryScalarField nodal_field;
+        nodal_field.value_at_node = [&values](GlobalIndex node) { return values.at(static_cast<std::size_t>(node)); };
+        std::vector<Side> sides{Side::Negative, Side::Positive};
+        if (second_negative_domain) {
+            sides.push_back(Side::Negative);
+        }
+        std::vector<interfaces::GeneratedActiveBoundaryDomain> actives;
+        for (const Side side : sides) {
+            actives.push_back(interfaces::buildGeneratedActiveBoundaryDomain(
+                quad_cut::activeRequest(s.interface_marker, s.boundary_marker, side), interface_domain,
+                contacts.front(), *s.mesh, nodal_field));
+        }
+        interfaces::LevelSetGeometryScalarEvaluator scalar;
+        scalar.value = [](GlobalIndex, const std::array<Real, 3>& xi, const geometry::CutQuadratureProvenance&) {
+            return xi[0];
+        };
+        scalar.reference_gradient = [](GlobalIndex, const std::array<Real, 3>&,
+                                       const geometry::CutQuadratureProvenance&) {
+            return std::array<Real, 3>{{1.0, 0.0, 0.0}};
+        };
+        try {
+            (void)interfaces::buildLevelSetGeometrySnapshot(std::move(interface_domain), std::move(contacts),
+                                                            std::move(actives), *s.mesh, {}, std::move(scalar),
+                                                            "sharp_boundary_test");
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+        return "built";
+    };
+    EXPECT_EQ(build(1u, false), "built");
+    EXPECT_EQ(build(2u, false), "level-set snapshot has duplicate contact domains for one boundary marker");
+    EXPECT_EQ(build(1u, true), "level-set snapshot has duplicate active-boundary phase domains");
 }
 
 TEST(AcceptedInterfaceRecords, WorkDeclarationsKeepOneOwnerEach)
