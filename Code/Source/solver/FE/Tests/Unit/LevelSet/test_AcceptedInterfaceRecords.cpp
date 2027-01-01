@@ -4152,6 +4152,58 @@ quad_cut::SnapshotSystem twoSidedSystem(quad_cut::SnapshotSystem (*make)(const q
     return s;
 }
 
+// The two interface-group installs side by side: each service keeps its own
+// admission gate, and after it checks a declaration's interface marker
+// against the markers installed in its own store only.
+TEST(TwoSidedStages, BothInstallsKeepTheirGatesAndRefuseAMarkerOfTheirOwnStore)
+{
+    // Functional groups on a set-up system: the gate admits an equal second
+    // declaration and the marker check refuses it, before the install would
+    // invalidate the setup; a new marker is admitted and invalidates it.
+    {
+        GroupSystem g;
+        ASSERT_EQ(declared(g, declaration(g, 30)), "accepted");
+        g.setup();
+        ASSERT_TRUE(g.system->isSetup());
+        EXPECT_EQ(declared(g, declaration(g, 30)), "marker 30 is owned by 'TestOwner'");
+        EXPECT_TRUE(g.system->isSetup());
+        EXPECT_EQ(functionalGroupHistory(*g.system).declarations().size(), 1u);
+        EXPECT_EQ(declared(g, plainDeclaration(g, 12)), "accepted");
+        EXPECT_FALSE(g.system->isSetup());
+        EXPECT_EQ(functionalGroupHistory(*g.system).declarations().size(), 2u);
+    }
+    // Two-sided groups on a set-up system: the gate refuses the equal second
+    // declaration first.
+    auto s = twoSidedSystem(quad_cut::quadSystem, ElementType::Quad4, 0u);
+    auto history = twoSidedStageHistory(*s.system);
+    EXPECT_EQ(twoSidedRefusal([&] { history.declare(twoSidedDeclaration(107), twoSidedTexts()); }),
+              "declarations closed");
+    EXPECT_EQ(history.declarations().size(), 1u);
+    // Each install reads its own store: a two-sided group and a functional
+    // group of one interface marker on one system are both admitted.
+    systems::FESystem both(s.mesh);
+    addTwoSidedFields(both, ElementType::Quad4);
+    EXPECT_EQ(twoSidedRefusal([&] { twoSidedStageHistory(both).declare(twoSidedDeclaration(107), twoSidedTexts()); }),
+              "accepted");
+    GroupSystem g;
+    auto functional = declaration(g, 107);
+    functional.interface.level_set_field = 4;
+    functional.fields[0].requirement.field = 0;
+    EXPECT_EQ(twoSidedRefusal([&] {
+                  ::testing::internal::CaptureStdout();
+                  try {
+                      functionalGroupHistory(both).declare(std::move(functional), groupTexts());
+                  } catch (...) {
+                      (void)::testing::internal::GetCapturedStdout();
+                      throw;
+                  }
+                  (void)::testing::internal::GetCapturedStdout();
+              }),
+              "accepted");
+    EXPECT_EQ(functionalGroupHistory(both).declarations().size(), 1u);
+    EXPECT_EQ(twoSidedStageHistory(both).declarations().size(), 1u);
+}
+
 /// The values of the functionals of @p declaration declared on @p system, evaluated directly at @p level with its
 /// step (the time word of a level without a stencil) on @p state, by their names without the prefix.
 std::map<std::string, systems::FunctionalFormValue> twoSidedFunctionalValues(
