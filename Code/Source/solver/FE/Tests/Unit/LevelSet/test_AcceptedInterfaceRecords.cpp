@@ -3956,9 +3956,9 @@ TEST(TwoSidedStages, DeclarationWordsAreItsIdentitySlotsSwitchesCoefficientsAndO
     EXPECT_TRUE(std::equal(words.begin(), words.begin() + 5, identity.begin()));
 }
 
-// Install: each check refuses with its text, in order; an identical
-// re-declaration is a replay, another one of the marker a conflict.
-TEST(TwoSidedStages, InstallChecksEachDefectInOrderAndReplaysAnIdenticalDeclaration)
+// Install: each check refuses with its text, in order; a second declaration
+// of an installed interface marker is refused, equal or not.
+TEST(TwoSidedStages, InstallChecksEachDefectInOrderAndRefusesASecondDeclaration)
 {
     auto s = quad_cut::quadSystem([](systems::FESystem& system) {
         addTwoSidedFields(system, ElementType::Quad4);
@@ -4086,8 +4086,8 @@ TEST(TwoSidedStages, InstallChecksEachDefectInOrderAndReplaysAnIdenticalDeclarat
     }
     EXPECT_EQ(declare(census_of_two), "functional coverage");
     EXPECT_TRUE(systems::functionalForms(open).empty()) << "a refused declaration declares nothing";
-    // Accepted, with its functionals declared under its prefix and owner; an equal one is a replay, which declares
-    // nothing more, another one of the marker a conflict.  An optional channel's functional may be absent: the
+    // Accepted, with its functionals declared under its prefix and owner; a second declaration of the marker is
+    // refused, equal or not, and declares nothing more.  An optional channel's functional may be absent: the
     // declaration holds no target.
     const auto declared = twoSidedDeclaration(107);
     EXPECT_EQ(declare(declared), "accepted");
@@ -4099,7 +4099,7 @@ TEST(TwoSidedStages, InstallChecksEachDefectInOrderAndReplaysAnIdenticalDeclarat
         EXPECT_EQ(functional.kind, declared.functionals[i].kind);
     }
     EXPECT_FALSE(systems::functionalForm(open, "two_sided.107.", "target_error").has_value());
-    EXPECT_EQ(declare(twoSidedDeclaration(107)), "accepted");
+    EXPECT_EQ(declare(twoSidedDeclaration(107)), "conflicting owner");
     EXPECT_EQ(systems::functionalForms(open).size(), declared.functionals.size());
     EXPECT_EQ(history.declarations().size(), 1u);
     auto conflict = twoSidedDeclaration(107);

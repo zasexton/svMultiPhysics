@@ -631,6 +631,19 @@ const Declaration* declarationForMarker(std::span<const Declaration> declaration
     return found == declarations.end() ? nullptr : &*found;
 }
 
+/// The one repeated-declaration rule of the interface-group installs. After
+/// this service's own admission gate and every validation: a declaration of
+/// an installed interface marker is refused, equal or not.  @p installed is
+/// the service's own store; @p refusal gives the service's text for the
+/// installed declaration of @p marker.
+template <class Declaration, class Refusal>
+void refuseInstalledMarker(std::span<const Declaration> installed, int marker, const Refusal& refusal)
+{
+    if (const auto* existing = declarationForMarker(installed, marker)) {
+        refuse(refusal(*existing));
+    }
+}
+
 /// Keeps @p declarations and their gathered check-step flags @p flags (one
 /// entry per declaration) ordered by interface marker, a stable sort.
 template <class Declaration, class Flags>
@@ -1082,11 +1095,11 @@ void FunctionalGroupHistory::declare(FunctionalGroupDeclaration declaration, con
 
     // One declaration per interface marker; one holder of the single-owner switches.
     const auto declared = groups.declarations();
-    if (const auto* conflict = declarationForMarker(declared, interface.interface_marker)) {
-        refuse(RecordValues::instanceText(
+    refuseInstalledMarker(declared, interface.interface_marker, [&](const FunctionalGroupDeclaration& installed) {
+        return RecordValues::instanceText(
             RecordValues::instanceText(texts.interface_owned, std::to_string(interface.interface_marker)),
-            conflict->owner));
-    }
+            installed.owner);
+    });
     if ((declaration.switches & catalogue.single_owner_switches) != 0u) {
         const auto holder = std::find_if(declared.begin(), declared.end(), [&](const auto& existing) {
             return (existing.switches & catalogue.single_owner_switches) != 0u;
@@ -3019,11 +3032,9 @@ void TwoSidedStageHistory::declare(TwoSidedStageDeclaration declaration, const T
         shapes_hold = shapes_hold && fieldSlotHolds(*system_, slot, dimension);
     }
     refuseIf(!shapes_hold, texts.field_shapes);
-    // An identical re-declaration is a replay; another one of the marker a conflict.
-    if (const auto* existing = declarationForMarker(groups.declarations(), interface.interface_marker)) {
-        refuseIf(!sameTwoSidedStageDeclaration(*existing, declaration), texts.conflicting_owner);
-        return;
-    }
+    // One declaration per interface marker.
+    refuseInstalledMarker(groups.declarations(), interface.interface_marker,
+                          [&](const TwoSidedStageDeclaration&) { return texts.conflicting_owner; });
     // The functionals: they cover the evaluation catalogue's reads, then each is declared under the prefix.
     refuseIf(!functionalsCoverReads(declaration), texts.functional_coverage);
     for (const auto& functional : declaration.functionals) {

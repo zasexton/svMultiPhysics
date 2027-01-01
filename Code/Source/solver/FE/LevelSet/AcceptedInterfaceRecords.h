@@ -904,21 +904,25 @@ public:
      *        keeps the declarations sorted by interface marker and prints the
      *        declaration record (texts.declaration_layout).
      *
-     * The checks, each with its text: declarations still open; a nonnegative
-     * interface marker; a registered scalar volume level-set field; a domain
-     * id and an owner; each selector's value, the combination of the
-     * selectors, the selectors the switches require; the active side; each
-     * coefficient in order, a switch dependency right after the coefficients
-     * its required bit conditions; the boundaries sorted by marker, a
-     * nonnegative marker and every unconditioned boundary coefficient, then a
-     * unique marker; each boundary's tag word and its conditioned
-     * coefficients; each needed field slot registered with its shape, scope
-     * and unknown-vector membership; with a stage boundary and stage data, the
-     * stage data's per-boundary functionals covering the stage catalogue's
-     * reads (its texts.read_coverage, InterfaceStageData); one declaration per
-     * interface marker; one declaration of the single-owner switches.  A
-     * declaration without a catalogue, or with a stage boundary and no stage
-     * catalogue, is a defect (std::invalid_argument).
+     * The checks, each with its text: this service's admission gate,
+     * declarations still open (until they are frozen, a transaction is open
+     * or a record exists; a declaration on a set-up system is admitted, and
+     * its install invalidates the setup); a nonnegative interface marker; a
+     * registered scalar volume level-set field; a domain id and an owner;
+     * each selector's value, the combination of the selectors, the selectors
+     * the switches require; the active side; each coefficient in order, a
+     * switch dependency right after the coefficients its required bit
+     * conditions; the boundaries sorted by marker, a nonnegative marker and
+     * every unconditioned boundary coefficient, then a unique marker; each
+     * boundary's tag word and its conditioned coefficients; each needed field
+     * slot registered with its shape, scope and unknown-vector membership;
+     * with a stage boundary and stage data, the stage data's per-boundary
+     * functionals covering the stage catalogue's reads (its
+     * texts.read_coverage, InterfaceStageData); one declaration per interface
+     * marker, so a declaration of an installed marker is refused, equal or
+     * not (texts.interface_owned); one declaration of the single-owner
+     * switches.  A declaration without a catalogue, or with a stage boundary
+     * and no stage catalogue, is a defect (std::invalid_argument).
      */
     void declare(FunctionalGroupDeclaration declaration, const FunctionalGroupTexts& texts);
 
@@ -1793,18 +1797,20 @@ public:
     explicit TwoSidedStageHistory(systems::FESystem& system);
 
     /**
-     * @brief Installs @p declaration, or accepts an identical re-declaration,
-     *        and keeps the declarations sorted by interface marker.
+     * @brief Installs @p declaration and keeps the declarations sorted by
+     *        interface marker.
      *
-     * The checks, each with its text: declarations still open; one text for
-     * a nonnegative marker, an operator tag, a named domain id and owner, a
-     * finite isovalue and every coefficient admissible under its effective
-     * spec (systems::firstInadmissibleCoefficient with the switch word and
-     * the spatial dimension); each field (the level-set field, then each
-     * slot's) registered, then distinct from every later one; the level-set
-     * field a scalar volume field and each slot's field its slot's
-     * (fieldSlotHolds); then a declaration of the same marker is a replay
-     * when it has the same words and a conflict otherwise.  A new
+     * The checks, each with its text: this service's admission gate,
+     * declarations still open and the system not set up (this service
+     * declares its group's functionals, which FE admits only before setup);
+     * one text for a nonnegative marker, an operator tag, a named domain id
+     * and owner, a finite isovalue and every coefficient admissible under its
+     * effective spec (systems::firstInadmissibleCoefficient with the switch
+     * word and the spatial dimension); each field (the level-set field, then
+     * each slot's) registered, then distinct from every later one; the
+     * level-set field a scalar volume field and each slot's field its slot's
+     * (fieldSlotHolds); then a declaration of an installed interface marker
+     * is refused, equal or not (texts.conflicting_owner).  The
      * declaration's functionals must cover the reads of its evaluation
      * catalogue (texts.functional_coverage): one functional per component
      * of every channel that takes its value from a declared functional
